@@ -269,7 +269,7 @@ pub const FullAttentionBlock = struct {
         rope_pos: u32,
         seq_len: u32,
         prefix: ?PrefixCache,
-        out_bf16: metal.Buffer,
+        out_bf16: ?metal.Buffer,
     ) !void {
         const cap = try cacheTokenCapacity(cache_k_bf16, BF16_BYTES);
         if (try cacheTokenCapacity(cache_v_bf16, BF16_BYTES) != cap) return error.InvalidKvCacheTensorShape;
@@ -284,16 +284,15 @@ pub const FullAttentionBlock = struct {
 
         const hidden_bytes = try checked_math.bytes(HIDDEN, BF16_BYTES);
         if (x_bf16.length < hidden_bytes) return error.InputBufferTooSmall;
-        if (out_bf16.length < hidden_bytes) return error.OutputBufferTooSmall;
+        if (out_bf16) |out| {
+            if (out.length < hidden_bytes) return error.OutputBufferTooSmall;
+        }
 
-        const hd_buf = try ws.u32buf(HEAD_DIM);
-        const nq_buf = try ws.u32buf(NUM_Q);
-        const nkv_buf = try ws.u32buf(NUM_KV);
-        const sl_buf = try ws.u32buf(seq_len);
-        const scale_buf = try ws.f32buf(SCALE);
-        const cap_buf = try ws.u32buf(cap);
+        // With no output the caller needs only the K/V append. Zero query
+        // heads dispatches just the KV groups of the same norm/RoPE kernel.
+        const query_heads: u32 = if (out_bf16 != null) NUM_Q else 0;
         const prepare_params = try ws.valueBuf(DecodePrepareParams, .{
-            .num_heads = NUM_Q,
+            .num_heads = query_heads,
             .num_kv_heads = NUM_KV,
             .head_dim = HEAD_DIM,
             .rotary_dim = ROT,
@@ -307,26 +306,33 @@ pub const FullAttentionBlock = struct {
         const q_values = NUM_Q * HEAD_DIM;
         const q_bytes = try checked_math.bytes(q_values, BF16_BYTES);
         const qp = try ws.scratch(try checked_math.product(.{ NUM_Q, 2, HEAD_DIM, BF16_BYTES }));
-        try self.q_proj.encodeBf16Fast(ws, p.qmv, x_bf16, qp, 1);
+        if (out_bf16 != null) try self.q_proj.encodeBf16Fast(ws, p.qmv, x_bf16, qp);
         const queries = try ws.scratch(q_bytes);
         const gate = try ws.scratch(q_bytes);
 
         const kv_bytes = try checked_math.product(.{ NUM_KV, HEAD_DIM, BF16_BYTES });
         const kbuf = try ws.scratch(kv_bytes);
-        try self.k_proj.encodeBf16Fast(ws, p.qmv, x_bf16, kbuf, 1);
+        try self.k_proj.encodeBf16Fast(ws, p.qmv, x_bf16, kbuf);
         const vbuf = try ws.scratch(kv_bytes);
-        try self.v_proj.encodeBf16Fast(ws, p.qmv, x_bf16, vbuf, 1);
+        try self.v_proj.encodeBf16Fast(ws, p.qmv, x_bf16, vbuf);
         // q/k/v projections all read only x_bf16 and run concurrently.
         ws.barrier();
 
         try ws.cmd.dispatch1DWithThreadgroup(
             p.qgate_prepare_kv_append,
             &.{ qp, self.q_norm, queries, gate, kbuf, vbuf, self.k_norm, cache_k_bf16, cache_v_bf16, prepare_params },
-            (NUM_Q + NUM_KV) * DECODE_QK_PREPARE_THREADS,
+            (query_heads + NUM_KV) * DECODE_QK_PREPARE_THREADS,
             DECODE_QK_PREPARE_THREADS,
         );
+        const out = out_bf16 orelse return;
         ws.barrier();
 
+        const hd_buf = try ws.u32buf(HEAD_DIM);
+        const nq_buf = try ws.u32buf(NUM_Q);
+        const nkv_buf = try ws.u32buf(NUM_KV);
+        const sl_buf = try ws.u32buf(seq_len);
+        const scale_buf = try ws.f32buf(SCALE);
+        const cap_buf = try ws.u32buf(cap);
         const context = try ws.scratch(q_bytes);
         // Flash-decoding pair: split-context partials over (kv head, chunk)
         // threadgroups, then a per-head softmax merge. One route for every
@@ -355,7 +361,7 @@ pub const FullAttentionBlock = struct {
             NUM_Q * HEAD_DIM,
         );
         ws.barrier();
-        try self.o_proj.encodeBf16Fast(ws, p.qmv, context, out_bf16, 1);
+        try self.o_proj.encodeBf16Fast(ws, p.qmv, context, out);
     }
 
     pub fn encodePrefillWithPreparedDenseRhsBf16(

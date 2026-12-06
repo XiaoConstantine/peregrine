@@ -83,7 +83,6 @@ pub const SpeculativeArgs = struct {
     draft_token: metal.Buffer,
     verify_token: metal.Buffer,
     bonus_token: metal.Buffer,
-    advance_token: metal.Buffer,
     verifier_hidden: metal.Buffer,
     single_hidden: metal.Buffer,
     out: []u32,
@@ -168,6 +167,7 @@ pub fn decodeSpeculativeFromPrefixCache(args: SpeculativeArgs) !usize {
     var n: usize = 0;
     var accepted: usize = 0;
     var attempted: usize = 0;
+    var verifier_copy_count: u32 = 0;
 
     while (n < args.out.len) {
         const next = current_token;
@@ -182,7 +182,7 @@ pub fn decodeSpeculativeFromPrefixCache(args: SpeculativeArgs) !usize {
         const logical_pos = args.prompt_len + n - 1;
         const cache_pos: u32 = @intCast(logical_pos - args.prefix_len);
         const mtp_cache_pos: u32 = @intCast(logical_pos - 1);
-        _ = try args.drafter.forwardDraftTokenProfiled(
+        var draft = try args.drafter.submitDraftToken(
             args.device,
             args.queue,
             args.model,
@@ -195,6 +195,15 @@ pub fn decodeSpeculativeFromPrefixCache(args: SpeculativeArgs) !usize {
             mtp_cache_pos + 1,
             args.draft_token,
         );
+        // The drafter uses its own KV cache, not either target state. Copy
+        // the last committed target step while the GPU computes this draft.
+        if (verifier_copy_count != 0) {
+            errdefer draft.wait() catch {};
+            const start = cache_pos - verifier_copy_count;
+            try args.verifier_state.copyFullAttentionRangeFrom(start, args.state, start, verifier_copy_count);
+            try args.verifier_state.copyLinearStateFrom(args.state);
+        }
+        try draft.wait();
 
         const drafted = args.draft_token.slice(u32)[0];
         _ = try args.model.forwardTwoTokenDecodeVerifierBf16WithPrefixProfiled(
@@ -233,9 +242,9 @@ pub fn decodeSpeculativeFromPrefixCache(args: SpeculativeArgs) !usize {
                 mtp_cache_pos + 1,
                 mtp_cache_pos + 1,
                 mtp_cache_pos + 2,
-                args.advance_token,
+                null,
             );
-            try prepareVerifierState(args.verifier_state, args.state, cache_pos, 2, true);
+            verifier_copy_count = 2;
             current_token = args.bonus_token.slice(u32)[0];
             current_hidden_rows = args.verifier_hidden;
             current_hidden_row = 1;
@@ -252,7 +261,7 @@ pub fn decodeSpeculativeFromPrefixCache(args: SpeculativeArgs) !usize {
                 args.next_token,
                 args.single_hidden,
             );
-            try prepareVerifierState(args.verifier_state, args.state, cache_pos, 1, true);
+            verifier_copy_count = 1;
             current_token = args.next_token.slice(u32)[0];
             current_hidden_rows = args.single_hidden;
             current_hidden_row = 0;
@@ -290,22 +299,4 @@ fn emitGenerated(
             log.info("trace: emit done generated_tokens={d}", .{n.*});
         }
     }
-}
-
-fn prepareVerifierState(
-    verifier_state: *ModelState,
-    committed_state: *const ModelState,
-    full_attention_start: u32,
-    full_attention_count: u32,
-    copy_full_attention: bool,
-) !void {
-    if (copy_full_attention and full_attention_count != 0) {
-        try verifier_state.copyFullAttentionRangeFrom(
-            full_attention_start,
-            committed_state,
-            full_attention_start,
-            full_attention_count,
-        );
-    }
-    try verifier_state.copyLinearStateFrom(committed_state);
 }

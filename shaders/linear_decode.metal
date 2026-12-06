@@ -165,7 +165,6 @@ METAL_FUNC void q4_decode_group64_write4_residual_add_bf16(
     device const ushort *biases,
     device const bfloat *residual,
     device bfloat *output,
-    uint output_offset,
     uint out_base,
     uint in_dim,
     ushort simd_lane_id
@@ -184,7 +183,7 @@ METAL_FUNC void q4_decode_group64_write4_residual_add_bf16(
 
     if (simd_lane_id == 0) {
         for (uint row = 0; row < Q4_DECODE_RESULTS_PER_SIMDGROUP; row += 1) {
-            const uint output_index = output_offset + out_base + row;
+            const uint output_index = out_base + row;
             const bfloat rounded_dot = bfloat(result[row]);
             output[output_index] = bfloat(float(rounded_dot) + float(residual[output_index]));
         }
@@ -198,32 +197,22 @@ kernel void linear_q4_affine_group64_qmv_fast_residual_add_bf16(
     device const ushort *biases [[buffer(3)]],
     device const bfloat *residual [[buffer(4)]],
     device bfloat *output [[buffer(5)]],
-    constant uint &token_count [[buffer(6)]],
-    constant uint &out_dim [[buffer(7)]],
-    constant uint &in_dim [[buffer(8)]],
+    constant uint &in_dim [[buffer(6)]],
     ushort simd_lane_id [[thread_index_in_simdgroup]],
     ushort simdgroup_index [[simdgroup_index_in_threadgroup]],
     uint threads_per_threadgroup [[threads_per_threadgroup]],
     uint threadgroup_index [[threadgroup_position_in_grid]]
 ) {
-    if (threads_per_threadgroup != Q4_DECODE_THREADS_PER_THREADGROUP ||
-        token_count == 0 || in_dim % 512 != 0 ||
-        out_dim % Q4_DECODE_RESULTS_PER_THREADGROUP != 0) return;
-
-    const uint groups_per_token = out_dim / Q4_DECODE_RESULTS_PER_THREADGROUP;
-    const uint token_index = threadgroup_index / groups_per_token;
-    if (token_index >= token_count) return;
-    const uint local_group_index = threadgroup_index - token_index * groups_per_token;
-    const uint out_base = local_group_index * Q4_DECODE_RESULTS_PER_THREADGROUP +
+    if (threads_per_threadgroup != Q4_DECODE_THREADS_PER_THREADGROUP || in_dim % 512 != 0) return;
+    const uint out_base = threadgroup_index * Q4_DECODE_RESULTS_PER_THREADGROUP +
         uint(simdgroup_index) * Q4_DECODE_RESULTS_PER_SIMDGROUP;
     q4_decode_group64_write4_residual_add_bf16(
-        input + (ulong)token_index * in_dim,
+        input,
         weight,
         scales,
         biases,
         residual,
         output,
-        token_index * out_dim,
         out_base,
         in_dim,
         simd_lane_id

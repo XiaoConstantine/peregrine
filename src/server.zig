@@ -999,8 +999,6 @@ fn generateWithPrefixCacheLocked(
         defer verify_token.destroy();
         var bonus_token = try ctx.device.createSharedBuffer(@sizeOf(u32));
         defer bonus_token.destroy();
-        var advance_token = try ctx.device.createSharedBuffer(@sizeOf(u32));
-        defer advance_token.destroy();
         var verifier_hidden = try ctx.device.createPrivateBuffer(try hiddenRowsBytes(2));
         defer verifier_hidden.destroy();
         var single_hidden = try ctx.device.createPrivateBuffer(try hiddenRowsBytes(1));
@@ -1026,7 +1024,6 @@ fn generateWithPrefixCacheLocked(
             .draft_token = draft_token,
             .verify_token = verify_token,
             .bonus_token = bonus_token,
-            .advance_token = advance_token,
             .verifier_hidden = verifier_hidden,
             .single_hidden = single_hidden,
             .out = out,

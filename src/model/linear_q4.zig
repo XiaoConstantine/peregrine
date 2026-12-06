@@ -71,24 +71,19 @@ pub const Q4Linear = struct {
         self.* = undefined;
     }
 
-    /// Encode bf16[token_count, in_dim] x q4[out_dim, in_dim] -> bf16[token_count, out_dim].
-    /// This is the Kestrel fast one-token/decode projection shape: one 64-thread
-    /// threadgroup computes 8 output rows.
+    /// Project one decode token. Each 64-thread group computes 8 output rows.
     pub fn encodeBf16Fast(
         self: *const Q4Linear,
         ws: *metal.Workspace,
         pipeline: metal.Pipeline,
         input_buf: metal.Buffer,
         output_buf: metal.Buffer,
-        token_count: u32,
     ) !void {
-        if (token_count == 0) return error.EmptyInput;
         if (self.in_dim % 512 != 0 or self.out_dim % QMV_FAST_RESULTS_PER_THREADGROUP != 0) return error.UnsupportedQuantization;
-        const token_count_buf = try ws.u32buf(token_count);
-        const grid = try qmvFastGrid(token_count, self.out_dim);
+        const grid = try qmvFastGrid(1, self.out_dim);
         try ws.cmd.dispatch1DWithThreadgroup(
             pipeline,
-            &.{ input_buf, self.weight, self.scales, self.biases, output_buf, token_count_buf, self.out_dim_buf, self.in_dim_buf },
+            &.{ input_buf, self.weight, self.scales, self.biases, output_buf, self.in_dim_buf },
             grid,
             QMV_FAST_THREADS_PER_THREADGROUP,
         );
@@ -145,7 +140,7 @@ pub const Q4Linear = struct {
         );
     }
 
-    /// Encode bf16[token_count, in_dim] x q4[out_dim, in_dim] + residual -> bf16[token_count, out_dim].
+    /// Project one decode token and add its residual.
     pub fn encodeBf16FastResidualAdd(
         self: *const Q4Linear,
         ws: *metal.Workspace,
@@ -153,15 +148,12 @@ pub const Q4Linear = struct {
         input_buf: metal.Buffer,
         residual_buf: metal.Buffer,
         output_buf: metal.Buffer,
-        token_count: u32,
     ) !void {
-        if (token_count == 0) return error.EmptyInput;
         if (self.in_dim % 512 != 0 or self.out_dim % QMV_FAST_RESULTS_PER_THREADGROUP != 0) return error.UnsupportedQuantization;
-        const token_count_buf = try ws.u32buf(token_count);
-        const grid = try qmvFastGrid(token_count, self.out_dim);
+        const grid = try qmvFastGrid(1, self.out_dim);
         try ws.cmd.dispatch1DWithThreadgroup(
             pipeline,
-            &.{ input_buf, self.weight, self.scales, self.biases, residual_buf, output_buf, token_count_buf, self.out_dim_buf, self.in_dim_buf },
+            &.{ input_buf, self.weight, self.scales, self.biases, residual_buf, output_buf, self.in_dim_buf },
             grid,
             QMV_FAST_THREADS_PER_THREADGROUP,
         );

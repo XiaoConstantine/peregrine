@@ -296,7 +296,7 @@ pub const LayerPipelines = struct {
         self.* = undefined;
     }
 
-    fn attnBf16Pipes(self: LayerPipelines) block_attn.Bf16Pipelines {
+    pub fn attnBf16Pipes(self: LayerPipelines) block_attn.Bf16Pipelines {
         return .{
             .qmv = self.core.qmv_bf16,
             .qmm_m32n64_nt = self.core.qmm_m32n64_nt_bf16,

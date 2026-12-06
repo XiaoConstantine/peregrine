@@ -1,6 +1,6 @@
 //! Byte-level BPE tokenizer for Qwen3.5 (GPT-2/cl100k family). Loads the vocab +
-//! merges from tokenizer.json. This file holds the loader, the byte-level maps,
-//! and DECODE (id -> text); ENCODE (pre-tokenizer + BPE) is added on top.
+//! merges from tokenizer.json, translating byte-level strings to raw bytes
+//! and resolving merge rules to token ids once at load time.
 //! No BOS; the eos is <|im_end|>. Validated token-exact against the HF tokenizer
 //! on ASCII prompts — full-unicode pre-tokenization is a documented limitation.
 
@@ -13,45 +13,32 @@ const SpecialToken = struct {
     id: u32,
 };
 
-/// GPT-2 byte<->unicode map: every byte gets a printable codepoint so the BPE
-/// operates on text. Printable ASCII/Latin bytes map to themselves; the rest are
-/// shifted into 256.. . Deterministic — computed, not stored.
-const ByteMap = struct {
-    to_cp: [256]u21, // byte -> codepoint
-    from_cp: [324]i16, // codepoint -> byte (-1 if none); max cp is 323
-
-    fn init() ByteMap {
-        var m: ByteMap = .{ .to_cp = undefined, .from_cp = [_]i16{-1} ** 324 };
-        var used = [_]bool{false} ** 256;
-        // The "printable" ranges that map to themselves.
-        const ranges = [_][2]u16{ .{ '!', '~' }, .{ 0xA1, 0xAC }, .{ 0xAE, 0xFF } };
-        for (ranges) |r| {
-            var b: u16 = r[0];
-            while (b <= r[1]) : (b += 1) {
-                m.to_cp[b] = @intCast(b);
-                used[b] = true;
-            }
+/// Invert the GPT-2 byte alphabet used by normal vocab entries in the JSON.
+const byte_for_cp = blk: {
+    var map = [_]i16{-1} ** 324;
+    var next: usize = 256;
+    for (0..256) |b| {
+        switch (b) {
+            '!'...'~', 0xa1...0xac, 0xae...0xff => map[b] = @intCast(b),
+            else => {
+                map[next] = @intCast(b);
+                next += 1;
+            },
         }
-        var n: u21 = 0;
-        var b: u16 = 0;
-        while (b < 256) : (b += 1) {
-            if (!used[b]) {
-                m.to_cp[b] = 256 + n;
-                n += 1;
-            }
-        }
-        for (0..256) |i| m.from_cp[@intCast(m.to_cp[i])] = @intCast(i);
-        return m;
     }
+    break :blk map;
 };
 
-fn encodeByteCodepoint(codepoint: u21, out: *[4]u8) !usize {
-    std.debug.assert(codepoint < 324);
-    return std.unicode.utf8Encode(codepoint, out) catch return error.InvalidTokenizer;
-}
-
-fn encodedSymbolByteLen(first_byte: u8) !usize {
-    return std.unicode.utf8ByteSequenceLength(first_byte) catch return error.InvalidTokenizer;
+fn vocabBytes(a: std.mem.Allocator, encoded: []const u8) ![]const u8 {
+    const view = std.unicode.Utf8View.init(encoded) catch return error.InvalidTokenizer;
+    var it = view.iterator();
+    const buf = try a.alloc(u8, encoded.len);
+    var len: usize = 0;
+    while (it.nextCodepoint()) |cp| : (len += 1) {
+        if (cp >= byte_for_cp.len or byte_for_cp[cp] < 0) return error.InvalidTokenizer;
+        buf[len] = @intCast(byte_for_cp[cp]);
+    }
+    return buf[0..len];
 }
 
 fn jsonObject(v: std.json.Value) !std.json.ObjectMap {
@@ -105,19 +92,17 @@ fn jsonFieldU32(o: *const std.json.ObjectMap, field: []const u8) !u32 {
 
 pub const Tokenizer = struct {
     arena: std.heap.ArenaAllocator,
-    bytes: ByteMap,
-    /// token string (byte-level encoded) -> id
+    /// Both tables hold raw bytes, including partial UTF-8 sequences.
     vocab: std.StringHashMapUnmanaged(u32),
-    /// id -> token (byte-level string for normal tokens; literal content for
-    /// special/added tokens, flagged so decode emits them verbatim)
     id_to_token: [][]const u8,
-    id_is_special: []bool,
-    /// Added tokens that must be matched before byte-level pre-tokenization.
+    byte_ids: [256]u32,
     special_tokens: []SpecialToken,
-    /// merge priority: key "left\x20right" -> rank (lower = merged first). Spaces
-    /// are safe separators (byte-level strings never contain a literal 0x20).
-    merge_rank: std.StringHashMapUnmanaged(u32),
+    special_start: [256]bool,
+    merges: std.AutoHashMapUnmanaged([2]u32, Merge),
     eos_id: u32,
+
+    const no_id = std.math.maxInt(u32);
+    const Merge = struct { rank: u32, id: u32 };
 
     pub fn deinit(self: *Tokenizer) void {
         self.arena.deinit();
@@ -143,6 +128,8 @@ pub const Tokenizer = struct {
         // vocab: { token: id }
         const vocab_obj = try jsonFieldObject(&model, "vocab");
         var vocab: std.StringHashMapUnmanaged(u32) = .empty;
+        try vocab.ensureTotalCapacity(a, @intCast(vocab_obj.count()));
+        var byte_ids = [_]u32{no_id} ** 256;
         var seen_ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer seen_ids.deinit(gpa);
         var max_id: u32 = 0;
@@ -151,7 +138,9 @@ pub const Tokenizer = struct {
             while (it.next()) |e| {
                 const id = try jsonU32Value(e.value_ptr.*);
                 if ((try seen_ids.getOrPut(gpa, id)).found_existing) return error.InvalidTokenizer;
-                try vocab.put(a, try a.dupe(u8, e.key_ptr.*), id);
+                const bytes = try vocabBytes(a, e.key_ptr.*);
+                vocab.putAssumeCapacityNoClobber(bytes, id);
+                if (bytes.len == 1) byte_ids[bytes[0]] = id;
                 if (id > max_id) max_id = id;
             }
         }
@@ -160,6 +149,7 @@ pub const Tokenizer = struct {
         var added: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
         defer added.deinit(gpa);
         var special_tokens: std.ArrayList(SpecialToken) = .empty;
+        var special_start = [_]bool{false} ** 256;
         var eos_id: u32 = 0;
         var saw_eos = false;
         if (root.get("added_tokens")) |at| {
@@ -176,6 +166,7 @@ pub const Tokenizer = struct {
                     const content = try a.dupe(u8, try jsonFieldString(&o, "content"));
                     try added.put(gpa, id, content);
                     try special_tokens.append(a, .{ .content = content, .id = id });
+                    if (content.len != 0) special_start[content[0]] = true;
                     if (id > max_id) max_id = id;
                     if (std.mem.eql(u8, content, "<|im_end|>")) {
                         eos_id = id;
@@ -191,12 +182,10 @@ pub const Tokenizer = struct {
             }
         }.lt);
 
-        // id -> token table (normal byte-level strings + special contents)
+        // id -> raw bytes, including literal special-token contents
         const token_count = std.math.add(usize, @as(usize, max_id), 1) catch return error.InvalidTokenizer;
         const id_to_token = try a.alloc([]const u8, token_count);
-        const id_is_special = try a.alloc(bool, token_count);
         @memset(id_to_token, "");
-        @memset(id_is_special, false);
         {
             var it = vocab.iterator();
             while (it.next()) |e| {
@@ -207,40 +196,48 @@ pub const Tokenizer = struct {
             var it = added.iterator();
             while (it.next()) |e| {
                 id_to_token[e.key_ptr.*] = e.value_ptr.*;
-                id_is_special[e.key_ptr.*] = true;
             }
         }
 
         // merges: [[left, right], ...], rank = index
-        var merge_rank: std.StringHashMapUnmanaged(u32) = .empty;
+        var rules: std.AutoHashMapUnmanaged([2]u32, Merge) = .empty;
         const merges = try jsonFieldArray(&model, "merges");
+        try rules.ensureTotalCapacity(a, std.math.cast(u32, merges.items.len) orelse return error.InvalidTokenizer);
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(gpa);
         for (merges.items, 0..) |m, rank| {
             // Newer tokenizer.json files store a merge as ["l", "r"], older
             // ones as "l r". Byte-level symbols never contain a space.
-            const key = switch (m) {
-                .string => |s| blk: {
-                    if (std.mem.count(u8, s, " ") != 1 or s[0] == ' ' or s[s.len - 1] == ' ') return error.InvalidTokenizer;
-                    break :blk try a.dupe(u8, s);
+            const names: [2][]const u8 = switch (m) {
+                .string => |merge| blk: {
+                    const space = std.mem.indexOfScalar(u8, merge, ' ') orelse return error.InvalidTokenizer;
+                    if (std.mem.indexOfScalarPos(u8, merge, space + 1, ' ') != null) return error.InvalidTokenizer;
+                    break :blk .{ merge[0..space], merge[space + 1 ..] };
                 },
                 else => blk: {
                     const pair = try jsonArray(m);
                     if (pair.items.len != 2) return error.InvalidTokenizer;
-                    break :blk try std.fmt.allocPrint(a, "{s} {s}", .{ try jsonString(pair.items[0]), try jsonString(pair.items[1]) });
+                    break :blk .{ try jsonString(pair.items[0]), try jsonString(pair.items[1]) };
                 },
             };
-            const entry = try merge_rank.getOrPut(a, key);
+            const left = try jsonFieldU32(&vocab_obj, names[0]);
+            const right = try jsonFieldU32(&vocab_obj, names[1]);
+            joined.clearRetainingCapacity();
+            try joined.appendSlice(gpa, id_to_token[left]);
+            try joined.appendSlice(gpa, id_to_token[right]);
+            const entry = rules.getOrPutAssumeCapacity(.{ left, right });
             if (entry.found_existing) return error.InvalidTokenizer;
-            entry.value_ptr.* = std.math.cast(u32, rank) orelse return error.InvalidTokenizer;
+            entry.value_ptr.* = .{ .rank = @intCast(rank), .id = vocab.get(joined.items) orelse return error.InvalidTokenizer };
         }
 
         return .{
             .arena = arena,
-            .bytes = ByteMap.init(),
             .vocab = vocab,
             .id_to_token = id_to_token,
-            .id_is_special = id_is_special,
+            .byte_ids = byte_ids,
             .special_tokens = try special_tokens.toOwnedSlice(a),
-            .merge_rank = merge_rank,
+            .special_start = special_start,
+            .merges = rules,
             .eos_id = eos_id,
         };
     }
@@ -252,37 +249,21 @@ pub const Tokenizer = struct {
         errdefer out.deinit(gpa);
         for (ids) |id| {
             if (id >= self.id_to_token.len) return error.InvalidTokenId;
-            const tok = self.id_to_token[id];
-            if (self.id_is_special[id]) {
-                try out.appendSlice(gpa, tok);
-                continue;
-            }
-            // byte-level decode: each codepoint of `tok` maps back to one byte.
-            var i: usize = 0;
-            while (i < tok.len) {
-                const cp_len = std.unicode.utf8ByteSequenceLength(tok[i]) catch return error.InvalidUtf8;
-                if (i + cp_len > tok.len) return error.InvalidUtf8; // truncated multibyte
-                const cp = std.unicode.utf8Decode(tok[i .. i + cp_len]) catch return error.InvalidUtf8;
-                if (cp >= self.bytes.from_cp.len or self.bytes.from_cp[cp] < 0) return error.InvalidByteMap;
-                try out.append(gpa, @intCast(self.bytes.from_cp[cp]));
-                i += cp_len;
-            }
+            try out.appendSlice(gpa, self.id_to_token[id]);
         }
         return out.toOwnedSlice(gpa);
     }
 
-    /// Encode UTF-8 text to ids: pre-tokenize, byte-level encode each pre-token,
-    /// then BPE-merge. Caller owns the result. Token-exact vs HF on ASCII input;
+    /// Encode UTF-8 text to ids: pre-tokenize, then merge byte ids using BPE.
+    /// Caller owns the result. Token-exact vs HF on ASCII input;
     /// the pre-tokenizer approximates the unicode \p{L}/\p{N} classes with ASCII.
     pub fn encode(self: *const Tokenizer, gpa: std.mem.Allocator, text: []const u8) ![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
-        var enc: std.ArrayList(u8) = .empty; // byte-level encoded pre-token
-        defer enc.deinit(gpa);
-        var syms: std.ArrayList([]const u8) = .empty;
-        defer syms.deinit(gpa);
-        var merge_key: std.ArrayList(u8) = .empty;
-        defer merge_key.deinit(gpa);
+        var nodes: std.ArrayList(Node) = .empty;
+        defer nodes.deinit(gpa);
+        var queue: MergeQueue = .empty;
+        defer queue.deinit(gpa);
 
         var i: usize = 0;
         while (i < text.len) {
@@ -300,13 +281,7 @@ pub const Tokenizer = struct {
             while (i < segment_end) {
                 const end = nextPreToken(segment, i);
                 std.debug.assert(end > i);
-                enc.clearRetainingCapacity();
-                for (segment[i..end]) |b| {
-                    var u: [4]u8 = undefined;
-                    const l = try encodeByteCodepoint(self.bytes.to_cp[b], &u);
-                    try enc.appendSlice(gpa, u[0..l]);
-                }
-                try self.bpe(gpa, enc.items, &syms, &merge_key, &out);
+                try self.bpe(gpa, segment[i..end], &nodes, &queue, &out);
                 i = end;
             }
         }
@@ -314,6 +289,7 @@ pub const Tokenizer = struct {
     }
 
     fn matchSpecial(self: *const Tokenizer, text: []const u8) ?SpecialToken {
+        if (!self.special_start[text[0]]) return null;
         for (self.special_tokens) |special| {
             if (special.content.len > 0 and std.mem.startsWith(u8, text, special.content)) {
                 return special;
@@ -322,13 +298,34 @@ pub const Tokenizer = struct {
         return null;
     }
 
-    /// BPE on one byte-level-encoded pre-token. `syms` is reusable scratch.
+    const Node = struct { prev: usize, next: usize, id: u32 };
+    const Candidate = struct {
+        start: usize,
+        end: usize,
+        rule: Merge,
+
+        fn order(_: void, a: Candidate, b: Candidate) std.math.Order {
+            if (a.rule.rank == b.rule.rank) return std.math.order(a.start, b.start);
+            return std.math.order(a.rule.rank, b.rule.rank);
+        }
+    };
+    const MergeQueue = std.PriorityQueue(Candidate, void, Candidate.order);
+
+    fn queuePair(self: *const Tokenizer, gpa: std.mem.Allocator, nodes: []const Node, start: usize, queue: *MergeQueue) !void {
+        const left = nodes[start];
+        if (left.next == nodes.len) return;
+        const right = nodes[left.next];
+        if (self.merges.get(.{ left.id, right.id })) |rule| {
+            try queue.push(gpa, .{ .start = start, .end = right.next, .rule = rule });
+        }
+    }
+
     fn bpe(
         self: *const Tokenizer,
         gpa: std.mem.Allocator,
         word: []const u8,
-        syms: *std.ArrayList([]const u8),
-        merge_key: *std.ArrayList(u8),
+        nodes: *std.ArrayList(Node),
+        queue: *MergeQueue,
         out: *std.ArrayList(u32),
     ) !void {
         // Fast path: a pre-token that is itself a vocab entry is emitted directly.
@@ -340,39 +337,28 @@ pub const Tokenizer = struct {
             try out.append(gpa, id);
             return;
         }
-        syms.clearRetainingCapacity();
+        try nodes.resize(gpa, word.len);
+        for (word, nodes.items, 0..) |b, *node, i| {
+            const id = self.byte_ids[b];
+            if (id == no_id) return error.UnknownToken;
+            node.* = .{ .id = id, .prev = i -| 1, .next = i + 1 };
+        }
+        for (0..word.len - 1) |i| try self.queuePair(gpa, nodes.items, i, queue);
+        while (queue.pop()) |c| {
+            const left = &nodes.items[c.start];
+            const mid = left.next;
+            // Spans only grow. If either symbol merged elsewhere, this pair
+            // no longer covers [start,end); consumed nodes point to word.len.
+            if (mid >= c.end or nodes.items[mid].next != c.end) continue;
+            left.id = c.rule.id;
+            left.next = c.end;
+            nodes.items[mid].next = word.len;
+            if (c.end < word.len) nodes.items[c.end].prev = c.start;
+            if (c.start != 0) try self.queuePair(gpa, nodes.items, left.prev, queue);
+            try self.queuePair(gpa, nodes.items, c.start, queue);
+        }
         var i: usize = 0;
-        while (i < word.len) {
-            const l = try encodedSymbolByteLen(word[i]);
-            std.debug.assert(i + l <= word.len);
-            try syms.append(gpa, word[i .. i + l]);
-            i += l;
-        }
-        while (syms.items.len >= 2) {
-            var best_rank: u32 = std.math.maxInt(u32);
-            var best_k: ?usize = null;
-            for (0..syms.items.len - 1) |k| {
-                merge_key.clearRetainingCapacity();
-                try merge_key.appendSlice(gpa, syms.items[k]);
-                try merge_key.append(gpa, ' ');
-                try merge_key.appendSlice(gpa, syms.items[k + 1]);
-                if (self.merge_rank.get(merge_key.items)) |r| {
-                    if (r < best_rank) {
-                        best_rank = r;
-                        best_k = k;
-                    }
-                }
-            }
-            const k = best_k orelse break;
-            const left = syms.items[k];
-            const right = syms.items[k + 1];
-            std.debug.assert(@intFromPtr(left.ptr) + left.len == @intFromPtr(right.ptr));
-            syms.items[k] = left.ptr[0 .. left.len + right.len];
-            _ = syms.orderedRemove(k + 1);
-        }
-        for (syms.items) |s| {
-            try out.append(gpa, self.vocab.get(s) orelse return error.UnknownToken);
-        }
+        while (i < word.len) : (i = nodes.items[i].next) try out.append(gpa, nodes.items[i].id);
     }
 };
 
@@ -450,14 +436,16 @@ test "jsonU32Value validates tokenizer id ranges" {
     try std.testing.expectError(error.InvalidTokenizer, jsonU32Value(.{ .string = "not an id" }));
 }
 
-test "load accepts minimal tokenizer JSON" {
+test "byte BPE preserves merge priority, leftmost ties, and literal special tokens" {
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "tokenizer.json",
         .data =
-        \\{"model":{"vocab":{"a":0,"b":1,"ab":2},"merges":[["a","b"]]},"added_tokens":[{"id":3,"content":"<|im_end|>"}]}
+        \\{"model":{"vocab":{"a":0,"b":1,"c":2,"aa":4,"bc":5,"abc":6,"aaabc":7,"cc":8,"Ġ":9,"Ã":10,"©":11},
+        \\"merges":[["a","a"],["b","c"],["c","c"],["a","bc"],["aa","abc"]]},
+        \\"added_tokens":[{"id":3,"content":"<|im_end|>"}]}
         ,
     });
     var path_buf: [4096]u8 = undefined;
@@ -466,7 +454,15 @@ test "load accepts minimal tokenizer JSON" {
     var tok = try Tokenizer.load(gpa, std.testing.io, path_buf[0..path_len]);
     defer tok.deinit();
     try std.testing.expectEqual(@as(u32, 3), tok.eos_id);
-    try std.testing.expectEqualStrings("<|im_end|>", tok.id_to_token[tok.eos_id]);
+    const input = " aaaaabcc<|im_end|>é";
+    const ids = try tok.encode(gpa, input);
+    defer gpa.free(ids);
+    // aa|aa|a|bc|c after the first two ranks; cc no longer exists, and
+    // a+bc then aa+abc must both be discovered to the left of the merge.
+    try std.testing.expectEqualSlices(u32, &.{ 9, 4, 7, 2, 3, 10, 11 }, ids);
+    const decoded = try tok.decode(gpa, ids);
+    defer gpa.free(decoded);
+    try std.testing.expectEqualStrings(input, decoded);
 }
 
 test "encode splits added tokens before pre-tokenization; string merges load" {

@@ -273,7 +273,7 @@ pub const MlpBlock = struct {
         const gate = try ws.scratch(try intermediateBf16Bytes(1));
         try self.encodeGateUpSiluBf16(ws, qmv_gate_up_silu_bf16, x_bf16, gate);
         ws.barrier();
-        try self.down_proj.encodeBf16FastResidualAdd(ws, qmv_residual_add_bf16, gate, residual_bf16, out_bf16, 1);
+        try self.down_proj.encodeBf16FastResidualAdd(ws, qmv_residual_add_bf16, gate, residual_bf16, out_bf16);
     }
 
     pub fn decodeResidual2Bf16(

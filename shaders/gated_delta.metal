@@ -214,49 +214,28 @@ kernel void gated_delta_decode_h128_fused_bf16(
     }
     const float kq = simd_sum(kq_local);
 
-    float state_local[GATED_DELTA_H128_ROWS_PER_SIMDGROUP][GATED_DELTA_H128_KEY_CHUNKS];
+    // Decode has no next token in this dispatch. Finish each independent
+    // value row before loading the next, keeping only its four state values.
+    const ulong y_base = (ulong)hv * Dv + dv0;
+    const ulong conv_value_base = 2 * (ulong)key_dim + y_base;
     for (uint r = 0; r < GATED_DELTA_H128_ROWS_PER_SIMDGROUP; r++) {
-        const ulong row_base = (ulong)(hv * Dv + dv0 + r) * Dk;
-        for (uint chunk = 0; chunk < GATED_DELTA_H128_KEY_CHUNKS; chunk++) {
-            const uint dk = lane + chunk * GATED_DELTA_H128_THREADS_PER_SIMDGROUP;
-            state_local[r][chunk] = has_previous_state != 0 ? state[row_base + dk] : 0.0f;
-        }
-    }
-
-    const ulong conv_value_base = 2 * (ulong)key_dim + (ulong)hv * Dv + dv0;
-    float decayed[GATED_DELTA_H128_ROWS_PER_SIMDGROUP][GATED_DELTA_H128_KEY_CHUNKS];
-    float kv_mem[GATED_DELTA_H128_ROWS_PER_SIMDGROUP];
-    float output_base[GATED_DELTA_H128_ROWS_PER_SIMDGROUP];
-    for (uint r = 0; r < GATED_DELTA_H128_ROWS_PER_SIMDGROUP; r++) {
+        const ulong row_base = (y_base + r) * Dk;
+        float decayed[GATED_DELTA_H128_KEY_CHUNKS];
         float kv_mem_local = 0.0f;
         float output_base_local = 0.0f;
         for (uint chunk = 0; chunk < GATED_DELTA_H128_KEY_CHUNKS; chunk++) {
-            const float decayed_value = state_local[r][chunk] * decay;
-            decayed[r][chunk] = decayed_value;
-            kv_mem_local += decayed_value * key_local[chunk];
-            output_base_local += decayed_value * query_local[chunk];
+            const uint dk = lane + chunk * GATED_DELTA_H128_THREADS_PER_SIMDGROUP;
+            decayed[chunk] = (has_previous_state != 0 ? state[row_base + dk] : 0.0f) * decay;
+            kv_mem_local += decayed[chunk] * key_local[chunk];
+            output_base_local += decayed[chunk] * query_local[chunk];
         }
-        kv_mem[r] = simd_sum(kv_mem_local);
-        output_base[r] = simd_sum(output_base_local);
-    }
-
-    const ulong y_base = (ulong)hv * Dv + dv0;
-    for (uint r = 0; r < GATED_DELTA_H128_ROWS_PER_SIMDGROUP; r++) {
-        const float delta = (float(conv_out[conv_value_base + r]) - kv_mem[r]) * beta_value;
-        for (uint chunk = 0; chunk < GATED_DELTA_H128_KEY_CHUNKS; chunk++) {
-            state_local[r][chunk] = decayed[r][chunk] + key_local[chunk] * delta;
-        }
-        if (lane == 0) {
-            y[y_base + r] = bfloat(output_base[r] + delta * kq);
-        }
-    }
-
-    for (uint r = 0; r < GATED_DELTA_H128_ROWS_PER_SIMDGROUP; r++) {
-        const ulong row_base = (ulong)(hv * Dv + dv0 + r) * Dk;
+        const float delta = (float(conv_out[conv_value_base + r]) - simd_sum(kv_mem_local)) * beta_value;
+        const float output_base = simd_sum(output_base_local);
         for (uint chunk = 0; chunk < GATED_DELTA_H128_KEY_CHUNKS; chunk++) {
             const uint dk = lane + chunk * GATED_DELTA_H128_THREADS_PER_SIMDGROUP;
-            state[row_base + dk] = state_local[r][chunk];
+            state[row_base + dk] = decayed[chunk] + key_local[chunk] * delta;
         }
+        if (lane == 0) y[y_base + r] = bfloat(output_base + delta * kq);
     }
 }
 #endif

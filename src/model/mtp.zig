@@ -197,16 +197,34 @@ pub const Drafter = struct {
         cache_pos: u32,
         rope_pos: u32,
         seq_len: u32,
-        output_token: metal.Buffer,
+        output_token: ?metal.Buffer,
     ) !?u64 {
+        var pending = try self.submitDraftToken(device, queue, target, token_id, target_hidden_rows_bf16, target_hidden_row, state, cache_pos, rope_pos, seq_len, output_token);
+        return pending.waitProfile();
+    }
+
+    /// The caller must wait before reading the draft or reusing target.scratch_pool.
+    pub fn submitDraftToken(
+        self: *Drafter,
+        device: *metal.Device,
+        queue: *metal.Queue,
+        target: *DeviceModel,
+        token_id: u32,
+        target_hidden_rows_bf16: metal.Buffer,
+        target_hidden_row: u32,
+        state: *State,
+        cache_pos: u32,
+        rope_pos: u32,
+        seq_len: u32,
+        output_token: ?metal.Buffer,
+    ) !metal.PendingCommandBuffer {
         if (cache_pos >= state.max_seq) return error.SequenceTooLong;
         if (token_id >= target.vocab) return error.InvalidTokenId;
         const hidden_row_count = std.math.add(u32, target_hidden_row, 1) catch return error.SequenceTooLong;
         if (target_hidden_rows_bf16.length < try hiddenRowsBytes(hidden_row_count)) return error.InputBufferTooSmall;
 
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, &target.scratch_pool);
-        var committed = false;
-        errdefer if (!committed) ws.abort();
+        errdefer ws.abort();
 
         const token_id_buf = try ws.u32buf(token_id);
         const target_hidden = try ws.scratch(try hiddenRowsBytes(1));
@@ -217,28 +235,23 @@ pub const Drafter = struct {
         const fused = try self.encodePreFcRows(&ws, target, token_id_buf, 1, target_hidden);
         ws.barrier();
 
-        const layer_out = try ws.scratch(try hiddenRowsBytes(1));
-        try self.layer.decodeStepBf16(
-            &ws,
-            target.pipes,
-            fused,
-            &state.layer,
-            cache_pos,
-            rope_pos,
-            seq_len,
-            null,
-            0,
-            layer_out,
-        );
-        ws.barrier();
-
-        const normed = try ws.scratch(try hiddenRowsBytes(1));
-        try self.encodeFinalNormRows(&ws, layer_out, 1, normed);
-        ws.barrier();
-        try target.encodeArgmaxFromNormalizedHiddenBf16(&ws, normed, output_token, true);
-        var pending = ws.commitPooled();
-        committed = true;
-        return try pending.waitProfile();
+        if (output_token) |out| {
+            const layer_out = try ws.scratch(try hiddenRowsBytes(1));
+            try self.layer.decodeStepBf16(&ws, target.pipes, fused, &state.layer, cache_pos, rope_pos, seq_len, null, 0, layer_out);
+            ws.barrier();
+            const normed = try ws.scratch(try hiddenRowsBytes(1));
+            try self.encodeFinalNormRows(&ws, layer_out, 1, normed);
+            ws.barrier();
+            try target.encodeArgmaxFromNormalizedHiddenBf16(&ws, normed, out, true);
+        } else {
+            // The verifier already supplied the bonus token. Only the single
+            // drafter layer's cache is consumed by the next draft.
+            const normed = try ws.scratch(try hiddenRowsBytes(1));
+            try self.encodeRmsNormRows(&ws, fused, self.layer.input_norm, 1, normed);
+            ws.barrier();
+            try self.layer.attn.full.decodeStepBf16(&ws, target.pipes.attnBf16Pipes(), normed, state.layer.full.cache_k, state.layer.full.cache_v, cache_pos, rope_pos, seq_len, null, null);
+        }
+        return ws.commitPooled();
     }
 
     fn encodePreFcRows(
@@ -256,8 +269,11 @@ pub const Drafter = struct {
         try target.encodeEmbeddingBatchBf16(ws, token_ids_buf, token_count, embeds);
         const normed_embeds = try ws.scratch(try hiddenRowsBytes(token_count));
         const normed_hidden = try ws.scratch(try hiddenRowsBytes(token_count));
-        try self.encodeRmsNormRows(ws, embeds, self.pre_fc_norm_embedding, token_count, normed_embeds);
         try self.encodeRmsNormRows(ws, target_hidden_bf16, self.pre_fc_norm_hidden, token_count, normed_hidden);
+        // The hidden norm can overlap the embedding gather; the embedding
+        // norm must wait for that gather on the concurrent decode encoder.
+        ws.barrier();
+        try self.encodeRmsNormRows(ws, embeds, self.pre_fc_norm_embedding, token_count, normed_embeds);
         ws.barrier();
 
         const fc_input = try ws.scratch(try checked_math.product(.{ token_count, HIDDEN * 2, BF16_BYTES }));
@@ -272,7 +288,7 @@ pub const Drafter = struct {
 
         const fused = try ws.scratch(try hiddenRowsBytes(token_count));
         if (token_count == 1) {
-            try self.fc.encodeBf16Fast(ws, self.qmv_bf16, fc_input, fused, 1);
+            try self.fc.encodeBf16Fast(ws, self.qmv_bf16, fc_input, fused);
         } else {
             try self.fc.encodePrefillQmmM32N64NtBf16(ws, self.qmm_m32n64_nt_bf16, fc_input, fused, token_count);
         }

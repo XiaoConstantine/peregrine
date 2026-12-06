@@ -218,30 +218,27 @@ pub const LinearAttentionBlock = struct {
 
         const qkv_bytes = try checked_math.bytes(CONV_DIM, BF16_BYTES);
         const qkv = try ws.scratch(qkv_bytes);
-        try self.in_qkv.encodeBf16Fast(ws, p.qmv, x_bf16, qkv, 1);
-
-        const z_bytes = try checked_math.bytes(VAL_DIM, BF16_BYTES);
-        const z = try ws.scratch(z_bytes);
-        try self.in_z.encodeBf16Fast(ws, p.qmv, x_bf16, z, 1);
-
-        const gate_bytes = try checked_math.bytes(HV, BF16_BYTES);
-        const abuf = try ws.scratch(gate_bytes);
-        try self.in_a.encodeBf16Fast(ws, p.qmv, x_bf16, abuf, 1);
-        const bbuf = try ws.scratch(gate_bytes);
-        try self.in_b.encodeBf16Fast(ws, p.qmv, x_bf16, bbuf, 1);
-        // qkv/z/a/b all read only x_bf16 and run concurrently; everything
-        // below consumes their outputs.
+        try self.in_qkv.encodeBf16Fast(ws, p.qmv, x_bf16, qkv);
         ws.barrier();
 
         const conv_out = try ws.scratch(qkv_bytes);
         const conv_dim_buf = try ws.u32buf(CONV_DIM);
         const kernel_buf = try ws.u32buf(CONV_K);
         try ws.cmd.dispatch1D(p.conv1d_decode, &.{ conv_state, qkv, self.conv_weight, conv_out, conv_dim_buf, kernel_buf }, CONV_DIM);
+
+        // Only qkv feeds the convolution. Project its independent recurrence
+        // coefficients while it runs, then wait for all three inputs.
+        const gate_bytes = try checked_math.bytes(HV, BF16_BYTES);
+        const abuf = try ws.scratch(gate_bytes);
+        try self.in_a.encodeBf16Fast(ws, p.qmv, x_bf16, abuf);
+        const bbuf = try ws.scratch(gate_bytes);
+        try self.in_b.encodeBf16Fast(ws, p.qmv, x_bf16, bbuf);
         ws.barrier();
 
         // Fused decode recurrence: q/k L2 norms and gate coefficients are
         // computed inline from conv_out and a/b, removing two dispatches and
         // one barrier level from the decode chain.
+        const z_bytes = try checked_math.bytes(VAL_DIM, BF16_BYTES);
         const y = try ws.scratch(z_bytes);
         const hk_buf = try ws.u32buf(HK);
         const hv_buf = try ws.u32buf(HV);
@@ -255,11 +252,14 @@ pub const LinearAttentionBlock = struct {
             @as(usize, HV) * (DV / rows_per_threadgroup) * 128,
             128,
         );
+        // The output gate only needs z after the recurrence has produced y.
+        const z = try ws.scratch(z_bytes);
+        try self.in_z.encodeBf16Fast(ws, p.qmv, x_bf16, z);
         ws.barrier();
         const gated = try ws.scratch(z_bytes);
         try self.encodePrefillGatedNormBf16(ws, p, 1, y, z, gated);
         ws.barrier();
-        try self.out_proj.encodeBf16Fast(ws, p.qmv, gated, out_bf16, 1);
+        try self.out_proj.encodeBf16Fast(ws, p.qmv, gated, out_bf16);
     }
 
     pub fn encodePrefillWithPreparedDenseRhsBf16(
