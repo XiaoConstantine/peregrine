@@ -81,6 +81,8 @@ pub fn build(b: *std.Build) void {
             .root_module = runtime_test_mod,
         });
         const run_runtime_tests = b.addRunArtifact(runtime_tests);
+        // GPU kernel tests load the installed metallib.
+        run_runtime_tests.step.dependOn(&install_metallib.step);
         test_step.dependOn(&run_runtime_tests.step);
     }
 

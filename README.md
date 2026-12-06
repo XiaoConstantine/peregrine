@@ -97,7 +97,7 @@ greedy decode.
 
 With MTP, the prefix cache also stores the target's normalized prompt
 hidden states alongside the KV cache, and the persisted prefix-state file
-includes them (format version 3; older files are rebuilt on first start).
+includes them (format version 4; older files are rebuilt on first start).
 The drafter is seeded from the cached prefix hiddens, so a warm prefix avoids
 replaying the prompt through the target and drafter on every request. A
 cached prefix without real hidden states (e.g. a file written by a non-MTP

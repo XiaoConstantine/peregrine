@@ -17,9 +17,10 @@ kernel void argmax_pairs_f32_u32(
     uint best_index = 0;
     for (uint pair_index = tid; pair_index < pair_count; pair_index += ARGMAX_THREADS) {
         const float value = input_values[pair_index];
-        if (value > best_value) {
+        const uint index = input_indices[pair_index];
+        if (value > best_value || (value == best_value && index < best_index)) {
             best_value = value;
-            best_index = input_indices[pair_index];
+            best_index = index;
         }
     }
 
@@ -31,7 +32,9 @@ kernel void argmax_pairs_f32_u32(
         if (tid < stride) {
             const float other_value = best_values[tid + stride];
             const uint other_index = best_indices[tid + stride];
-            if (other_value > best_values[tid]) {
+            // Ties go to the smaller token id, like mlx argmax.
+            if (other_value > best_values[tid] ||
+                (other_value == best_values[tid] && other_index < best_indices[tid])) {
                 best_values[tid] = other_value;
                 best_indices[tid] = other_index;
             }

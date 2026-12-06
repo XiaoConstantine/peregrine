@@ -29,7 +29,9 @@ const monotonicNowNs = runtime_time.monotonicNowNs;
 const log = std.log.scoped(.peregrine_serve);
 
 const MAGIC: u64 = 0x3153_5846_5047_5250; // "PRGPFXS1" little-endian
-const VERSION: u32 = 3;
+// v4: the cached next token comes from the smaller-id argmax tie rule and the
+// fixed control-token split, so v3 files may hold a different token.
+const VERSION: u32 = 4;
 const DTYPE_BF16: u32 = 0;
 const hiddenRowsBytes = dims.hiddenRowsBytes;
 

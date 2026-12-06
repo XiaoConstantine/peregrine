@@ -215,11 +215,19 @@ pub const Tokenizer = struct {
         var merge_rank: std.StringHashMapUnmanaged(u32) = .empty;
         const merges = try jsonFieldArray(&model, "merges");
         for (merges.items, 0..) |m, rank| {
-            const pair = try jsonArray(m);
-            if (pair.items.len != 2) return error.InvalidTokenizer;
-            const left = try jsonString(pair.items[0]);
-            const right = try jsonString(pair.items[1]);
-            const key = try std.fmt.allocPrint(a, "{s} {s}", .{ left, right });
+            // Newer tokenizer.json files store a merge as ["l", "r"], older
+            // ones as "l r". Byte-level symbols never contain a space.
+            const key = switch (m) {
+                .string => |s| blk: {
+                    if (std.mem.count(u8, s, " ") != 1 or s[0] == ' ' or s[s.len - 1] == ' ') return error.InvalidTokenizer;
+                    break :blk try a.dupe(u8, s);
+                },
+                else => blk: {
+                    const pair = try jsonArray(m);
+                    if (pair.items.len != 2) return error.InvalidTokenizer;
+                    break :blk try std.fmt.allocPrint(a, "{s} {s}", .{ try jsonString(pair.items[0]), try jsonString(pair.items[1]) });
+                },
+            };
             const entry = try merge_rank.getOrPut(a, key);
             if (entry.found_existing) return error.InvalidTokenizer;
             entry.value_ptr.* = std.math.cast(u32, rank) orelse return error.InvalidTokenizer;
@@ -283,16 +291,24 @@ pub const Tokenizer = struct {
                 i += special.content.len;
                 continue;
             }
-            const end = nextPreToken(text, i);
-            std.debug.assert(end > i);
-            enc.clearRetainingCapacity();
-            for (text[i..end]) |b| {
-                var u: [4]u8 = undefined;
-                const l = try encodeByteCodepoint(self.bytes.to_cp[b], &u);
-                try enc.appendSlice(gpa, u[0..l]);
+            // Added tokens are split out before pre-tokenization (as in HF), so
+            // no pre-token may run into the next one: `.<|im_end|>` must stay
+            // `.` + `<|im_end|>`, not a punctuation run that swallows `<|`.
+            var segment_end = i + 1;
+            while (segment_end < text.len and self.matchSpecial(text[segment_end..]) == null) segment_end += 1;
+            const segment = text[0..segment_end];
+            while (i < segment_end) {
+                const end = nextPreToken(segment, i);
+                std.debug.assert(end > i);
+                enc.clearRetainingCapacity();
+                for (segment[i..end]) |b| {
+                    var u: [4]u8 = undefined;
+                    const l = try encodeByteCodepoint(self.bytes.to_cp[b], &u);
+                    try enc.appendSlice(gpa, u[0..l]);
+                }
+                try self.bpe(gpa, enc.items, &syms, &merge_key, &out);
+                i = end;
             }
-            try self.bpe(gpa, enc.items, &syms, &merge_key, &out);
-            i = end;
         }
         return out.toOwnedSlice(gpa);
     }
@@ -451,6 +467,27 @@ test "load accepts minimal tokenizer JSON" {
     defer tok.deinit();
     try std.testing.expectEqual(@as(u32, 3), tok.eos_id);
     try std.testing.expectEqualStrings("<|im_end|>", tok.id_to_token[tok.eos_id]);
+}
+
+test "encode splits added tokens before pre-tokenization; string merges load" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "tokenizer.json",
+        .data =
+        \\{"model":{"vocab":{".":0,"a":1,"b":2,"ab":3,"<":4,"|":5},"merges":["a b"]},"added_tokens":[{"id":6,"content":"<|im_end|>"}]}
+        ,
+    });
+    var path_buf: [4096]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+
+    var tok = try Tokenizer.load(gpa, std.testing.io, path_buf[0..path_len]);
+    defer tok.deinit();
+    // Punctuation before a control token must not absorb its leading `<|`.
+    const ids = try tok.encode(gpa, "ab.<|im_end|>ab");
+    defer gpa.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 0, 6, 3 }, ids);
 }
 
 test "load rejects malformed tokenizer JSON shape" {
