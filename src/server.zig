@@ -124,7 +124,14 @@ const Context = struct {
 
 pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const u8, port: u16, options: Options) !void {
     try options.validate();
-    try config.verifyFingerprint(gpa, io, model_dir); // reject non-Qwen3.5-9B checkpoints up front
+    // Reject unsupported checkpoints before any weight upload.
+    switch (try config.detect(gpa, io, model_dir)) {
+        .qwen35_9b => {},
+        .qwen4_35b_a3b => {
+            log.err("{s} is Qwen4-35B-A3B; its forward pass is not implemented yet", .{model_dir});
+            return error.ModelNotYetSupported;
+        },
+    }
     log.info("loading {s}", .{model_dir});
     var repo = try safetensors.Repository.open(gpa, io, model_dir);
     defer repo.deinit();

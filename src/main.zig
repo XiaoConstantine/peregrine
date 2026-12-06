@@ -224,7 +224,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn runMtpBench(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, args: MtpBenchArgs) !void {
-    try peregrine.config.verifyFingerprint(gpa, io, args.target_dir);
+    if (try peregrine.config.detect(gpa, io, args.target_dir) != .qwen35_9b) return error.NotQwen35_9B;
     try peregrine.mtp.verifyFingerprint(gpa, io, args.mtp_dir);
 
     const prompt = if (args.prompt_file) |path|
