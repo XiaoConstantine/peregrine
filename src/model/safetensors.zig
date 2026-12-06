@@ -6,7 +6,22 @@
 const std = @import("std");
 const posix = std.posix;
 
+pub const DType = enum {
+    bf16,
+    f16,
+    f32,
+    u32,
+    other,
+
+    fn parse(name: []const u8) DType {
+        const known = [_]struct { []const u8, DType }{ .{ "BF16", .bf16 }, .{ "F16", .f16 }, .{ "F32", .f32 }, .{ "U32", .u32 } };
+        for (known) |k| if (std.mem.eql(u8, name, k[0])) return k[1];
+        return .other;
+    }
+};
+
 pub const TensorInfo = struct {
+    dtype: DType,
     shape: []const u64,
     shard: usize,
     /// Byte range within the shard's data blob (after the 8-byte length + header).
@@ -100,6 +115,10 @@ pub const Repository = struct {
 
     pub fn get(self: *const Repository, name: []const u8) ?TensorInfo {
         return self.tensors.get(name);
+    }
+
+    pub fn tensorCount(self: *const Repository) usize {
+        return self.tensors.count();
     }
 
     pub fn tensorByteLen(self: *const Repository, info: TensorInfo) !usize {
@@ -209,8 +228,14 @@ fn parseHeader(
         const shape = try arena.alloc(u64, shape_arr.items.len);
         for (shape_arr.items, 0..) |dim, i| shape[i] = try jsonU64(dim);
 
+        const dtype = switch (obj.get("dtype") orelse return error.MalformedHeader) {
+            .string => |d| DType.parse(d),
+            else => return error.MalformedHeader,
+        };
+
         const name = try arena.dupe(u8, kv.key_ptr.*);
         try tensors.put(arena, name, .{
+            .dtype = dtype,
             .shape = shape,
             .shard = shard,
             .begin = try jsonU64(offs_arr.items[0]),

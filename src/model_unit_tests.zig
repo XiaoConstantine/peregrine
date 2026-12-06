@@ -10,6 +10,8 @@ test {
     _ = @import("model/model.zig");
     _ = @import("model/prefill.zig");
     _ = @import("model/prefill_arena.zig");
+    _ = @import("model/qwen4/inventory.zig");
+    _ = @import("model/safetensors.zig");
     _ = @import("model/state.zig");
     _ = @import("model/tokenizer.zig");
     _ = @import("runtime/mlx_gemm.zig");

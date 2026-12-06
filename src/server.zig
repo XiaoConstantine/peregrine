@@ -12,6 +12,7 @@ const metal = @import("runtime/metal.zig");
 const runtime_time = @import("runtime/time.zig");
 const config = @import("model/config.zig");
 const safetensors = @import("model/safetensors.zig");
+const qwen4_inventory = @import("model/qwen4/inventory.zig");
 const model_mod = @import("model/model.zig");
 const mtp_mod = @import("model/mtp.zig");
 const prefill_mod = @import("model/prefill.zig");
@@ -125,16 +126,15 @@ const Context = struct {
 pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const u8, port: u16, options: Options) !void {
     try options.validate();
     // Reject unsupported checkpoints before any weight upload.
-    switch (try config.detect(gpa, io, model_dir)) {
-        .qwen35_9b => {},
-        .qwen4_35b_a3b => {
-            log.err("{s} is Qwen4-35B-A3B; its forward pass is not implemented yet", .{model_dir});
-            return error.ModelNotYetSupported;
-        },
-    }
+    const kind = try config.detect(gpa, io, model_dir);
     log.info("loading {s}", .{model_dir});
     var repo = try safetensors.Repository.open(gpa, io, model_dir);
     defer repo.deinit();
+    if (kind == .qwen4_35b_a3b) {
+        try qwen4_inventory.validate(&repo);
+        log.err("{s} is a complete Qwen4-35B-A3B checkpoint; its forward pass is not implemented yet", .{model_dir});
+        return error.ModelNotYetSupported;
+    }
     var device = try metal.Device.create();
     defer device.destroy();
     var queue = try device.createQueue();
