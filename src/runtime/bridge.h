@@ -22,6 +22,9 @@ typedef struct PrgPipeline PrgPipeline;
 
 PrgDevice *prg_device_create(void);
 void prg_device_destroy(PrgDevice *device);
+// The GPU architecture name (e.g. "applegpu_g15s"), NUL-terminated and
+// truncated to `capacity`. Returns its full length.
+size_t prg_device_architecture(PrgDevice *device, char *out, size_t capacity);
 
 PrgQueue *prg_queue_create(PrgDevice *device);
 void prg_queue_destroy(PrgQueue *queue);
@@ -57,6 +60,7 @@ PrgPipeline *prg_pipeline_create_with_bool_constants(
     PrgDevice *device, PrgLibrary *library, const char *function_name,
     const size_t *indices, const bool *values, size_t count);
 void prg_pipeline_destroy(PrgPipeline *pipeline);
+size_t prg_pipeline_max_threads(PrgPipeline *pipeline);
 
 // A command buffer with one open serial compute encoder. Encode many kernels —
 // they execute in order, each observing the previous kernel's writes — then

@@ -12,6 +12,7 @@ pub const Pipeline = opaque {};
 
 pub extern fn prg_device_create() ?*Device;
 pub extern fn prg_device_destroy(device: *Device) void;
+pub extern fn prg_device_architecture(device: *Device, out: [*]u8, capacity: usize) usize;
 
 pub extern fn prg_queue_create(device: *Device) ?*Queue;
 pub extern fn prg_queue_destroy(queue: *Queue) void;
@@ -43,6 +44,7 @@ pub extern fn prg_pipeline_create_with_bool_constants(
     count: usize,
 ) ?*Pipeline;
 pub extern fn prg_pipeline_destroy(pipeline: *Pipeline) void;
+pub extern fn prg_pipeline_max_threads(pipeline: *Pipeline) usize;
 
 pub const CmdBuf = opaque {};
 pub extern fn prg_cmdbuf_create(queue: *Queue) ?*CmdBuf;

@@ -10,6 +10,7 @@ test {
     _ = @import("model/model.zig");
     _ = @import("model/prefill.zig");
     _ = @import("model/prefill_arena.zig");
+    _ = @import("model/qwen4/attention.zig");
     _ = @import("model/qwen4/gdn.zig");
     _ = @import("model/qwen4/hyper.zig");
     _ = @import("model/qwen4/inventory.zig");

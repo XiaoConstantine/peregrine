@@ -130,6 +130,12 @@ pub const Device = struct {
         self.* = undefined;
     }
 
+    /// The GPU architecture name, such as "applegpu_g15s", in `buf`.
+    pub fn architecture(self: *const Device, buf: []u8) []const u8 {
+        const len = ffi.prg_device_architecture(self.handle, buf.ptr, buf.len);
+        return buf[0..@min(len, buf.len -| 1)];
+    }
+
     pub fn createQueue(self: *Device) Error!Queue {
         const handle = ffi.prg_queue_create(self.handle) orelse return error.QueueCreateFailed;
         return .{ .handle = handle };
@@ -590,6 +596,10 @@ pub const Pipeline = struct {
     pub fn destroy(self: *Pipeline) void {
         ffi.prg_pipeline_destroy(self.handle);
         self.* = undefined;
+    }
+
+    pub fn maxThreads(self: Pipeline) usize {
+        return ffi.prg_pipeline_max_threads(self.handle);
     }
 };
 

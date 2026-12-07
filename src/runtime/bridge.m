@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <string.h>
 #include "bridge.h"
 
 // Manual reference counting (compiled without -fobjc-arc): every object we hand
@@ -18,6 +19,20 @@ PrgDevice *prg_device_create(void) {
 
 void prg_device_destroy(PrgDevice *device) {
     [(id<MTLDevice>)device release];
+}
+
+size_t prg_device_architecture(PrgDevice *device, char *out, size_t capacity) {
+    @autoreleasepool {
+        const char *name = [[[(id<MTLDevice>)device architecture] name] UTF8String];
+        if (name == NULL) name = "";
+        size_t len = strlen(name);
+        if (capacity > 0) {
+            size_t n = len < capacity - 1 ? len : capacity - 1;
+            memcpy(out, name, n);
+            out[n] = 0;
+        }
+        return len;
+    }
 }
 
 PrgQueue *prg_queue_create(PrgDevice *device) {
@@ -184,6 +199,10 @@ PrgPipeline *prg_pipeline_create_with_bool_constants(
 
 void prg_pipeline_destroy(PrgPipeline *pipeline) {
     [(id<MTLComputePipelineState>)pipeline release];
+}
+
+size_t prg_pipeline_max_threads(PrgPipeline *pipeline) {
+    return [(id<MTLComputePipelineState>)pipeline maxTotalThreadsPerThreadgroup];
 }
 
 // Encode one 1-D dispatch into an already-open compute encoder.
