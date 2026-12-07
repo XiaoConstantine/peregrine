@@ -1,4 +1,9 @@
 #include "qwen4.h"
+#include <metal_simdgroup_matrix>
+
+// Sparse attention reads key `rows[i]` for its i-th key, skipping rows of
+// ~0u (MLX's mask), instead of key i.
+constant bool qwen4_sparse [[function_constant(1)]];
 
 // Qwen4 full attention for one decode token (mlx-lm qwen4_exp Attention, mask
 // None, no image positions), up to the indexer budget, where every key is
@@ -130,6 +135,7 @@ kernel void qwen4_sdpa_vector_bf16(
     constant int &N [[buffer(5)]],
     constant uint &head_stride [[buffer(6)]],
     constant float &scale [[buffer(7)]],
+    device const uint *rows [[buffer(8), function_constant(qwen4_sparse)]],
     uint head [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]])
@@ -139,7 +145,6 @@ kernel void qwen4_sdpa_vector_bf16(
     constexpr int BD = 32;
     constexpr int qk_per_thread = D / BD;
     constexpr int v_per_thread = D / BD;
-    constexpr int inner_stride = BN * D;
 
     typedef float U;
     thread U q[qk_per_thread];
@@ -151,8 +156,8 @@ kernel void qwen4_sdpa_vector_bf16(
 
     const int kv_head_idx = head / gqa_factor;
     queries += head * D + simd_lid * qk_per_thread;
-    keys += kv_head_idx * head_stride + simd_gid * D + simd_lid * qk_per_thread;
-    values += kv_head_idx * head_stride + simd_gid * D + simd_lid * v_per_thread;
+    keys += kv_head_idx * head_stride + simd_lid * qk_per_thread;
+    values += kv_head_idx * head_stride + simd_lid * v_per_thread;
     out += head * D + simd_gid * v_per_thread;
 
     for (int i = 0; i < qk_per_thread; i++) q[i] = static_cast<U>(scale) * queries[i];
@@ -161,7 +166,9 @@ kernel void qwen4_sdpa_vector_bf16(
     U max_score = -FLT_MAX; // Limits<float>::finite_min
     U sum_exp_score = 0;
     for (int i = simd_gid; i < N; i += BN) {
-        for (int j = 0; j < qk_per_thread; j++) k[j] = keys[j];
+        const uint row = qwen4_sparse ? rows[i] : uint(i);
+        if (row == ~0u) continue;
+        for (int j = 0; j < qk_per_thread; j++) k[j] = keys[row * D + j];
         U score = 0;
         for (int j = 0; j < qk_per_thread; j++) score += q[j] * k[j];
         score = simd_sum(score);
@@ -171,10 +178,7 @@ kernel void qwen4_sdpa_vector_bf16(
         U exp_score = fast::exp(score - new_max);
         max_score = new_max;
         sum_exp_score = sum_exp_score * factor + exp_score;
-        for (int j = 0; j < v_per_thread; j++) o[j] = o[j] * factor + exp_score * values[j];
-
-        keys += inner_stride;
-        values += inner_stride;
+        for (int j = 0; j < v_per_thread; j++) o[j] = o[j] * factor + exp_score * values[row * D + j];
     }
 
     if (simd_lid == 0) {
@@ -215,6 +219,7 @@ kernel void qwen4_sdpa_2pass_1_bf16(
     constant int &N [[buffer(7)]],
     constant uint &head_stride [[buffer(8)]],
     constant float &scale [[buffer(9)]],
+    device const uint *rows [[buffer(10), function_constant(qwen4_sparse)]],
     uint tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]])
@@ -232,8 +237,8 @@ kernel void qwen4_sdpa_2pass_1_bf16(
     const int block_idx = tg % blocks;
     const int q_head_idx = gqa_factor * kv_head_idx + simd_gid;
     queries += q_head_idx * D + simd_lid * per_thread;
-    keys += kv_head_idx * head_stride + block_idx * D + simd_lid * per_thread;
-    values += kv_head_idx * head_stride + block_idx * D + simd_lid * per_thread;
+    keys += kv_head_idx * head_stride + simd_lid * per_thread;
+    values += kv_head_idx * head_stride + simd_lid * per_thread;
     out += (q_head_idx * blocks + block_idx) * D + simd_lid * per_thread;
     sums += q_head_idx * blocks + block_idx;
     maxs += q_head_idx * blocks + block_idx;
@@ -244,8 +249,10 @@ kernel void qwen4_sdpa_2pass_1_bf16(
     U max_score = -FLT_MAX; // Limits<float>::finite_min
     U sum_exp_score = 0;
     for (int i = block_idx; i < N; i += blocks) {
+        const uint row = qwen4_sparse ? rows[i] : uint(i);
+        if (row == ~0u) continue;
         U score = 0;
-        for (int j = 0; j < per_thread; j++) score += q[j] * static_cast<U>(keys[j]);
+        for (int j = 0; j < per_thread; j++) score += q[j] * static_cast<U>(keys[row * D + j]);
         score = simd_sum(score);
 
         U new_max = max(max_score, score);
@@ -253,10 +260,7 @@ kernel void qwen4_sdpa_2pass_1_bf16(
         U exp_score = fast::exp(score - new_max);
         max_score = new_max;
         sum_exp_score = sum_exp_score * factor + exp_score;
-        for (int j = 0; j < per_thread; j++) o[j] = o[j] * factor + exp_score * static_cast<U>(values[j]);
-
-        keys += blocks * D;
-        values += blocks * D;
+        for (int j = 0; j < per_thread; j++) o[j] = o[j] * factor + exp_score * static_cast<U>(values[row * D + j]);
     }
 
     if (simd_lid == 0) {
@@ -322,6 +326,133 @@ kernel void qwen4_sdpa_2pass_2_bf16(
     }
     if (simd_lid == 0) {
         for (int i = 0; i < elem_per_thread; i++) out[i] = static_cast<bfloat>(o[i]);
+    }
+}
+
+// The indexer's score of each complete key block for one query: the sum over
+// its 4 heads of relu(q . block key), over sqrt(128), in f32. MLX runs q [4,
+// 128] @ keys^T as a steel GEMM (8x8 simdgroup MMAs over k in order, from 0),
+// then maximum, a 4-row col_reduce_small and a divide. Block b's key is
+// row 4b + 3 of `keys`. 4 SIMD groups of 8 blocks per threadgroup.
+kernel void qwen4_index_scores(
+    device const bfloat *q [[buffer(0)]],
+    device const bfloat *keys [[buffer(1)]],
+    device float *scores [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]])
+{
+    threadgroup float qf[8 * 128];      // rows 4..7 are zero
+    threadgroup float kt[4][8 * 128];   // 8 block keys per SIMD group
+    threadgroup float dots[4][8 * 8];   // [head][block]
+    for (uint i = tid; i < 8 * 128; i += 128) qf[i] = i < 4 * 128 ? static_cast<float>(q[i]) : 0.0f;
+    const uint first = tg * 32 + simd_gid * 8;
+    for (uint i = simd_lid; i < 8 * 128; i += 32) {
+        const uint b = first + i / 128;
+        kt[simd_gid][i] = b < n ? static_cast<float>(keys[(4 * b + 3) * 128 + i % 128]) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_matrix<float, 8, 8> acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> a, b;
+    for (uint k = 0; k < 128; k += 8) {
+        simdgroup_load(a, qf + k, 128);
+        simdgroup_load(b, kt[simd_gid] + k, 128, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc, a, b, acc);
+    }
+    simdgroup_store(acc, dots[simd_gid], 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint blk = first + simd_lid;
+    if (simd_lid >= 8 || blk >= n) return;
+    float rows[4];
+    for (int h = 0; h < 4; h++) {
+        const float x = dots[simd_gid][h * 8 + simd_lid];
+        rows[h] = (x > 0.0f ? x : 0.0f) + 0.0f;
+    }
+    float total = rows[0];
+    for (int h = 1; h < 4; h++) total = rows[h] + total;
+    scores[blk] = total / 11.313708498984761f; // f32(sqrt(128))
+}
+
+// Block i's selection key, unique and larger for better blocks: the score's
+// bits (scores are >= 0; -0 counts as 0), then ~i, so ties go to lower i.
+static ulong qwen4_index_key(device const float *scores, uint i)
+{
+    const float s = scores[i];
+    const uint bits = s == 0.0f ? 0u : as_type<uint>(s);
+    return (ulong(bits) << 32) | ulong(~i);
+}
+
+// The keys sparse attention reads for one query, as MLX's indexer picks them:
+// the k = min(512, n) blocks of highest score (a stable sort: ties go to the
+// lower block), best first, then the query's own partial block, 4 rows each;
+// rows past `pos` are ~0u. One 1024-thread threadgroup: radix-select the k-th
+// largest (score, -block) key, then rank the k picked.
+kernel void qwen4_index_select(
+    device const float *scores [[buffer(0)]],
+    device uint *rows [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    constant uint &pos [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    constexpr uint threads = 1024;
+    const uint k = min(n, 512u);
+    threadgroup atomic_uint hist[256];
+    threadgroup uint bins[256];
+    threadgroup ulong picked[512];
+    threadgroup ulong found_prefix;
+    threadgroup uint found_want;
+    threadgroup atomic_uint count;
+
+    ulong prefix = 0, mask = 0;
+    uint want = k;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        for (uint d = tid; d < 256; d += threads) atomic_store_explicit(&hist[d], 0, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < n; i += threads) {
+            const ulong v = qwen4_index_key(scores, i);
+            if ((v & mask) == prefix) atomic_fetch_add_explicit(&hist[(v >> shift) & 255], 1, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // One lane scans; atomic loads would make that scan slow.
+        if (tid < 256) bins[tid] = atomic_load_explicit(&hist[tid], memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint d = 255;
+            for (;; d--) {
+                const uint c = bins[d];
+                if (c >= want) break;
+                want -= c;
+            }
+            found_prefix = prefix | (ulong(d) << shift);
+            found_want = want;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = found_prefix;
+        want = found_want;
+        mask |= ulong(255) << shift;
+    }
+
+    // `prefix` is now the k-th largest key: pick every key from it up.
+    if (tid == 0) atomic_store_explicit(&count, 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < n; i += threads) {
+        const ulong v = qwen4_index_key(scores, i);
+        if (v >= prefix) picked[atomic_fetch_add_explicit(&count, 1, memory_order_relaxed)] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < k) {
+        const ulong v = picked[tid];
+        uint rank = 0;
+        for (uint j = 0; j < k; j++) rank += picked[j] > v;
+        const uint block = ~uint(v);
+        for (uint c = 0; c < 4; c++) rows[rank * 4 + c] = block * 4 + c;
+    } else if (tid < k + 4) {
+        const uint t = n * 4 + (tid - k);
+        rows[k * 4 + (tid - k)] = t <= pos ? t : ~0u;
     }
 }
 

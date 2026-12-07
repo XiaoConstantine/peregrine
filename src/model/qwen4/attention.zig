@@ -1,7 +1,11 @@
 //! Qwen4 full attention for one decode token (mlx-lm qwen4_exp Attention;
-//! kernels in qwen4_attn.metal and qwen4_linear.metal), while the context fits
-//! the indexer budget and every key is read. The indexer cache is updated on
-//! every token, so the sparse path can take over past the budget.
+//! kernels in qwen4_attn.metal and qwen4_linear.metal). While the context
+//! fits the 2048-token indexer budget every key is read. Past it, the indexer
+//! scores each complete block of 4 keys, and attention reads the 512 best
+//! blocks, then the query's own partial block, as MLX's decode does. MLX
+//! scores the blocks with a NAX (TF32) GEMM on NAX GPUs (generation 17 and
+//! up, 18 for 'p'), which rounds differently and picks other blocks; that
+//! route is not ported, so sparse decode refuses there.
 //!
 //! Like MLX, attention runs single-pass sdpa_vector or, from 1024 keys on
 //! GPUs whose architecture name ends in 's' or 'd' (Max, Ultra) and from
@@ -23,6 +27,8 @@ const head_dim = 256;
 const index_dim = 128;
 const index_heads = 4;
 pub const index_budget = 2048;
+/// The keys sparse attention reads: the picked blocks and the own block.
+const sparse_keys = (index_budget / 4 + 1) * 4;
 const eps: f32 = 1e-6;
 const log2_theta: f32 = @floatCast(std.math.log2(@as(f64, 1e7)));
 
@@ -40,8 +46,14 @@ pub const Pipelines = struct {
     /// The last character of the GPU architecture name, which picks MLX's
     /// attention route.
     class: u8,
-    /// Threads per threadgroup each attention pipeline allows.
+    /// Threads per threadgroup each attention pipeline allows, for dense
+    /// and sparse attention.
     limits: Limits,
+    sparse_limits: Limits,
+    /// Whether the indexer's score and select pipelines launch.
+    index_ok: bool,
+    /// Whether MLX would score the blocks with its NAX GEMM.
+    nax: bool,
     rms: metal.Pipeline,
     rope: metal.Pipeline,
     copy: metal.Pipeline,
@@ -49,6 +61,10 @@ pub const Pipelines = struct {
     sdpa: metal.Pipeline,
     sdpa_blocks: metal.Pipeline,
     sdpa_merge: metal.Pipeline,
+    sdpa_sparse: metal.Pipeline,
+    sdpa_blocks_sparse: metal.Pipeline,
+    scores: metal.Pipeline,
+    select: metal.Pipeline,
     gate: metal.Pipeline,
     linear: linear.Pipelines,
 
@@ -61,10 +77,20 @@ pub const Pipelines = struct {
         errdefer copy.destroy();
         var pool = try device.createPipeline(library, "qwen4_index_pool_bf16");
         errdefer pool.destroy();
-        var sdpa = try device.createPipeline(library, "qwen4_sdpa_vector_bf16");
+        const dense: []const metal.BoolFunctionConstant = &.{.{ .index = 1, .value = false }};
+        const indexed: []const metal.BoolFunctionConstant = &.{.{ .index = 1, .value = true }};
+        var sdpa = try device.createPipelineWithBoolConstants(library, "qwen4_sdpa_vector_bf16", dense);
         errdefer sdpa.destroy();
-        var sdpa_blocks = try device.createPipeline(library, "qwen4_sdpa_2pass_1_bf16");
+        var sdpa_blocks = try device.createPipelineWithBoolConstants(library, "qwen4_sdpa_2pass_1_bf16", dense);
         errdefer sdpa_blocks.destroy();
+        var sdpa_sparse = try device.createPipelineWithBoolConstants(library, "qwen4_sdpa_vector_bf16", indexed);
+        errdefer sdpa_sparse.destroy();
+        var sdpa_blocks_sparse = try device.createPipelineWithBoolConstants(library, "qwen4_sdpa_2pass_1_bf16", indexed);
+        errdefer sdpa_blocks_sparse.destroy();
+        var scores = try device.createPipeline(library, "qwen4_index_scores");
+        errdefer scores.destroy();
+        var select = try device.createPipeline(library, "qwen4_index_select");
+        errdefer select.destroy();
         var sdpa_merge = try device.createPipeline(library, "qwen4_sdpa_2pass_2_bf16");
         errdefer sdpa_merge.destroy();
         var gate = try device.createPipeline(library, "qwen4_attn_gate_bf16");
@@ -74,6 +100,9 @@ pub const Pipelines = struct {
         return .{
             .class = if (arch.len > 0) arch[arch.len - 1] else 0,
             .limits = .{ .single = sdpa.maxThreads(), .first = sdpa_blocks.maxThreads(), .merge = sdpa_merge.maxThreads() },
+            .sparse_limits = .{ .single = sdpa_sparse.maxThreads(), .first = sdpa_blocks_sparse.maxThreads(), .merge = sdpa_merge.maxThreads() },
+            .index_ok = scores.maxThreads() >= 128 and select.maxThreads() >= 1024,
+            .nax = usesNax(arch),
             .rms = rms,
             .rope = rope,
             .copy = copy,
@@ -81,6 +110,10 @@ pub const Pipelines = struct {
             .sdpa = sdpa,
             .sdpa_blocks = sdpa_blocks,
             .sdpa_merge = sdpa_merge,
+            .sdpa_sparse = sdpa_sparse,
+            .sdpa_blocks_sparse = sdpa_blocks_sparse,
+            .scores = scores,
+            .select = select,
             .gate = gate,
             .linear = try linear.Pipelines.init(device, library),
         };
@@ -94,6 +127,10 @@ pub const Pipelines = struct {
         self.sdpa.destroy();
         self.sdpa_blocks.destroy();
         self.sdpa_merge.destroy();
+        self.sdpa_sparse.destroy();
+        self.sdpa_blocks_sparse.destroy();
+        self.scores.destroy();
+        self.select.destroy();
         self.gate.destroy();
         self.linear.deinit();
     }
@@ -114,6 +151,46 @@ fn sdpaBlocks(class: u8, limits: Limits, keys: u32) ?u32 {
     };
     const fits = if (blocks == 0) limits.single >= 1024 else limits.first >= 256 and limits.merge >= 1024;
     return if (fits) blocks else null;
+}
+
+/// MLX's is_nax_available by architecture name: generation (the two digits
+/// before the class letter) 17 and up, 18 for 'p'. MLX also needs macOS
+/// 26.2 and a NAX build; refusing without checking those only costs reach.
+fn usesNax(arch: []const u8) bool {
+    if (arch.len < 3) return false;
+    const digit = struct {
+        fn f(c: u8) u32 {
+            return if (c >= '0' and c <= '9') c - '0' else 0;
+        }
+    }.f;
+    const gen = digit(arch[arch.len - 3]) * 10 + digit(arch[arch.len - 2]);
+    return gen >= @as(u32, if (arch[arch.len - 1] == 'p') 18 else 17);
+}
+
+/// sdpaBlocks for the token at `pos`: every key up to the budget, else the
+/// sparse selection.
+fn route(p: Pipelines, pos: u32) ?u32 {
+    if (pos + 1 <= index_budget) return sdpaBlocks(p.class, p.limits, pos + 1);
+    if (!p.index_ok or p.nax) return null;
+    return sdpaBlocks(p.class, p.sparse_limits, sparse_keys);
+}
+
+/// Encodes sdpa_vector, or sdpa_vector_2pass's first pass, over `n` keys of
+/// the caches: key i is row `rows[i]` (~0u: skipped) when `rows` is set,
+/// else row i. Returns the first pass's partials, for the merge.
+fn attend(ws: *metal.Workspace, p: Pipelines, blocks: u32, q: metal.Buffer, cache: Cache, n: u32, rows: ?metal.Buffer, attn: metal.Buffer) ![3]metal.Buffer {
+    const common = [_]metal.Buffer{ try ws.valueBuf(i32, @intCast(n)), try ws.u32buf(cache.capacity * head_dim), try ws.f32buf(1.0 / 16.0), rows orelse q };
+    const used = if (rows == null) common.len - 1 else common.len;
+    var partials: [3]metal.Buffer = undefined; // BF16 outputs, f32 sums and maxes per head and block
+    if (blocks == 0) {
+        const args = [_]metal.Buffer{ q, cache.keys, cache.values, attn, try ws.valueBuf(i32, heads / kv_heads) } ++ common;
+        try ws.cmd.dispatch1DWithThreadgroup(if (rows == null) p.sdpa else p.sdpa_sparse, args[0 .. 5 + used], heads * 1024, 1024);
+    } else {
+        partials = .{ try ws.scratch(heads * blocks * head_dim * 2), try ws.scratch(heads * blocks * 4), try ws.scratch(heads * blocks * 4) };
+        const args = [_]metal.Buffer{ q, cache.keys, cache.values, partials[0], partials[1], partials[2], try ws.valueBuf(i32, @intCast(blocks)) } ++ common;
+        try ws.cmd.dispatch1DWithThreadgroup(if (rows == null) p.sdpa_blocks else p.sdpa_blocks_sparse, args[0 .. 7 + used], kv_heads * blocks * 256, 256);
+    }
+    return partials;
 }
 
 fn rmsRows(ws: *metal.Workspace, p: Pipelines, x: metal.Buffer, w: metal.Buffer, out: metal.Buffer, width: u32, rows: u32, in_stride: u32, out_stride: u32, out_offset: u32) !void {
@@ -138,9 +215,8 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
         sa.index_qk_proj.out_dim != (index_heads + 1) * index_dim or sa.o_proj.in_dim != heads * head_dim)
         return error.InvalidAttention;
     if (pos >= cache.capacity) return error.ContextFull;
-    // Past the budget the indexer picks key blocks; that path is not ported.
-    if (pos + 1 > index_budget) return error.SparseAttentionNotImplemented;
-    const blocks = sdpaBlocks(p.class, p.limits, pos + 1) orelse return error.AttentionRouteNotPorted;
+    const blocks = route(p, pos) orelse return error.AttentionRouteNotPorted;
+    const sparse = pos + 1 > index_budget;
     if (cache.keys.length < kv_heads * cache.capacity * head_dim * 2 or cache.values.length < kv_heads * cache.capacity * head_dim * 2 or
         cache.index_keys.length < cache.capacity * index_dim * 2 or cache.index_values.length < cache.capacity * index_dim * 2)
         return error.InputBufferTooSmall;
@@ -169,27 +245,38 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
     try ropeRows(ws, p, cache.keys, @intCast(pos), kv_stride, pos * head_dim, kv_heads);
     try ws.cmd.dispatch1D(p.pool, &.{ cache.index_keys, pooled, try ws.valueBuf(i32, @intCast(pos)) }, index_dim);
     ws.barrier();
-    const n = try ws.valueBuf(i32, @intCast(pos + 1));
-    const scale = try ws.f32buf(1.0 / 16.0);
-    var partials: [3]metal.Buffer = undefined; // BF16 outputs, f32 sums and maxes per head and block
-    if (blocks == 0) {
-        try ws.cmd.dispatch1DWithThreadgroup(p.sdpa, &.{ q, cache.keys, cache.values, attn, try ws.valueBuf(i32, heads / kv_heads), n, try ws.u32buf(kv_stride), scale }, heads * 1024, 1024);
+    var partials: [3]metal.Buffer = undefined;
+    if (sparse) {
+        // The block key of the window ending at `pos`, roped at its first
+        // token, and the indexer query: the scores read both.
+        const iq = try ws.scratch(index_heads * index_dim * 2);
+        try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, 1, index_dim, 0, pos * index_dim);
+        try rmsRows(ws, p, iqk, sa.index_q_norm, iq, index_dim, index_heads, index_dim, index_dim, 0);
+        ws.barrier();
+        try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, 0, pos * index_dim, 1);
+        try ropeRows(ws, p, iq, @intCast(pos), index_dim, 0, index_heads);
+        ws.barrier();
+        const n_blocks = (pos + 1) / 4;
+        const scores = try ws.scratch(n_blocks * 4);
+        const rows = try ws.scratch(sparse_keys * 4);
+        try ws.cmd.dispatch1DWithThreadgroup(p.scores, &.{ iq, cache.index_values, scores, try ws.u32buf(n_blocks) }, (n_blocks + 31) / 32 * 128, 128);
+        ws.barrier();
+        try ws.cmd.dispatch1DWithThreadgroup(p.select, &.{ scores, rows, try ws.u32buf(n_blocks), try ws.u32buf(pos) }, 1024, 1024);
+        ws.barrier();
+        partials = try attend(ws, p, blocks, q, cache, sparse_keys, rows, attn);
+        ws.barrier();
     } else {
-        partials = .{ try ws.scratch(heads * blocks * head_dim * 2), try ws.scratch(heads * blocks * 4), try ws.scratch(heads * blocks * 4) };
-        try ws.cmd.dispatch1DWithThreadgroup(p.sdpa_blocks, &.{
-            q,                                      cache.keys, cache.values,             partials[0], partials[1], partials[2],
-            try ws.valueBuf(i32, @intCast(blocks)), n,          try ws.u32buf(kv_stride), scale,
-        }, kv_heads * blocks * 256, 256);
+        partials = try attend(ws, p, blocks, q, cache, pos + 1, null, attn);
+        // The block key of the window ending at `pos`, roped at its first token.
+        try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, 1, index_dim, 0, pos * index_dim);
+        ws.barrier();
     }
-    // The block key of the window ending at `pos`, roped at its first token.
-    try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, 1, index_dim, 0, pos * index_dim);
-    ws.barrier();
     if (blocks != 0) {
         try ws.cmd.dispatch1DWithThreadgroup(p.sdpa_merge, &.{ partials[0], partials[1], partials[2], attn, try ws.valueBuf(i32, @intCast(blocks)) }, heads * 1024, 1024);
         ws.barrier();
     }
     try ws.cmd.dispatch1D(p.gate, &.{ attn, qg, gated }, heads * head_dim);
-    try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, 0, pos * index_dim, 1);
+    if (!sparse) try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, 0, pos * index_dim, 1);
     ws.barrier();
     try linear.encode(ws, p.linear, sa.o_proj, gated, y);
 }
@@ -215,22 +302,103 @@ test "decode attention takes MLX's route for each GPU class" {
     inline for (limited) |c| try std.testing.expectEqual(@as(?u32, c[2]), sdpaBlocks('s', c[0], c[1]));
 }
 
+test "sparse decode refuses GPUs where MLX scores blocks with NAX" {
+    const cases = .{
+        .{ "applegpu_g17s", true },  .{ "applegpu_g17p", false }, .{ "applegpu_g18p", true },
+        .{ "applegpu_g16s", false }, .{ "applegpu_g15d", false }, .{ "air64_v27", false },
+        .{ "", false },
+    };
+    inline for (cases) |c| try std.testing.expectEqual(c[1], usesNax(c[0]));
+}
+
+test "the indexer picks blocks as MLX sums and orders their scores" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var p = try Pipelines.init(&device, library);
+    defer p.deinit();
+    if (!p.index_ok) return error.SkipZigTest;
+    // Past the budget, a NAX GPU's route is refused; the dense one is not.
+    // Launchable limits, so only the NAX check can refuse.
+    var nax = p;
+    nax.nax = true;
+    nax.limits = .{ .single = 1024, .first = 256, .merge = 1024 };
+    nax.sparse_limits = nax.limits;
+    try std.testing.expectEqual(@as(?u32, null), route(nax, index_budget));
+    try std.testing.expect(route(nax, index_budget - 1) != null);
+
+    // Head h's query is e_h, so its dot with a block key is the key's dim h.
+    // Blocks 0..510 score 2; 511 scores 1; 512 has dims 1, 2^-24, 2^-24,
+    // which MLX's head sum (1 + 2^-24) + 2^-24 rounds to 1, a tie that 511
+    // wins; any other order gives 512 the higher score. The rest score 0.
+    // Other rows of the cache are NaN, which the scores must not read.
+    const n = 520;
+    const pos = 2081; // the own block holds rows 2080 and 2081
+    var bufs: inputs.Buffers = .{ .device = &device };
+    defer bufs.deinit();
+    const iq = try bufs.alloc(index_heads * index_dim * 2);
+    @memset(iq.slice(u16)[0 .. index_heads * index_dim], 0);
+    for (0..index_heads) |h| iq.slice(u16)[h * index_dim + h] = 0x3f80;
+    const keys = try bufs.alloc(n * 4 * index_dim * 2);
+    @memset(keys.slice(u16)[0 .. n * 4 * index_dim], 0x7fc0);
+    for (0..n) |b| {
+        const row = keys.slice(u16)[(4 * b + 3) * index_dim ..][0..index_dim];
+        @memset(row, 0);
+        if (b < 511) row[0] = 0x4000 else if (b == 511) row[0] = 0x3f80 else if (b == 512) {
+            row[0] = 0x3f80;
+            row[1] = 0x3380; // 2^-24
+            row[2] = 0x3380;
+        }
+    }
+    const scores = try bufs.alloc(n * 4);
+    const rows = try bufs.alloc(sparse_keys * 4);
+
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+    var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+    try ws.cmd.dispatch1DWithThreadgroup(p.scores, &.{ iq, keys, scores, try ws.u32buf(n) }, (n + 31) / 32 * 128, 128);
+    ws.barrier();
+    try ws.cmd.dispatch1DWithThreadgroup(p.select, &.{ scores, rows, try ws.u32buf(n), try ws.u32buf(pos) }, 1024, 1024);
+    try ws.commitAndWait();
+
+    // Blocks 0..511 best first, ties in block order, then the own block.
+    var expected: [sparse_keys]u32 = undefined;
+    for (expected[0 .. sparse_keys - 4], 0..) |*r, i| r.* = @intCast(i);
+    expected[sparse_keys - 4 ..].* = .{ 2080, 2081, ~@as(u32, 0), ~@as(u32, 0) };
+    try std.testing.expectEqualSlices(u32, &expected, rows.slice(u32)[0..sparse_keys]);
+}
+
 test "full attention decode matches mlx-lm bit for bit over three tokens" {
     // Natively on air64_v27: sdpa_vector at 2046-2048 keys. Row 2047
     // completes the last block key at 2048 keys.
-    try expectGolden('7', 2045, @embedFile("testdata/attention-mlx.bin"));
+    try expectGolden('7', 2045, 2048, @embedFile("testdata/attention-mlx.bin"));
 }
 
 test "decode attention matches mlx-lm's two-pass route on Max and Ultra GPUs" {
     // 1023, 1024 and 1025 keys: sdpa_vector, then 64 blocks on 's' (128 on
     // 'd'), then 128 blocks.
-    try expectGolden('s', 1022, @embedFile("testdata/attention-mlx-s.bin"));
-    try expectGolden('d', 1022, @embedFile("testdata/attention-mlx-d.bin"));
+    try expectGolden('s', 1022, 2048, @embedFile("testdata/attention-mlx-s.bin"));
+    try expectGolden('d', 1022, 2048, @embedFile("testdata/attention-mlx-d.bin"));
+}
+
+test "sparse attention decode matches mlx-lm past the indexer budget" {
+    // 2080-2082 keys, so 520 complete blocks of which 512 are read. Scores
+    // of 0 (every head's dot negative) tie at the cutoff, so tie order
+    // counts. The own block holds 0, 1, then 2 keys. sdpa_vector natively;
+    // 128 blocks of sdpa_vector_2pass on 's' (as on 'd').
+    try expectGolden('7', 2079, 2084, @embedFile("testdata/attention-mlx-sparse.bin"));
+    try expectGolden('s', 2079, 2084, @embedFile("testdata/attention-mlx-sparse-s.bin"));
 }
 
 /// Decodes three tokens at `prefix`.. as a GPU of `class` would and compares
 /// them with `golden` (see testdata/attention_golden.py).
-fn expectGolden(class: u8, prefix: u32, golden: []const u8) !void {
+fn expectGolden(class: u8, prefix: u32, capacity: u32, golden: []const u8) !void {
     var device = metal.Device.create() catch |err| switch (err) {
         error.DeviceUnavailable => return error.SkipZigTest,
         else => return err,
@@ -246,7 +414,6 @@ fn expectGolden(class: u8, prefix: u32, golden: []const u8) !void {
 
     // The draw order matches testdata/attention_golden.py.
     const steps = 3;
-    const capacity = 2048;
     var bufs: inputs.Buffers = .{ .device = &device };
     defer bufs.deinit();
     var rng: inputs.Stream = .{ .s = 0x515341 };
@@ -296,16 +463,17 @@ fn expectGolden(class: u8, prefix: u32, golden: []const u8) !void {
 
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
-    // MLX takes a route that is not ported when sdpa_vector's pipeline
-    // cannot launch 1024 threads; encode refuses before it writes anything.
+    // MLX takes a route that is not ported when the chosen route's pipelines
+    // cannot launch; encode refuses before it writes anything.
     var limited = p;
-    limited.limits.single = 1023;
+    limited.limits = .{ .single = 1023, .first = 255, .merge = 1023 };
+    limited.sparse_limits = limited.limits;
     {
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
         defer ws.abort();
         try std.testing.expectError(error.AttentionRouteNotPorted, encode(&ws, limited, &sa, cache, prefix, x, y));
     }
-    for (0..steps) |t| if (sdpaBlocks(class, p.limits, prefix + @as(u32, @intCast(t)) + 1) == null) return error.SkipZigTest;
+    for (0..steps) |t| if (route(p, prefix + @as(u32, @intCast(t))) == null) return error.SkipZigTest;
     for (0..steps) |t| {
         @memcpy(x.slice(u16)[0..hidden], xs.slice(u16)[t * hidden ..][0..hidden]);
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
