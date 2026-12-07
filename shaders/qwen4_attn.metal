@@ -199,6 +199,132 @@ kernel void qwen4_sdpa_vector_bf16(
     }
 }
 
+// sdpa_vector_2pass_1 (kernels/sdpa_vector.h; MIT, see LICENSE-MLX) for
+// D = V = 256, GQA 8, one query token, no mask, no sinks, no window. MLX's
+// grid is (KV head, block) with one SIMD group per query head; block b reads
+// keys b, b + blocks, ... (MLX loads them 4 at a time, in the same order).
+// Per query head and block: the BF16 partial output, f32 sum and max.
+kernel void qwen4_sdpa_2pass_1_bf16(
+    device const bfloat *queries [[buffer(0)]],
+    device const bfloat *keys [[buffer(1)]],
+    device const bfloat *values [[buffer(2)]],
+    device bfloat *out [[buffer(3)]],
+    device float *sums [[buffer(4)]],
+    device float *maxs [[buffer(5)]],
+    constant int &blocks [[buffer(6)]],
+    constant int &N [[buffer(7)]],
+    constant uint &head_stride [[buffer(8)]],
+    constant float &scale [[buffer(9)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]])
+{
+    constexpr int D = 256;
+    constexpr int BD = 32;
+    constexpr int per_thread = D / BD;
+    constexpr int gqa_factor = 8;
+
+    typedef float U;
+    thread U q[per_thread];
+    thread U o[per_thread];
+
+    const int kv_head_idx = tg / blocks;
+    const int block_idx = tg % blocks;
+    const int q_head_idx = gqa_factor * kv_head_idx + simd_gid;
+    queries += q_head_idx * D + simd_lid * per_thread;
+    keys += kv_head_idx * head_stride + block_idx * D + simd_lid * per_thread;
+    values += kv_head_idx * head_stride + block_idx * D + simd_lid * per_thread;
+    out += (q_head_idx * blocks + block_idx) * D + simd_lid * per_thread;
+    sums += q_head_idx * blocks + block_idx;
+    maxs += q_head_idx * blocks + block_idx;
+
+    for (int i = 0; i < per_thread; i++) q[i] = static_cast<U>(scale) * queries[i];
+    for (int i = 0; i < per_thread; i++) o[i] = 0;
+
+    U max_score = -FLT_MAX; // Limits<float>::finite_min
+    U sum_exp_score = 0;
+    for (int i = block_idx; i < N; i += blocks) {
+        U score = 0;
+        for (int j = 0; j < per_thread; j++) score += q[j] * static_cast<U>(keys[j]);
+        score = simd_sum(score);
+
+        U new_max = max(max_score, score);
+        U factor = fast::exp(max_score - new_max);
+        U exp_score = fast::exp(score - new_max);
+        max_score = new_max;
+        sum_exp_score = sum_exp_score * factor + exp_score;
+        for (int j = 0; j < per_thread; j++) o[j] = o[j] * factor + exp_score * static_cast<U>(values[j]);
+
+        keys += blocks * D;
+        values += blocks * D;
+    }
+
+    if (simd_lid == 0) {
+        sums[0] = sum_exp_score;
+        maxs[0] = max_score;
+    }
+    for (int i = 0; i < per_thread; i++) out[i] = static_cast<bfloat>(o[i]);
+}
+
+// sdpa_vector_2pass_2 (kernels/sdpa_vector.h; MIT, see LICENSE-MLX) for
+// D = 256: one 1024-thread threadgroup per query head merges its `blocks`
+// partials (a multiple of 32); SIMD group g takes blocks g, g + 32, ...
+kernel void qwen4_sdpa_2pass_2_bf16(
+    device const bfloat *partials [[buffer(0)]],
+    device const float *sums [[buffer(1)]],
+    device const float *maxs [[buffer(2)]],
+    device bfloat *out [[buffer(3)]],
+    constant int &blocks [[buffer(4)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]])
+{
+    constexpr int D = 256;
+    constexpr int BN = 32;
+    constexpr int BD = 32;
+    constexpr int elem_per_thread = D / BD;
+
+    typedef float U;
+    thread U o[elem_per_thread];
+    threadgroup U outputs[BN * BD];
+
+    partials += head * blocks * D + simd_gid * D + simd_lid * elem_per_thread;
+    sums += head * blocks;
+    maxs += head * blocks;
+    out += head * D + simd_gid * elem_per_thread;
+    for (int i = 0; i < elem_per_thread; i++) o[i] = 0;
+
+    U sum_exp_score = 0.0;
+    U max_score = -FLT_MAX; // Limits<float>::finite_min
+    for (int b = 0; b < blocks / BN; ++b) max_score = max(max_score, maxs[simd_lid + BN * b]);
+    max_score = simd_max(max_score);
+
+    for (int b = 0; b < blocks / BN; ++b) {
+        U factor = fast::exp(maxs[simd_lid + BN * b] - max_score);
+        sum_exp_score += factor * sums[simd_lid + BN * b];
+    }
+    sum_exp_score = simd_sum(sum_exp_score);
+
+    for (int b = 0; b < blocks / BN; ++b) {
+        U factor = fast::exp(maxs[simd_gid] - max_score);
+        for (int i = 0; i < elem_per_thread; i++) o[i] += factor * static_cast<U>(partials[i]);
+        maxs += BN;
+        sums += BN;
+        partials += BN * D;
+    }
+
+    for (int i = 0; i < elem_per_thread; i++) {
+        outputs[simd_lid * BD + simd_gid] = o[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
+        o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (simd_lid == 0) {
+        for (int i = 0; i < elem_per_thread; i++) out[i] = static_cast<bfloat>(o[i]);
+    }
+}
+
 // out[h, d] = attn[h, d] * sigmoid(gate), the gate being dims 256..511 of
 // q_proj's 512-wide head h; both BF16.
 kernel void qwen4_attn_gate_bf16(

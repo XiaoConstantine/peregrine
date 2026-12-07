@@ -3,13 +3,12 @@
 //! the indexer budget and every key is read. The indexer cache is updated on
 //! every token, so the sparse path can take over past the budget.
 //!
-//! This mirrors MLX's single-pass sdpa_vector. MLX switches to
-//! sdpa_vector_2pass, which rounds differently and is not ported, from 1024
-//! keys on GPUs whose architecture name ends in 's' or 'd' (Max, Ultra),
-//! from 4096 keys with GQA on the others, and always when the pipeline
-//! allows fewer than 1024 threads. `encode` refuses those routes before it
-//! writes any cache. MLX checks its own pipeline's thread limit, not ours,
-//! so the route is verified against MLX only on the golden's device.
+//! Like MLX, attention runs single-pass sdpa_vector or, from 1024 keys on
+//! GPUs whose architecture name ends in 's' or 'd' (Max, Ultra) and from
+//! 4096 keys on the others, sdpa_vector_2pass, whose block count depends on
+//! the GPU class. The two round differently. `encode` picks the route first,
+//! then refuses, before it writes any cache, when that route's pipelines
+//! cannot launch MLX's threadgroups.
 
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
@@ -38,13 +37,18 @@ pub const Cache = struct {
 };
 
 pub const Pipelines = struct {
-    /// The most keys MLX reads with sdpa_vector on this device.
-    single_pass_keys: u32,
+    /// The last character of the GPU architecture name, which picks MLX's
+    /// attention route.
+    class: u8,
+    /// Threads per threadgroup each attention pipeline allows.
+    limits: Limits,
     rms: metal.Pipeline,
     rope: metal.Pipeline,
     copy: metal.Pipeline,
     pool: metal.Pipeline,
     sdpa: metal.Pipeline,
+    sdpa_blocks: metal.Pipeline,
+    sdpa_merge: metal.Pipeline,
     gate: metal.Pipeline,
     linear: linear.Pipelines,
 
@@ -59,18 +63,27 @@ pub const Pipelines = struct {
         errdefer pool.destroy();
         var sdpa = try device.createPipeline(library, "qwen4_sdpa_vector_bf16");
         errdefer sdpa.destroy();
+        var sdpa_blocks = try device.createPipeline(library, "qwen4_sdpa_2pass_1_bf16");
+        errdefer sdpa_blocks.destroy();
+        var sdpa_merge = try device.createPipeline(library, "qwen4_sdpa_2pass_2_bf16");
+        errdefer sdpa_merge.destroy();
         var gate = try device.createPipeline(library, "qwen4_attn_gate_bf16");
         errdefer gate.destroy();
         var arch_buf: [64]u8 = undefined;
-        const single_pass_keys = singlePassKeys(device.architecture(&arch_buf), sdpa.maxThreads());
-        return .{ .single_pass_keys = single_pass_keys, .rms = rms, .rope = rope, .copy = copy, .pool = pool, .sdpa = sdpa, .gate = gate, .linear = try linear.Pipelines.init(device, library) };
-    }
-
-    /// MLX's scaled_dot_product_attention.cpp route for one GQA query.
-    fn singlePassKeys(arch: []const u8, sdpa_threads: usize) u32 {
-        if (sdpa_threads < 1024) return 0;
-        const class = if (arch.len > 0) arch[arch.len - 1] else 0;
-        return if (class == 's' or class == 'd') 1023 else 4095;
+        const arch = device.architecture(&arch_buf);
+        return .{
+            .class = if (arch.len > 0) arch[arch.len - 1] else 0,
+            .limits = .{ .single = sdpa.maxThreads(), .first = sdpa_blocks.maxThreads(), .merge = sdpa_merge.maxThreads() },
+            .rms = rms,
+            .rope = rope,
+            .copy = copy,
+            .pool = pool,
+            .sdpa = sdpa,
+            .sdpa_blocks = sdpa_blocks,
+            .sdpa_merge = sdpa_merge,
+            .gate = gate,
+            .linear = try linear.Pipelines.init(device, library),
+        };
     }
 
     pub fn deinit(self: *Pipelines) void {
@@ -79,10 +92,29 @@ pub const Pipelines = struct {
         self.copy.destroy();
         self.pool.destroy();
         self.sdpa.destroy();
+        self.sdpa_blocks.destroy();
+        self.sdpa_merge.destroy();
         self.gate.destroy();
         self.linear.deinit();
     }
 };
+
+pub const Limits = struct { single: usize, first: usize, merge: usize };
+
+/// MLX's attention route (scaled_dot_product_attention.cpp) for one query
+/// over `keys` keys with GQA 8: 0 for sdpa_vector, else sdpa_vector_2pass's
+/// block count; null where MLX's route is not ported, including when the
+/// chosen route's pipelines cannot launch its 1024-thread (single, merge)
+/// or 256-thread (first pass) threadgroups.
+fn sdpaBlocks(class: u8, limits: Limits, keys: u32) ?u32 {
+    const blocks: u32 = switch (class) {
+        's' => if (keys < 1024) 0 else if (keys == 1024) 64 else if (keys <= 8192) 128 else return null,
+        'd' => if (keys < 1024) 0 else if (keys < 16384) 128 else return null,
+        else => if (keys < 4096) 0 else 64,
+    };
+    const fits = if (blocks == 0) limits.single >= 1024 else limits.first >= 256 and limits.merge >= 1024;
+    return if (fits) blocks else null;
+}
 
 fn rmsRows(ws: *metal.Workspace, p: Pipelines, x: metal.Buffer, w: metal.Buffer, out: metal.Buffer, width: u32, rows: u32, in_stride: u32, out_stride: u32, out_offset: u32) !void {
     try ws.cmd.dispatch1DWithThreadgroup(p.rms, &.{
@@ -108,7 +140,7 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
     if (pos >= cache.capacity) return error.ContextFull;
     // Past the budget the indexer picks key blocks; that path is not ported.
     if (pos + 1 > index_budget) return error.SparseAttentionNotImplemented;
-    if (pos + 1 > p.single_pass_keys) return error.AttentionRouteNotPorted;
+    const blocks = sdpaBlocks(p.class, p.limits, pos + 1) orelse return error.AttentionRouteNotPorted;
     if (cache.keys.length < kv_heads * cache.capacity * head_dim * 2 or cache.values.length < kv_heads * cache.capacity * head_dim * 2 or
         cache.index_keys.length < cache.capacity * index_dim * 2 or cache.index_values.length < cache.capacity * index_dim * 2)
         return error.InputBufferTooSmall;
@@ -137,37 +169,68 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
     try ropeRows(ws, p, cache.keys, @intCast(pos), kv_stride, pos * head_dim, kv_heads);
     try ws.cmd.dispatch1D(p.pool, &.{ cache.index_keys, pooled, try ws.valueBuf(i32, @intCast(pos)) }, index_dim);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.sdpa, &.{
-        q,                                      cache.keys,                              cache.values,             attn,
-        try ws.valueBuf(i32, heads / kv_heads), try ws.valueBuf(i32, @intCast(pos + 1)), try ws.u32buf(kv_stride), try ws.f32buf(1.0 / 16.0),
-    }, heads * 1024, 1024);
+    const n = try ws.valueBuf(i32, @intCast(pos + 1));
+    const scale = try ws.f32buf(1.0 / 16.0);
+    var partials: [3]metal.Buffer = undefined; // BF16 outputs, f32 sums and maxes per head and block
+    if (blocks == 0) {
+        try ws.cmd.dispatch1DWithThreadgroup(p.sdpa, &.{ q, cache.keys, cache.values, attn, try ws.valueBuf(i32, heads / kv_heads), n, try ws.u32buf(kv_stride), scale }, heads * 1024, 1024);
+    } else {
+        partials = .{ try ws.scratch(heads * blocks * head_dim * 2), try ws.scratch(heads * blocks * 4), try ws.scratch(heads * blocks * 4) };
+        try ws.cmd.dispatch1DWithThreadgroup(p.sdpa_blocks, &.{
+            q,                                      cache.keys, cache.values,             partials[0], partials[1], partials[2],
+            try ws.valueBuf(i32, @intCast(blocks)), n,          try ws.u32buf(kv_stride), scale,
+        }, kv_heads * blocks * 256, 256);
+    }
     // The block key of the window ending at `pos`, roped at its first token.
     try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, 1, index_dim, 0, pos * index_dim);
     ws.barrier();
+    if (blocks != 0) {
+        try ws.cmd.dispatch1DWithThreadgroup(p.sdpa_merge, &.{ partials[0], partials[1], partials[2], attn, try ws.valueBuf(i32, @intCast(blocks)) }, heads * 1024, 1024);
+        ws.barrier();
+    }
     try ws.cmd.dispatch1D(p.gate, &.{ attn, qg, gated }, heads * head_dim);
     try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, 0, pos * index_dim, 1);
     ws.barrier();
     try linear.encode(ws, p.linear, sa.o_proj, gated, y);
 }
 
-test "decode attention refuses the keys MLX reads with sdpa_vector_2pass" {
-    // Each row: architecture, pipeline threads, the most keys sdpa_vector
-    // reads, the fewest sdpa_vector_2pass reads.
+test "decode attention takes MLX's route for each GPU class" {
+    // Each row: architecture class, keys, and MLX's route: 0 for
+    // sdpa_vector, else sdpa_vector_2pass's block count.
+    const full: Limits = .{ .single = 1024, .first = 1024, .merge = 1024 };
     const cases = .{
-        .{ "applegpu_g15s", 1024, 1023, 1024 },
-        .{ "applegpu_g15d", 1024, 1023, 1024 },
-        .{ "applegpu_g15p", 1024, 4095, 4096 },
-        .{ "air64_v27", 1024, 4095, 4096 },
-        .{ "", 1024, 4095, 4096 },
-        .{ "applegpu_g15p", 1023, 0, 1 },
+        .{ 's', 1024, 1023, 0 },  .{ 's', 1024, 1024, 64 },  .{ 's', 1024, 1025, 128 },  .{ 's', 1024, 8192, 128 },
+        .{ 'd', 1024, 1023, 0 },  .{ 'd', 1024, 1024, 128 }, .{ 'd', 1024, 16383, 128 }, .{ 'p', 1024, 4095, 0 },
+        .{ 'p', 1024, 4096, 64 }, .{ '7', 1024, 2048, 0 },   .{ 0, 1024, 4095, 0 },
     };
-    inline for (cases) |c| {
-        const keys = Pipelines.singlePassKeys(c[0], c[1]);
-        try std.testing.expect(c[2] <= keys and keys < c[3]);
-    }
+    inline for (cases) |c| try std.testing.expectEqual(@as(?u32, c[3]), sdpaBlocks(c[0], full, c[2]));
+    try std.testing.expectEqual(@as(?u32, null), sdpaBlocks('s', full, 8193));
+    // Only the chosen route's pipelines must launch.
+    const limited = .{
+        .{ Limits{ .single = 1023, .first = 1024, .merge = 1024 }, 1023, null }, .{ Limits{ .single = 1023, .first = 1024, .merge = 1024 }, 1024, 64 },
+        .{ Limits{ .single = 1024, .first = 255, .merge = 1024 }, 1024, null },  .{ Limits{ .single = 1024, .first = 255, .merge = 1024 }, 1023, 0 },
+        .{ Limits{ .single = 1024, .first = 256, .merge = 1023 }, 1024, null },  .{ Limits{ .single = 1024, .first = 256, .merge = 512 }, 1023, 0 },
+        .{ Limits{ .single = 1024, .first = 256, .merge = 1024 }, 1024, 64 },
+    };
+    inline for (limited) |c| try std.testing.expectEqual(@as(?u32, c[2]), sdpaBlocks('s', c[0], c[1]));
 }
 
 test "full attention decode matches mlx-lm bit for bit over three tokens" {
+    // Natively on air64_v27: sdpa_vector at 2046-2048 keys. Row 2047
+    // completes the last block key at 2048 keys.
+    try expectGolden('7', 2045, @embedFile("testdata/attention-mlx.bin"));
+}
+
+test "decode attention matches mlx-lm's two-pass route on Max and Ultra GPUs" {
+    // 1023, 1024 and 1025 keys: sdpa_vector, then 64 blocks on 's' (128 on
+    // 'd'), then 128 blocks.
+    try expectGolden('s', 1022, @embedFile("testdata/attention-mlx-s.bin"));
+    try expectGolden('d', 1022, @embedFile("testdata/attention-mlx-d.bin"));
+}
+
+/// Decodes three tokens at `prefix`.. as a GPU of `class` would and compares
+/// them with `golden` (see testdata/attention_golden.py).
+fn expectGolden(class: u8, prefix: u32, golden: []const u8) !void {
     var device = metal.Device.create() catch |err| switch (err) {
         error.DeviceUnavailable => return error.SkipZigTest,
         else => return err,
@@ -179,12 +242,10 @@ test "full attention decode matches mlx-lm bit for bit over three tokens" {
     defer library.destroy();
     var p = try Pipelines.init(&device, library);
     defer p.deinit();
+    p.class = class;
 
     // The draw order matches testdata/attention_golden.py.
     const steps = 3;
-    // Large positions, so RoPE angles and the softmax span ~2045 keys; the
-    // last step writes row 2047, completing the last block key at 2048 keys.
-    const prefix = 2045;
     const capacity = 2048;
     var bufs: inputs.Buffers = .{ .device = &device };
     defer bufs.deinit();
@@ -229,31 +290,22 @@ test "full attention decode matches mlx-lm bit for bit over three tokens" {
 
     // y bf16 [3, 2048]; then the rows the three tokens wrote: keys and values
     // [2 heads, 3, 256], indexer raw keys and block keys [3, 128].
-    const golden = @embedFile("testdata/attention-mlx.bin");
     const kv_rows = kv_heads * steps * head_dim * 2;
     const idx_rows = steps * index_dim * 2;
     try std.testing.expectEqual(steps * hidden * 2 + 2 * kv_rows + 2 * idx_rows, golden.len);
 
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
-    // encode applies the cap to the keys it reads, pos + 1 (aborted unsent).
-    for ([_]u32{ 1022, 1023 }) |pos| {
-        if (p.single_pass_keys == 0) break; // This SDPA pipeline cannot launch.
-        var capped = p;
-        capped.single_pass_keys = 1023;
+    // MLX takes a route that is not ported when sdpa_vector's pipeline
+    // cannot launch 1024 threads; encode refuses before it writes anything.
+    var limited = p;
+    limited.limits.single = 1023;
+    {
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
         defer ws.abort();
-        const r = encode(&ws, capped, &sa, cache, pos, x, y);
-        if (pos == 1022) try r else try std.testing.expectError(error.AttentionRouteNotPorted, r);
+        try std.testing.expectError(error.AttentionRouteNotPorted, encode(&ws, limited, &sa, cache, prefix, x, y));
     }
-    // The golden comes from sdpa_vector; on a GPU where MLX reads ~2048 keys
-    // with the two-pass kernel, encode must refuse instead.
-    if (p.single_pass_keys < prefix + steps) {
-        var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-        defer ws.abort();
-        try std.testing.expectError(error.AttentionRouteNotPorted, encode(&ws, p, &sa, cache, prefix, x, y));
-        return error.SkipZigTest;
-    }
+    for (0..steps) |t| if (sdpaBlocks(class, p.limits, prefix + @as(u32, @intCast(t)) + 1) == null) return error.SkipZigTest;
     for (0..steps) |t| {
         @memcpy(x.slice(u16)[0..hidden], xs.slice(u16)[t * hidden ..][0..hidden]);
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);

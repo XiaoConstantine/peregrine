@@ -2,15 +2,19 @@
 
 Run with mlx 0.32.5 and mlx-lm 9e1accb:
     python -I attention_golden.py attention-mlx.bin
+    python -I attention_golden.py attention-mlx-s.bin applegpu_g15s
+    python -I attention_golden.py attention-mlx-d.bin applegpu_g15d
 
-MLX's decode attention kernel depends on the GPU. This golden must come from
-the single-pass sdpa_vector route at up to 2048 keys, which was checked
-against MLX's route on "air64_v27" only. The script refuses other devices
-and any MLX_METAL_GPU_ARCH override; verify MLX's route before adding one.
+MLX's decode attention kernel depends on the GPU architecture. Without an
+architecture argument the golden must come from the single-pass sdpa_vector
+route at up to 2048 keys, which was checked against MLX's route on
+"air64_v27" only, so the script refuses other devices. With one, MLX takes
+that architecture's route (via MLX_METAL_GPU_ARCH) at 1023-1025 keys: on 's'
+(Max) and 'd' (Ultra) GPUs, sdpa_vector, then sdpa_vector_2pass.
 
 Inputs come from the splitmix64 stream that attention.zig's test also draws
 (see test_inputs.zig). The layer starts from random caches holding 2045
-tokens and decodes three, the last at the indexer budget, as mlx-lm's generate does after model.eval(). Stored: each
+tokens (1022 with an architecture argument) and decodes three, as mlx-lm's generate does after model.eval(). Stored: each
 token's output (bfloat16 [3, 2048]), then the cache rows the three tokens
 wrote: keys and values [2, 3, 256], indexer raw keys and block keys [3, 128].
 """
@@ -18,6 +22,15 @@ wrote: keys and values [2, 3, 256], indexer raw keys and block keys [3, 128].
 import os
 import sys
 from types import SimpleNamespace
+
+# MLX reads its architecture override once, when it opens the device.
+ARCH = sys.argv[2] if len(sys.argv) > 2 else None
+if ARCH not in (None, "applegpu_g15s", "applegpu_g15d"):
+    sys.exit(f"architecture {ARCH!r}: only applegpu_g15s and applegpu_g15d have two-pass goldens")
+if os.environ.get("MLX_SDPA_BLOCKS"):
+    sys.exit("MLX_SDPA_BLOCKS overrides MLX's block policy; unset it")
+if ARCH:
+    os.environ["MLX_METAL_GPU_ARCH"] = ARCH
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -27,7 +40,8 @@ from mlx_lm.models.qwen4_exp.layers import Attention
 
 # Devices where MLX was seen to run sdpa_vector up to 2048 keys.
 VERIFIED_ARCHS = ("air64_v27",)
-D, H, KVH, HD, IH, ID, STEPS, PREFIX, CAP = 2048, 16, 2, 256, 4, 128, 3, 2045, 2048
+D, H, KVH, HD, IH, ID, STEPS, CAP = 2048, 16, 2, 256, 4, 128, 3, 2048
+PREFIX = 1022 if ARCH else 2045
 
 
 class Stream:
@@ -65,7 +79,9 @@ def scale_rows(layer, first, rows):
 
 def main(path):
     arch = mx.device_info()["architecture"]
-    if os.environ.get("MLX_METAL_GPU_ARCH") or arch not in VERIFIED_ARCHS:
+    if ARCH and arch != ARCH:
+        sys.exit(f"architecture {arch!r}: MLX did not take the override {ARCH!r}")
+    if not ARCH and (os.environ.get("MLX_METAL_GPU_ARCH") or arch not in VERIFIED_ARCHS):
         sys.exit(f"architecture {arch!r}: the golden needs a verified sdpa_vector device {VERIFIED_ARCHS} and no MLX_METAL_GPU_ARCH")
     print("architecture", arch)
     rng = Stream(0x515341)
