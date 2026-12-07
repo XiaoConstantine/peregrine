@@ -1,0 +1,134 @@
+#include "qwen4.h"
+
+// Q4 group-64 affine matrix-vector products for one decode token, mirroring
+// MLX's qmv_fast_impl and qmv_impl (kernels/quantized.h, v0.32.5; MIT, see
+// LICENSE-MLX) for bits=4: the same lane split and summation order, so
+// outputs match MLX bit for bit.
+// Each 64-thread threadgroup is two SIMD groups of four output rows.
+
+constant constexpr uint QWEN4_QMV_ROWS = 4;
+
+// load_vector<bits=4>: x_thread is pre-scaled so qdot can multiply by the
+// unshifted nibble masks.
+template <uint N>
+METAL_FUNC float qwen4_load_x(device const bfloat *x, thread float *x_thread) {
+    float sum = 0;
+    for (uint i = 0; i < N; i += 4) {
+        sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+        x_thread[i] = x[i];
+        x_thread[i + 1] = x[i + 1] / 16.0f;
+        x_thread[i + 2] = x[i + 2] / 256.0f;
+        x_thread[i + 3] = x[i + 3] / 4096.0f;
+    }
+    return sum;
+}
+
+// qdot<bits=4>.
+template <uint N>
+METAL_FUNC float qwen4_qdot(device const uchar *w, const thread float *x_thread, float scale, float bias, float sum) {
+    device const ushort *ws = (device const ushort *)w;
+    float accum = 0;
+    for (uint i = 0; i < N / 4; i++) {
+        accum +=
+            (x_thread[4 * i] * (ws[i] & 0x000f) +
+             x_thread[4 * i + 1] * (ws[i] & 0x00f0) +
+             x_thread[4 * i + 2] * (ws[i] & 0x0f00) +
+             x_thread[4 * i + 3] * (ws[i] & 0xf000));
+    }
+    return scale * accum + sum * bias;
+}
+
+// qmv_fast with partial rows: in_dim % 512 == 0, any out_dim. Rows past the
+// output reuse the last valid row's weights and are not stored.
+kernel void qwen4_qmv_fast_bf16(
+    device const uchar *w [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device const bfloat *biases [[buffer(2)]],
+    device const bfloat *x [[buffer(3)]],
+    device bfloat *y [[buffer(4)]],
+    constant uint &in_dim [[buffer(5)]],
+    constant uint &out_dim [[buffer(6)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint values_per_thread = 16;
+    constexpr uint block_size = values_per_thread * 32;
+    const uint out_row = tg * 2 * QWEN4_QMV_ROWS + simd_gid * QWEN4_QMV_ROWS;
+    if (out_row >= out_dim) return;
+    const uint last_row = min(QWEN4_QMV_ROWS - 1, out_dim - 1 - out_row);
+    const uint row_bytes = in_dim / 2;
+    const uint row_groups = in_dim / 64;
+
+    w += out_row * row_bytes + lane * 8;
+    scales += out_row * row_groups + lane / 4;
+    biases += out_row * row_groups + lane / 4;
+    x += lane * values_per_thread;
+
+    float x_thread[values_per_thread];
+    float result[QWEN4_QMV_ROWS] = {0};
+    for (uint k = 0; k < in_dim; k += block_size) {
+        const float sum = qwen4_load_x<values_per_thread>(x, x_thread);
+        for (uint row = 0; row < QWEN4_QMV_ROWS; row++) {
+            const uint src = min(row, last_row);
+            result[row] += qwen4_qdot<values_per_thread>(
+                w + src * row_bytes, x_thread, scales[src * row_groups], biases[src * row_groups], sum);
+        }
+        w += block_size / 2;
+        scales += block_size / 64;
+        biases += block_size / 64;
+        x += block_size;
+    }
+
+    for (uint row = 0; row < QWEN4_QMV_ROWS; row++) {
+        result[row] = simd_sum(result[row]);
+        if (lane == 0 && row <= last_row) y[out_row + row] = bfloat(result[row]);
+    }
+}
+
+// qmv: MLX's route for in_dim % 512 != 0 except 64 and 128 (qmv_quad).
+// linear.zig allows it only for in_dim % 256 == 0 and out_dim % 8 == 0, where
+// MLX's last-tile shift is a no-op and no two SIMD groups share a row.
+kernel void qwen4_qmv_bf16(
+    device const uchar *w [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device const bfloat *biases [[buffer(2)]],
+    device const bfloat *x [[buffer(3)]],
+    device bfloat *y [[buffer(4)]],
+    constant uint &in_dim [[buffer(5)]],
+    constant uint &out_dim [[buffer(6)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint values_per_thread = 8;
+    constexpr uint block_size = values_per_thread * 32;
+    const uint out_row = tg * 2 * QWEN4_QMV_ROWS + simd_gid * QWEN4_QMV_ROWS;
+    if (out_row >= out_dim) return;
+    const uint row_bytes = in_dim / 2;
+    const uint row_groups = in_dim / 64;
+
+    w += out_row * row_bytes + lane * 4;
+    scales += out_row * row_groups + lane / 8;
+    biases += out_row * row_groups + lane / 8;
+    x += lane * values_per_thread;
+
+    float x_thread[values_per_thread];
+    float result[QWEN4_QMV_ROWS] = {0};
+    for (uint k = 0; k < in_dim; k += block_size) {
+        const float sum = qwen4_load_x<values_per_thread>(x, x_thread);
+        for (uint row = 0; row < QWEN4_QMV_ROWS; row++) {
+            result[row] += qwen4_qdot<values_per_thread>(
+                w + row * row_bytes, x_thread, scales[row * row_groups], biases[row * row_groups], sum);
+        }
+        w += block_size / 2;
+        scales += block_size / 64;
+        biases += block_size / 64;
+        x += block_size;
+    }
+
+    for (uint row = 0; row < QWEN4_QMV_ROWS; row++) {
+        result[row] = simd_sum(result[row]);
+        if (lane == 0) y[out_row + row] = bfloat(result[row]);
+    }
+}

@@ -128,6 +128,8 @@ fn addMetallib(b: *std.Build) *std.Build.Step.InstallFile {
         "layout",
         "argmax",
         "mlx_gemm",
+        "qwen4_linear",
+        "qwen4_hyper",
     };
 
     const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib" });
@@ -138,6 +140,8 @@ fn addMetallib(b: *std.Build) *std.Build.Step.InstallFile {
             "xcrun", "-sdk", "macosx", "metal", "-c", "-O3", "-I", "shaders",
         });
         compile.addFileArg(b.path(b.fmt("shaders/{s}.metal", .{name})));
+        // The cache sees only file arguments; name included headers too.
+        if (std.mem.startsWith(u8, name, "qwen4")) compile.addFileInput(b.path("shaders/qwen4.h"));
         const air = compile.addPrefixedOutputFileArg("-o", b.fmt("{s}.air", .{name}));
         link.addFileArg(air);
     }
