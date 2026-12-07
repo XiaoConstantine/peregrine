@@ -38,8 +38,15 @@ METAL_FUNC float qwen4_qdot(device const uchar *w, const thread float *x_thread,
     return scale * accum + sum * bias;
 }
 
+// True for the gather (expert) specialization; dense projections bind no
+// expert ids or input stride and skip the slot arithmetic.
+constant bool qwen4_gather [[function_constant(0)]];
+
 // qmv_fast with partial rows: in_dim % 512 == 0, any out_dim. Rows past the
 // output reuse the last valid row's weights and are not stored.
+// gather_qmv_fast is the same per expert: slot i reads expert experts[i] of a
+// stacked [experts, out_dim, in_dim] weight and x + i * x_stride, and writes
+// y + i * out_dim. A dense projection is one slot of expert 0.
 kernel void qwen4_qmv_fast_bf16(
     device const uchar *w [[buffer(0)]],
     device const bfloat *scales [[buffer(1)]],
@@ -48,22 +55,29 @@ kernel void qwen4_qmv_fast_bf16(
     device bfloat *y [[buffer(4)]],
     constant uint &in_dim [[buffer(5)]],
     constant uint &out_dim [[buffer(6)]],
+    device const uint *experts [[buffer(7), function_constant(qwen4_gather)]],
+    constant uint &x_stride [[buffer(8), function_constant(qwen4_gather)]],
     uint tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
     constexpr uint values_per_thread = 16;
     constexpr uint block_size = values_per_thread * 32;
-    const uint out_row = tg * 2 * QWEN4_QMV_ROWS + simd_gid * QWEN4_QMV_ROWS;
+    const uint slot_groups = (out_dim + 2 * QWEN4_QMV_ROWS - 1) / (2 * QWEN4_QMV_ROWS);
+    const uint slot = qwen4_gather ? tg / slot_groups : 0;
+    const uint row_group = qwen4_gather ? tg % slot_groups : tg;
+    const uint out_row = row_group * 2 * QWEN4_QMV_ROWS + simd_gid * QWEN4_QMV_ROWS;
     if (out_row >= out_dim) return;
     const uint last_row = min(QWEN4_QMV_ROWS - 1, out_dim - 1 - out_row);
     const uint row_bytes = in_dim / 2;
     const uint row_groups = in_dim / 64;
+    const ulong expert_rows = qwen4_gather ? ulong(experts[slot]) * out_dim : 0;
 
-    w += out_row * row_bytes + lane * 8;
-    scales += out_row * row_groups + lane / 4;
-    biases += out_row * row_groups + lane / 4;
-    x += lane * values_per_thread;
+    w += (expert_rows + out_row) * row_bytes + lane * 8;
+    scales += (expert_rows + out_row) * row_groups + lane / 4;
+    biases += (expert_rows + out_row) * row_groups + lane / 4;
+    x += (qwen4_gather ? slot * x_stride : 0) + lane * values_per_thread;
+    y += slot * out_dim;
 
     float x_thread[values_per_thread];
     float result[QWEN4_QMV_ROWS] = {0};
