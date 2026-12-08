@@ -18,6 +18,7 @@ const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
 const weights = @import("weights.zig");
 const linear = @import("linear.zig");
+const gpu = @import("gpu.zig");
 const inputs = @import("test_inputs.zig");
 
 const hidden = 2048;
@@ -95,14 +96,13 @@ pub const Pipelines = struct {
         errdefer sdpa_merge.destroy();
         var gate = try device.createPipeline(library, "qwen4_attn_gate_bf16");
         errdefer gate.destroy();
-        var arch_buf: [64]u8 = undefined;
-        const arch = device.architecture(&arch_buf);
+        const family = gpu.Family.of(device);
         return .{
-            .class = if (arch.len > 0) arch[arch.len - 1] else 0,
+            .class = family.class,
             .limits = .{ .single = sdpa.maxThreads(), .first = sdpa_blocks.maxThreads(), .merge = sdpa_merge.maxThreads() },
             .sparse_limits = .{ .single = sdpa_sparse.maxThreads(), .first = sdpa_blocks_sparse.maxThreads(), .merge = sdpa_merge.maxThreads() },
             .index_ok = scores.maxThreads() >= 128 and select.maxThreads() >= 1024,
-            .nax = usesNax(arch),
+            .nax = family.nax(),
             .rms = rms,
             .rope = rope,
             .copy = copy,
@@ -151,20 +151,6 @@ fn sdpaBlocks(class: u8, limits: Limits, keys: u32) ?u32 {
     };
     const fits = if (blocks == 0) limits.single >= 1024 else limits.first >= 256 and limits.merge >= 1024;
     return if (fits) blocks else null;
-}
-
-/// MLX's is_nax_available by architecture name: generation (the two digits
-/// before the class letter) 17 and up, 18 for 'p'. MLX also needs macOS
-/// 26.2 and a NAX build; refusing without checking those only costs reach.
-fn usesNax(arch: []const u8) bool {
-    if (arch.len < 3) return false;
-    const digit = struct {
-        fn f(c: u8) u32 {
-            return if (c >= '0' and c <= '9') c - '0' else 0;
-        }
-    }.f;
-    const gen = digit(arch[arch.len - 3]) * 10 + digit(arch[arch.len - 2]);
-    return gen >= @as(u32, if (arch[arch.len - 1] == 'p') 18 else 17);
 }
 
 /// sdpaBlocks for the token at `pos`: every key up to the budget, else the
@@ -300,15 +286,6 @@ test "decode attention takes MLX's route for each GPU class" {
         .{ Limits{ .single = 1024, .first = 256, .merge = 1024 }, 1024, 64 },
     };
     inline for (limited) |c| try std.testing.expectEqual(@as(?u32, c[2]), sdpaBlocks('s', c[0], c[1]));
-}
-
-test "sparse decode refuses GPUs where MLX scores blocks with NAX" {
-    const cases = .{
-        .{ "applegpu_g17s", true },  .{ "applegpu_g17p", false }, .{ "applegpu_g18p", true },
-        .{ "applegpu_g16s", false }, .{ "applegpu_g15d", false }, .{ "air64_v27", false },
-        .{ "", false },
-    };
-    inline for (cases) |c| try std.testing.expectEqual(c[1], usesNax(c[0]));
 }
 
 test "the indexer picks blocks as MLX sums and orders their scores" {

@@ -12,6 +12,8 @@ test {
     _ = @import("model/prefill_arena.zig");
     _ = @import("model/qwen4/attention.zig");
     _ = @import("model/qwen4/gdn.zig");
+    _ = @import("model/qwen4/gpu.zig");
+    _ = @import("model/qwen4/linear.zig");
     _ = @import("model/qwen4/hyper.zig");
     _ = @import("model/qwen4/inventory.zig");
     _ = @import("model/qwen4/model.zig");

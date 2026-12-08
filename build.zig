@@ -135,6 +135,7 @@ fn addMetallib(b: *std.Build) *std.Build.Step.InstallFile {
         "qwen4_attn",
         "qwen4_ple",
         "qwen4_head",
+        "qwen4_prefill",
     };
 
     const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib" });
@@ -145,12 +146,14 @@ fn addMetallib(b: *std.Build) *std.Build.Step.InstallFile {
             "xcrun", "-sdk", "macosx", "metal", "-c", "-O3", "-I", "shaders",
         });
         compile.addFileArg(b.path(b.fmt("shaders/{s}.metal", .{name})));
-        // The cache sees only file arguments; name included headers too.
+        // The cache sees only file arguments: the compiler's depfile names
+        // every included header, so editing one rebuilds the shader.
+        compile.addArgs(&.{ "-MMD", "-MF" });
+        _ = compile.addDepFileOutputArg(b.fmt("{s}.d", .{name}));
         if (std.mem.startsWith(u8, name, "qwen4")) {
             // Metal defaults to fast math; MLX builds its kernels without it,
             // so Qwen4's ports keep its rounding and summation order.
             compile.addArg("-fno-fast-math");
-            compile.addFileInput(b.path("shaders/qwen4.h"));
         }
         const air = compile.addPrefixedOutputFileArg("-o", b.fmt("{s}.air", .{name}));
         link.addFileArg(air);
