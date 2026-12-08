@@ -24,7 +24,7 @@ const hidden = 2048;
 const heads = 16;
 const kv_heads = 2;
 const head_dim = 256;
-const index_dim = 128;
+pub const index_dim = 128;
 const index_heads = 4;
 pub const index_budget = 2048;
 /// The keys sparse attention reads: the picked blocks and the own block.

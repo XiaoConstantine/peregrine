@@ -134,6 +134,7 @@ fn addMetallib(b: *std.Build) *std.Build.Step.InstallFile {
         "qwen4_gdn",
         "qwen4_attn",
         "qwen4_ple",
+        "qwen4_head",
     };
 
     const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib" });

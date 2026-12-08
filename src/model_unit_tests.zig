@@ -14,6 +14,7 @@ test {
     _ = @import("model/qwen4/gdn.zig");
     _ = @import("model/qwen4/hyper.zig");
     _ = @import("model/qwen4/inventory.zig");
+    _ = @import("model/qwen4/model.zig");
     _ = @import("model/qwen4/moe.zig");
     _ = @import("model/qwen4/ple.zig");
     _ = @import("model/qwen4/weights.zig");

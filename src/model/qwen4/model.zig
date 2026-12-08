@@ -1,0 +1,338 @@
+//! One Qwen4-35B-A3B greedy decode step (mlx-lm qwen4_exp Model and
+//! generate_step's argmax sampler), encoded as one command buffer: the
+//! embedding tiled to 4 hyper streams, 40 layers of hyper mix, GDN or sparse
+//! attention, inject, hyper mix, MoE, inject (PLE first on its layer), the
+//! final mixer, lm_head, and argmax of logits - logsumexp(logits).
+
+const std = @import("std");
+const metal = @import("../../runtime/metal.zig");
+const safetensors = @import("../safetensors.zig");
+const inv = @import("inventory.zig");
+const weights = @import("weights.zig");
+const linear = @import("linear.zig");
+const hyper = @import("hyper.zig");
+const gdn = @import("gdn.zig");
+const attention = @import("attention.zig");
+const moe = @import("moe.zig");
+const ple = @import("ple.zig");
+
+const head_threads = 1024;
+
+pub const Pipelines = struct {
+    hyper: hyper.Pipelines,
+    gdn: gdn.Pipelines,
+    attention: attention.Pipelines,
+    moe: moe.Pipelines,
+    ple: ple.Pipelines,
+    linear: linear.Pipelines,
+    embed: metal.Pipeline,
+    lse: metal.Pipeline,
+    argmax: metal.Pipeline,
+
+    pub fn init(device: *metal.Device, library: metal.Library) !Pipelines {
+        var h = try hyper.Pipelines.init(device, library);
+        errdefer h.deinit();
+        var g = try gdn.Pipelines.init(device, library);
+        errdefer g.deinit();
+        var a = try attention.Pipelines.init(device, library);
+        errdefer a.deinit();
+        var m = try moe.Pipelines.init(device, library);
+        errdefer m.deinit();
+        var pl = try ple.Pipelines.init(device, library);
+        errdefer pl.deinit();
+        var l = try linear.Pipelines.init(device, library);
+        errdefer l.deinit();
+        var embed = try device.createPipeline(library, "qwen4_embed_bf16");
+        errdefer embed.destroy();
+        var lse = try device.createPipeline(library, "qwen4_logsumexp_bf16");
+        errdefer lse.destroy();
+        var argmax = try device.createPipeline(library, "qwen4_logprob_argmax");
+        errdefer argmax.destroy();
+        // MLX sums at its pipeline's maximum width, and both head kernels
+        // need exactly 1024 threads; other widths would round differently.
+        if (lse.maxThreads() != head_threads or argmax.maxThreads() < head_threads) return error.UnsupportedDevice;
+        return .{
+            .hyper = h,
+            .gdn = g,
+            .attention = a,
+            .moe = m,
+            .ple = pl,
+            .linear = l,
+            .embed = embed,
+            .lse = lse,
+            .argmax = argmax,
+        };
+    }
+
+    pub fn deinit(self: *Pipelines) void {
+        self.hyper.deinit();
+        self.gdn.deinit();
+        self.attention.deinit();
+        self.moe.deinit();
+        self.ple.deinit();
+        self.linear.deinit();
+        self.embed.destroy();
+        self.lse.destroy();
+        self.argmax.destroy();
+    }
+};
+
+const LayerState = union(enum) {
+    linear: struct { conv: metal.Buffer, recurrent: metal.Buffer },
+    sparse: attention.Cache,
+};
+
+/// One sequence's decode state for up to `capacity` tokens. After a failed
+/// step it is inconsistent: drop it.
+pub const State = struct {
+    hyper: metal.Buffer, // BF16 [4, 2048]
+    x: metal.Buffer,
+    y: metal.Buffer,
+    inject: metal.Buffer,
+    logits: metal.Buffer,
+    lse: metal.Buffer,
+    next: metal.Buffer, // u32, the step's greedy token
+    layers: [inv.num_layers]LayerState,
+    ple: ple.State,
+    pos: u32 = 0,
+    capacity: u32,
+
+    pub fn init(device: *metal.Device, capacity: u32) !State {
+        var self: State = undefined;
+        var owned_buf: [8 + 4 * inv.num_layers]metal.Buffer = undefined;
+        var owned: std.ArrayList(metal.Buffer) = .initBuffer(&owned_buf);
+        errdefer for (owned.items) |*b| b.destroy();
+        const shared = struct {
+            fn f(list: *std.ArrayList(metal.Buffer), d: *metal.Device, bytes: usize) !metal.Buffer {
+                // Metal zeroes new buffers: every state starts at zero.
+                const b = try d.createSharedBuffer(bytes);
+                list.appendAssumeCapacity(b);
+                return b;
+            }
+        }.f;
+        self.capacity = capacity;
+        self.pos = 0;
+        self.hyper = try shared(&owned, device, inv.hc_dim * 2);
+        self.x = try shared(&owned, device, inv.hidden * 2);
+        self.y = try shared(&owned, device, inv.hidden * 2);
+        self.inject = try shared(&owned, device, inv.hc_count * 2);
+        self.logits = try shared(&owned, device, inv.vocab * 2);
+        self.lse = try shared(&owned, device, 2);
+        self.next = try shared(&owned, device, 4);
+        self.ple = .{ .conv = try shared(&owned, device, ple.conv_state_bytes) };
+        const kv_bytes = @as(usize, inv.num_kv_heads) * capacity * inv.head_dim * 2;
+        const index_bytes = @as(usize, capacity) * attention.index_dim * 2;
+        for (&self.layers, 0..) |*layer, i| {
+            layer.* = if (inv.isLinear(i)) .{ .linear = .{
+                .conv = try shared(&owned, device, gdn.conv_state_bytes),
+                .recurrent = try shared(&owned, device, gdn.recurrent_state_bytes),
+            } } else .{ .sparse = .{
+                .keys = try shared(&owned, device, kv_bytes),
+                .values = try shared(&owned, device, kv_bytes),
+                .index_keys = try shared(&owned, device, index_bytes),
+                .index_values = try shared(&owned, device, index_bytes),
+                .capacity = capacity,
+            } };
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *State) void {
+        for ([_]*metal.Buffer{ &self.hyper, &self.x, &self.y, &self.inject, &self.logits, &self.lse, &self.next, &self.ple.conv }) |b| b.destroy();
+        for (&self.layers) |*layer| switch (layer.*) {
+            .linear => |*s| {
+                s.conv.destroy();
+                s.recurrent.destroy();
+            },
+            .sparse => |*c| {
+                c.keys.destroy();
+                c.values.destroy();
+                c.index_keys.destroy();
+                c.index_values.destroy();
+            },
+        };
+    }
+};
+
+/// The model's resident weights, the mmap'd PLE tables, and its pipelines.
+pub const Model = struct {
+    weights: *const weights.Weights,
+    tables: [inv.ngram_heads]ple.Table,
+    pipelines: Pipelines,
+
+    /// Feeds token `id` at the state's position and returns the greedy next
+    /// token.
+    pub fn step(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, id: u32) !u32 {
+        if (id >= inv.vocab) return error.InvalidToken;
+        if (s.pos >= s.capacity) return error.ContextFull;
+        const staged = try ple.gather(&self.tables, ple.nextRows(&s.ple, id));
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, pool);
+        encode(&ws, self.pipelines, self.weights, s, id, &staged) catch |err| {
+            ws.abort();
+            return err;
+        };
+        try ws.commitAndWait();
+        s.pos += 1;
+        return s.next.slice(u32)[0];
+    }
+};
+
+fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, id: u32, staged: *const ple.Staged) !void {
+    try ws.cmd.dispatch1D(p.embed, &.{ w.embed.weight, w.embed.scales, w.embed.biases, try ws.u32buf(id), s.hyper }, inv.hidden / 2);
+    ws.barrier();
+    for (&w.layers, &s.layers) |*layer, *ls| {
+        if (layer.ple) |*pl| {
+            try ple.encode(ws, p.ple, pl, &s.ple, staged, s.hyper);
+            ws.barrier();
+        }
+        try hyper.encodeMix(ws, p.hyper, &layer.attn_hc, s.hyper, s.x, s.inject);
+        ws.barrier();
+        switch (layer.mixer) {
+            .linear => |*la| try gdn.encode(ws, p.gdn, la, ls.linear.conv, ls.linear.recurrent, s.x, s.y),
+            .sparse => |*sa| try attention.encode(ws, p.attention, sa, ls.sparse, s.pos, s.x, s.y),
+        }
+        ws.barrier();
+        try hyper.encodeInject(ws, p.hyper, s.hyper, s.y, s.inject);
+        ws.barrier();
+        try hyper.encodeMix(ws, p.hyper, &layer.mlp_hc, s.hyper, s.x, s.inject);
+        ws.barrier();
+        try moe.encode(ws, p.moe, &layer.moe, s.x, s.y);
+        ws.barrier();
+        try hyper.encodeInject(ws, p.hyper, s.hyper, s.y, s.inject);
+        ws.barrier();
+    }
+    try hyper.encodeMix(ws, p.hyper, &w.final_mixer, s.hyper, s.x, null);
+    ws.barrier();
+    try linear.encode(ws, p.linear, w.lm_head, s.x, s.logits);
+    ws.barrier();
+    try encodeHead(ws, p, s.logits, s.lse, s.next);
+}
+
+/// next = argmax(logits - logsumexp(logits)) over `vocab` BF16 logits.
+fn encodeHead(ws: *metal.Workspace, p: Pipelines, logits: metal.Buffer, lse: metal.Buffer, next: metal.Buffer) !void {
+    try ws.cmd.dispatch1DWithThreadgroup(p.lse, &.{ logits, lse, try ws.valueBuf(i32, inv.vocab) }, head_threads, head_threads);
+    ws.barrier();
+    try ws.cmd.dispatch1DWithThreadgroup(p.argmax, &.{ logits, lse, next, try ws.u32buf(inv.vocab) }, head_threads, head_threads);
+}
+
+test "the greedy head picks as mlx-lm's sampler does" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    // A device whose head pipelines cannot run 1024 threads has no MLX
+    // result to compare against.
+    var p = Pipelines.init(&device, library) catch |err| switch (err) {
+        error.UnsupportedDevice => return error.SkipZigTest,
+        else => return err,
+    };
+    defer p.deinit();
+    var logits = try device.createSharedBuffer(inv.vocab * 2);
+    defer logits.destroy();
+    var lse = try device.createSharedBuffer(2);
+    defer lse.destroy();
+    var next = try device.createSharedBuffer(4);
+    defer next.destroy();
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+
+    // Each case sets every logit to `fill`, then two ids; mlx 0.32.5 gives
+    // the expected BF16 logsumexp and pick.
+    const Case = struct { fill: u16, a: u32, va: u16, b: u32, vb: u16, lse: u16, id: u32 };
+    const cases = [_]Case{
+        // 1 - lse and 1.0078125 - lse round to the same BF16: the smaller id
+        // wins, where raw argmax would pick 248319.
+        .{ .fill = 0, .a = 15, .va = 0x3f80, .b = inv.vocab - 1, .vb = 0x3f81, .lse = 0x4147, .id = 15 },
+        // All logits far below zero: a summation that reads unwritten
+        // threadgroup slots returns -inf and id 0.
+        .{ .fill = 0xc300, .a = 17, .va = 0xc2f0, .b = 18, .vb = 0xc300, .lse = 0xc2e7, .id = 17 },
+        // +inf - +inf is NaN, and NaN beats every number.
+        .{ .fill = 0, .a = 17, .va = 0x7f80, .b = 18, .vb = 0, .lse = 0x7f80, .id = 17 },
+    };
+    for (cases) |c| {
+        const v = logits.slice(u16)[0..inv.vocab];
+        @memset(v, c.fill);
+        v[c.a] = c.va;
+        v[c.b] = c.vb;
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encodeHead(&ws, p, logits, lse, next);
+        try ws.commitAndWait();
+        try std.testing.expectEqual(c.lse, lse.slice(u16)[0]);
+        try std.testing.expectEqual(c.id, next.slice(u32)[0]);
+    }
+}
+
+// Needs the real checkpoint: PEREGRINE_QWEN4_DIR names it and
+// PEREGRINE_QWEN4_PARITY a JSON object of cases {prompt_ids, greedy,
+// logits_sha256} under the T=1 schedule pin, as qwen4_t1_golden.py writes.
+// Every prompt token goes through `step`; the digest covers the BF16 logits of
+// every step in order, so it catches rounding changes the ids hide.
+test "qwen4 greedy decode matches mlx-lm token for token" {
+    const dir = std.mem.span(std.c.getenv("PEREGRINE_QWEN4_DIR") orelse return error.SkipZigTest);
+    const parity_path = std.mem.span(std.c.getenv("PEREGRINE_QWEN4_PARITY") orelse return error.SkipZigTest);
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo = try safetensors.Repository.open(gpa, io, dir);
+    defer repo.deinit();
+    try inv.validate(&repo);
+    var device = try metal.Device.create();
+    defer device.destroy();
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var w = try weights.Weights.upload(gpa, &device, &queue, &repo);
+    defer w.deinit(gpa);
+    var model: Model = .{ .weights = &w, .tables = try ple.tables(&repo), .pipelines = try Pipelines.init(&device, library) };
+    defer model.pipelines.deinit();
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, parity_path, gpa, .limited(1 << 20));
+    defer gpa.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const schedule = root.get("_pins").?.object.get("schedule").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, schedule, "every token alone (T=1)"));
+    var failed = false;
+    var cases: usize = 0;
+    var it = root.iterator();
+    while (it.next()) |case| {
+        if (case.key_ptr.*[0] == '_') continue;
+        cases += 1;
+        const prompt = case.value_ptr.object.get("prompt_ids").?.array.items;
+        const expected = case.value_ptr.object.get("greedy").?.array.items;
+        const digest = case.value_ptr.object.get("logits_sha256").?.string;
+        try std.testing.expect(prompt.len > 0 and expected.len > 0);
+        var s = try State.init(&device, @intCast(prompt.len + expected.len));
+        defer s.deinit();
+        var sha: std.crypto.hash.sha2.Sha256 = .init(.{});
+        var next: u32 = undefined;
+        for (prompt) |t| {
+            next = try model.step(&device, &queue, &pool, &s, @intCast(t.integer));
+            sha.update(s.logits.slice(u8)[0 .. inv.vocab * 2]);
+        }
+        const ids_match = for (expected, 0..) |e, i| {
+            if (next != e.integer) {
+                std.debug.print("{s}: step {d} gives {d}, mlx-lm {d}\n", .{ case.key_ptr.*, i, next, e.integer });
+                break false;
+            }
+            next = try model.step(&device, &queue, &pool, &s, next);
+            sha.update(s.logits.slice(u8)[0 .. inv.vocab * 2]);
+        } else true;
+        const hex = std.fmt.bytesToHex(sha.finalResult(), .lower);
+        const logits_match = ids_match and std.mem.eql(u8, &hex, digest);
+        if (ids_match and !logits_match) std.debug.print("{s}: ids match, logits digest {s} differs from mlx-lm's\n", .{ case.key_ptr.*, &hex });
+        if (logits_match) std.debug.print("{s}: {d} tokens and all logits match\n", .{ case.key_ptr.*, expected.len });
+        failed = failed or !logits_match;
+    }
+    try std.testing.expect(cases > 0);
+    if (failed) return error.TestUnexpectedResult;
+}
