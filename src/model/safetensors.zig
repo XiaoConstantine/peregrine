@@ -121,6 +121,13 @@ pub const Repository = struct {
         return self.tensors.count();
     }
 
+    /// A tensor's bytes in the shard's read-only mapping, for tensors read a
+    /// few rows at a time instead of uploaded.
+    pub fn mappedBytes(self: *const Repository, info: TensorInfo) ![]const u8 {
+        const range = try self.tensorRange(info);
+        return self.shard_maps[info.shard][range.start..range.end];
+    }
+
     pub fn tensorByteLen(self: *const Repository, info: TensorInfo) !usize {
         return (try self.tensorRange(info)).len;
     }
