@@ -1,7 +1,8 @@
 #include "qwen4.h"
 
-// Qwen4 hyper connections for one decode token (mlx-lm qwen4_exp GatedResidual
-// and _inject). The hyper state is 4 streams of 2048, stored as one [8192] row.
+// Qwen4 hyper connections (mlx-lm qwen4_exp GatedResidual and _inject) over
+// one or more rows. Each row's hyper state is 4 streams of 2048, stored as
+// one [8192] row; MLX computes every row as it does for one.
 //   normed = hc_norm(hyper)                     per-stream RMSNorm, then * (1+w)
 //   down   = W_down(normed)                     [256 rank | 4 inject]
 //   w      = sigmoid(W_up(silu(down[:256] / 4)))
@@ -14,7 +15,7 @@ constant constexpr uint QWEN4_HIDDEN = 2048;
 constant constexpr uint QWEN4_HC_RANK = 256;
 constant constexpr uint QWEN4_HC_NORM_READS = 4;
 
-// One 512-thread threadgroup per stream, as mx.fast.rms_norm(x, None) over the
+// One 512-thread threadgroup per row and stream, as mx.fast.rms_norm(x, None) over the
 // 2048-wide groups (rms_single_row: 4 reads per thread, FP32 sums), then
 // * weight.
 kernel void qwen4_hc_norm_bf16(
@@ -49,23 +50,28 @@ kernel void qwen4_hc_norm_bf16(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint i = 0; i < QWEN4_HC_NORM_READS; i++) {
-        normed[base + i] = bfloat(x[i] * local_inv[0]) * weight[base + i];
+        normed[base + i] = bfloat(x[i] * local_inv[0]) * weight[(base + i) % (QWEN4_HC_STREAMS * QWEN4_HIDDEN)];
     }
 }
 
-// down [260] -> act [256] = silu(down / 4), inject [4] = 2 * sigmoid(down / 4).
+// Per row, down [width: 260, or 256 without inject rows] -> act [256] =
+// silu(down / 4), inject [4] = 2 * sigmoid(down / 4).
 kernel void qwen4_hc_gate_bf16(
     device const bfloat *down [[buffer(0)]],
     device bfloat *act [[buffer(1)]],
     device bfloat *inject [[buffer(2)]],
+    constant uint &width [[buffer(3)]],
+    constant uint &count [[buffer(4)]],
     uint i [[thread_position_in_grid]])
 {
-    if (i >= QWEN4_HC_RANK + QWEN4_HC_STREAMS) return;
+    if (i >= count) return;
+    const uint r = i / width;
+    const uint j = i % width;
     const bfloat v = down[i] / bfloat(QWEN4_HC_STREAMS);
-    if (i < QWEN4_HC_RANK) {
-        act[i] = qwen4_silu(v);
+    if (j < QWEN4_HC_RANK) {
+        act[r * QWEN4_HC_RANK + j] = qwen4_silu(v);
     } else {
-        inject[i - QWEN4_HC_RANK] = 2 * qwen4_sigmoid(v);
+        inject[r * QWEN4_HC_STREAMS + j - QWEN4_HC_RANK] = 2 * qwen4_sigmoid(v);
     }
 }
 
@@ -75,26 +81,30 @@ kernel void qwen4_hc_mix_bf16(
     device const bfloat *up [[buffer(0)]],
     device const bfloat *normed [[buffer(1)]],
     device bfloat *mixed [[buffer(2)]],
+    constant uint &count [[buffer(3)]],
     uint d [[thread_position_in_grid]])
 {
-    if (d >= QWEN4_HIDDEN) return;
+    if (d >= count) return;
+    const uint row = (d / QWEN4_HIDDEN) * QWEN4_HC_STREAMS * QWEN4_HIDDEN;
     bfloat sum = 0;
     for (uint s = 0; s < QWEN4_HC_STREAMS; s++) {
-        const uint i = s * QWEN4_HIDDEN + d;
+        const uint i = row + s * QWEN4_HIDDEN + d % QWEN4_HIDDEN;
         const bfloat product = qwen4_sigmoid(up[i]) * normed[i];
         sum += product;
     }
     mixed[d] = sum * bfloat(1.0f / QWEN4_HC_STREAMS);
 }
 
-// hyper[s, d] += inject[s] * y[d].
+// hyper[r, s, d] += inject[r, s] * y[r, d].
 kernel void qwen4_hc_inject_bf16(
     device bfloat *hyper [[buffer(0)]],
     device const bfloat *y [[buffer(1)]],
     device const bfloat *inject [[buffer(2)]],
+    constant uint &count [[buffer(3)]],
     uint i [[thread_position_in_grid]])
 {
-    if (i >= QWEN4_HC_STREAMS * QWEN4_HIDDEN) return;
-    const bfloat scaled = y[i % QWEN4_HIDDEN] * inject[i / QWEN4_HIDDEN];
+    if (i >= count) return;
+    const uint r = i / (QWEN4_HC_STREAMS * QWEN4_HIDDEN);
+    const bfloat scaled = y[r * QWEN4_HIDDEN + i % QWEN4_HIDDEN] * inject[i / QWEN4_HIDDEN];
     hyper[i] += scaled;
 }

@@ -1,12 +1,14 @@
-//! Qwen4 hyper connections for one decode token (mlx-lm qwen4_exp
-//! GatedResidual and _inject, kernels in qwen4_hyper.metal). The hyper state
-//! is 4 streams of 2048 BF16 values: `encodeMix` turns it into a block input,
-//! and `encodeInject` adds the block output back to every stream.
+//! Qwen4 hyper connections (mlx-lm qwen4_exp GatedResidual and _inject,
+//! kernels in qwen4_hyper.metal). Each token's hyper state is 4 streams of
+//! 2048 BF16 values: `encodeMix` turns it into a block input, and
+//! `encodeInject` adds the block output back to every stream. Over several
+//! rows MLX computes each row as for one, except the two projections.
 
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
 const weights = @import("weights.zig");
 const linear = @import("linear.zig");
+const gpu = @import("gpu.zig");
 const inputs = @import("test_inputs.zig");
 
 pub const streams = 4;
@@ -44,42 +46,43 @@ pub const Pipelines = struct {
     }
 };
 
-/// mixed[2048] = the block input; inject[4] = the per-stream write-back
-/// scales. The final mixer has no inject rows: pass null for it.
+/// mixed[rows, 2048] = the block inputs; inject[rows, 4] = the per-stream
+/// write-back scales. The final mixer has no inject rows: pass null for it.
 pub fn encodeMix(
     ws: *metal.Workspace,
     p: Pipelines,
     hc: *const weights.HyperConnection,
+    rows: u32,
     hyper: metal.Buffer,
     mixed: metal.Buffer,
     inject: ?metal.Buffer,
 ) !void {
     const inject_rows: u32 = if (inject != null) streams else 0;
-    if (hc.down.out_dim != rank + inject_rows) return error.InvalidHyperConnection;
-    if (hyper.length < width * 2) return error.InputBufferTooSmall;
-    if (mixed.length < hidden * 2) return error.OutputBufferTooSmall;
-    if (inject) |b| if (b.length < streams * 2) return error.OutputBufferTooSmall;
+    if (hc.down.out_dim != rank + inject_rows or rows == 0) return error.InvalidHyperConnection;
+    if (hyper.length < rows * width * 2) return error.InputBufferTooSmall;
+    if (mixed.length < rows * hidden * 2) return error.OutputBufferTooSmall;
+    if (inject) |b| if (b.length < rows * streams * 2) return error.OutputBufferTooSmall;
 
-    const normed = try ws.scratch(width * 2);
-    const down = try ws.scratch(hc.down.out_dim * 2);
-    const act = try ws.scratch(rank * 2);
-    const up = try ws.scratch(width * 2);
-    try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ hyper, hc.norm, normed, try ws.f32buf(eps) }, streams * norm_threads, norm_threads);
+    const normed = try ws.scratch(rows * width * 2);
+    const down = try ws.scratch(rows * hc.down.out_dim * 2);
+    const act = try ws.scratch(rows * rank * 2);
+    const up = try ws.scratch(rows * width * 2);
+    try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ hyper, hc.norm, normed, try ws.f32buf(eps) }, rows * streams * norm_threads, norm_threads);
     ws.barrier();
-    try linear.encode(ws, p.linear, hc.down, normed, down);
+    try linear.encodeRows(ws, p.linear, hc.down, normed, rows, down);
     ws.barrier();
     // Without inject rows no gate thread writes buffer 2; `act` fills the slot.
-    try ws.cmd.dispatch1D(p.gate, &.{ down, act, inject orelse act }, hc.down.out_dim);
+    try ws.cmd.dispatch1D(p.gate, &.{ down, act, inject orelse act, try ws.u32buf(hc.down.out_dim), try ws.u32buf(rows * hc.down.out_dim) }, rows * hc.down.out_dim);
     ws.barrier();
-    try linear.encode(ws, p.linear, hc.up, act, up);
+    try linear.encodeRows(ws, p.linear, hc.up, act, rows, up);
     ws.barrier();
-    try ws.cmd.dispatch1D(p.mix, &.{ up, normed, mixed }, hidden);
+    try ws.cmd.dispatch1D(p.mix, &.{ up, normed, mixed, try ws.u32buf(rows * hidden) }, rows * hidden);
 }
 
-/// hyper[s, :] += inject[s] * y.
-pub fn encodeInject(ws: *metal.Workspace, p: Pipelines, hyper: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
-    if (hyper.length < width * 2 or y.length < hidden * 2 or inject.length < streams * 2) return error.InputBufferTooSmall;
-    try ws.cmd.dispatch1D(p.inject, &.{ hyper, y, inject }, width);
+/// hyper[r, s, :] += inject[r, s] * y[r, :].
+pub fn encodeInject(ws: *metal.Workspace, p: Pipelines, rows: u32, hyper: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
+    if (hyper.length < rows * width * 2 or y.length < rows * hidden * 2 or inject.length < rows * streams * 2) return error.InputBufferTooSmall;
+    try ws.cmd.dispatch1D(p.inject, &.{ hyper, y, inject, try ws.u32buf(rows * width) }, rows * width);
 }
 
 test "hyper-connection mix and inject match mlx-lm bit for bit" {
@@ -114,9 +117,9 @@ test "hyper-connection mix and inject match mlx-lm bit for bit" {
     defer pool.deinit();
     // The decode path's concurrent encoder, so a missing barrier shows up.
     var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-    try encodeMix(&ws, p, &hc, hyper, mixed, inject);
+    try encodeMix(&ws, p, &hc, 1, hyper, mixed, inject);
     ws.barrier();
-    try encodeInject(&ws, p, hyper, y, inject);
+    try encodeInject(&ws, p, 1, hyper, y, inject);
     try ws.commitAndWait();
 
     // mixed [2048], inject [4], hyper after the inject [8192].
@@ -125,4 +128,65 @@ test "hyper-connection mix and inject match mlx-lm bit for bit" {
     try std.testing.expectEqualSlices(u8, golden[0 .. 2 * hidden], std.mem.sliceAsBytes(mixed.slice(u16)[0..hidden]));
     try std.testing.expectEqualSlices(u8, golden[2 * hidden ..][0 .. 2 * streams], std.mem.sliceAsBytes(inject.slice(u16)[0..streams]));
     try std.testing.expectEqualSlices(u8, golden[2 * (hidden + streams) ..], std.mem.sliceAsBytes(hyper.slice(u16)[0..width]));
+}
+
+test "hyper-connection mix and inject over several rows match mlx-lm bit for bit" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    // The digests come from mlx 0.32.5 on a generation-2 GPU (air64_v27).
+    const f = gpu.Family.of(&device);
+    if (f.gen != 2 or f.class != '7') return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var p = try Pipelines.init(&device, library);
+    defer p.deinit();
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+
+    // The draw order and digests match testdata/hyper_rows_golden.py.
+    const cases = [_]struct { u32, *const [64]u8 }{
+        .{ 2, "db7722b5f70d0a0c6fc5d2b83488e3ea9babb348ca1e006da6a52451fed7800b" },
+        .{ 9, "48959679019e2ac25cb7abb4af78465395a151ca3a78c878660e375950b19228" },
+        .{ 10, "9b2e3aa4bf88409436dbf63d08d18349dad1cb82e1c3c2f507af9faec2c958f6" },
+        .{ 13, "21e3bda842b6a064fbcd818f3d224c00470e5d98d26ab56b4caa2e5a490867b4" },
+        .{ 19, "d452ccce994764929b981764cf8f93861bd36abd041ad11327b4fab32034b1fa" },
+        .{ 64, "13eda64ca59205aedadb1529eccf1e4fe87f7535ffef88dc1098266404def2d5" },
+        .{ 128, "3a4fa2ff13915ad6d3c82c49a63108437c49f1109369698952b61310f2c56944" },
+    };
+    var bufs: inputs.Buffers = .{ .device = &device };
+    defer bufs.deinit();
+    var rng: inputs.Stream = .{ .s = 0x48595045 };
+    const norm = try bufs.bf16(&rng, width, 126, 2, false);
+    const down = try bufs.q4(&rng, 1, rank + streams, width);
+    const up = try bufs.q4(&rng, 1, width, rank);
+    const hc: weights.HyperConnection = .{ .norm = norm, .down = down, .up = up };
+    for (cases) |c| {
+        const rows, const want = c;
+        var case_bufs: inputs.Buffers = .{ .device = &device };
+        defer case_bufs.deinit();
+        const hyper = try case_bufs.bf16(&rng, rows * width, 125, 4, null);
+        const y = try case_bufs.bf16(&rng, rows * hidden, 125, 4, null);
+        const mixed = try case_bufs.alloc(rows * hidden * 2);
+        const inject = try case_bufs.alloc(rows * streams * 2);
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encodeMix(&ws, p, &hc, rows, hyper, mixed, inject);
+        ws.barrier();
+        try encodeInject(&ws, p, rows, hyper, y, inject);
+        try ws.commitAndWait();
+
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(mixed.slice(u8)[0 .. rows * hidden * 2]);
+        h.update(inject.slice(u8)[0 .. rows * streams * 2]);
+        h.update(hyper.slice(u8)[0 .. rows * width * 2]);
+        const digest = std.fmt.bytesToHex(h.finalResult(), .lower);
+        std.testing.expectEqualStrings(want, &digest) catch |err| {
+            std.debug.print("{d} rows differ from mlx-lm\n", .{rows});
+            return err;
+        };
+    }
 }

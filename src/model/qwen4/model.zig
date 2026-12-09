@@ -185,23 +185,23 @@ fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *Sta
             try ple.encode(ws, p.ple, pl, &s.ple, staged, s.hyper);
             ws.barrier();
         }
-        try hyper.encodeMix(ws, p.hyper, &layer.attn_hc, s.hyper, s.x, s.inject);
+        try hyper.encodeMix(ws, p.hyper, &layer.attn_hc, 1, s.hyper, s.x, s.inject);
         ws.barrier();
         switch (layer.mixer) {
             .linear => |*la| try gdn.encode(ws, p.gdn, la, ls.linear.conv, ls.linear.recurrent, s.x, s.y),
             .sparse => |*sa| try attention.encode(ws, p.attention, sa, ls.sparse, s.pos, s.x, s.y),
         }
         ws.barrier();
-        try hyper.encodeInject(ws, p.hyper, s.hyper, s.y, s.inject);
+        try hyper.encodeInject(ws, p.hyper, 1, s.hyper, s.y, s.inject);
         ws.barrier();
-        try hyper.encodeMix(ws, p.hyper, &layer.mlp_hc, s.hyper, s.x, s.inject);
+        try hyper.encodeMix(ws, p.hyper, &layer.mlp_hc, 1, s.hyper, s.x, s.inject);
         ws.barrier();
         try moe.encode(ws, p.moe, &layer.moe, s.x, s.y);
         ws.barrier();
-        try hyper.encodeInject(ws, p.hyper, s.hyper, s.y, s.inject);
+        try hyper.encodeInject(ws, p.hyper, 1, s.hyper, s.y, s.inject);
         ws.barrier();
     }
-    try hyper.encodeMix(ws, p.hyper, &w.final_mixer, s.hyper, s.x, null);
+    try hyper.encodeMix(ws, p.hyper, &w.final_mixer, 1, s.hyper, s.x, null);
     ws.barrier();
     try linear.encode(ws, p.linear, w.lm_head, s.x, s.logits);
     ws.barrier();
