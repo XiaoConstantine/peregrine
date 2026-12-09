@@ -4,19 +4,22 @@
 // generate_step): the token's embedding tiled over the 4 hyper streams, and
 // the greedy pick from logprobs = logits - logsumexp(logits), in BF16.
 
-// QuantizedEmbedding row `id` (affine_dequantize, 4 bits, group 64) of a
-// [vocab, 2048] table, written to all 4 streams (mx.tile). One thread per
-// byte.
+// QuantizedEmbedding rows ids[t] (affine_dequantize, 4 bits, group 64) of a
+// [vocab, 2048] table, each written to all 4 streams of hyper row t
+// (mx.tile). One thread per byte of each of `count` tokens.
 kernel void qwen4_embed_bf16(
     device const uint8_t *w [[buffer(0)]],
     device const bfloat *scales [[buffer(1)]],
     device const bfloat *biases [[buffer(2)]],
-    constant uint &id [[buffer(3)]],
+    device const uint *ids [[buffer(3)]],
     device bfloat *hyper [[buffer(4)]],
-    uint i [[thread_position_in_grid]])
+    constant uint &count [[buffer(5)]],
+    uint tid [[thread_position_in_grid]])
 {
-    if (i >= 1024) return;
-    const ulong row = id;
+    const uint t = tid / 1024, i = tid % 1024;
+    if (t >= count) return;
+    const ulong row = ids[t];
+    hyper += t * 4 * 2048;
     const bfloat scale = scales[row * 32 + i / 32];
     const bfloat bias = biases[row * 32 + i / 32];
     const uint val = w[row * 1024 + i];

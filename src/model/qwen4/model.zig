@@ -1,8 +1,10 @@
-//! One Qwen4-35B-A3B greedy decode step (mlx-lm qwen4_exp Model and
-//! generate_step's argmax sampler), encoded as one command buffer: the
-//! embedding tiled to 4 hyper streams, 40 layers of hyper mix, GDN or sparse
-//! attention, inject, hyper mix, MoE, inject (PLE first on its layer), the
-//! final mixer, lm_head, and argmax of logits - logsumexp(logits).
+//! Qwen4-35B-A3B greedy generation on mlx-lm's generate_step schedule (mlx-lm
+//! qwen4_exp Model and the argmax sampler). `prefill` runs all prompt tokens
+//! but the last as calls of up to 2048 rows that only fill the caches;
+//! `step` feeds one token. Each call is one command buffer: the embedding
+//! tiled to 4 hyper streams, 40 layers of hyper mix, GDN or sparse attention,
+//! inject, hyper mix, MoE, inject (PLE first on its layer); a step then adds
+//! the final mixer, lm_head, and argmax of logits - logsumexp(logits).
 
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
@@ -17,6 +19,8 @@ const moe = @import("moe.zig");
 const ple = @import("ple.zig");
 
 const head_threads = 1024;
+/// generate_step's prefill_step_size.
+const prefill_step = 2048;
 
 pub const Pipelines = struct {
     hyper: hyper.Pipelines,
@@ -160,6 +164,54 @@ pub const Model = struct {
     tables: [inv.ngram_heads]ple.Table,
     pipelines: Pipelines,
 
+    /// Feeds all of `ids` but the last as generate_step does: calls of up to
+    /// 2048 tokens that only update the caches. Feed the last through `step`.
+    pub fn prefill(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32) !void {
+        var rest = ids;
+        while (rest.len > 1) {
+            const n: u32 = @intCast(@min(prefill_step, rest.len - 1));
+            try self.prefillChunk(device, queue, pool, s, rest[0..n]);
+            rest = rest[n..];
+        }
+    }
+
+    fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32) !void {
+        const rows: u32 = @intCast(ids.len);
+        if (s.pos + rows > s.capacity) return error.ContextFull;
+        for (ids) |id| if (id >= inv.vocab) return error.InvalidToken;
+        var staged = try device.createSharedBuffer(rows * @sizeOf(ple.Staged));
+        defer staged.destroy();
+        var id_buf = try device.createSharedBuffer(rows * 4);
+        defer id_buf.destroy();
+        @memcpy(id_buf.slice(u32)[0..rows], ids);
+        for (ids, staged.slice(ple.Staged)[0..rows]) |id, *st| st.* = try ple.gather(&self.tables, ple.nextRows(&s.ple, id));
+        // One command buffer per layer, as the 9B prefill: scratch then
+        // lives for one layer instead of all 40. GDN and attention layers
+        // keep their own scratch pools, so neither resizes the other's.
+        var sparse_pool: metal.ScratchPool = .{};
+        defer sparse_pool.deinit();
+        var rows_bufs: [4]metal.Buffer = undefined;
+        for (&rows_bufs, [_]usize{ inv.hc_dim, inv.hidden, inv.hidden, inv.hc_count }, 0..) |*b, width, i| {
+            errdefer for (rows_bufs[0..i]) |*done| done.destroy();
+            b.* = try device.createPrivateBuffer(rows * width * 2);
+        }
+        defer for (&rows_bufs) |*b| b.destroy();
+        const h, const x, const y, const inject = rows_bufs;
+        for (&self.weights.layers, &s.layers, 0..) |*layer, *ls, i| {
+            var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, if (ls.* == .sparse) &sparse_pool else pool);
+            if (i == 0) encodeEmbed(&ws, self.pipelines, self.weights, id_buf, rows, h) catch |err| {
+                ws.abort();
+                return err;
+            };
+            encodeLayer(&ws, self.pipelines, layer, ls, s, rows, staged, h, x, y, inject) catch |err| {
+                ws.abort();
+                return err;
+            };
+            try ws.commitAndWait();
+        }
+        s.pos += rows;
+    }
+
     /// Feeds token `id` at the state's position and returns the greedy next
     /// token.
     pub fn step(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, id: u32) !u32 {
@@ -178,34 +230,43 @@ pub const Model = struct {
 };
 
 fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, id: u32, staged: *const ple.Staged) !void {
-    try ws.cmd.dispatch1D(p.embed, &.{ w.embed.weight, w.embed.scales, w.embed.biases, try ws.u32buf(id), s.hyper }, inv.hidden / 2);
-    ws.barrier();
-    for (&w.layers, &s.layers) |*layer, *ls| {
-        if (layer.ple) |*pl| {
-            try ple.encode(ws, p.ple, pl, &s.ple, staged, s.hyper);
-            ws.barrier();
-        }
-        try hyper.encodeMix(ws, p.hyper, &layer.attn_hc, 1, s.hyper, s.x, s.inject);
-        ws.barrier();
-        switch (layer.mixer) {
-            .linear => |*la| try gdn.encode(ws, p.gdn, la, ls.linear.conv, ls.linear.recurrent, s.x, s.y),
-            .sparse => |*sa| try attention.encode(ws, p.attention, sa, ls.sparse, s.pos, s.x, s.y),
-        }
-        ws.barrier();
-        try hyper.encodeInject(ws, p.hyper, 1, s.hyper, s.y, s.inject);
-        ws.barrier();
-        try hyper.encodeMix(ws, p.hyper, &layer.mlp_hc, 1, s.hyper, s.x, s.inject);
-        ws.barrier();
-        try moe.encode(ws, p.moe, &layer.moe, s.x, s.y);
-        ws.barrier();
-        try hyper.encodeInject(ws, p.hyper, 1, s.hyper, s.y, s.inject);
-        ws.barrier();
-    }
+    try encodeEmbed(ws, p, w, try ws.u32buf(id), 1, s.hyper);
+    const staged_buf = try ws.valueBuf(ple.Staged, staged.*);
+    for (&w.layers, &s.layers) |*layer, *ls| try encodeLayer(ws, p, layer, ls, s, 1, staged_buf, s.hyper, s.x, s.y, s.inject);
     try hyper.encodeMix(ws, p.hyper, &w.final_mixer, 1, s.hyper, s.x, null);
     ws.barrier();
     try linear.encode(ws, p.linear, w.lm_head, s.x, s.logits);
     ws.barrier();
     try encodeHead(ws, p, s.logits, s.lse, s.next);
+}
+
+fn encodeEmbed(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, ids: metal.Buffer, rows: u32, h: metal.Buffer) !void {
+    try ws.cmd.dispatch1D(p.embed, &.{ w.embed.weight, w.embed.scales, w.embed.biases, ids, h, try ws.u32buf(rows) }, rows * inv.hidden / 2);
+    ws.barrier();
+}
+
+/// One layer over `rows` tokens at the state's position, on hyper states
+/// `h` [rows, 8192].
+fn encodeLayer(ws: *metal.Workspace, p: Pipelines, layer: *const weights.Layer, ls: *LayerState, s: *State, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
+    if (layer.ple) |*pl| {
+        try ple.encodeRows(ws, p.ple, pl, &s.ple, staged, rows, h);
+        ws.barrier();
+    }
+    try hyper.encodeMix(ws, p.hyper, &layer.attn_hc, rows, h, x, inject);
+    ws.barrier();
+    switch (layer.mixer) {
+        .linear => |*la| try gdn.encodeRows(ws, p.gdn, la, ls.linear.conv, ls.linear.recurrent, rows, x, y),
+        .sparse => |*sa| try attention.encodeRows(ws, p.attention, sa, ls.sparse, s.pos, rows, x, y),
+    }
+    ws.barrier();
+    try hyper.encodeInject(ws, p.hyper, rows, h, y, inject);
+    ws.barrier();
+    try hyper.encodeMix(ws, p.hyper, &layer.mlp_hc, rows, h, x, inject);
+    ws.barrier();
+    try moe.encodeRows(ws, p.moe, &layer.moe, x, rows, y);
+    ws.barrier();
+    try hyper.encodeInject(ws, p.hyper, rows, h, y, inject);
+    ws.barrier();
 }
 
 /// next = argmax(logits - logsumexp(logits)) over `vocab` BF16 logits.
@@ -269,9 +330,12 @@ test "the greedy head picks as mlx-lm's sampler does" {
 
 // Needs the real checkpoint: PEREGRINE_QWEN4_DIR names it and
 // PEREGRINE_QWEN4_PARITY a JSON object of cases {prompt_ids, greedy,
-// logits_sha256} under the T=1 schedule pin, as qwen4_t1_golden.py writes.
-// Every prompt token goes through `step`; the digest covers the BF16 logits of
-// every step in order, so it catches rounding changes the ids hide.
+// logits_sha256?} and its schedule pin. Under generate_step's schedule (the
+// release golden, qwen4_golden.py) the prompt goes through `prefill`, then
+// its last token through `step`. Under the T=1 pin (qwen4_t1_golden.py)
+// every prompt token goes through `step`. A logits digest, when present,
+// covers the BF16 logits of every step in order, so it catches rounding
+// changes the ids hide.
 test "qwen4 greedy decode matches mlx-lm token for token" {
     const dir = std.mem.span(std.c.getenv("PEREGRINE_QWEN4_DIR") orelse return error.SkipZigTest);
     const parity_path = std.mem.span(std.c.getenv("PEREGRINE_QWEN4_PARITY") orelse return error.SkipZigTest);
@@ -300,7 +364,8 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     defer parsed.deinit();
     const root = parsed.value.object;
     const schedule = root.get("_pins").?.object.get("schedule").?.string;
-    try std.testing.expect(std.mem.startsWith(u8, schedule, "every token alone (T=1)"));
+    const batched = std.mem.startsWith(u8, schedule, "generate_step(prefill_step_size=2048,");
+    try std.testing.expect(batched or std.mem.startsWith(u8, schedule, "every token alone (T=1)"));
     var failed = false;
     var cases: usize = 0;
     var it = root.iterator();
@@ -309,14 +374,18 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
         cases += 1;
         const prompt = case.value_ptr.object.get("prompt_ids").?.array.items;
         const expected = case.value_ptr.object.get("greedy").?.array.items;
-        const digest = case.value_ptr.object.get("logits_sha256").?.string;
+        const digest = if (case.value_ptr.object.get("logits_sha256")) |d| d.string else null;
         try std.testing.expect(prompt.len > 0 and expected.len > 0);
+        const ids = try gpa.alloc(u32, prompt.len);
+        defer gpa.free(ids);
+        for (ids, prompt) |*id, t| id.* = @intCast(t.integer);
         var s = try State.init(&device, @intCast(prompt.len + expected.len));
         defer s.deinit();
         var sha: std.crypto.hash.sha2.Sha256 = .init(.{});
         var next: u32 = undefined;
-        for (prompt) |t| {
-            next = try model.step(&device, &queue, &pool, &s, @intCast(t.integer));
+        if (batched) try model.prefill(&device, &queue, &pool, &s, ids);
+        for (ids[if (batched) ids.len - 1 else 0..]) |t| {
+            next = try model.step(&device, &queue, &pool, &s, t);
             sha.update(s.logits.slice(u8)[0 .. inv.vocab * 2]);
         }
         const ids_match = for (expected, 0..) |e, i| {
@@ -328,9 +397,9 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
             sha.update(s.logits.slice(u8)[0 .. inv.vocab * 2]);
         } else true;
         const hex = std.fmt.bytesToHex(sha.finalResult(), .lower);
-        const logits_match = ids_match and std.mem.eql(u8, &hex, digest);
+        const logits_match = ids_match and (digest == null or std.mem.eql(u8, &hex, digest.?));
         if (ids_match and !logits_match) std.debug.print("{s}: ids match, logits digest {s} differs from mlx-lm's\n", .{ case.key_ptr.*, &hex });
-        if (logits_match) std.debug.print("{s}: {d} tokens and all logits match\n", .{ case.key_ptr.*, expected.len });
+        if (logits_match) std.debug.print("{s}: {d} tokens{s} match\n", .{ case.key_ptr.*, expected.len, if (digest != null) " and all logits" else "" });
         failed = failed or !logits_match;
     }
     try std.testing.expect(cases > 0);
