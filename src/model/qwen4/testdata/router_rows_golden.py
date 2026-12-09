@@ -17,8 +17,9 @@ import numpy as np
 M64 = (1 << 64) - 1
 EXPERTS, HIDDEN = 256, 2048
 # 16-row tiles up to 39 rows (aligned at 16 and 32), 32-row tiles from 40,
-# and the split count halving past 32, 96 and 160 rows (8, 4, 2 parts).
-COUNTS = [2, 16, 17, 32, 33, 40, 64, 97, 161]
+# the split count halving past 32, 96 and 160 rows (8, 4, 2 parts), and the
+# regular GEMM past 1024 rows, its 64-row tiles aligned or not.
+COUNTS = [2, 16, 17, 32, 33, 40, 64, 97, 161, 1024, 1025, 1088, 2048]
 
 
 class Stream:

@@ -9,6 +9,7 @@ const function_constants = @import("function_constants.zig");
 const mlx_gemm = @import("mlx_gemm.zig");
 
 pub const BoolFunctionConstant = function_constants.Bool;
+pub const IntFunctionConstant = function_constants.Int;
 pub const MlxGemm = mlx_gemm;
 
 pub const Grid3D = struct {
@@ -189,20 +190,40 @@ pub const Device = struct {
         function_name: [*:0]const u8,
         constants: []const BoolFunctionConstant,
     ) Error!Pipeline {
-        var indices: [function_constants.max_bool_function_constants]usize = undefined;
-        var values: [function_constants.max_bool_function_constants]bool = undefined;
-        if (constants.len > indices.len) return error.TooManyFunctionConstants;
+        return self.createPipelineWithConstants(library, function_name, constants, &.{});
+    }
+
+    pub fn createPipelineWithConstants(
+        self: *Device,
+        library: Library,
+        function_name: [*:0]const u8,
+        constants: []const BoolFunctionConstant,
+        int_constants: []const IntFunctionConstant,
+    ) Error!Pipeline {
+        const max = function_constants.max_bool_function_constants;
+        var indices: [max]usize = undefined;
+        var values: [max]bool = undefined;
+        var int_indices: [max]usize = undefined;
+        var int_values: [max]i32 = undefined;
+        if (constants.len > max or int_constants.len > max) return error.TooManyFunctionConstants;
         for (constants, 0..) |constant, index| {
             indices[index] = constant.index;
             values[index] = constant.value;
         }
-        const handle = ffi.prg_pipeline_create_with_bool_constants(
+        for (int_constants, 0..) |constant, index| {
+            int_indices[index] = constant.index;
+            int_values[index] = constant.value;
+        }
+        const handle = ffi.prg_pipeline_create_with_constants(
             self.handle,
             library.handle,
             function_name,
-            indices[0..constants.len].ptr,
-            values[0..constants.len].ptr,
+            &indices,
+            &values,
             constants.len,
+            &int_indices,
+            &int_values,
+            int_constants.len,
         ) orelse return error.FunctionNotFound;
         return .{ .handle = handle };
     }

@@ -59,6 +59,11 @@ PrgPipeline *prg_pipeline_create(PrgDevice *device, PrgLibrary *library,
 PrgPipeline *prg_pipeline_create_with_bool_constants(
     PrgDevice *device, PrgLibrary *library, const char *function_name,
     const size_t *indices, const bool *values, size_t count);
+// Bool constants, then int constants.
+PrgPipeline *prg_pipeline_create_with_constants(
+    PrgDevice *device, PrgLibrary *library, const char *function_name,
+    const size_t *indices, const bool *values, size_t count,
+    const size_t *int_indices, const int32_t *int_values, size_t int_count);
 void prg_pipeline_destroy(PrgPipeline *pipeline);
 size_t prg_pipeline_max_threads(PrgPipeline *pipeline);
 

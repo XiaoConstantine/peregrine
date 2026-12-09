@@ -82,6 +82,10 @@ pub const Pipelines = struct {
     softmax_limit: usize,
     scale: metal.Pipeline,
     mask: metal.Pipeline,
+    /// MLX's fused causal attention (qwen4_prefill_fused_attn.metal) for
+    /// 2048 rows at position 0, and whether it launches MLX's 256 threads.
+    fused: metal.Pipeline,
+    fused_ok: bool,
     family: gpu.Family,
     linear: linear.Pipelines,
 
@@ -139,6 +143,13 @@ pub const Pipelines = struct {
         errdefer scale.destroy();
         var mask = try device.createPipeline(library, "qwen4_causal_mask_bf16");
         errdefer mask.destroy();
+        // Aligned 2048 queries and keys, causal, no mask, sinks, logsumexp or
+        // window.
+        var fused = try device.createPipelineWithConstants(library, "steel_attention_bfloat16_bq32_bk16_bd256_bv256_wm4_wn2_maskbfloat16", &.{
+            .{ .index = 200, .value = true }, .{ .index = 201, .value = true },  .{ .index = 300, .value = false },
+            .{ .index = 301, .value = true }, .{ .index = 302, .value = false }, .{ .index = 303, .value = false },
+        }, &.{.{ .index = 304, .value = 0 }});
+        errdefer fused.destroy();
         const family = gpu.Family.of(device);
         return .{
             .class = family.class,
@@ -164,6 +175,8 @@ pub const Pipelines = struct {
             .softmax_limit = softmax.maxThreads(),
             .scale = scale,
             .mask = mask,
+            .fused = fused,
+            .fused_ok = fused.maxThreads() >= 256,
             .family = family,
             .linear = try linear.Pipelines.init(device, library),
         };
@@ -187,6 +200,7 @@ pub const Pipelines = struct {
         self.softmax.destroy();
         self.scale.destroy();
         self.mask.destroy();
+        self.fused.destroy();
         self.linear.deinit();
     }
 };
@@ -329,15 +343,16 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
 /// MLX's attention route for `rows` query rows (2 or more) after `pos`
 /// cached tokens, with mask "causal" (scaled_dot_product_attention.cpp
 /// use_fallback, fast.cpp): sdpa_vector while rows * 8 <= 32, else the
-/// unfused q kᵀ, softmax, probs v. Null where MLX's route is not ported:
-/// past the indexer budget (a key mask), sdpa_vector_2pass, sdpa_split
-/// (5-8 rows over 128 or more keys), the fused full kernel (2048 rows over
-/// as many keys), NAX GEMMs, other GPU classes' GEMM tiles ('g', 'p', 'd'),
+/// unfused q kᵀ, softmax, probs v, and from 2048 rows over as many keys the
+/// fused full kernel. Null where MLX's route is not ported: past the
+/// indexer budget (a key mask), sdpa_vector_2pass, sdpa_split (5-8 rows
+/// over 128 or more keys), the fused kernel's 'd' tiles, NAX kernels, other
+/// GPU classes' GEMM tiles ('g', 'p', 'd'),
 /// and gemv_wide, which takes q kᵀ from generation 15 below 16 rows; and
 /// where the softmax pipeline cannot launch MLX's threadgroup. So on the
 /// test Mac's medium class the ported routes reach every prompt up to the
 /// budget; on 'g', 'p' and 'd' only up to 4 rows.
-pub const RowsRoute = enum { vector, unfused };
+pub const RowsRoute = enum { vector, unfused, fused };
 
 fn rowsRoute(p: Pipelines, pos: u32, rows: u32) ?RowsRoute {
     const keys = pos + rows;
@@ -346,7 +361,10 @@ fn rowsRoute(p: Pipelines, pos: u32, rows: u32) ?RowsRoute {
         return if ((sdpaBlocks(p.class, p.limits, keys) orelse 1) == 0) .vector else null;
     }
     if (rows <= 8 and keys >= 128) return null;
-    if (p.family.nax() or (rows >= 2048 and pos == 0)) return null;
+    if (p.family.nax()) return null;
+    // use_fallback: a causal bf16 query of 2048 or more rows with head dim
+    // 256 and as many keys; 'd' takes 32-key blocks.
+    if (rows >= 2048 and pos == 0) return if (p.class != 'd' and p.fused_ok) .fused else null;
     // GEMM_TPARAM_MACRO: 'g', 'p' and 'd' take other tiles.
     if (p.class == 'g' or p.class == 'p' or p.class == 'd') return null;
     if (p.family.gen >= 15 and rows <= 15) return null;
@@ -360,21 +378,28 @@ fn softmaxGroup(keys: u32) u32 {
     return 32 * (((keys + 3) / 4 + 31) / 32);
 }
 
-const GemmParams = extern struct {
-    m: i32,
-    n: i32,
-    k: i32,
-    lda: i32,
-    ldb: i32,
-    ldd: i32,
-    tiles_n: i32,
-    tiles_m: i32,
-    batch_stride_a: i64 = 0,
-    batch_stride_b: i64 = 0,
-    batch_stride_d: i64,
-    swizzle_log: i32 = 0,
-    k_iterations: i32,
-    batch_ndim: i32 = 2,
+const GemmParams = gpu.GemmParams;
+
+/// MLX's steel AttnParams (steel/attn/params.h).
+const AttnParams = extern struct {
+    b: i32 = 1,
+    h: i32 = heads,
+    d: i32 = head_dim,
+    ql: i32,
+    kl: i32,
+    gqa_factor: i32 = heads / kv_heads,
+    scale: f32 = 1.0 / 16.0,
+    nq: i32,
+    nk: i32,
+    nq_aligned: i32,
+    nk_aligned: i32,
+    ql_rem: i32,
+    kl_rem: i32,
+    ql_off: i32,
+    q_strides: [3]i64,
+    k_strides: [3]i64,
+    v_strides: [3]i64,
+    o_strides: [3]i64,
 };
 
 /// MLX's steel GEMM over the 16 query heads as batch [2 KV heads, 8]: A at
@@ -444,6 +469,33 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
     // Block keys: the window ending at each row, roped at its first token.
     try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, rows, index_dim, index_dim, pos * index_dim, 0);
     switch (kind) {
+        .fused => {
+            // 32-query blocks over 16-key blocks, both aligned at 2048 rows.
+            const kv: [3]i64 = .{ kv_heads * kv_stride, kv_stride, head_dim };
+            const params: AttnParams = .{
+                .ql = @intCast(rows),
+                .kl = @intCast(keys),
+                .nq = @intCast(rows / 32),
+                .nk = @intCast(keys / 16),
+                .nq_aligned = @intCast(rows / 32),
+                .nk_aligned = @intCast(keys / 16),
+                .ql_rem = 0,
+                .kl_rem = 0,
+                .ql_off = @intCast(keys - rows),
+                .q_strides = .{ rows * width, head_dim, width },
+                .k_strides = kv,
+                .v_strides = kv,
+                .o_strides = .{ rows * width, head_dim, width },
+            };
+            const bindings = [_]metal.IndexedBuffer{
+                .{ .index = 0, .buffer = q },
+                .{ .index = 1, .buffer = cache.keys },
+                .{ .index = 2, .buffer = cache.values },
+                .{ .index = 3, .buffer = attn },
+                .{ .index = 4, .buffer = try ws.valueBuf(AttnParams, params) },
+            };
+            try ws.cmd.dispatchThreadgroups3D(p.fused, &bindings, .{ .x = rows / 32, .y = heads, .z = 1 }, .{ .x = 32, .y = 4, .z = 2 });
+        },
         .vector => try ws.cmd.dispatch1DWithThreadgroup(p.sdpa, &.{
             q,                                      cache.keys,                           cache.values,             attn,
             try ws.valueBuf(i32, heads / kv_heads), try ws.valueBuf(i32, @intCast(keys)), try ws.u32buf(kv_stride), try ws.f32buf(1.0 / 16.0),
@@ -610,13 +662,14 @@ test "attention over several rows takes MLX's route" {
         p.class = '7';
         p.limits = full;
         p.softmax_limit = 1024;
+        p.fused_ok = true;
         p.family = gpu.Family.parse("air64_v27");
         break :blk p;
     };
     // Each row: cached tokens, rows, and MLX's route.
     const cases = .{
-        .{ 0, 2, .vector }, .{ 0, 4, .vector },  .{ 1020, 4, .vector },  .{ 0, 5, .unfused }, .{ 119, 8, .unfused },
-        .{ 120, 8, null },  .{ 0, 9, .unfused }, .{ 0, 2047, .unfused }, .{ 0, 2048, null },  .{ 1, 2048, null },
+        .{ 0, 2, .vector }, .{ 0, 4, .vector },  .{ 1020, 4, .vector },  .{ 0, 5, .unfused },  .{ 119, 8, .unfused },
+        .{ 120, 8, null },  .{ 0, 9, .unfused }, .{ 0, 2047, .unfused }, .{ 0, 2048, .fused }, .{ 1, 2048, null },
     };
     inline for (cases) |c| try std.testing.expectEqual(@as(?RowsRoute, c[2]), rowsRoute(v27, c[0], c[1]));
     var p = v27;
@@ -633,6 +686,10 @@ test "attention over several rows takes MLX's route" {
     p.class = 'g';
     try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 16));
     try std.testing.expectEqual(@as(?RowsRoute, .vector), rowsRoute(p, 0, 4));
+    // The fused kernel's tiles change only on 'd'.
+    try std.testing.expectEqual(@as(?RowsRoute, .fused), rowsRoute(p, 0, 2048));
+    p.class = 'd';
+    try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 2048));
     p.class = 's';
     p.family = gpu.Family.parse("applegpu_g17s");
     try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 16));
@@ -676,15 +733,18 @@ test "attention over several rows matches mlx-lm bit for bit" {
         .{ 50, 3, "b649df671f768eecdb33f780bb8ebafc7136d4690cd4e2e8fd26d609c46db944" },
         .{ 100, 20, "9f10604ba8931aeabe39be52dc024c8b3c3923941832e38dee92f2bce970cb28" },
         .{ 120, 9, "84daba932396aba7efa16d930a1cb7d0c2673260f53344f2d56770ec0536067a" },
+        .{ 0, 2047, "ab2e57258ca5376081c58911f8923eb924c8bb21f938f5b2660502f476b19614" },
+        .{ 0, 2048, "f8289162eadf0fb9e0467997a2e1e7dd099cc907705962537f72f01d4ff5c706" },
     };
     const capacity = 256;
     var bufs: inputs.Buffers = .{ .device = &device };
     defer bufs.deinit();
     var rng: inputs.Stream = .{ .s = 0x515341 };
     const sa = try drawLayer(&bufs, &rng);
-    const y = try bufs.alloc(128 * hidden * 2);
+    const y = try bufs.alloc(2048 * hidden * 2);
     for (cases) |c| {
         const prefix, const rows, const want = c;
+        const fresh = @max(capacity, rows);
         var case_bufs: inputs.Buffers = .{ .device = &device };
         defer case_bufs.deinit();
         const x = try case_bufs.bf16(&rng, rows * hidden, 125, 4, null);
@@ -695,11 +755,11 @@ test "attention over several rows matches mlx-lm bit for bit" {
             .index_values = try case_bufs.bf16(&rng, capacity * index_dim, 125, 4, null),
             .capacity = capacity,
         } else .{
-            .keys = try case_bufs.alloc(kv_heads * capacity * head_dim * 2),
-            .values = try case_bufs.alloc(kv_heads * capacity * head_dim * 2),
-            .index_keys = try case_bufs.alloc(capacity * index_dim * 2),
-            .index_values = try case_bufs.alloc(capacity * index_dim * 2),
-            .capacity = capacity,
+            .keys = try case_bufs.alloc(kv_heads * fresh * head_dim * 2),
+            .values = try case_bufs.alloc(kv_heads * fresh * head_dim * 2),
+            .index_keys = try case_bufs.alloc(fresh * index_dim * 2),
+            .index_values = try case_bufs.alloc(fresh * index_dim * 2),
+            .capacity = fresh,
         };
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
         try encodeRows(&ws, p, &sa, cache, prefix, rows, x, y);
@@ -708,7 +768,7 @@ test "attention over several rows matches mlx-lm bit for bit" {
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         h.update(y.slice(u8)[0 .. rows * hidden * 2]);
         for ([_]metal.Buffer{ cache.keys, cache.values }) |b| {
-            for (0..kv_heads) |kv| h.update(b.slice(u8)[(kv * capacity + prefix) * head_dim * 2 ..][0 .. rows * head_dim * 2]);
+            for (0..kv_heads) |kv| h.update(b.slice(u8)[(kv * cache.capacity + prefix) * head_dim * 2 ..][0 .. rows * head_dim * 2]);
         }
         for ([_]metal.Buffer{ cache.index_keys, cache.index_values }) |b| h.update(b.slice(u8)[prefix * index_dim * 2 ..][0 .. rows * index_dim * 2]);
         const digest = std.fmt.bytesToHex(h.finalResult(), .lower);

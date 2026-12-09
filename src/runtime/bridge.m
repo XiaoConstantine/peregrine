@@ -170,13 +170,25 @@ PrgPipeline *prg_pipeline_create(PrgDevice *device, PrgLibrary *library,
 PrgPipeline *prg_pipeline_create_with_bool_constants(
     PrgDevice *device, PrgLibrary *library, const char *function_name,
     const size_t *indices, const bool *values, size_t count) {
+    return prg_pipeline_create_with_constants(device, library, function_name, indices, values, count, NULL, NULL, 0);
+}
+
+PrgPipeline *prg_pipeline_create_with_constants(
+    PrgDevice *device, PrgLibrary *library, const char *function_name,
+    const size_t *indices, const bool *values, size_t count,
+    const size_t *int_indices, const int32_t *int_values, size_t int_count) {
     @autoreleasepool {
         if (indices == NULL || values == NULL) return NULL;
+        if (int_count > 0 && (int_indices == NULL || int_values == NULL)) return NULL;
         NSString *name = [NSString stringWithUTF8String:function_name];
         MTLFunctionConstantValues *constant_values = [[MTLFunctionConstantValues alloc] init];
         for (size_t i = 0; i < count; i++) {
             bool value = values[i];
             [constant_values setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
+        }
+        for (size_t i = 0; i < int_count; i++) {
+            int32_t value = int_values[i];
+            [constant_values setConstantValue:&value type:MTLDataTypeInt atIndex:int_indices[i]];
         }
         NSError *error = nil;
         id<MTLFunction> function =

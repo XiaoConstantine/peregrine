@@ -43,6 +43,17 @@ pub extern fn prg_pipeline_create_with_bool_constants(
     values: [*]const bool,
     count: usize,
 ) ?*Pipeline;
+pub extern fn prg_pipeline_create_with_constants(
+    device: *Device,
+    library: *Library,
+    function_name: [*:0]const u8,
+    indices: [*]const usize,
+    values: [*]const bool,
+    count: usize,
+    int_indices: [*]const usize,
+    int_values: [*]const i32,
+    int_count: usize,
+) ?*Pipeline;
 pub extern fn prg_pipeline_destroy(pipeline: *Pipeline) void;
 pub extern fn prg_pipeline_max_threads(pipeline: *Pipeline) usize;
 

@@ -14,4 +14,7 @@
 instantiate_kernel("steel_gemm_fused_nt_bfloat16_bfloat16_bm64_bn64_bk16_wm2_wn2", gemm, bfloat16_t, 64, 64, 16, 2, 2, false, true, float)
 instantiate_kernel("steel_gemm_fused_nn_bfloat16_bfloat16_bm64_bn64_bk16_wm2_wn2", gemm, bfloat16_t, 64, 64, 16, 2, 2, false, false, float)
 instantiate_kernel("block_softmax_precise_bfloat16", softmax_single_row, bfloat16_t, float)
+// The f32 MoE router past split-K's tile budget (more than 1024 rows on
+// medium devices), with the same tiles.
+instantiate_kernel("steel_gemm_fused_nt_float32_float32_bm64_bn64_bk16_wm2_wn2", gemm, float, 64, 64, 16, 2, 2, false, true, float)
 // clang-format on

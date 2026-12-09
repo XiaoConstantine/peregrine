@@ -26,8 +26,9 @@ D, H, KVH, HD, IH, ID, CAP = 2048, 16, 2, 256, 4, 128, 256
 # (prefix, rows): sdpa_vector with do_causal up to 4 rows, the unfused path
 # from 5; 4, 14 and 20 are the golden prompts' prefills; 64 and 128 align the
 # GEMM tiles; prefixes move the causal diagonal; 120 + 9 is 129 keys, past
-# one softmax SIMD group.
-CASES = [(0, 2), (0, 4), (0, 5), (0, 14), (0, 20), (0, 64), (0, 65), (0, 128), (50, 3), (100, 20), (120, 9)]
+# one softmax SIMD group; 2047 is the last unfused count at position 0, and
+# 2048 takes the fused full kernel.
+CASES = [(0, 2), (0, 4), (0, 5), (0, 14), (0, 20), (0, 64), (0, 65), (0, 128), (50, 3), (100, 20), (120, 9), (0, 2047), (0, 2048)]
 
 
 class Stream:

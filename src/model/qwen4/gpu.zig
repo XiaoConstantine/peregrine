@@ -44,6 +44,25 @@ pub const Family = struct {
     }
 };
 
+/// MLX's steel GEMMParams (steel/gemm/params.h) for the steel_gemm_fused
+/// kernels.
+pub const GemmParams = extern struct {
+    m: i32,
+    n: i32,
+    k: i32,
+    lda: i32,
+    ldb: i32,
+    ldd: i32,
+    tiles_n: i32,
+    tiles_m: i32,
+    batch_stride_a: i64 = 0,
+    batch_stride_b: i64 = 0,
+    batch_stride_d: i64,
+    swizzle_log: i32 = 0,
+    k_iterations: i32,
+    batch_ndim: i32 = 2,
+};
+
 test "families parse and NAX as MLX reads them" {
     const cases = .{
         .{ "applegpu_g17s", 17, 's', true },  .{ "applegpu_g17p", 17, 'p', false }, .{ "applegpu_g18p", 18, 'p', true },

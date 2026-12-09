@@ -6,3 +6,8 @@ pub const Bool = struct {
     index: usize,
     value: bool,
 };
+
+pub const Int = struct {
+    index: usize,
+    value: i32,
+};
