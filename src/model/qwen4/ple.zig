@@ -1,5 +1,5 @@
-//! Qwen4 PLE for one decode token (mlx-lm qwen4_exp PLELayer and
-//! NGramEmbedding; kernels in qwen4_ple.metal). The token and the two before
+//! Qwen4 PLE (mlx-lm qwen4_exp PLELayer and NGramEmbedding; kernels in
+//! qwen4_ple.metal), for one token or as one mlx-lm call over several. The token and the two before
 //! it hash to one row of each of 16 n-gram tables: heads 0-7 by the bigram,
 //! 8-15 by the trigram. The tables (11.5 GB) stay in the mmap'd checkpoint:
 //! the CPU copies the 16 rows into the command buffer, and the GPU does the
@@ -11,6 +11,7 @@ const safetensors = @import("../safetensors.zig");
 const weights = @import("weights.zig");
 const linear = @import("linear.zig");
 const inv = @import("inventory.zig");
+const gpu = @import("gpu.zig");
 const inputs = @import("test_inputs.zig");
 
 const hidden = inv.hidden;
@@ -131,39 +132,46 @@ pub const Pipelines = struct {
     }
 };
 
-/// Per-stream RMSNorm over the 4 streams of `x`, then * weight.
-fn rmsNorm(ws: *metal.Workspace, p: Pipelines, x: metal.Buffer, w: metal.Buffer, out: metal.Buffer) !void {
-    try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ x, w, out, try ws.f32buf(eps) }, 4 * 512, 512);
+/// Per-stream RMSNorm over the 4 streams of each of `rows` rows of `x`, then
+/// * weight.
+fn rmsNorm(ws: *metal.Workspace, p: Pipelines, x: metal.Buffer, w: metal.Buffer, out: metal.Buffer, rows: u32) !void {
+    try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ x, w, out, try ws.f32buf(eps) }, rows * 4 * 512, 512);
 }
 
 /// hyper += PLE(hyper) for the token whose table rows are `staged`; updates
 /// the conv state.
 pub fn encode(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, state: *const State, staged: *const Staged, hyper: metal.Buffer) !void {
-    if (ple.key_proj.out_dim != width or ple.key_proj.in_dim != hidden or ple.value_proj.out_dim != hidden or ple.value_proj.in_dim != hidden)
+    return encodeRows(ws, p, ple, state, try ws.valueBuf(Staged, staged.*), 1, hyper);
+}
+
+/// hyper[r] += PLE(hyper[r]) for `rows` tokens as one mlx-lm call; `staged`
+/// holds their table rows, token after token. Updates the conv state.
+pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, state: *const State, staged: metal.Buffer, rows: u32, hyper: metal.Buffer) !void {
+    if (ple.key_proj.out_dim != width or ple.key_proj.in_dim != hidden or ple.value_proj.out_dim != hidden or ple.value_proj.in_dim != hidden or rows == 0)
         return error.InvalidPle;
-    if (state.conv.length < conv_state_bytes or hyper.length < width * 2) return error.InputBufferTooSmall;
+    if (state.conv.length < conv_state_bytes or hyper.length < rows * width * 2 or staged.length < rows * @sizeOf(Staged)) return error.InputBufferTooSmall;
 
-    const emb = try ws.scratch(hidden * 2);
-    const key = try ws.scratch(width * 2);
-    const value = try ws.scratch(hidden * 2);
-    const nkey = try ws.scratch(width * 2);
-    const query = try ws.scratch(width * 2);
-    const gated = try ws.scratch(width * 2);
-    const normed = try ws.scratch(width * 2);
+    const emb = try ws.scratch(rows * hidden * 2);
+    const key = try ws.scratch(rows * width * 2);
+    const value = try ws.scratch(rows * hidden * 2);
+    const nkey = try ws.scratch(rows * width * 2);
+    const query = try ws.scratch(rows * width * 2);
+    const gated = try ws.scratch(rows * width * 2);
+    const normed = try ws.scratch(rows * width * 2);
 
-    try ws.cmd.dispatch1D(p.embed, &.{ try ws.valueBuf(Staged, staged.*), emb }, heads * 64);
-    try rmsNorm(ws, p, hyper, ple.norm_query, query);
+    try ws.cmd.dispatch1D(p.embed, &.{ staged, emb, try ws.u32buf(rows * heads * 64) }, rows * heads * 64);
+    try rmsNorm(ws, p, hyper, ple.norm_query, query, rows);
     ws.barrier();
-    try linear.encode(ws, p.linear, ple.key_proj, emb, key);
-    try linear.encode(ws, p.linear, ple.value_proj, emb, value);
+    try linear.encodeRows(ws, p.linear, ple.key_proj, emb, rows, key);
+    try linear.encodeRows(ws, p.linear, ple.value_proj, emb, rows, value);
     ws.barrier();
-    try rmsNorm(ws, p, key, ple.norm_key, nkey);
+    try rmsNorm(ws, p, key, ple.norm_key, nkey, rows);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ nkey, query, value, gated }, 4 * 512, 512);
+    try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ nkey, query, value, gated }, rows * 4 * 512, 512);
     ws.barrier();
-    try rmsNorm(ws, p, gated, ple.norm_conv, normed);
+    try rmsNorm(ws, p, gated, ple.norm_conv, normed, rows);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.conv, &.{ normed, state.conv, ple.conv_weight, gated, hyper }, width * 32, 128);
+    try ws.cmd.dispatch1DWithThreadgroup(p.conv, &.{ normed, state.conv, ple.conv_weight, gated, hyper, try ws.u32buf(rows) }, width * 32, 128);
 }
 
 test "the PLE gate sums its dot product as MLX does" {
@@ -236,24 +244,9 @@ test "PLE decode matches mlx-lm bit for bit over three tokens" {
     defer bufs.deinit();
     var rng: inputs.Stream = .{ .s = 0x504C45 };
     const xs = try bufs.bf16(&rng, steps * width, 125, 4, null);
-    const ple: weights.Ple = .{
-        .key_proj = try bufs.q4(&rng, 1, width, hidden),
-        .value_proj = try bufs.q4(&rng, 1, hidden, hidden),
-        .norm_key = try bufs.bf16(&rng, width, 126, 2, false),
-        .norm_query = try bufs.bf16(&rng, width, 126, 2, false),
-        .norm_conv = try bufs.bf16(&rng, width, 126, 2, false),
-        .conv_weight = try bufs.bf16(&rng, width * 4, 123, 4, null),
-    };
-    var words: [heads][table_rows * 16]u32 = undefined;
-    var scales: [heads][table_rows * 2]u16 = undefined;
-    var biases: [heads][table_rows * 2]u16 = undefined;
-    var test_tables: [heads]Table = undefined;
-    for (&test_tables, 0..) |*t, h| {
-        rng.words(&words[h]);
-        rng.bf16(&scales[h], 120, 1, false);
-        rng.bf16(&biases[h], 123, 1, true);
-        t.* = .{ .weight = std.mem.sliceAsBytes(&words[h]), .scales = std.mem.sliceAsBytes(&scales[h]), .biases = std.mem.sliceAsBytes(&biases[h]) };
-    }
+    var tt: TestTables = undefined;
+    const ple = try drawLayer(&bufs, &rng, &tt);
+    const test_tables = &tt.tables;
     var state: State = .{ .conv = try bufs.bf16(&rng, 9 * width, 125, 4, null), .history = .{ 1000, eos - 1 } };
     // The first token's conv taps 0-2 in channels 0 and 1 read 2^30, -2^30
     // and 1 in two orders, with weights 1: f32 sums keep the 1 only in some
@@ -280,7 +273,7 @@ test "PLE decode matches mlx-lm bit for bit over three tokens" {
         var rows = nextRows(&state, id);
         for (rows, 0..) |r, h| try std.testing.expectEqual(std.mem.readInt(u32, g[h * 4 ..][0..4], .little), r);
         for (&rows) |*r| r.* %= table_rows;
-        const staged = try gather(&test_tables, rows);
+        const staged = try gather(test_tables, rows);
         @memcpy(hyper.slice(u16)[0..width], xs.slice(u16)[t * width ..][0..width]);
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
         try encode(&ws, p, &ple, &state, &staged, hyper);
@@ -288,4 +281,99 @@ test "PLE decode matches mlx-lm bit for bit over three tokens" {
         try std.testing.expectEqualSlices(u8, g[heads * 4 ..], std.mem.sliceAsBytes(hyper.slice(u16)[0..width]));
     }
     try std.testing.expectEqualSlices(u8, golden[steps * step_bytes ..], std.mem.sliceAsBytes(state.conv.slice(u16)[0 .. 9 * width]));
+}
+
+test "PLE over several tokens matches mlx-lm bit for bit" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    // The digests come from mlx 0.32.5 on a generation-2 GPU (air64_v27).
+    const f = gpu.Family.of(&device);
+    if (f.gen != 2 or f.class != '7') return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var p = try Pipelines.init(&device, library);
+    defer p.deinit();
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+
+    // The draw order, tokens and digests match testdata/ple_rows_golden.py.
+    const cases = [_]struct { u32, bool, *const [64]u8 }{
+        .{ 2, false, "a098a864959b07ec4dea30f2fbf6f3eadfd99785c32272a28280a8929b132e87" },
+        .{ 7, false, "751af35e9d7699d91bcba81a7eae1a5d996835dfdf9429b774c9354c11a28b8d" },
+        .{ 8, false, "db4b9876d9e0a9f2b86520ad71169ffdf1b29a755b83c78d51663ab7e97232a9" },
+        .{ 13, false, "4324ef49f0adabdc13b211db321c51d98750608402b90dfcb9af413893d4e538" },
+        .{ 19, true, "b6646cd8310f429ad6c2481b1fabe11f52bfdae4e0b6a6e8a5d5d80dd99c4e14" },
+        .{ 64, true, "1fc260c3cea8e3336270b051a4e3c79769498ee0d0e6677df1a6494a24624416" },
+    };
+    var bufs: inputs.Buffers = .{ .device = &device };
+    defer bufs.deinit();
+    var rng: inputs.Stream = .{ .s = 0x504C4552 };
+    var tt: TestTables = undefined;
+    const ple = try drawLayer(&bufs, &rng, &tt);
+    for (cases) |c| {
+        const n, const prefix, const want = c;
+        var case_bufs: inputs.Buffers = .{ .device = &device };
+        defer case_bufs.deinit();
+        const hyper = try case_bufs.bf16(&rng, n * width, 125, 4, null);
+        var state: State = .{ .conv = try case_bufs.alloc(conv_state_bytes) };
+        if (prefix) {
+            rng.bf16(state.conv.slice(u16)[0 .. 9 * width], 125, 4, null);
+            state.history = .{ 1000, eos - 1 };
+        } else @memset(state.conv.slice(u16)[0 .. 9 * width], 0);
+        const staged = try case_bufs.alloc(n * @sizeOf(Staged));
+        var picked: [heads][64]u32 = undefined;
+        for (0..n) |t| {
+            // Token 3 is EOS, so later trigrams read past it.
+            const id: u32 = if (t == 3) eos else @intCast((t * 7919 + 13) % inv.vocab);
+            var rows = nextRows(&state, id);
+            for (rows, 0..) |r, h| picked[h][t] = @intCast(r);
+            for (&rows) |*r| r.* %= 64;
+            staged.slice(Staged)[t] = try gather(&tt.tables, rows);
+        }
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encodeRows(&ws, p, &ple, &state, staged, n, hyper);
+        try ws.commitAndWait();
+
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        for (&picked) |*r| h.update(std.mem.sliceAsBytes(r[0..n]));
+        h.update(hyper.slice(u8)[0 .. n * width * 2]);
+        h.update(state.conv.slice(u8)[0..conv_state_bytes]);
+        const digest = std.fmt.bytesToHex(h.finalResult(), .lower);
+        std.testing.expectEqualStrings(want, &digest) catch |err| {
+            std.debug.print("{d} tokens differ from mlx-lm\n", .{n});
+            return err;
+        };
+    }
+}
+
+/// Test tables of 64 random q4 rows; row r of a real table reads as r % 64.
+const TestTables = struct {
+    words: [heads][64 * 16]u32,
+    scales: [heads][64 * 2]u16,
+    biases: [heads][64 * 2]u16,
+    tables: [heads]Table,
+};
+
+/// The layer and tables ple_golden.py and ple_rows_golden.py draw.
+fn drawLayer(bufs: *inputs.Buffers, rng: *inputs.Stream, tt: *TestTables) !weights.Ple {
+    const ple: weights.Ple = .{
+        .key_proj = try bufs.q4(rng, 1, width, hidden),
+        .value_proj = try bufs.q4(rng, 1, hidden, hidden),
+        .norm_key = try bufs.bf16(rng, width, 126, 2, false),
+        .norm_query = try bufs.bf16(rng, width, 126, 2, false),
+        .norm_conv = try bufs.bf16(rng, width, 126, 2, false),
+        .conv_weight = try bufs.bf16(rng, width * 4, 123, 4, null),
+    };
+    for (&tt.tables, 0..) |*t, h| {
+        rng.words(&tt.words[h]);
+        rng.bf16(&tt.scales[h], 120, 1, false);
+        rng.bf16(&tt.biases[h], 123, 1, true);
+        t.* = .{ .weight = std.mem.sliceAsBytes(&tt.words[h]), .scales = std.mem.sliceAsBytes(&tt.scales[h]), .biases = std.mem.sliceAsBytes(&tt.biases[h]) };
+    }
+    return ple;
 }

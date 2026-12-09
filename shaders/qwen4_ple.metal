@@ -1,8 +1,9 @@
 #include "qwen4.h"
 #include <metal_simdgroup_matrix>
 
-// Qwen4 PLE (per-layer n-gram embedding) for one decode token (mlx-lm
-// qwen4_exp PLELayer). The hyper state is 4 streams of 2048, one [8192] row.
+// Qwen4 PLE (per-layer n-gram embedding; mlx-lm qwen4_exp PLELayer) over one
+// or more tokens. Each token's hyper state is 4 streams of 2048, one [8192]
+// row.
 //   emb    = 16 n-gram table rows, dequantized         [2048]
 //   gate_s = signed sqrt(norm_key(key_proj(emb))_s . norm_query(hyper)_s / sqrt(2048))
 //   gated  = concat_s(sigmoid(gate_s) * value_proj(emb))
@@ -15,13 +16,14 @@ constant constexpr uint QWEN4_PLE_STATE = 9;
 
 // mx.dequantize of the 16 gathered rows (affine_dequantize, 4 bits, group 64):
 // each row is 16 words, then 2 BF16 scales, then 2 BF16 biases (72 bytes).
-// One thread per byte writes its 2 values.
+// One thread per byte writes its 2 values; token t's rows follow token t-1's.
 kernel void qwen4_ple_embed_bf16(
     device const uint8_t *rows [[buffer(0)]],
     device bfloat *emb [[buffer(1)]],
+    constant uint &count [[buffer(2)]],
     uint i [[thread_position_in_grid]])
 {
-    if (i >= 16 * 64) return;
+    if (i >= count) return;
     const uint head = i / 64, byte = i % 64;
     device const uint8_t *row = rows + head * 72;
     const uint group = byte / 32;
@@ -36,8 +38,10 @@ kernel void qwen4_ple_embed_bf16(
     }
 }
 
-// gated[s, d] = sigmoid(gate_s) * value[d]. One 512-thread threadgroup per
-// stream. The dot is (key * query) in BF16, then .sum(-1) as MLX's
+// gated[r, s, d] = sigmoid(gate_rs) * value[r, d]. One 512-thread threadgroup
+// per token and stream. From 8 tokens MLX sums with row_reduce_simple instead
+// of row_reduce_looped; for 2048-wide rows both add the same values in the
+// same order. The dot is (key * query) in BF16, then .sum(-1) as MLX's
 // row_reduce_looped sums BF16 (4 reads per thread in BF16, simd_sum, then
 // across the 16 SIMD groups), then each op of the gate rounds to BF16.
 kernel void qwen4_ple_gate_bf16(
@@ -82,21 +86,24 @@ kernel void qwen4_ple_gate_bf16(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint j = 0; j < 4; j++) {
         const uint d = lid * 4 + j;
-        gated[stream * QWEN4_PLE_HIDDEN + d] = gate * value[d];
+        gated[stream * QWEN4_PLE_HIDDEN + d] = gate * value[(stream / 4) * QWEN4_PLE_HIDDEN + d];
     }
 }
+
 
 // hyper[c] += gated[c] + silu(conv[c]): the depthwise conv of normed[c] and
 // the state, as MLX runs nn.Conv1d(dilation 3, groups 8192): its implicit
 // GEMM conv with one input channel, taps as k 0..3 of a 16-wide k tile, two
 // 8x8 f32 simdgroup MMAs per output, cast to BF16. One SIMD group per
-// channel; it then shifts the state by one row.
+// channel, over the tokens in order; the state ends holding the last 9
+// rows of [state; normed].
 kernel void qwen4_ple_conv_bf16(
     device const bfloat *normed [[buffer(0)]],
     device bfloat *state [[buffer(1)]],
     device const bfloat *w [[buffer(2)]],
     device const bfloat *gated [[buffer(3)]],
     device bfloat *hyper [[buffer(4)]],
+    constant uint &tokens [[buffer(5)]],
     uint tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]])
@@ -107,32 +114,40 @@ kernel void qwen4_ple_conv_bf16(
     const uint ch = tg * 4 + simd_gid;
     if (ch >= QWEN4_PLE_WIDTH) return;
 
-    // Rows of the window: state rows 0..8, then the new input.
+    // Rows of the window: the 9 before the token, then its input.
     bfloat rows[QWEN4_PLE_STATE + 1];
     for (uint r = 0; r < QWEN4_PLE_STATE; r++) rows[r] = state[r * QWEN4_PLE_WIDTH + ch];
-    rows[QWEN4_PLE_STATE] = normed[ch];
 
-    // A: row 0 holds the taps' inputs at k 0..3; B^T: row 0 the weights.
-    for (uint i = simd_lid; i < 64; i += 32) {
-        a[simd_gid][i] = i < 4 ? static_cast<float>(rows[3 * i]) : 0.0f;
-        b[simd_gid][i] = i < 4 ? static_cast<float>(w[ch * 4 + i]) : 0.0f;
+    for (uint t = 0; t < tokens; t++) {
+        const uint at = t * QWEN4_PLE_WIDTH + ch;
+        rows[QWEN4_PLE_STATE] = normed[at];
+
+        // A: row 0 holds the taps' inputs at k 0..3; B^T: row 0 the weights.
+        for (uint i = simd_lid; i < 64; i += 32) {
+            a[simd_gid][i] = i < 4 ? static_cast<float>(rows[3 * i]) : 0.0f;
+            b[simd_gid][i] = i < 4 ? static_cast<float>(w[ch * 4 + i]) : 0.0f;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_matrix<float, 8, 8> acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> am, bm;
+        simdgroup_load(am, a[simd_gid], 8);
+        simdgroup_load(bm, b[simd_gid], 8, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc, am, bm, acc);
+        // k 8..15: the loaders' zero padding.
+        const simdgroup_matrix<float, 8, 8> zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_multiply_accumulate(acc, zero, zero, acc);
+        simdgroup_store(acc, c[simd_gid], 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_lid == 0) {
+            const bfloat conv = static_cast<bfloat>(c[simd_gid][0]);
+            const bfloat ple = gated[at] + qwen4_silu(conv);
+            hyper[at] = hyper[at] + ple;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0; r < QWEN4_PLE_STATE; r++) rows[r] = rows[r + 1];
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_matrix<float, 8, 8> acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_matrix<float, 8, 8> am, bm;
-    simdgroup_load(am, a[simd_gid], 8);
-    simdgroup_load(bm, b[simd_gid], 8, ulong2(0, 0), true);
-    simdgroup_multiply_accumulate(acc, am, bm, acc);
-    // k 8..15: the loaders' zero padding.
-    const simdgroup_matrix<float, 8, 8> zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_multiply_accumulate(acc, zero, zero, acc);
-    simdgroup_store(acc, c[simd_gid], 8);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
     if (simd_lid == 0) {
-        const bfloat conv = static_cast<bfloat>(c[simd_gid][0]);
-        const bfloat ple = gated[ch] + qwen4_silu(conv);
-        hyper[ch] = hyper[ch] + ple;
-        for (uint r = 0; r < QWEN4_PLE_STATE; r++) state[r * QWEN4_PLE_WIDTH + ch] = rows[r + 1];
+        for (uint r = 0; r < QWEN4_PLE_STATE; r++) state[r * QWEN4_PLE_WIDTH + ch] = rows[r];
     }
 }
