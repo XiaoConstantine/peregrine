@@ -12,7 +12,8 @@ constant bool qwen4_sparse [[function_constant(1)]];
 
 // mx.fast.rms_norm(x, w) per row (rms_single_row: 4 reads per thread, f32
 // sums, then out = w * T(x * inv)). One width/4-thread threadgroup per row;
-// row r reads x + r * in_stride and writes out + out_offset + r * out_stride.
+// row r reads x + in_offset + r * in_stride and writes out + out_offset +
+// r * out_stride.
 kernel void qwen4_rms_rows_bf16(
     device const bfloat *x [[buffer(0)]],
     device const bfloat *w [[buffer(1)]],
@@ -22,6 +23,7 @@ kernel void qwen4_rms_rows_bf16(
     constant uint &in_stride [[buffer(5)]],
     constant uint &out_stride [[buffer(6)]],
     constant uint &out_offset [[buffer(7)]],
+    constant uint &in_offset [[buffer(8)]],
     uint row [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -30,7 +32,7 @@ kernel void qwen4_rms_rows_bf16(
     threadgroup float local_inv[1];
     threadgroup float local_sums[32];
 
-    x += row * in_stride + lid * 4;
+    x += in_offset + row * in_stride + lid * 4;
     float v[4];
     float acc = 0;
     for (uint i = 0; i < 4; i++) {
@@ -56,7 +58,8 @@ kernel void qwen4_rms_rows_bf16(
 
 // mx.fast.rope (rope_single, non-traditional, forward, scale 1) in place on
 // the first 64 dims of each row: thread (i, r) rotates dims i and i + 32 of
-// row x + base + r * stride at position `pos`. log2_base is log2(theta).
+// row x + base + r * stride at position pos + r / per_pos, as MLX's rope
+// does for row r / per_pos of a sequence. log2_base is log2(theta).
 kernel void qwen4_rope_bf16(
     device bfloat *x [[buffer(0)]],
     constant int &pos [[buffer(1)]],
@@ -64,6 +67,7 @@ kernel void qwen4_rope_bf16(
     constant uint &base [[buffer(3)]],
     constant float &log2_base [[buffer(4)]],
     constant uint &rows [[buffer(5)]],
+    constant uint &per_pos [[buffer(6)]],
     uint tid [[thread_position_in_grid]])
 {
     const uint i = tid % 32;
@@ -71,7 +75,10 @@ kernel void qwen4_rope_bf16(
     if (r >= rows) return;
     const float d = static_cast<float>(i) / static_cast<float>(32);
     const float inv_freq = metal::exp2(-d * log2_base);
-    const float L = 1.0f * static_cast<float>(pos);
+    // Over several positions MLX's rope adds the row to the offset as uint
+    // (rope.metal: pos.y + offset), so a negative position wraps to near
+    // 2^32; rope_single, for one position, keeps it signed.
+    const float L = 1.0f * (rows > per_pos ? static_cast<float>(uint(pos) + r / per_pos) : static_cast<float>(pos));
     const float theta = L * inv_freq;
     const float costheta = metal::fast::cos(theta);
     const float sintheta = metal::fast::sin(theta);
@@ -84,33 +91,38 @@ kernel void qwen4_rope_bf16(
     row[i + 32] = static_cast<bfloat>(rx2);
 }
 
-// dst[dst_offset + r * dst_stride + c] = src[src_offset + r * width + c].
+// dst[dst_offset + r * dst_stride + c] = src[src_offset + r * src_stride + c].
 kernel void qwen4_copy_rows_bf16(
     device const bfloat *src [[buffer(0)]],
     device bfloat *dst [[buffer(1)]],
     constant uint &width [[buffer(2)]],
     constant uint &src_offset [[buffer(3)]],
-    constant uint &dst_stride [[buffer(4)]],
-    constant uint &dst_offset [[buffer(5)]],
-    constant uint &count [[buffer(6)]],
+    constant uint &src_stride [[buffer(4)]],
+    constant uint &dst_stride [[buffer(5)]],
+    constant uint &dst_offset [[buffer(6)]],
+    constant uint &count [[buffer(7)]],
     uint tid [[thread_position_in_grid]])
 {
     if (tid >= count) return;
     const uint r = tid / width;
     const uint c = tid % width;
-    dst[dst_offset + r * dst_stride + c] = src[src_offset + tid];
+    dst[dst_offset + r * dst_stride + c] = src[src_offset + r * src_stride + c];
 }
 
-// The indexer's block key for the window of 4 raw keys ending at `pos`
-// (rows before 0 are zeros): f32 mean as MLX's col_reduce_small sums it (each
+// The indexer's block key for each window of 4 raw keys ending at pos + r,
+// r < rows, into pooled row r (rows before 0 are zeros): f32 mean as MLX's col_reduce_small sums it (each
 // row added to 0, then rows 1..3 added in order), times 1/4, to BF16.
 kernel void qwen4_index_pool_bf16(
     device const bfloat *keys [[buffer(0)]],
     device bfloat *pooled [[buffer(1)]],
-    constant int &pos [[buffer(2)]],
-    uint d [[thread_position_in_grid]])
+    constant int &first [[buffer(2)]],
+    constant uint &n_rows [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
 {
-    if (d >= 128) return;
+    const uint d = tid % 128;
+    const uint r = tid / 128;
+    if (r >= n_rows) return;
+    const int pos = first + int(r);
     float rows[4];
     for (int j = 0; j < 4; j++) {
         const int t = pos - 3 + j;
@@ -120,12 +132,15 @@ kernel void qwen4_index_pool_bf16(
     float total = rows[0];
     for (int j = 1; j < 4; j++) total = rows[j] + total;
     const float mean = total * 0.25f;
-    pooled[d] = bfloat(mean);
+    pooled[r * 128 + d] = bfloat(mean);
 }
 
 // sdpa_vector (kernels/sdpa_vector.h; MIT, see LICENSE-MLX) for D = V = 256,
-// one query token, no mask, no sinks, no window: one 1024-thread threadgroup
-// per query head. Key i of KV head h is k + h * head_stride + i * 256.
+// 16 query heads, no mask, no sinks, no window: one 1024-thread threadgroup
+// per query row and head. Key i of KV head h is k + h * head_stride + i * 256.
+// Queries and outputs are [rows, 16, 256]; threadgroup g is row g / 16, head
+// g % 16. Over several rows it is MLX's do_causal: row s reads keys up to
+// N - rows + s, which skips the same keys in the same order as MLX's test.
 kernel void qwen4_sdpa_vector_bf16(
     device const bfloat *queries [[buffer(0)]],
     device const bfloat *keys [[buffer(1)]],
@@ -136,7 +151,8 @@ kernel void qwen4_sdpa_vector_bf16(
     constant uint &head_stride [[buffer(6)]],
     constant float &scale [[buffer(7)]],
     device const uint *rows [[buffer(8), function_constant(qwen4_sparse)]],
-    uint head [[threadgroup_position_in_grid]],
+    uint group [[threadgroup_position_in_grid]],
+    uint groups [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]])
 {
@@ -154,18 +170,19 @@ kernel void qwen4_sdpa_vector_bf16(
     threadgroup U max_scores[BN];
     threadgroup U sum_exp_scores[BN];
 
-    const int kv_head_idx = head / gqa_factor;
-    queries += head * D + simd_lid * qk_per_thread;
+    const int kv_head_idx = (group % 16) / gqa_factor;
+    const int last = N - int(groups / 16) + int(group / 16);
+    queries += group * D + simd_lid * qk_per_thread;
     keys += kv_head_idx * head_stride + simd_lid * qk_per_thread;
     values += kv_head_idx * head_stride + simd_lid * v_per_thread;
-    out += head * D + simd_gid * v_per_thread;
+    out += group * D + simd_gid * v_per_thread;
 
     for (int i = 0; i < qk_per_thread; i++) q[i] = static_cast<U>(scale) * queries[i];
     for (int i = 0; i < v_per_thread; i++) o[i] = 0;
 
     U max_score = -FLT_MAX; // Limits<float>::finite_min
     U sum_exp_score = 0;
-    for (int i = simd_gid; i < N; i += BN) {
+    for (int i = simd_gid; i <= last; i += BN) {
         const uint row = qwen4_sparse ? rows[i] : uint(i);
         if (row == ~0u) continue;
         for (int j = 0; j < qk_per_thread; j++) k[j] = keys[row * D + j];
@@ -456,15 +473,42 @@ kernel void qwen4_index_select(
     }
 }
 
-// out[h, d] = attn[h, d] * sigmoid(gate), the gate being dims 256..511 of
-// q_proj's 512-wide head h; both BF16.
+// out[r, h, d] = attn[r, h, d] * sigmoid(gate), the gate being dims
+// 256..511 of q_proj's 512-wide head h of row r; both BF16.
 kernel void qwen4_attn_gate_bf16(
     device const bfloat *attn [[buffer(0)]],
     device const bfloat *qg [[buffer(1)]],
     device bfloat *out [[buffer(2)]],
+    constant uint &count [[buffer(3)]],
     uint i [[thread_position_in_grid]])
 {
-    if (i >= 16 * 256) return;
+    if (i >= count) return;
     const bfloat g = qwen4_sigmoid(qg[(i / 256) * 512 + 256 + i % 256]);
     out[i] = attn[i] * g;
+}
+
+// q * bfloat(scale), as fast.cpp's unfused SDPA scales q before q kᵀ.
+kernel void qwen4_scale_bf16(
+    device const bfloat *x [[buffer(0)]],
+    device bfloat *out [[buffer(1)]],
+    constant float &scale [[buffer(2)]],
+    constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i < count) out[i] = x[i] * bfloat(scale);
+}
+
+// fast.cpp's causal mask on scores [heads, rows, keys]: where(q_idx >= k_idx,
+// scores, finfo(bfloat16).min), with q_idx = keys - rows + row.
+kernel void qwen4_causal_mask_bf16(
+    device bfloat *scores [[buffer(0)]],
+    constant uint &keys [[buffer(1)]],
+    constant uint &rows [[buffer(2)]],
+    constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= count) return;
+    const uint key = i % keys;
+    const uint row = (i / keys) % rows;
+    if (key > keys - rows + row) scores[i] = as_type<bfloat>(ushort(0xff7f));
 }

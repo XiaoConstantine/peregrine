@@ -1,4 +1,4 @@
-//! Qwen4 full attention for one decode token (mlx-lm qwen4_exp Attention;
+//! Qwen4 full attention (mlx-lm qwen4_exp Attention;
 //! kernels in qwen4_attn.metal and qwen4_linear.metal). While the context
 //! fits the 2048-token indexer budget every key is read. Past it, the indexer
 //! scores each complete block of 4 keys, and attention reads the 512 best
@@ -13,6 +13,11 @@
 //! the GPU class. The two round differently. `encode` picks the route first,
 //! then refuses, before it writes any cache, when that route's pipelines
 //! cannot launch MLX's threadgroups.
+//!
+//! `encodeRows` runs one mlx-lm call over several prompt tokens (mask
+//! "causal"), as prefill does: sdpa_vector over up to 4 rows, else MLX's
+//! unfused q kᵀ, softmax, probs v with its own GEMM and softmax kernels
+//! (qwen4_prefill_attn.metal). It refuses the routes that are not ported.
 
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
@@ -67,6 +72,17 @@ pub const Pipelines = struct {
     scores: metal.Pipeline,
     select: metal.Pipeline,
     gate: metal.Pipeline,
+    /// Attention over several rows (qwen4_prefill_attn.metal): MLX's steel
+    /// GEMMs by M and N (q kᵀ) or M and K (probs v) alignment, its precise
+    /// softmax, and the q scale and causal mask before them.
+    gemm_nt: [4]metal.Pipeline,
+    gemm_nn: [4]metal.Pipeline,
+    softmax: metal.Pipeline,
+    /// Threads per threadgroup the softmax pipeline allows.
+    softmax_limit: usize,
+    scale: metal.Pipeline,
+    mask: metal.Pipeline,
+    family: gpu.Family,
     linear: linear.Pipelines,
 
     pub fn init(device: *metal.Device, library: metal.Library) !Pipelines {
@@ -96,6 +112,33 @@ pub const Pipelines = struct {
         errdefer sdpa_merge.destroy();
         var gate = try device.createPipeline(library, "qwen4_attn_gate_bf16");
         errdefer gate.destroy();
+        var gemm_nt: [4]metal.Pipeline = undefined;
+        var gemm_nn: [4]metal.Pipeline = undefined;
+        for ([_]*[4]metal.Pipeline{ &gemm_nt, &gemm_nn }, [_][*:0]const u8{
+            "steel_gemm_fused_nt_bfloat16_bfloat16_bm64_bn64_bk16_wm2_wn2",
+            "steel_gemm_fused_nn_bfloat16_bfloat16_bm64_bn64_bk16_wm2_wn2",
+        }, 0..) |set, name, j| {
+            errdefer if (j == 1) for (&gemm_nt) |*g| g.destroy();
+            for (set, 0..) |*g, i| {
+                errdefer for (set[0..i]) |*done| done.destroy();
+                // has_batch, no C source; then alignment: nt varies M and N
+                // (K = 256 aligns), nn varies M and K (N = 256 aligns).
+                const a0 = i & 2 != 0;
+                const a1 = i & 1 != 0;
+                g.* = try device.createPipelineWithBoolConstants(library, name, &.{
+                    .{ .index = 10, .value = true }, .{ .index = 100, .value = false },                    .{ .index = 110, .value = false },
+                    .{ .index = 200, .value = a0 },  .{ .index = 201, .value = if (j == 0) a1 else true }, .{ .index = 202, .value = if (j == 0) true else a1 },
+                });
+            }
+        }
+        errdefer for (&gemm_nt) |*g| g.destroy();
+        errdefer for (&gemm_nn) |*g| g.destroy();
+        var softmax = try device.createPipeline(library, "block_softmax_precise_bfloat16");
+        errdefer softmax.destroy();
+        var scale = try device.createPipeline(library, "qwen4_scale_bf16");
+        errdefer scale.destroy();
+        var mask = try device.createPipeline(library, "qwen4_causal_mask_bf16");
+        errdefer mask.destroy();
         const family = gpu.Family.of(device);
         return .{
             .class = family.class,
@@ -115,6 +158,13 @@ pub const Pipelines = struct {
             .scores = scores,
             .select = select,
             .gate = gate,
+            .gemm_nt = gemm_nt,
+            .gemm_nn = gemm_nn,
+            .softmax = softmax,
+            .softmax_limit = softmax.maxThreads(),
+            .scale = scale,
+            .mask = mask,
+            .family = family,
             .linear = try linear.Pipelines.init(device, library),
         };
     }
@@ -132,6 +182,11 @@ pub const Pipelines = struct {
         self.scores.destroy();
         self.select.destroy();
         self.gate.destroy();
+        for (&self.gemm_nt) |*g| g.destroy();
+        for (&self.gemm_nn) |*g| g.destroy();
+        self.softmax.destroy();
+        self.scale.destroy();
+        self.mask.destroy();
         self.linear.deinit();
     }
 };
@@ -179,19 +234,23 @@ fn attend(ws: *metal.Workspace, p: Pipelines, blocks: u32, q: metal.Buffer, cach
     return partials;
 }
 
-fn rmsRows(ws: *metal.Workspace, p: Pipelines, x: metal.Buffer, w: metal.Buffer, out: metal.Buffer, width: u32, rows: u32, in_stride: u32, out_stride: u32, out_offset: u32) !void {
+/// Row r of `rows`: x + in_offset + r * in_stride normalized into
+/// out + out_offset + r * out_stride (offsets and strides in elements).
+fn rmsRows(ws: *metal.Workspace, p: Pipelines, x: metal.Buffer, w: metal.Buffer, out: metal.Buffer, width: u32, rows: u32, in_stride: u32, out_stride: u32, out_offset: u32, in_offset: u32) !void {
     try ws.cmd.dispatch1DWithThreadgroup(p.rms, &.{
-        x,                    w,                        out,                       try ws.f32buf(eps),
-        try ws.u32buf(width), try ws.u32buf(in_stride), try ws.u32buf(out_stride), try ws.u32buf(out_offset),
+        x,                        w,                        out,                       try ws.f32buf(eps),
+        try ws.u32buf(width),     try ws.u32buf(in_stride), try ws.u32buf(out_stride), try ws.u32buf(out_offset),
+        try ws.u32buf(in_offset),
     }, rows * (width / 4), width / 4);
 }
 
-fn ropeRows(ws: *metal.Workspace, p: Pipelines, x: metal.Buffer, pos: i32, stride: u32, base: u32, rows: u32) !void {
-    try ws.cmd.dispatch1D(p.rope, &.{ x, try ws.valueBuf(i32, pos), try ws.u32buf(stride), try ws.u32buf(base), try ws.f32buf(log2_theta), try ws.u32buf(rows) }, rows * 32);
+/// Ropes `rows` rows of x + base, `stride` apart, at pos + r / per_pos.
+fn ropeRows(ws: *metal.Workspace, p: Pipelines, x: metal.Buffer, pos: i32, stride: u32, base: u32, rows: u32, per_pos: u32) !void {
+    try ws.cmd.dispatch1D(p.rope, &.{ x, try ws.valueBuf(i32, pos), try ws.u32buf(stride), try ws.u32buf(base), try ws.f32buf(log2_theta), try ws.u32buf(rows), try ws.u32buf(per_pos) }, rows * 32);
 }
 
-fn copyRows(ws: *metal.Workspace, p: Pipelines, src: metal.Buffer, dst: metal.Buffer, width: u32, rows: u32, src_offset: u32, dst_stride: u32, dst_offset: u32) !void {
-    try ws.cmd.dispatch1D(p.copy, &.{ src, dst, try ws.u32buf(width), try ws.u32buf(src_offset), try ws.u32buf(dst_stride), try ws.u32buf(dst_offset), try ws.u32buf(rows * width) }, rows * width);
+fn copyRows(ws: *metal.Workspace, p: Pipelines, src: metal.Buffer, dst: metal.Buffer, width: u32, rows: u32, src_offset: u32, src_stride: u32, dst_stride: u32, dst_offset: u32) !void {
+    try ws.cmd.dispatch1D(p.copy, &.{ src, dst, try ws.u32buf(width), try ws.u32buf(src_offset), try ws.u32buf(src_stride), try ws.u32buf(dst_stride), try ws.u32buf(dst_offset), try ws.u32buf(rows * width) }, rows * width);
 }
 
 /// y[2048] = attention(x[2048]) for the token at position `pos`, which the
@@ -222,25 +281,25 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
     try linear.encode(ws, p.linear, sa.v_proj, x, v);
     try linear.encode(ws, p.linear, sa.index_qk_proj, x, iqk);
     ws.barrier();
-    try rmsRows(ws, p, qg, sa.q_norm, q, head_dim, heads, 2 * head_dim, head_dim, 0);
-    try rmsRows(ws, p, k, sa.k_norm, cache.keys, head_dim, kv_heads, head_dim, kv_stride, pos * head_dim);
-    try copyRows(ws, p, v, cache.values, head_dim, kv_heads, 0, kv_stride, pos * head_dim);
-    try copyRows(ws, p, iqk, cache.index_keys, index_dim, 1, index_heads * index_dim, 0, pos * index_dim);
+    try rmsRows(ws, p, qg, sa.q_norm, q, head_dim, heads, 2 * head_dim, head_dim, 0, 0);
+    try rmsRows(ws, p, k, sa.k_norm, cache.keys, head_dim, kv_heads, head_dim, kv_stride, pos * head_dim, 0);
+    try copyRows(ws, p, v, cache.values, head_dim, kv_heads, 0, head_dim, kv_stride, pos * head_dim);
+    try copyRows(ws, p, iqk, cache.index_keys, index_dim, 1, index_heads * index_dim, 0, 0, pos * index_dim);
     ws.barrier();
-    try ropeRows(ws, p, q, @intCast(pos), head_dim, 0, heads);
-    try ropeRows(ws, p, cache.keys, @intCast(pos), kv_stride, pos * head_dim, kv_heads);
-    try ws.cmd.dispatch1D(p.pool, &.{ cache.index_keys, pooled, try ws.valueBuf(i32, @intCast(pos)) }, index_dim);
+    try ropeRows(ws, p, q, @intCast(pos), head_dim, 0, heads, heads);
+    try ropeRows(ws, p, cache.keys, @intCast(pos), kv_stride, pos * head_dim, kv_heads, kv_heads);
+    try ws.cmd.dispatch1D(p.pool, &.{ cache.index_keys, pooled, try ws.valueBuf(i32, @intCast(pos)), try ws.u32buf(1) }, index_dim);
     ws.barrier();
     var partials: [3]metal.Buffer = undefined;
     if (sparse) {
         // The block key of the window ending at `pos`, roped at its first
         // token, and the indexer query: the scores read both.
         const iq = try ws.scratch(index_heads * index_dim * 2);
-        try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, 1, index_dim, 0, pos * index_dim);
-        try rmsRows(ws, p, iqk, sa.index_q_norm, iq, index_dim, index_heads, index_dim, index_dim, 0);
+        try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, 1, index_dim, 0, pos * index_dim, 0);
+        try rmsRows(ws, p, iqk, sa.index_q_norm, iq, index_dim, index_heads, index_dim, index_dim, 0, 0);
         ws.barrier();
-        try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, 0, pos * index_dim, 1);
-        try ropeRows(ws, p, iq, @intCast(pos), index_dim, 0, index_heads);
+        try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, 0, pos * index_dim, 1, 1);
+        try ropeRows(ws, p, iq, @intCast(pos), index_dim, 0, index_heads, index_heads);
         ws.barrier();
         const n_blocks = (pos + 1) / 4;
         const scores = try ws.scratch(n_blocks * 4);
@@ -254,17 +313,188 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
     } else {
         partials = try attend(ws, p, blocks, q, cache, pos + 1, null, attn);
         // The block key of the window ending at `pos`, roped at its first token.
-        try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, 1, index_dim, 0, pos * index_dim);
+        try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, 1, index_dim, 0, pos * index_dim, 0);
         ws.barrier();
     }
     if (blocks != 0) {
         try ws.cmd.dispatch1DWithThreadgroup(p.sdpa_merge, &.{ partials[0], partials[1], partials[2], attn, try ws.valueBuf(i32, @intCast(blocks)) }, heads * 1024, 1024);
         ws.barrier();
     }
-    try ws.cmd.dispatch1D(p.gate, &.{ attn, qg, gated }, heads * head_dim);
-    if (!sparse) try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, 0, pos * index_dim, 1);
+    try ws.cmd.dispatch1D(p.gate, &.{ attn, qg, gated, try ws.u32buf(heads * head_dim) }, heads * head_dim);
+    if (!sparse) try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, 0, pos * index_dim, 1, 1);
     ws.barrier();
     try linear.encode(ws, p.linear, sa.o_proj, gated, y);
+}
+
+/// MLX's attention route for `rows` query rows (2 or more) after `pos`
+/// cached tokens, with mask "causal" (scaled_dot_product_attention.cpp
+/// use_fallback, fast.cpp): sdpa_vector while rows * 8 <= 32, else the
+/// unfused q kᵀ, softmax, probs v. Null where MLX's route is not ported:
+/// past the indexer budget (a key mask), sdpa_vector_2pass, sdpa_split
+/// (5-8 rows over 128 or more keys), the fused full kernel (2048 rows over
+/// as many keys), NAX GEMMs, other GPU classes' GEMM tiles ('g', 'p', 'd'),
+/// and gemv_wide, which takes q kᵀ from generation 15 below 16 rows; and
+/// where the softmax pipeline cannot launch MLX's threadgroup. So on the
+/// test Mac's medium class the ported routes reach every prompt up to the
+/// budget; on 'g', 'p' and 'd' only up to 4 rows.
+pub const RowsRoute = enum { vector, unfused };
+
+fn rowsRoute(p: Pipelines, pos: u32, rows: u32) ?RowsRoute {
+    const keys = pos + rows;
+    if (rows < 2 or keys > index_budget) return null;
+    if (rows * (heads / kv_heads) <= 32) {
+        return if ((sdpaBlocks(p.class, p.limits, keys) orelse 1) == 0) .vector else null;
+    }
+    if (rows <= 8 and keys >= 128) return null;
+    if (p.family.nax() or (rows >= 2048 and pos == 0)) return null;
+    // GEMM_TPARAM_MACRO: 'g', 'p' and 'd' take other tiles.
+    if (p.class == 'g' or p.class == 'p' or p.class == 'd') return null;
+    if (p.family.gen >= 15 and rows <= 15) return null;
+    if (softmaxGroup(keys) > p.softmax_limit) return null;
+    return .unfused;
+}
+
+/// softmax.cpp's threadgroup for a row of `keys`: 4 reads per thread, whole
+/// SIMD groups.
+fn softmaxGroup(keys: u32) u32 {
+    return 32 * (((keys + 3) / 4 + 31) / 32);
+}
+
+const GemmParams = extern struct {
+    m: i32,
+    n: i32,
+    k: i32,
+    lda: i32,
+    ldb: i32,
+    ldd: i32,
+    tiles_n: i32,
+    tiles_m: i32,
+    batch_stride_a: i64 = 0,
+    batch_stride_b: i64 = 0,
+    batch_stride_d: i64,
+    swizzle_log: i32 = 0,
+    k_iterations: i32,
+    batch_ndim: i32 = 2,
+};
+
+/// MLX's steel GEMM over the 16 query heads as batch [2 KV heads, 8]: A at
+/// a + kv * a_strides[0] + g * a_strides[1]; B the KV head's cache rows,
+/// shared by its 8 query heads; D at d + head * d_stride.
+fn gemm(ws: *metal.Workspace, pipeline: metal.Pipeline, a: metal.Buffer, b: metal.Buffer, d: metal.Buffer, params: GemmParams, a_strides: [2]i64, b_stride: i64) !void {
+    const bindings = [_]metal.IndexedBuffer{
+        .{ .index = 0, .buffer = a },
+        .{ .index = 1, .buffer = b },
+        .{ .index = 3, .buffer = d },
+        .{ .index = 4, .buffer = try ws.valueBuf(GemmParams, params) },
+        .{ .index = 6, .buffer = try ws.valueBuf([2]i32, .{ kv_heads, heads / kv_heads }) },
+        .{ .index = 7, .buffer = try ws.valueBuf([4]i64, .{ a_strides[0], a_strides[1], b_stride, 0 }) },
+    };
+    try ws.cmd.dispatchThreadgroups3D(pipeline, &bindings, .{
+        .x = @intCast(params.tiles_n),
+        .y = @intCast(params.tiles_m),
+        .z = heads,
+    }, .{ .x = 32, .y = 2, .z = 2 });
+}
+
+/// y[rows, 2048] = attention(x[rows, 2048]) for the tokens at positions
+/// pos.., which the caches hold `pos` tokens before, as one mlx-lm call
+/// over `rows` tokens does. Writes those rows of every cache.
+pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, rows: u32, x: metal.Buffer, y: metal.Buffer) !void {
+    if (rows == 1) return encode(ws, p, sa, cache, pos, x, y);
+    if (sa.q_proj.out_dim != heads * head_dim * 2 or sa.k_proj.out_dim != kv_heads * head_dim or
+        sa.index_qk_proj.out_dim != (index_heads + 1) * index_dim or sa.o_proj.in_dim != heads * head_dim)
+        return error.InvalidAttention;
+    if (pos + rows > cache.capacity) return error.ContextFull;
+    const kind = rowsRoute(p, pos, rows) orelse return error.AttentionRouteNotPorted;
+    if (cache.keys.length < kv_heads * cache.capacity * head_dim * 2 or cache.values.length < kv_heads * cache.capacity * head_dim * 2 or
+        cache.index_keys.length < cache.capacity * index_dim * 2 or cache.index_values.length < cache.capacity * index_dim * 2)
+        return error.InputBufferTooSmall;
+
+    const keys = pos + rows;
+    const kv_stride = cache.capacity * head_dim;
+    const width = heads * head_dim;
+    const qg = try ws.scratch(rows * width * 2 * 2);
+    const k = try ws.scratch(rows * kv_heads * head_dim * 2);
+    const v = try ws.scratch(rows * kv_heads * head_dim * 2);
+    const iqk = try ws.scratch(rows * (index_heads + 1) * index_dim * 2);
+    const q = try ws.scratch(rows * width * 2);
+    const pooled = try ws.scratch(rows * index_dim * 2);
+    const attn = try ws.scratch(rows * width * 2);
+    // q is dead after attention: the gate writes into it.
+    const gated = q;
+
+    try linear.encodeRows(ws, p.linear, sa.q_proj, x, rows, qg);
+    try linear.encodeRows(ws, p.linear, sa.k_proj, x, rows, k);
+    try linear.encodeRows(ws, p.linear, sa.v_proj, x, rows, v);
+    try linear.encodeRows(ws, p.linear, sa.index_qk_proj, x, rows, iqk);
+    ws.barrier();
+    try rmsRows(ws, p, qg, sa.q_norm, q, head_dim, rows * heads, 2 * head_dim, head_dim, 0, 0);
+    for (0..kv_heads) |h| {
+        // KV head h of each row into the cache rows pos.. of head h.
+        const g: u32 = @intCast(h);
+        try rmsRows(ws, p, k, sa.k_norm, cache.keys, head_dim, rows, kv_heads * head_dim, head_dim, g * kv_stride + pos * head_dim, g * head_dim);
+        try copyRows(ws, p, v, cache.values, head_dim, rows, g * head_dim, kv_heads * head_dim, head_dim, g * kv_stride + pos * head_dim);
+    }
+    try copyRows(ws, p, iqk, cache.index_keys, index_dim, rows, index_heads * index_dim, (index_heads + 1) * index_dim, index_dim, pos * index_dim);
+    ws.barrier();
+    try ropeRows(ws, p, q, @intCast(pos), head_dim, 0, rows * heads, heads);
+    for (0..kv_heads) |g| try ropeRows(ws, p, cache.keys, @intCast(pos), head_dim, @as(u32, @intCast(g)) * kv_stride + pos * head_dim, rows, 1);
+    try ws.cmd.dispatch1D(p.pool, &.{ cache.index_keys, pooled, try ws.valueBuf(i32, @intCast(pos)), try ws.u32buf(rows) }, rows * index_dim);
+    ws.barrier();
+    // Block keys: the window ending at each row, roped at its first token.
+    try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, rows, index_dim, index_dim, pos * index_dim, 0);
+    switch (kind) {
+        .vector => try ws.cmd.dispatch1DWithThreadgroup(p.sdpa, &.{
+            q,                                      cache.keys,                           cache.values,             attn,
+            try ws.valueBuf(i32, heads / kv_heads), try ws.valueBuf(i32, @intCast(keys)), try ws.u32buf(kv_stride), try ws.f32buf(1.0 / 16.0),
+        }, rows * heads * 1024, 1024),
+        .unfused => {
+            // scores [16, rows, keys] = (q / 16) kᵀ; causal mask; softmax
+            // over keys; attn [rows, 16, 256] = probs v.
+            // `attn` holds q / 16 until probs v overwrites it.
+            const qs = attn;
+            const scores = try ws.scratch(heads * rows * keys * 2);
+            try ws.cmd.dispatch1D(p.scale, &.{ q, qs, try ws.f32buf(1.0 / 16.0), try ws.u32buf(rows * width) }, rows * width);
+            ws.barrier();
+            const tiles_m: i32 = @intCast((rows + 63) / 64);
+            const m_aligned: usize = @intFromBool(rows % 64 == 0);
+            try gemm(ws, p.gemm_nt[m_aligned * 2 + @intFromBool(keys % 64 == 0)], qs, cache.keys, scores, .{
+                .m = @intCast(rows),
+                .n = @intCast(keys),
+                .k = head_dim,
+                .lda = width,
+                .ldb = head_dim,
+                .ldd = @intCast(keys),
+                .tiles_n = @intCast((keys + 63) / 64),
+                .tiles_m = tiles_m,
+                .batch_stride_d = rows * keys,
+                .k_iterations = head_dim / 16,
+            }, .{ (heads / kv_heads) * head_dim, head_dim }, kv_stride);
+            ws.barrier();
+            try ws.cmd.dispatch1D(p.mask, &.{ scores, try ws.u32buf(keys), try ws.u32buf(rows), try ws.u32buf(heads * rows * keys) }, heads * rows * keys);
+            ws.barrier();
+            const group = softmaxGroup(keys);
+            try ws.cmd.dispatch1DWithThreadgroup(p.softmax, &.{ scores, scores, try ws.valueBuf(i32, @intCast(keys)) }, heads * rows * group, group);
+            ws.barrier();
+            try gemm(ws, p.gemm_nn[m_aligned * 2 + @intFromBool(keys % 16 == 0)], scores, cache.values, attn, .{
+                .m = @intCast(rows),
+                .n = head_dim,
+                .k = @intCast(keys),
+                .lda = @intCast(keys),
+                .ldb = head_dim,
+                .ldd = width,
+                .tiles_n = head_dim / 64,
+                .tiles_m = tiles_m,
+                .batch_stride_d = head_dim,
+                .k_iterations = @intCast(keys / 16),
+            }, .{ (heads / kv_heads) * rows * keys, rows * keys }, kv_stride);
+        },
+    }
+    ws.barrier();
+    try ws.cmd.dispatch1D(p.gate, &.{ attn, qg, gated, try ws.u32buf(rows * width) }, rows * width);
+    try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
+    ws.barrier();
+    try linear.encodeRows(ws, p.linear, sa.o_proj, gated, rows, y);
 }
 
 test "decode attention takes MLX's route for each GPU class" {
@@ -373,6 +603,122 @@ test "sparse attention decode matches mlx-lm past the indexer budget" {
     try expectGolden('s', 2079, 2084, @embedFile("testdata/attention-mlx-sparse-s.bin"));
 }
 
+test "attention over several rows takes MLX's route" {
+    const full: Limits = .{ .single = 1024, .first = 1024, .merge = 1024 };
+    const v27: Pipelines = blk: {
+        var p: Pipelines = undefined;
+        p.class = '7';
+        p.limits = full;
+        p.softmax_limit = 1024;
+        p.family = gpu.Family.parse("air64_v27");
+        break :blk p;
+    };
+    // Each row: cached tokens, rows, and MLX's route.
+    const cases = .{
+        .{ 0, 2, .vector }, .{ 0, 4, .vector },  .{ 1020, 4, .vector },  .{ 0, 5, .unfused }, .{ 119, 8, .unfused },
+        .{ 120, 8, null },  .{ 0, 9, .unfused }, .{ 0, 2047, .unfused }, .{ 0, 2048, null },  .{ 1, 2048, null },
+    };
+    inline for (cases) |c| try std.testing.expectEqual(@as(?RowsRoute, c[2]), rowsRoute(v27, c[0], c[1]));
+    var p = v27;
+    // Max and Ultra take sdpa_vector_2pass from 1024 keys.
+    p.class = 's';
+    p.family = gpu.Family.parse("applegpu_g14s");
+    try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 1020, 4));
+    try std.testing.expectEqual(@as(?RowsRoute, .unfused), rowsRoute(p, 0, 9));
+    // gemv_wide takes q kᵀ below 16 rows from generation 15.
+    p.family = gpu.Family.parse("applegpu_g15s");
+    try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 15));
+    try std.testing.expectEqual(@as(?RowsRoute, .unfused), rowsRoute(p, 0, 16));
+    // Other GEMM tiles on 'g', 'p' and 'd'; NAX GEMMs.
+    p.class = 'g';
+    try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 16));
+    try std.testing.expectEqual(@as(?RowsRoute, .vector), rowsRoute(p, 0, 4));
+    p.class = 's';
+    p.family = gpu.Family.parse("applegpu_g17s");
+    try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 16));
+    p.family = gpu.Family.parse("air64_v27");
+    p.limits.single = 1023;
+    try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 4));
+    // The softmax threadgroup for 1025 keys is 288 threads.
+    p.softmax_limit = 256;
+    try std.testing.expectEqual(@as(?RowsRoute, .unfused), rowsRoute(p, 1008, 16));
+    try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 1009, 16));
+}
+
+test "attention over several rows matches mlx-lm bit for bit" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    // The digests come from mlx 0.32.5 on a generation-2 GPU (air64_v27).
+    const f = gpu.Family.of(&device);
+    if (f.gen != 2 or f.class != '7') return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var p = try Pipelines.init(&device, library);
+    defer p.deinit();
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+
+    // The draw order and digests match testdata/attention_rows_golden.py.
+    const cases = [_]struct { u32, u32, *const [64]u8 }{
+        .{ 0, 2, "341b5e243dbefb4e9b4971530a7ae2fdd21450c74e531d8e862c28594531cabe" },
+        .{ 0, 4, "75e7b20583a7fc29f02a0c163541461273268d4760d82ce8c1b486ddb7f117f5" },
+        .{ 0, 5, "a4615dfb3c29c614c248dbb6d622dba2d3a3db644cf75357454e8093a93685cb" },
+        .{ 0, 14, "ef55625022310db24fabe2572d321076f3300aac944c24362c968a4731b9983b" },
+        .{ 0, 20, "117559b7164c3bdee89f3d714d2704eba0b7f27d1db932e418f21bd00af91764" },
+        .{ 0, 64, "56260671e036bd236764f35644844dbde62bf168a3b435ef3e7c9cc9dca671c1" },
+        .{ 0, 65, "56d442abfb43f8843567814558b4a20c75b0c5bd2f9100cfbdf1a76466632c68" },
+        .{ 0, 128, "1ecc1c90463be150c88e33053922dce7b402ea12d1b4f4cfe983afc6e159b0ff" },
+        .{ 50, 3, "b649df671f768eecdb33f780bb8ebafc7136d4690cd4e2e8fd26d609c46db944" },
+        .{ 100, 20, "9f10604ba8931aeabe39be52dc024c8b3c3923941832e38dee92f2bce970cb28" },
+        .{ 120, 9, "84daba932396aba7efa16d930a1cb7d0c2673260f53344f2d56770ec0536067a" },
+    };
+    const capacity = 256;
+    var bufs: inputs.Buffers = .{ .device = &device };
+    defer bufs.deinit();
+    var rng: inputs.Stream = .{ .s = 0x515341 };
+    const sa = try drawLayer(&bufs, &rng);
+    const y = try bufs.alloc(128 * hidden * 2);
+    for (cases) |c| {
+        const prefix, const rows, const want = c;
+        var case_bufs: inputs.Buffers = .{ .device = &device };
+        defer case_bufs.deinit();
+        const x = try case_bufs.bf16(&rng, rows * hidden, 125, 4, null);
+        const cache: Cache = if (prefix > 0) .{
+            .keys = try case_bufs.bf16(&rng, kv_heads * capacity * head_dim, 125, 4, null),
+            .values = try case_bufs.bf16(&rng, kv_heads * capacity * head_dim, 125, 4, null),
+            .index_keys = try case_bufs.bf16(&rng, capacity * index_dim, 105, 40, null),
+            .index_values = try case_bufs.bf16(&rng, capacity * index_dim, 125, 4, null),
+            .capacity = capacity,
+        } else .{
+            .keys = try case_bufs.alloc(kv_heads * capacity * head_dim * 2),
+            .values = try case_bufs.alloc(kv_heads * capacity * head_dim * 2),
+            .index_keys = try case_bufs.alloc(capacity * index_dim * 2),
+            .index_values = try case_bufs.alloc(capacity * index_dim * 2),
+            .capacity = capacity,
+        };
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encodeRows(&ws, p, &sa, cache, prefix, rows, x, y);
+        try ws.commitAndWait();
+
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(y.slice(u8)[0 .. rows * hidden * 2]);
+        for ([_]metal.Buffer{ cache.keys, cache.values }) |b| {
+            for (0..kv_heads) |kv| h.update(b.slice(u8)[(kv * capacity + prefix) * head_dim * 2 ..][0 .. rows * head_dim * 2]);
+        }
+        for ([_]metal.Buffer{ cache.index_keys, cache.index_values }) |b| h.update(b.slice(u8)[prefix * index_dim * 2 ..][0 .. rows * index_dim * 2]);
+        const digest = std.fmt.bytesToHex(h.finalResult(), .lower);
+        std.testing.expectEqualStrings(want, &digest) catch |err| {
+            std.debug.print("{d} rows after {d} differ from mlx-lm\n", .{ rows, prefix });
+            return err;
+        };
+    }
+}
+
 /// Decodes three tokens at `prefix`.. as a GPU of `class` would and compares
 /// them with `golden` (see testdata/attention_golden.py).
 fn expectGolden(class: u8, prefix: u32, capacity: u32, golden: []const u8) !void {
@@ -395,28 +741,7 @@ fn expectGolden(class: u8, prefix: u32, capacity: u32, golden: []const u8) !void
     defer bufs.deinit();
     var rng: inputs.Stream = .{ .s = 0x515341 };
     const xs = try bufs.bf16(&rng, steps * hidden, 125, 4, null);
-    var sa: weights.SparseAttention = undefined;
-    sa.q_proj = try bufs.q4(&rng, 1, heads * head_dim * 2, hidden);
-    sa.k_proj = try bufs.q4(&rng, 1, kv_heads * head_dim, hidden);
-    sa.v_proj = try bufs.q4(&rng, 1, kv_heads * head_dim, hidden);
-    sa.o_proj = try bufs.q4(&rng, 1, hidden, heads * head_dim);
-    sa.index_qk_proj = try bufs.q4(&rng, 1, (index_heads + 1) * index_dim, hidden);
-    sa.q_norm = try bufs.bf16(&rng, head_dim, 126, 2, false);
-    sa.k_norm = try bufs.bf16(&rng, head_dim, 126, 2, false);
-    sa.index_q_norm = try bufs.bf16(&rng, index_dim, 126, 2, false);
-    sa.index_k_norm = try bufs.bf16(&rng, index_dim, 126, 2, false);
-    // Query head 0, KV head 0 and the indexer key take q4 scales and biases
-    // scaled by 2^-12: their mean squares come near eps, so eps counts.
-    for ([_]struct { q: weights.Q4, first: u32, rows: u32 }{
-        .{ .q = sa.q_proj, .first = 0, .rows = head_dim },
-        .{ .q = sa.k_proj, .first = 0, .rows = head_dim },
-        .{ .q = sa.index_qk_proj, .first = index_heads * index_dim, .rows = index_dim },
-    }) |s| {
-        const groups = hidden / 64;
-        for ([_]metal.Buffer{ s.q.scales, s.q.biases }) |b| {
-            for (b.slice(u16)[s.first * groups ..][0 .. s.rows * groups]) |*v| v.* -= 12 << 7;
-        }
-    }
+    const sa = try drawLayer(&bufs, &rng);
     const cache: Cache = .{
         .keys = try bufs.bf16(&rng, kv_heads * capacity * head_dim, 125, 4, null),
         .values = try bufs.bf16(&rng, kv_heads * capacity * head_dim, 125, 4, null),
@@ -470,4 +795,31 @@ fn expectGolden(class: u8, prefix: u32, capacity: u32, golden: []const u8) !void
         try std.testing.expectEqualSlices(u8, g[0..idx_rows], std.mem.sliceAsBytes(b.slice(u16)[prefix * index_dim ..][0 .. steps * index_dim]));
         g = g[idx_rows..];
     }
+}
+
+/// The layer attention_golden.py and attention_rows_golden.py draw.
+fn drawLayer(bufs: *inputs.Buffers, rng: *inputs.Stream) !weights.SparseAttention {
+    var sa: weights.SparseAttention = undefined;
+    sa.q_proj = try bufs.q4(rng, 1, heads * head_dim * 2, hidden);
+    sa.k_proj = try bufs.q4(rng, 1, kv_heads * head_dim, hidden);
+    sa.v_proj = try bufs.q4(rng, 1, kv_heads * head_dim, hidden);
+    sa.o_proj = try bufs.q4(rng, 1, hidden, heads * head_dim);
+    sa.index_qk_proj = try bufs.q4(rng, 1, (index_heads + 1) * index_dim, hidden);
+    sa.q_norm = try bufs.bf16(rng, head_dim, 126, 2, false);
+    sa.k_norm = try bufs.bf16(rng, head_dim, 126, 2, false);
+    sa.index_q_norm = try bufs.bf16(rng, index_dim, 126, 2, false);
+    sa.index_k_norm = try bufs.bf16(rng, index_dim, 126, 2, false);
+    // Query head 0, KV head 0 and the indexer key take q4 scales and biases
+    // scaled by 2^-12: their mean squares come near eps, so eps counts.
+    for ([_]struct { q: weights.Q4, first: u32, rows: u32 }{
+        .{ .q = sa.q_proj, .first = 0, .rows = head_dim },
+        .{ .q = sa.k_proj, .first = 0, .rows = head_dim },
+        .{ .q = sa.index_qk_proj, .first = index_heads * index_dim, .rows = index_dim },
+    }) |s| {
+        const groups = hidden / 64;
+        for ([_]metal.Buffer{ s.q.scales, s.q.biases }) |b| {
+            for (b.slice(u16)[s.first * groups ..][0 .. s.rows * groups]) |*v| v.* -= 12 << 7;
+        }
+    }
+    return sa;
 }
