@@ -19,6 +19,12 @@ pub const Pipelines = struct {
     swiglu: metal.Pipeline,
     combine: metal.Pipeline,
     widen: metal.Pipeline,
+    /// From 128 rows: the slot sort, the sorted input rows, MLX's
+    /// gather_qmm_rhs, and the combine reading sorted slots.
+    sort: metal.Pipeline,
+    gather_rows: metal.Pipeline,
+    experts_rhs: metal.Pipeline,
+    combine_sorted: metal.Pipeline,
     /// MLX's split-K router GEMM: row tile 16 or 32, then M and N aligned
     /// to the tile or not; and its f32 accumulate.
     router_rows: [4]metal.Pipeline,
@@ -33,10 +39,22 @@ pub const Pipelines = struct {
         errdefer topk.destroy();
         var swiglu = try device.createPipeline(library, "qwen4_swiglu_bf16");
         errdefer swiglu.destroy();
-        var combine = try device.createPipeline(library, "qwen4_moe_combine_bf16");
+        var combine = try device.createPipelineWithBoolConstants(library, "qwen4_moe_combine_bf16", &.{.{ .index = 2, .value = false }});
         errdefer combine.destroy();
         var widen = try device.createPipeline(library, "bf16_to_f32");
         errdefer widen.destroy();
+        var sort = try device.createPipeline(library, "qwen4_moe_sort");
+        errdefer sort.destroy();
+        var gather_rows = try device.createPipeline(library, "qwen4_moe_gather_rows_bf16");
+        errdefer gather_rows.destroy();
+        // Qwen4's expert shapes are 32-aligned in N and K (checked when encoding).
+        var experts_rhs = try device.createPipelineWithBoolConstants(library, "affine_gather_qmm_rhs_bfloat16_t_gs_64_b_4_hgs_0_t_1", &.{
+            .{ .index = 201, .value = true },
+            .{ .index = 202, .value = true },
+        });
+        errdefer experts_rhs.destroy();
+        var combine_sorted = try device.createPipelineWithBoolConstants(library, "qwen4_moe_combine_bf16", &.{.{ .index = 2, .value = true }});
+        errdefer combine_sorted.destroy();
         const names = [_][:0]const u8{
             "steel_gemm_splitk_nt_float32_float32_bm16_bn32_bk16_wm2_wn2_MN_taligned_K_taligned",
             "steel_gemm_splitk_nt_float32_float32_bm16_bn32_bk16_wm2_wn2_MN_naligned_K_taligned",
@@ -57,6 +75,10 @@ pub const Pipelines = struct {
             .swiglu = swiglu,
             .combine = combine,
             .widen = widen,
+            .sort = sort,
+            .gather_rows = gather_rows,
+            .experts_rhs = experts_rhs,
+            .combine_sorted = combine_sorted,
             .router_rows = router_rows,
             .router_accum = router_accum,
             .family = gpu.Family.of(device),
@@ -70,6 +92,10 @@ pub const Pipelines = struct {
         self.swiglu.destroy();
         self.combine.destroy();
         self.widen.destroy();
+        self.sort.destroy();
+        self.gather_rows.destroy();
+        self.experts_rhs.destroy();
+        self.combine_sorted.destroy();
         for (&self.router_rows) |*r| r.destroy();
         self.router_accum.destroy();
         self.linear.deinit();
@@ -83,8 +109,9 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: me
 
 /// y[rows, 2048] = moe(x[rows, 2048]) as one mlx-lm call over `rows` tokens.
 /// Only the router and the shared expert's projections change route with
-/// the row count; the experts run per token. From 128 rows MLX sorts the
-/// tokens by expert and takes gather_qmm_rhs, which is not ported.
+/// the row count, and the experts: per slot below 128 rows, and from 128
+/// rows (MLX's B / E >= 4) over the slots sorted by expert with
+/// gather_qmm_rhs, as mlx-lm's SwitchGLU sorts them.
 pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, rows: u32, y: metal.Buffer) !void {
     const experts = moe.gate_proj.experts;
     const inter = moe.gate_proj.out_dim;
@@ -93,11 +120,14 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
     // (from 2048 < 16 * experts MLX keeps all SIMD groups on whole rows), and
     // the top-k kernel tracks at most 32 experts per lane.
     if (moe.gate_proj.in_dim != hidden or experts <= hidden / 16 or experts > 1024 or experts % 4 != 0 or rows == 0) return error.InvalidMoe;
-    if (rows * top_k / experts >= 4) return error.ExpertRouteNotPorted;
+    const slots = rows * top_k;
+    const rhs = slots / experts >= 4;
+    // gather_qmm_rhs is instantiated for 32-aligned N and K; NAX GPUs take
+    // gather_qmm_rhs_nax.
+    if (rhs and (inter % 32 != 0 or p.family.nax())) return error.ExpertRouteNotPorted;
     if (x.length < rows * hidden * 2) return error.InputBufferTooSmall;
     if (y.length < rows * hidden * 2) return error.OutputBufferTooSmall;
 
-    const slots = rows * top_k;
     const logits = try ws.scratch(rows * experts * 4);
     const ids = try ws.scratch(slots * 4);
     const probs = try ws.scratch(slots * 4);
@@ -124,15 +154,57 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
     try ws.cmd.dispatch1DWithThreadgroup(p.topk, &.{ logits, ids, probs, try ws.u32buf(experts) }, rows * 32, 32);
     try ws.cmd.dispatch1D(p.swiglu, &.{ sh_gate, sh_up, sh_act, try ws.u32buf(rows * shared_inter) }, rows * shared_inter);
     ws.barrier();
-    try linear.encodeExperts(ws, p.linear, moe.gate_proj, ids, slots, x, hidden, top_k, gate);
-    try linear.encodeExperts(ws, p.linear, moe.up_proj, ids, slots, x, hidden, top_k, up);
     try linear.encodeRows(ws, p.linear, moe.shared_down_proj, sh_act, rows, shared);
+    if (!rhs) {
+        try linear.encodeExperts(ws, p.linear, moe.gate_proj, ids, slots, x, hidden, top_k, gate);
+        try linear.encodeExperts(ws, p.linear, moe.up_proj, ids, slots, x, hidden, top_k, up);
+        ws.barrier();
+        try ws.cmd.dispatch1D(p.swiglu, &.{ gate, up, act, try ws.u32buf(slots * inter) }, slots * inter);
+        ws.barrier();
+        try linear.encodeExperts(ws, p.linear, moe.down_proj, ids, slots, act, inter, 1, routed);
+        ws.barrier();
+        return ws.cmd.dispatch1D(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(rows * hidden) }, rows * hidden);
+    }
+
+    const order = try ws.scratch(slots * 4);
+    const inv = try ws.scratch(slots * 4);
+    const offsets = try ws.scratch(experts * 4);
+    const xs = try ws.scratch(slots * hidden * 2);
+    try ws.cmd.dispatch1DWithThreadgroup(p.sort, &.{ ids, order, inv, offsets, try ws.u32buf(slots) }, experts, experts);
+    ws.barrier();
+    try ws.cmd.dispatch1D(p.gather_rows, &.{ x, order, xs, try ws.u32buf(hidden), try ws.u32buf(slots * hidden) }, slots * hidden);
+    ws.barrier();
+    try encodeExpertsSorted(ws, p, moe.gate_proj, offsets, slots, xs, gate);
+    try encodeExpertsSorted(ws, p, moe.up_proj, offsets, slots, xs, up);
     ws.barrier();
     try ws.cmd.dispatch1D(p.swiglu, &.{ gate, up, act, try ws.u32buf(slots * inter) }, slots * inter);
     ws.barrier();
-    try linear.encodeExperts(ws, p.linear, moe.down_proj, ids, slots, act, inter, 1, routed);
+    try encodeExpertsSorted(ws, p, moe.down_proj, offsets, slots, act, routed);
     ws.barrier();
-    try ws.cmd.dispatch1D(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(rows * hidden) }, rows * hidden);
+    const bindings = [_]metal.Buffer{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(rows * hidden), inv };
+    try ws.cmd.dispatch1D(p.combine_sorted, &bindings, rows * hidden);
+}
+
+/// MLX's gather_qmm_rhs: y[s] = q[expert of s] · x[s] for `slots` rows of x
+/// sorted by expert, where expert e owns rows offsets[e] up to offsets[e+1].
+fn encodeExpertsSorted(ws: *metal.Workspace, p: Pipelines, q: weights.Q4, offsets: metal.Buffer, slots: u32, x: metal.Buffer, y: metal.Buffer) !void {
+    const n = q.out_dim;
+    const bindings = [_]metal.IndexedBuffer{
+        .{ .index = 0, .buffer = x },
+        .{ .index = 1, .buffer = q.weight },
+        .{ .index = 2, .buffer = q.scales },
+        .{ .index = 3, .buffer = q.biases },
+        .{ .index = 4, .buffer = offsets },
+        .{ .index = 5, .buffer = y },
+        .{ .index = 6, .buffer = try ws.valueBuf(i32, @intCast(slots)) },
+        .{ .index = 7, .buffer = try ws.valueBuf(i32, @intCast(n)) },
+        .{ .index = 8, .buffer = try ws.valueBuf(i32, @intCast(q.in_dim)) },
+        .{ .index = 9, .buffer = try ws.valueBuf(i32, @intCast(q.experts)) },
+    };
+    // bm 16, bn 32, wm 1, wn 2: a tile row per 16 sorted slots, plus one per
+    // expert boundary at most.
+    const tiles = @min(slots, (std.math.divCeil(u32, slots, 16) catch unreachable) + q.experts - 1);
+    try ws.cmd.dispatchThreadgroups3D(p.experts_rhs, &bindings, .{ .x = std.math.divCeil(u32, n, 32) catch unreachable, .y = tiles, .z = 1 }, .{ .x = 32, .y = 2, .z = 1 });
 }
 
 /// MLX's GEMMSpiltKParams.
@@ -388,6 +460,9 @@ test "sparse MoE over several rows matches mlx-lm bit for bit" {
         .{ 19, "66867a0d9f13af93556f6d432fb4012133960ed2d9b58c582cc17b0ed11de1d1" },
         .{ 40, "846b30e9ab67557b79c4faa2f02240dbdeecb5a4f9b052ce2f93d50daff7d45f" },
         .{ 127, "d83f4a2ad7c2c4bc724d15eaceeef5f7a3607b9f34e4e7cda09740c647674abe" },
+        .{ 128, "ce620c6ba1333a37abbe8230f49193c2135a6e14c792aa4a461d9fce2e905d5c" },
+        .{ 129, "a2fde5190e340a58a5fa145c85d92b722b866be65b933092583210950b7a7a2e" },
+        .{ 520, "64853dcbd2fa5d4acd0c59782cb08ce0aaddbf6f5029a2f372137eacb959ce43" },
     };
     const experts = 256;
     const inter = 512;
@@ -403,7 +478,7 @@ test "sparse MoE over several rows matches mlx-lm bit for bit" {
     moe.gate_proj = try bufs.q4(&rng, experts, inter, hidden);
     moe.up_proj = try bufs.q4(&rng, experts, inter, hidden);
     moe.down_proj = try bufs.q4(&rng, experts, hidden, inter);
-    const y = try bufs.alloc(128 * hidden * 2);
+    const y = try bufs.alloc(520 * hidden * 2);
     for (cases) |c| {
         const rows, const want = c;
         var case_bufs: inputs.Buffers = .{ .device = &device };
@@ -419,8 +494,4 @@ test "sparse MoE over several rows matches mlx-lm bit for bit" {
             return err;
         };
     }
-    // From 128 rows MLX takes gather_qmm_rhs: refused before encoding.
-    var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-    defer ws.abort();
-    try std.testing.expectError(error.ExpertRouteNotPorted, encodeRows(&ws, p, &moe, y, 128, y));
 }

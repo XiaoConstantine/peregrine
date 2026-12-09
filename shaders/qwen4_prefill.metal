@@ -30,6 +30,10 @@ qwen4_qmm(qmm_t_splitk, 0)
 qwen4_qmm(qmm_t_splitk, 1)
 
 instantiate_kernel("steel_gemm_splitk_accum_bfloat16_float32", gemm_splitk_accum, float, bfloat16_t)
+
+// The experts from 128 rows, over slots sorted by expert (quantized.cpp
+// gather_qmm_rhs; align_N and align_K are function constants 201 and 202).
+instantiate_kernel("affine_gather_qmm_rhs_bfloat16_t_gs_64_b_4_hgs_0_t_1", affine_gather_qmm_rhs, bfloat16_t, 64, 4, false, true)
 // clang-format on
 
 // The MoE router over several rows (matmul.cpp steel_gemm_splitk_axpby): f32

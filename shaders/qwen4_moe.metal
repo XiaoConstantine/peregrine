@@ -133,6 +133,54 @@ kernel void qwen4_swiglu_bf16(
     out[i] = act * up[i];
 }
 
+// mlx-lm's _gather_sort for gather_qmm_rhs: the slots ordered by expert
+// (order[p] is the slot at sorted position p, inv its inverse) and MLX's
+// gather_mm_offsets (offsets[e], the first position of expert e). Any order
+// within an expert gives the same outputs: each output row of
+// gather_qmm_rhs depends only on its own input row. One threadgroup, one
+// thread per expert; requires experts <= 1024.
+kernel void qwen4_moe_sort(
+    device const uint *ids [[buffer(0)]],
+    device uint *order [[buffer(1)]],
+    device uint *inv [[buffer(2)]],
+    device int *offsets [[buffer(3)]],
+    constant uint &slots [[buffer(4)]],
+    uint e [[thread_position_in_threadgroup]],
+    uint experts [[threads_per_threadgroup]])
+{
+    threadgroup uint counts[1024];
+    uint n = 0;
+    for (uint s = 0; s < slots; s++) n += ids[s] == e;
+    counts[e] = n;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint p = 0;
+    for (uint i = 0; i < e; i++) p += counts[i];
+    offsets[e] = int(p);
+    for (uint s = 0; s < slots; s++) {
+        if (ids[s] != e) continue;
+        order[p] = s;
+        inv[s] = p;
+        p++;
+    }
+}
+
+// xs[p, d] = x[order[p] / 8, d]: each sorted slot's token row.
+kernel void qwen4_moe_gather_rows_bf16(
+    device const bfloat *x [[buffer(0)]],
+    device const uint *order [[buffer(1)]],
+    device bfloat *xs [[buffer(2)]],
+    constant uint &hidden [[buffer(3)]],
+    constant uint &count [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= count) return;
+    xs[i] = x[(order[i / hidden] / QWEN4_TOP_K) * hidden + i % hidden];
+}
+
+// Whether `routed` is in sorted slot order (gather_qmm_rhs), read back
+// through `inv` as mlx-lm's _scatter_unsort does.
+constant bool qwen4_sorted [[function_constant(2)]];
+
 // y[r, d] = bf16(sum_i f32(routed[r, i, d]) * w[r, i]) + sigmoid(gate[r]) *
 // shared[r, d]; `count` is rows * hidden.
 // MLX multiplies in one kernel, then col_reduce_small sums the 8 terms in
@@ -145,15 +193,17 @@ kernel void qwen4_moe_combine_bf16(
     device bfloat *y [[buffer(4)]],
     constant uint &hidden [[buffer(5)]],
     constant uint &count [[buffer(6)]],
+    device const uint *inv [[buffer(7), function_constant(qwen4_sorted)]],
     uint i_out [[thread_position_in_grid]])
 {
     if (i_out >= count) return;
     const uint r = i_out / hidden, d = i_out % hidden;
-    routed += r * QWEN4_TOP_K * hidden;
     weights += r * QWEN4_TOP_K;
     float total = 0;
     for (uint i = 0; i < QWEN4_TOP_K; i++) {
-        const float product = float(routed[i * hidden + d]) * weights[i];
+        const uint slot = r * QWEN4_TOP_K + i;
+        const uint row = qwen4_sorted ? inv[slot] : slot;
+        const float product = float(routed[row * hidden + d]) * weights[i];
         const float term = product + 0.0f;
         total = term + total;
     }

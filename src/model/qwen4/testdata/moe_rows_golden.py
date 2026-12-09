@@ -21,8 +21,9 @@ from mlx_lm.models.qwen4_exp.layers import SparseMoeBlock
 D, INTER, EXPERTS, TOP_K = 2048, 512, 256, 8
 # The router GEMM's tiles and splits change at 16, 17, 33 and 40 rows; the
 # shared expert's projections at 3, 9, 17 and 18; mlx-lm sorts the slots by
-# expert from 8 rows; 127 is the last count before gather_qmm_rhs.
-COUNTS = [2, 3, 8, 13, 19, 40, 127]
+# expert from 8 rows; 127 is the last count before gather_qmm_rhs, which
+# 128, 129 and 520 take.
+COUNTS = [2, 3, 8, 13, 19, 40, 127, 128, 129, 520]
 
 
 class Stream:
