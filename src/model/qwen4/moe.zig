@@ -7,6 +7,7 @@ const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
 const weights = @import("weights.zig");
 const linear = @import("linear.zig");
+const gpu = @import("gpu.zig");
 const inputs = @import("test_inputs.zig");
 
 pub const top_k = 8;
@@ -17,6 +18,12 @@ pub const Pipelines = struct {
     topk: metal.Pipeline,
     swiglu: metal.Pipeline,
     combine: metal.Pipeline,
+    widen: metal.Pipeline,
+    /// MLX's split-K router GEMM: row tile 16 or 32, then M and N aligned
+    /// to the tile or not; and its f32 accumulate.
+    router_rows: [4]metal.Pipeline,
+    router_accum: metal.Pipeline,
+    family: gpu.Family,
     linear: linear.Pipelines,
 
     pub fn init(device: *metal.Device, library: metal.Library) !Pipelines {
@@ -28,7 +35,33 @@ pub const Pipelines = struct {
         errdefer swiglu.destroy();
         var combine = try device.createPipeline(library, "qwen4_moe_combine_bf16");
         errdefer combine.destroy();
-        return .{ .router = router, .topk = topk, .swiglu = swiglu, .combine = combine, .linear = try linear.Pipelines.init(device, library) };
+        var widen = try device.createPipeline(library, "bf16_to_f32");
+        errdefer widen.destroy();
+        const names = [_][:0]const u8{
+            "steel_gemm_splitk_nt_float32_float32_bm16_bn32_bk16_wm2_wn2_MN_taligned_K_taligned",
+            "steel_gemm_splitk_nt_float32_float32_bm16_bn32_bk16_wm2_wn2_MN_naligned_K_taligned",
+            "steel_gemm_splitk_nt_float32_float32_bm32_bn32_bk16_wm2_wn2_MN_taligned_K_taligned",
+            "steel_gemm_splitk_nt_float32_float32_bm32_bn32_bk16_wm2_wn2_MN_naligned_K_taligned",
+        };
+        var router_rows: [4]metal.Pipeline = undefined;
+        for (&router_rows, names, 0..) |*r, name, i| {
+            errdefer for (router_rows[0..i]) |*done| done.destroy();
+            r.* = try device.createPipeline(library, name);
+        }
+        errdefer for (&router_rows) |*r| r.destroy();
+        var router_accum = try device.createPipeline(library, "steel_gemm_splitk_accum_float32_float32");
+        errdefer router_accum.destroy();
+        return .{
+            .router = router,
+            .topk = topk,
+            .swiglu = swiglu,
+            .combine = combine,
+            .widen = widen,
+            .router_rows = router_rows,
+            .router_accum = router_accum,
+            .family = gpu.Family.of(device),
+            .linear = try linear.Pipelines.init(device, library),
+        };
     }
 
     pub fn deinit(self: *Pipelines) void {
@@ -36,6 +69,9 @@ pub const Pipelines = struct {
         self.topk.destroy();
         self.swiglu.destroy();
         self.combine.destroy();
+        self.widen.destroy();
+        for (&self.router_rows) |*r| r.destroy();
+        self.router_accum.destroy();
         self.linear.deinit();
     }
 };
@@ -83,6 +119,101 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: me
     try linear.encodeExperts(ws, p.linear, moe.down_proj, ids, top_k, act, inter, routed);
     ws.barrier();
     try ws.cmd.dispatch1D(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden) }, hidden);
+}
+
+/// MLX's GEMMSpiltKParams.
+const SplitKParams = extern struct {
+    m: i32,
+    n: i32,
+    k: i32,
+    lda: i32,
+    ldb: i32,
+    ldc: i32,
+    tiles_n: i32,
+    tiles_m: i32,
+    partitions: i32,
+    partition_stride: i32,
+    partition_size: i32,
+    swizzle_log: i32,
+    k_iterations: i32,
+};
+
+/// MLX's next_power_of_2 (0 stays 0).
+fn nextPow2(n: u32) u32 {
+    return if (n <= 1) n else std.math.ceilPowerOfTwoAssert(u32, n);
+}
+
+/// MLX's steel_matmul_axpby for the router at `rows` rows (2 or more): the
+/// split-K count, or null where MLX takes a GEMM not ported here (NAX, or
+/// the regular tiled GEMM for many rows).
+fn routerSplit(f: gpu.Family, rows: u32, experts: u32) ?u32 {
+    if (f.nax()) return null;
+    const threshold: u32 = if (f.class == 's' or f.class == 'd') 2048 else 1024;
+    const tiles16 = (std.math.divCeil(u32, rows, 16) catch unreachable) * (std.math.divCeil(u32, experts, 16) catch unreachable);
+    if (tiles16 > threshold or hidden < @max(rows, experts)) return null;
+    const tiles32 = (std.math.divCeil(u32, rows, 32) catch unreachable) * (std.math.divCeil(u32, experts, 32) catch unreachable);
+    return @min(@max(2, nextPow2(hidden / 16 / tiles32)), 32);
+}
+
+/// logits[rows, experts] = f32(x[rows, 2048]) · f32(router)ᵀ, as mlx-lm's
+/// `gate(x.astype(float32))` computes it for `rows` rows at once.
+pub fn encodeRouterRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, rows: u32, logits: metal.Buffer) !void {
+    const experts = moe.gate_proj.experts;
+    // MLX's tiles divide 256 experts evenly; other counts are not ported.
+    if (rows < 2 or experts != 256) return error.InvalidMoe;
+    if (x.length < @as(usize, rows) * hidden * 2) return error.InputBufferTooSmall;
+    if (logits.length < @as(usize, rows) * experts * 4) return error.OutputBufferTooSmall;
+    const split = routerSplit(p.family, rows, experts) orelse return error.RouterRouteNotPorted;
+    const bm: u32 = if (rows < 40) 16 else 32;
+    const aligned = rows % bm == 0 and experts % 32 == 0;
+
+    const xf = try ws.scratch(@as(usize, rows) * hidden * 4);
+    const wf = try ws.scratch(@as(usize, experts) * hidden * 4);
+    try ws.cmd.dispatch1D(p.widen, &.{ x, xf, try ws.u32buf(rows * hidden) }, rows * hidden);
+    try ws.cmd.dispatch1D(p.widen, &.{ moe.router, wf, try ws.u32buf(experts * hidden) }, experts * hidden);
+    ws.barrier();
+    const k_iterations = hidden / 16 / split;
+    const tiles_m = std.math.divCeil(u32, rows, bm) catch unreachable;
+    const stride = rows * experts;
+    const params: SplitKParams = .{
+        .m = @intCast(rows),
+        .n = @intCast(experts),
+        .k = hidden,
+        .lda = hidden,
+        .ldb = hidden,
+        .ldc = @intCast(experts),
+        .tiles_n = @intCast(experts / 32),
+        .tiles_m = @intCast(tiles_m),
+        .partitions = @intCast(split),
+        .partition_stride = @intCast(stride),
+        .partition_size = @intCast(k_iterations * 16),
+        .swizzle_log = 0,
+        .k_iterations = @intCast(k_iterations),
+    };
+    const parts = try ws.scratch(@as(usize, split) * stride * 4);
+    const pipeline = p.router_rows[@as(usize, if (bm == 32) 2 else 0) + @intFromBool(!aligned)];
+    const bindings = [_]metal.IndexedBuffer{
+        .{ .index = 0, .buffer = xf },
+        .{ .index = 1, .buffer = wf },
+        .{ .index = 2, .buffer = parts },
+        .{ .index = 3, .buffer = try ws.valueBuf(SplitKParams, params) },
+    };
+    try ws.cmd.dispatchThreadgroups3D(pipeline, &bindings, .{ .x = experts / 32, .y = tiles_m, .z = split }, .{ .x = 32, .y = 2, .z = 2 });
+    ws.barrier();
+    // A 1-D grid over the outputs; the sum runs over parts in order.
+    try ws.cmd.dispatch1D(p.router_accum, &.{ parts, logits, try ws.valueBuf(i32, @intCast(split)), try ws.valueBuf(i32, @intCast(stride)), try ws.valueBuf(i32, @intCast(experts)) }, stride);
+}
+
+test "router split counts follow MLX" {
+    const v27 = gpu.Family.parse("air64_v27");
+    try std.testing.expectEqual(@as(?u32, 16), routerSplit(v27, 2, 256));
+    try std.testing.expectEqual(@as(?u32, 16), routerSplit(v27, 32, 256));
+    try std.testing.expectEqual(@as(?u32, 8), routerSplit(v27, 33, 256));
+    // 128 / (32 * 8) is 0: MLX's floor of 2 partitions.
+    try std.testing.expectEqual(@as(?u32, 2), routerSplit(v27, 1024, 256));
+    try std.testing.expectEqual(@as(?u32, null), routerSplit(v27, 1025, 256));
+    try std.testing.expectEqual(@as(?u32, 2), routerSplit(gpu.Family.parse("applegpu_g15s"), 2048, 256));
+    try std.testing.expectEqual(@as(?u32, null), routerSplit(gpu.Family.parse("applegpu_g17s"), 2, 256));
 }
 
 test "sparse MoE matches mlx-lm bit for bit" {
@@ -160,4 +291,58 @@ test "sparse MoE matches mlx-lm bit for bit" {
     try ws.cmd.dispatch1D(p.combine, &.{ routed, probs, shared, shared_gate, y, try ws.u32buf(hidden) }, hidden);
     try ws.commitAndWait();
     try std.testing.expectEqual(@as(u16, 0x3100), y.slice(u16)[0]);
+}
+
+test "multi-row router matches mlx-lm bit for bit" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    // The digests come from mlx 0.32.5 on a generation-2 GPU (air64_v27).
+    const f = gpu.Family.of(&device);
+    if (f.gen != 2 or f.class != '7') return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var p = try Pipelines.init(&device, library);
+    defer p.deinit();
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+
+    // The draw order and digests match testdata/router_rows_golden.py: 16-row
+    // tiles to 39 rows, 32-row tiles from 40, aligned and not, and the split
+    // count halving past 32, 96 and 160 rows.
+    const experts = 256;
+    const cases = [_]struct { u32, *const [64]u8 }{
+        .{ 2, "9d28af9ac976fb463b75cdfd4c6cf00bed090c2af41520201610037d0f86009b" },
+        .{ 16, "a7d4ebed60883616e981d290882f822f73df3766193e3cfa4a699d2bf37b0a4d" },
+        .{ 17, "6cabe04d31e97eab4e0b19b12f40e79a5835dbca6a4f536be0f273ad503c1892" },
+        .{ 32, "7615c2587bbdd0d9f15620507da89f0b8ce5640810e63887b69cc4136628914a" },
+        .{ 33, "f854ad5c8c9620a9c02bd9219eac6d8dd37ac0f4b9d1b21c1a660f5f2a386a20" },
+        .{ 40, "03edf078c7c802c4f253960f2fd85e15f24ff973ca9bd25c1df26f7be0e91916" },
+        .{ 64, "c7827996322b7c80453c632d6ac0301601ab52c69cbcb569674b4aae63320174" },
+        .{ 97, "671730fa2a3eccd468cf3579d287370285a61d80f297ad546ae55c16137c4e24" },
+        .{ 161, "b69fae6b66c20178ea91470e5eb825b7e03cb57d4a0789892e7bc71c6ed58a22" },
+    };
+    var bufs: inputs.Buffers = .{ .device = &device };
+    defer bufs.deinit();
+    var rng: inputs.Stream = .{ .s = 0x524F5554 };
+    var moe: weights.Moe = undefined;
+    moe.router = try bufs.bf16(&rng, experts * hidden, 118, 4, null);
+    moe.gate_proj.experts = experts;
+    const x = try bufs.bf16(&rng, 161 * hidden, 125, 4, null);
+    const logits = try bufs.alloc(161 * experts * 4);
+    for (cases) |c| {
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encodeRouterRows(&ws, p, &moe, x, c[0], logits);
+        try ws.commitAndWait();
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(logits.slice(u8)[0 .. @as(usize, c[0]) * experts * 4], &digest, .{});
+        std.testing.expectEqualStrings(c[1], &std.fmt.bytesToHex(digest, .lower)) catch |err| {
+            std.debug.print("router rows {d} differs from mlx-lm\n", .{c[0]});
+            return err;
+        };
+    }
 }

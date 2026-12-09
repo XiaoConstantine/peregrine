@@ -31,3 +31,15 @@ qwen4_qmm(qmm_t_splitk, 1)
 
 instantiate_kernel("steel_gemm_splitk_accum_bfloat16_float32", gemm_splitk_accum, float, bfloat16_t)
 // clang-format on
+
+// The MoE router over several rows (matmul.cpp steel_gemm_splitk_axpby): f32
+// x [M, 2048] times the f32 router weight [256, 2048] transposed.
+#define qwen4_router_splitk(bm, mn, mn_aligned) \
+  instantiate_kernel("steel_gemm_splitk_nt_float32_float32_bm" #bm "_bn32_bk16_wm2_wn2_MN_" #mn "aligned_K_taligned", gemm_splitk, float, float, bm, 32, 16, 2, 2, false, true, mn_aligned, true)
+// clang-format off
+qwen4_router_splitk(16, t, true)
+qwen4_router_splitk(16, n, false)
+qwen4_router_splitk(32, t, true)
+qwen4_router_splitk(32, n, false)
+instantiate_kernel("steel_gemm_splitk_accum_float32_float32", gemm_splitk_accum, float, float)
+// clang-format on
