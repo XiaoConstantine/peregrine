@@ -1,7 +1,7 @@
 #include "qwen4.h"
 
-// Qwen4 Gated DeltaNet for one decode token (mlx-lm qwen4_exp GatedDeltaNet,
-// mask None). Shapes are the 35B-A3B ones: 16 key heads and 32 value heads of
+// Qwen4 Gated DeltaNet over `rows` tokens (mlx-lm qwen4_exp GatedDeltaNet,
+// mask None). Each kernel computes a row as MLX does for any row count. Shapes are the 35B-A3B ones: 16 key heads and 32 value heads of
 // 128, conv kernel 4.
 //   conv  = silu(conv1d([state; qkv]))           depthwise, kernels/conv.metal
 //   q, k  = normalize_qk(conv[:2048], conv[2048:4096])
@@ -15,29 +15,33 @@ constant constexpr uint QWEN4_GDN_HEAD_DIM = 128;
 constant constexpr uint QWEN4_GDN_K_HEADS = 16;
 constant constexpr uint QWEN4_GDN_V_HEADS = 32;
 
-// One thread per channel. conv_state holds the last 3 inputs, oldest first;
-// it shifts by one in place. depthwise_conv_1d accumulates in f32.
+// One thread per channel, over the rows in order. conv_state holds the last
+// 3 inputs, oldest first; it ends holding the last 3 of [state; qkv].
+// depthwise_conv_1d accumulates in f32.
 kernel void qwen4_gdn_conv_bf16(
     device const bfloat *qkv [[buffer(0)]],
     device bfloat *conv_state [[buffer(1)]],
     device const bfloat *w [[buffer(2)]],
     device bfloat *out [[buffer(3)]],
+    constant uint &rows [[buffer(4)]],
     uint c [[thread_position_in_grid]])
 {
     if (c >= QWEN4_GDN_CONV_DIM) return;
-    const bfloat in[4] = {
-        conv_state[c], conv_state[QWEN4_GDN_CONV_DIM + c], conv_state[2 * QWEN4_GDN_CONV_DIM + c], qkv[c],
-    };
-    float acc = 0.0;
-    for (int i = 0; i < 4; ++i) {
-        acc += static_cast<float>(in[i]) * w[c * 4 + i];
+    bfloat in[4] = {conv_state[c], conv_state[QWEN4_GDN_CONV_DIM + c], conv_state[2 * QWEN4_GDN_CONV_DIM + c], 0};
+    for (uint t = 0; t < rows; ++t) {
+        in[3] = qkv[t * QWEN4_GDN_CONV_DIM + c];
+        float acc = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            acc += static_cast<float>(in[i]) * w[c * 4 + i];
+        }
+        out[t * QWEN4_GDN_CONV_DIM + c] = qwen4_silu(bfloat(acc));
+        for (int i = 0; i < 3; ++i) in[i] = in[i + 1];
     }
-    out[c] = qwen4_silu(bfloat(acc));
-    for (int i = 0; i < 3; ++i) conv_state[i * QWEN4_GDN_CONV_DIM + c] = in[i + 1];
+    for (int i = 0; i < 3; ++i) conv_state[i * QWEN4_GDN_CONV_DIM + c] = in[i];
 }
 
-// g (f32) and beta (BF16) per value head; compute_g is mx.compile'd, so each
-// op rounds to its own dtype.
+// g (f32) and beta (BF16) per row and value head (`count` of them);
+// compute_g is mx.compile'd, so each op rounds to its own dtype.
 kernel void qwen4_gdn_gates(
     device const bfloat *a [[buffer(0)]],
     device const bfloat *b [[buffer(1)]],
@@ -45,12 +49,13 @@ kernel void qwen4_gdn_gates(
     device const bfloat *dt_bias [[buffer(3)]],
     device float *g [[buffer(4)]],
     device bfloat *beta [[buffer(5)]],
-    constant uint &heads [[buffer(6)]],
+    constant uint &count [[buffer(6)]],
     uint h [[thread_position_in_grid]])
 {
-    if (h >= heads) return;
-    const bfloat x = a[h] + dt_bias[h];
-    const float decay_rate = -metal::precise::exp(a_log[h]);
+    if (h >= count) return;
+    const uint head = h % QWEN4_GDN_V_HEADS;
+    const bfloat x = a[h] + dt_bias[head];
+    const float decay_rate = -metal::precise::exp(a_log[head]);
     g[h] = metal::precise::exp(decay_rate * float(qwen4_softplus(x)));
     beta[h] = qwen4_sigmoid(b[h]);
 }
@@ -67,8 +72,8 @@ static inline float qwen4_head_rms(device const bfloat *x, thread float *v, floa
     return metal::precise::rsqrt(acc / QWEN4_GDN_HEAD_DIM + eps);
 }
 
-// normalize_qk in place on conv[0:4096], one 32-thread threadgroup per head
-// (16 q heads, then 16 k heads): rms_norm(x, None, eps / 128), then the BF16
+// normalize_qk in place on conv[r, 0:4096], one 32-thread threadgroup per
+// row and head (16 q heads, then 16 k heads): rms_norm(x, None, eps / 128), then the BF16
 // multiply by 1/128 for q and by 128^-0.5 for k.
 kernel void qwen4_gdn_qk_norm_bf16(
     device bfloat *qk [[buffer(0)]],
@@ -76,7 +81,9 @@ kernel void qwen4_gdn_qk_norm_bf16(
     uint head [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    device bfloat *x = qk + head * QWEN4_GDN_HEAD_DIM + lane * 4;
+    const uint row = head / (2 * QWEN4_GDN_K_HEADS);
+    head %= 2 * QWEN4_GDN_K_HEADS;
+    device bfloat *x = qk + row * QWEN4_GDN_CONV_DIM + head * QWEN4_GDN_HEAD_DIM + lane * 4;
     float v[4];
     const float inv = qwen4_head_rms(x, v, eps);
     const bfloat scale = head < QWEN4_GDN_K_HEADS ? bfloat(1.0f / 128.0f) : bfloat(0.08838834764831845f);
@@ -87,7 +94,8 @@ kernel void qwen4_gdn_qk_norm_bf16(
 }
 
 // The packed gated-delta kernel (gated_delta_step_packed_btree; MIT, see
-// LICENSE-MLX) for T = 1: four lanes own a value row, each lane 32
+// LICENSE-MLX), looping over the rows as it loops over T: four lanes own a
+// value row, each lane 32
 // contiguous state elements, and the sums follow its explicit tree. One SIMD
 // group per 8 value rows: 16 per head, 32 heads, two per 64-thread
 // threadgroup. The state updates in place.
@@ -97,6 +105,7 @@ kernel void qwen4_gdn_recurrence_bf16(
     device const bfloat *beta [[buffer(2)]],
     device float *state [[buffer(3)]],
     device bfloat *y [[buffer(4)]],
+    constant uint &rows [[buffer(5)]],
     uint tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
@@ -124,45 +133,48 @@ kernel void qwen4_gdn_recurrence_bf16(
     float st[values_per_lane];
     for (int i = 0; i < values_per_lane; ++i) st[i] = s_[i];
 
-    const float gt = g[hv_idx];
-    float part[partials_per_lane];
-    for (int pb = 0; pb < partials_per_lane; ++pb) {
-        float acc = 0.0f;
-        for (int i = 0; i < 4; ++i) {
-            int e = pb * 4 + i;
-            st[e] = st[e] * gt;
-            acc += st[e] * static_cast<float>(k_[e]);
+    for (uint t = 0; t < rows; ++t) {
+        const float gt = g[t * QWEN4_GDN_V_HEADS + hv_idx];
+        float part[partials_per_lane];
+        for (int pb = 0; pb < partials_per_lane; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                int e = pb * 4 + i;
+                st[e] = st[e] * gt;
+                acc += st[e] * static_cast<float>(k_[t * QWEN4_GDN_CONV_DIM + e]);
+            }
+            part[pb] = acc;
         }
-        part[pb] = acc;
-    }
-    float kv_mem =
-        ((part[0] + part[1]) + (part[2] + part[3])) +
-        ((part[4] + part[5]) + (part[6] + part[7]));
-    kv_mem += simd_shuffle_xor(kv_mem, 1);
-    kv_mem += simd_shuffle_xor(kv_mem, 2);
+        float kv_mem =
+            ((part[0] + part[1]) + (part[2] + part[3])) +
+            ((part[4] + part[5]) + (part[6] + part[7]));
+        kv_mem += simd_shuffle_xor(kv_mem, 1);
+        kv_mem += simd_shuffle_xor(kv_mem, 2);
 
-    auto delta = (static_cast<float>(v_[dv_idx]) - kv_mem) * static_cast<float>(beta[hv_idx]);
+        auto delta = (static_cast<float>(v_[t * QWEN4_GDN_CONV_DIM + dv_idx]) - kv_mem) * static_cast<float>(beta[t * QWEN4_GDN_V_HEADS + hv_idx]);
 
-    for (int pb = 0; pb < partials_per_lane; ++pb) {
-        float acc = 0.0f;
-        for (int i = 0; i < 4; ++i) {
-            int e = pb * 4 + i;
-            st[e] = st[e] + static_cast<float>(k_[e]) * delta;
-            acc += st[e] * static_cast<float>(q_[e]);
+        for (int pb = 0; pb < partials_per_lane; ++pb) {
+            float acc = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                int e = pb * 4 + i;
+                st[e] = st[e] + static_cast<float>(k_[t * QWEN4_GDN_CONV_DIM + e]) * delta;
+                acc += st[e] * static_cast<float>(q_[t * QWEN4_GDN_CONV_DIM + e]);
+            }
+            part[pb] = acc;
         }
-        part[pb] = acc;
+        float out =
+            ((part[0] + part[1]) + (part[2] + part[3])) +
+            ((part[4] + part[5]) + (part[6] + part[7]));
+        out += simd_shuffle_xor(out, 1);
+        out += simd_shuffle_xor(out, 2);
+        if (lane_in_row == 0) y[(t * QWEN4_GDN_V_HEADS + hv_idx) * QWEN4_GDN_HEAD_DIM + dv_idx] = bfloat(out);
     }
-    float out =
-        ((part[0] + part[1]) + (part[2] + part[3])) +
-        ((part[4] + part[5]) + (part[6] + part[7]));
-    out += simd_shuffle_xor(out, 1);
-    out += simd_shuffle_xor(out, 2);
-    if (lane_in_row == 0) y[hv_idx * QWEN4_GDN_HEAD_DIM + dv_idx] = bfloat(out);
 
     for (int i = 0; i < values_per_lane; ++i) s_[i] = st[i];
 }
 
-// RMSNormGated with a sigmoid gate, one 32-thread threadgroup per value head:
+// RMSNormGated with a sigmoid gate, one 32-thread threadgroup per row and
+// value head (y and z are [rows, 32, 128]):
 // rms_norm(y, w) in BF16, then times mx.sigmoid on f32(z), cast to BF16.
 kernel void qwen4_gdn_norm_bf16(
     device const bfloat *y [[buffer(0)]],

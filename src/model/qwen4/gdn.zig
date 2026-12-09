@@ -1,13 +1,15 @@
-//! Qwen4 Gated DeltaNet (linear attention) for one decode token (mlx-lm
-//! qwen4_exp GatedDeltaNet; kernels in qwen4_gdn.metal and
-//! qwen4_linear.metal). Each layer keeps two states across tokens: the last
-//! three conv inputs (BF16 [3, 8192]) and the recurrent state (f32
-//! [32, 128, 128]); `encode` reads and updates both in place.
+//! Qwen4 Gated DeltaNet (linear attention; mlx-lm qwen4_exp GatedDeltaNet;
+//! kernels in qwen4_gdn.metal and qwen4_linear.metal). Each layer keeps two
+//! states across tokens: the last three conv inputs (BF16 [3, 8192]) and the
+//! recurrent state (f32 [32, 128, 128]); `encodeRows` reads and updates both
+//! in place. Over several rows MLX computes each row of the conv, gates,
+//! norms and recurrence as for one, so only the projections change route.
 
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
 const weights = @import("weights.zig");
 const linear = @import("linear.zig");
+const gpu = @import("gpu.zig");
 const inputs = @import("test_inputs.zig");
 
 const hidden = 2048;
@@ -56,12 +58,18 @@ pub const Pipelines = struct {
 };
 
 /// y[2048] = gdn(x[2048]), BF16; `x` and `y` must not alias.
-pub fn encode(
+pub fn encode(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearAttention, conv_state: metal.Buffer, recurrent_state: metal.Buffer, x: metal.Buffer, y: metal.Buffer) !void {
+    return encodeRows(ws, p, la, conv_state, recurrent_state, 1, x, y);
+}
+
+/// y[rows, 2048] = gdn(x[rows, 2048]) as one mlx-lm call over `rows` tokens.
+pub fn encodeRows(
     ws: *metal.Workspace,
     p: Pipelines,
     la: *const weights.LinearAttention,
     conv_state: metal.Buffer,
     recurrent_state: metal.Buffer,
+    rows: u32,
     x: metal.Buffer,
     y: metal.Buffer,
 ) !void {
@@ -69,34 +77,35 @@ pub fn encode(
     if (la.in_qkv.out_dim != conv_dim or la.in_z.out_dim != value_dim or la.in_a.out_dim != v_heads or
         la.in_b.out_dim != v_heads or la.out_proj.in_dim != value_dim or la.out_proj.out_dim != hidden)
         return error.InvalidLinearAttention;
+    if (rows == 0) return error.InvalidLinearAttention;
     if (conv_state.length < conv_state_bytes or recurrent_state.length < recurrent_state_bytes) return error.InputBufferTooSmall;
 
-    const qkv = try ws.scratch(conv_dim * 2);
-    const z = try ws.scratch(value_dim * 2);
-    const a = try ws.scratch(v_heads * 2);
-    const b = try ws.scratch(v_heads * 2);
-    const conv = try ws.scratch(conv_dim * 2);
-    const g = try ws.scratch(v_heads * 4);
-    const beta = try ws.scratch(v_heads * 2);
-    const core = try ws.scratch(value_dim * 2);
-    const normed = try ws.scratch(value_dim * 2);
+    const qkv = try ws.scratch(rows * conv_dim * 2);
+    const z = try ws.scratch(rows * value_dim * 2);
+    const a = try ws.scratch(rows * v_heads * 2);
+    const b = try ws.scratch(rows * v_heads * 2);
+    const conv = try ws.scratch(rows * conv_dim * 2);
+    const g = try ws.scratch(rows * v_heads * 4);
+    const beta = try ws.scratch(rows * v_heads * 2);
+    const core = try ws.scratch(rows * value_dim * 2);
+    const normed = try ws.scratch(rows * value_dim * 2);
 
-    try linear.encode(ws, p.linear, la.in_qkv, x, qkv);
-    try linear.encode(ws, p.linear, la.in_z, x, z);
-    try linear.encode(ws, p.linear, la.in_a, x, a);
-    try linear.encode(ws, p.linear, la.in_b, x, b);
+    try linear.encodeRows(ws, p.linear, la.in_qkv, x, rows, qkv);
+    try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
+    try linear.encodeRows(ws, p.linear, la.in_a, x, rows, a);
+    try linear.encodeRows(ws, p.linear, la.in_b, x, rows, b);
     ws.barrier();
-    try ws.cmd.dispatch1D(p.conv, &.{ qkv, conv_state, la.conv_weight, conv }, conv_dim);
-    try ws.cmd.dispatch1D(p.gates, &.{ a, b, la.a_log_f32, la.dt_bias, g, beta, try ws.u32buf(v_heads) }, v_heads);
+    try ws.cmd.dispatch1D(p.conv, &.{ qkv, conv_state, la.conv_weight, conv, try ws.u32buf(rows) }, conv_dim);
+    try ws.cmd.dispatch1D(p.gates, &.{ a, b, la.a_log_f32, la.dt_bias, g, beta, try ws.u32buf(rows * v_heads) }, rows * v_heads);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.qk_norm, &.{ conv, try ws.f32buf(qk_eps) }, 2 * k_heads * 32, 32);
+    try ws.cmd.dispatch1DWithThreadgroup(p.qk_norm, &.{ conv, try ws.f32buf(qk_eps) }, rows * 2 * k_heads * 32, 32);
     ws.barrier();
     // One SIMD group per 8 value rows; the kernel assumes 64-thread groups.
-    try ws.cmd.dispatch1DWithThreadgroup(p.recurrence, &.{ conv, g, beta, recurrent_state, core }, v_heads * head_dim / 8 * 32, 64);
+    try ws.cmd.dispatch1DWithThreadgroup(p.recurrence, &.{ conv, g, beta, recurrent_state, core, try ws.u32buf(rows) }, v_heads * head_dim / 8 * 32, 64);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(eps) }, v_heads * 32, 32);
+    try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(eps) }, rows * v_heads * 32, 32);
     ws.barrier();
-    try linear.encode(ws, p.linear, la.out_proj, normed, y);
+    try linear.encodeRows(ws, p.linear, la.out_proj, normed, rows, y);
 }
 
 test "gated deltanet decode matches mlx-lm bit for bit over three tokens" {
@@ -118,23 +127,7 @@ test "gated deltanet decode matches mlx-lm bit for bit over three tokens" {
     defer bufs.deinit();
     var rng: inputs.Stream = .{ .s = 0x47444E };
     const xs = try bufs.bf16(&rng, steps * hidden, 125, 4, null);
-    var la: weights.LinearAttention = undefined;
-    la.in_qkv = try bufs.q4(&rng, 1, conv_dim, hidden);
-    la.in_z = try bufs.q4(&rng, 1, value_dim, hidden);
-    la.in_b = try bufs.q4(&rng, 1, v_heads, hidden);
-    la.in_a = try bufs.q4(&rng, 1, v_heads, hidden);
-    la.out_proj = try bufs.q4(&rng, 1, hidden, value_dim);
-    la.conv_weight = try bufs.bf16(&rng, conv_dim * 4, 123, 4, null);
-    // q, k and v head 0 take conv weights scaled by 2^-12: their mean squares
-    // come near the norms' eps, so eps counts.
-    for ([_]usize{ 0, k_heads * head_dim, 2 * k_heads * head_dim }) |c| {
-        for (la.conv_weight.slice(u16)[c * 4 ..][0 .. head_dim * 4]) |*v| v.* -= 12 << 7;
-    }
-    const a_log = try bufs.bf16(&rng, v_heads, 123, 3, true);
-    la.a_log_f32 = try bufs.alloc(v_heads * 4);
-    for (a_log.slice(u16)[0..v_heads], la.a_log_f32.slice(u32)[0..v_heads]) |h, *f| f.* = @as(u32, h) << 16;
-    la.dt_bias = try bufs.bf16(&rng, v_heads, 125, 3, null);
-    la.norm = try bufs.bf16(&rng, head_dim, 126, 2, false);
+    const la = try drawLayer(&bufs, &rng);
     const conv_state = try bufs.bf16(&rng, 3 * conv_dim, 125, 4, null);
     const state_bf16 = try bufs.bf16(&rng, v_heads * head_dim * head_dim, 120, 4, null);
     const state = try bufs.alloc(recurrent_state_bytes);
@@ -166,4 +159,87 @@ test "gated deltanet decode matches mlx-lm bit for bit over three tokens" {
     const g_state = golden[steps * hidden * 2 ..];
     try std.testing.expectEqualSlices(u8, g_state[0..rows_bytes], state_bytes[0..rows_bytes]);
     try std.testing.expectEqualSlices(u8, g_state[rows_bytes..], state_bytes[state_bytes.len - rows_bytes ..]);
+}
+
+test "gated deltanet over several rows matches mlx-lm bit for bit" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    // The digests come from mlx 0.32.5 on a generation-2 GPU (air64_v27).
+    const f = gpu.Family.of(&device);
+    if (f.gen != 2 or f.class != '7') return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var p = try Pipelines.init(&device, library);
+    defer p.deinit();
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+
+    // The draw order and digests match testdata/gdn_rows_golden.py.
+    const cases = [_]struct { u32, *const [64]u8 }{
+        .{ 2, "c470965bf388a81eadf83b511ee79aacc2b72952d4e342b9278c778fa2e1bc71" },
+        .{ 3, "bda98117e7ac4b8b0502bb6d2593bc1c7c072d54edf70d26cb11494766f5d525" },
+        .{ 9, "3bdbeb7a4d7de41e32aad35b5a3cb06ed5a0527a72468438b93ed00f947c5268" },
+        .{ 13, "c030ac47f03610ecbce5604484b8d99fd4473a51795d32b3cdc6dc6c7b8911f0" },
+        .{ 17, "2a3d905c1d98e08a3b4d94c2aa613f1f309527bae789592bde865db74ac0ff90" },
+        .{ 18, "e30ade46954e0c1aa6598226c658a531b83530cc94ec0ad07416453a95827a02" },
+        .{ 19, "51a5eab68c96363b05ada1ba256e4a979847e11beace27991ffe7988b0cd3880" },
+        .{ 64, "a1d3a999de28a440a06b18b4244be5a4b3cff5548107ecf46902b5bd31074e84" },
+        .{ 128, "dc442d22ef9b65cfd75e3f8ee3960389936dda0215757f6845a9ec6581fdf480" },
+    };
+    var bufs: inputs.Buffers = .{ .device = &device };
+    defer bufs.deinit();
+    var rng: inputs.Stream = .{ .s = 0x47444E };
+    const la = try drawLayer(&bufs, &rng);
+    const n_state = v_heads * head_dim * head_dim;
+    for (cases) |c| {
+        const rows, const want = c;
+        var case_bufs: inputs.Buffers = .{ .device = &device };
+        defer case_bufs.deinit();
+        const x = try case_bufs.bf16(&rng, rows * hidden, 125, 4, null);
+        const conv_state = try case_bufs.bf16(&rng, 3 * conv_dim, 125, 4, null);
+        const state_bf16 = try case_bufs.bf16(&rng, n_state, 120, 4, null);
+        const state = try case_bufs.alloc(recurrent_state_bytes);
+        for (state_bf16.slice(u16)[0..n_state], state.slice(u32)[0..n_state]) |h, *v| v.* = @as(u32, h) << 16;
+        const y = try case_bufs.alloc(rows * hidden * 2);
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encodeRows(&ws, p, &la, conv_state, state, rows, x, y);
+        try ws.commitAndWait();
+
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(y.slice(u8)[0 .. rows * hidden * 2]);
+        h.update(conv_state.slice(u8)[0..conv_state_bytes]);
+        h.update(state.slice(u8)[0..recurrent_state_bytes]);
+        const digest = std.fmt.bytesToHex(h.finalResult(), .lower);
+        std.testing.expectEqualStrings(want, &digest) catch |err| {
+            std.debug.print("{d} rows differ from mlx-lm\n", .{rows});
+            return err;
+        };
+    }
+}
+
+/// The layer gdn_golden.py and gdn_rows_golden.py draw.
+fn drawLayer(bufs: *inputs.Buffers, rng: *inputs.Stream) !weights.LinearAttention {
+    var la: weights.LinearAttention = undefined;
+    la.in_qkv = try bufs.q4(rng, 1, conv_dim, hidden);
+    la.in_z = try bufs.q4(rng, 1, value_dim, hidden);
+    la.in_b = try bufs.q4(rng, 1, v_heads, hidden);
+    la.in_a = try bufs.q4(rng, 1, v_heads, hidden);
+    la.out_proj = try bufs.q4(rng, 1, hidden, value_dim);
+    la.conv_weight = try bufs.bf16(rng, conv_dim * 4, 123, 4, null);
+    // q, k and v head 0 take conv weights scaled by 2^-12: their mean squares
+    // come near the norms' eps, so eps counts.
+    for ([_]usize{ 0, k_heads * head_dim, 2 * k_heads * head_dim }) |c| {
+        for (la.conv_weight.slice(u16)[c * 4 ..][0 .. head_dim * 4]) |*v| v.* -= 12 << 7;
+    }
+    const a_log = try bufs.bf16(rng, v_heads, 123, 3, true);
+    la.a_log_f32 = try bufs.alloc(v_heads * 4);
+    for (a_log.slice(u16)[0..v_heads], la.a_log_f32.slice(u32)[0..v_heads]) |h, *f| f.* = @as(u32, h) << 16;
+    la.dt_bias = try bufs.bf16(rng, v_heads, 125, 3, null);
+    la.norm = try bufs.bf16(rng, head_dim, 126, 2, false);
+    return la;
 }
