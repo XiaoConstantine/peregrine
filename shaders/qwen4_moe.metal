@@ -65,7 +65,7 @@ static inline bool qwen4_precedes(float a, uint ia, float b, uint ib) {
     return ia < ib;
 }
 
-// One SIMD group: the top 8 experts in MLX's order, then MLX's softmax over
+// One SIMD group per row: the top 8 experts in MLX's order, then MLX's softmax over
 // their logits (softmax_single_row<float> for axis 8: lanes 0 and 1 hold 4
 // values each, the rest -inf).
 kernel void qwen4_moe_topk_f32(
@@ -73,8 +73,12 @@ kernel void qwen4_moe_topk_f32(
     device uint *experts [[buffer(1)]],
     device float *weights [[buffer(2)]],
     constant uint &count [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
+    logits += row * count;
+    experts += row * QWEN4_TOP_K;
+    weights += row * QWEN4_TOP_K;
     float picked[QWEN4_TOP_K];
     uint taken = 0; // bit j: expert lane + 32j is already picked
     for (uint k = 0; k < QWEN4_TOP_K; k++) {
@@ -129,7 +133,8 @@ kernel void qwen4_swiglu_bf16(
     out[i] = act * up[i];
 }
 
-// y[d] = bf16(sum_i f32(routed[i, d]) * w[i]) + sigmoid(gate) * shared[d].
+// y[r, d] = bf16(sum_i f32(routed[r, i, d]) * w[r, i]) + sigmoid(gate[r]) *
+// shared[r, d]; `count` is rows * hidden.
 // MLX multiplies in one kernel, then col_reduce_small sums the 8 terms in
 // order, each first added to 0, so every step stays a separate statement.
 kernel void qwen4_moe_combine_bf16(
@@ -139,15 +144,19 @@ kernel void qwen4_moe_combine_bf16(
     device const bfloat *shared_gate [[buffer(3)]],
     device bfloat *y [[buffer(4)]],
     constant uint &hidden [[buffer(5)]],
-    uint d [[thread_position_in_grid]])
+    constant uint &count [[buffer(6)]],
+    uint i_out [[thread_position_in_grid]])
 {
-    if (d >= hidden) return;
+    if (i_out >= count) return;
+    const uint r = i_out / hidden, d = i_out % hidden;
+    routed += r * QWEN4_TOP_K * hidden;
+    weights += r * QWEN4_TOP_K;
     float total = 0;
     for (uint i = 0; i < QWEN4_TOP_K; i++) {
         const float product = float(routed[i * hidden + d]) * weights[i];
         const float term = product + 0.0f;
         total = term + total;
     }
-    const bfloat scaled = qwen4_sigmoid(shared_gate[0]) * shared[d];
-    y[d] = bfloat(total) + scaled;
+    const bfloat scaled = qwen4_sigmoid(shared_gate[r]) * shared[i_out];
+    y[i_out] = bfloat(total) + scaled;
 }

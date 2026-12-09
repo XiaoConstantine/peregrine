@@ -71,19 +71,19 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, y: met
     return dispatch(ws, if (fast) p.fast else p.slow, q, &.{}, x, y, 1);
 }
 
-/// MLX's gather_qmv_fast for one token: slot i projects x + i * x_stride (in
-/// elements; 0 shares one input) with expert experts[i] into
-/// y[i * out_dim ..]. `experts` holds `count` u32 expert ids.
-pub fn encodeExperts(ws: *metal.Workspace, p: Pipelines, q: Q4, experts: metal.Buffer, count: u32, x: metal.Buffer, x_stride: u32, y: metal.Buffer) !void {
-    if (q.in_dim % 512 != 0 or q.out_dim % rows_per_threadgroup != 0 or count == 0) return error.UnsupportedQuantization;
+/// MLX's gather_qmv_fast: slot i projects x + (i / x_group) * x_stride (in
+/// elements) with expert experts[i] into y[i * out_dim ..]. `experts` holds
+/// `count` u32 expert ids; `x_group` consecutive slots share one input.
+pub fn encodeExperts(ws: *metal.Workspace, p: Pipelines, q: Q4, experts: metal.Buffer, count: u32, x: metal.Buffer, x_stride: u32, x_group: u32, y: metal.Buffer) !void {
+    if (q.in_dim % 512 != 0 or q.out_dim % rows_per_threadgroup != 0 or count == 0 or x_group == 0) return error.UnsupportedQuantization;
     if (experts.length < @as(usize, count) * 4) return error.InputBufferTooSmall;
-    if (x.length < (@as(usize, count - 1) * x_stride + q.in_dim) * 2) return error.InputBufferTooSmall;
+    if (x.length < (@as(usize, (count - 1) / x_group) * x_stride + q.in_dim) * 2) return error.InputBufferTooSmall;
     if (y.length < @as(usize, count) * q.out_dim * 2) return error.OutputBufferTooSmall;
-    return dispatch(ws, p.gather, q, &.{ experts, try ws.u32buf(x_stride) }, x, y, count);
+    return dispatch(ws, p.gather, q, &.{ experts, try ws.u32buf(x_stride), try ws.u32buf(x_group) }, x, y, count);
 }
 
 fn dispatch(ws: *metal.Workspace, pipeline: metal.Pipeline, q: Q4, extra: []const metal.Buffer, x: metal.Buffer, y: metal.Buffer, slots: u32) !void {
-    var buffers: [9]metal.Buffer = undefined;
+    var buffers: [10]metal.Buffer = undefined;
     const base = [_]metal.Buffer{ q.weight, q.scales, q.biases, x, y, try ws.u32buf(q.in_dim), try ws.u32buf(q.out_dim) };
     @memcpy(buffers[0..base.len], &base);
     @memcpy(buffers[base.len..][0..extra.len], extra);

@@ -45,7 +45,8 @@ constant bool qwen4_gather [[function_constant(0)]];
 // qmv_fast with partial rows: in_dim % 512 == 0, any out_dim. Rows past the
 // output reuse the last valid row's weights and are not stored.
 // gather_qmv_fast is the same per expert: slot i reads expert experts[i] of a
-// stacked [experts, out_dim, in_dim] weight and x + i * x_stride, and writes
+// stacked [experts, out_dim, in_dim] weight and x + (i / x_group) * x_stride,
+// and writes
 // y + i * out_dim. A dense projection is one slot of expert 0.
 kernel void qwen4_qmv_fast_bf16(
     device const uchar *w [[buffer(0)]],
@@ -57,6 +58,7 @@ kernel void qwen4_qmv_fast_bf16(
     constant uint &out_dim [[buffer(6)]],
     device const uint *experts [[buffer(7), function_constant(qwen4_gather)]],
     constant uint &x_stride [[buffer(8), function_constant(qwen4_gather)]],
+    constant uint &x_group [[buffer(9), function_constant(qwen4_gather)]],
     uint tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
@@ -76,7 +78,7 @@ kernel void qwen4_qmv_fast_bf16(
     w += (expert_rows + out_row) * row_bytes + lane * 8;
     scales += (expert_rows + out_row) * row_groups + lane / 4;
     biases += (expert_rows + out_row) * row_groups + lane / 4;
-    x += (qwen4_gather ? slot * x_stride : 0) + lane * values_per_thread;
+    x += (qwen4_gather ? (slot / x_group) * x_stride : 0) + lane * values_per_thread;
     y += slot * out_dim;
 
     float x_thread[values_per_thread];
