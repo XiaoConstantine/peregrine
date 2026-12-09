@@ -68,8 +68,8 @@ class Table:
 
 
 # (rows, prefix): MLX sums the gate's dot products with row_reduce_looped
-# below 8 tokens and row_reduce_simple from 8; 13 and 19 are golden prompt prefill
-# lengths. Without a prefix the layer starts as a prompt does: zero conv
+# below 8 tokens and row_reduce_simple from 8; 13 and 19 sit inside routes
+# (the release prompts prefill 4, 14 and 20 rows). Without a prefix the layer starts as a prompt does: zero conv
 # state and EOS history. With one: a random conv state and history
 # (1000, EOS - 1).
 CASES = [(2, False), (7, False), (8, False), (13, False), (19, True), (64, True)]

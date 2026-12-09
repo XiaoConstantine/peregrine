@@ -21,8 +21,9 @@ import numpy as np
 from mlx_lm.models.qwen4_exp.layers import GatedResidual, _inject
 
 HC, D, RANK = 4, 2048, 256
-# Both projections take qmv up to 9 rows and split-K from 10; 13 and 19 are
-# golden prompt prefill lengths.
+# Both projections take qmv up to 9 rows and split-K from 10; 13 and 19 sit
+# inside routes (the release prompts prefill 4, 14 and 20 rows, which the
+# end-to-end gate covers).
 COUNTS = [2, 9, 10, 13, 19, 64, 128]
 
 

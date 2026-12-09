@@ -144,6 +144,12 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, state
     return encodeRows(ws, p, ple, state, try ws.valueBuf(Staged, staged.*), 1, hyper);
 }
 
+/// Refuses, as encodeRows does, `rows` rows whose routes are not ported.
+pub fn checkRows(p: Pipelines, ple: *const weights.Ple, rows: u32) !void {
+    try linear.checkRows(p.linear, ple.key_proj, rows);
+    try linear.checkRows(p.linear, ple.value_proj, rows);
+}
+
 /// hyper[r] += PLE(hyper[r]) for `rows` tokens as one mlx-lm call; `staged`
 /// holds their table rows, token after token. Updates the conv state.
 pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, state: *const State, staged: metal.Buffer, rows: u32, hyper: metal.Buffer) !void {

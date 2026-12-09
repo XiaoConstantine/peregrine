@@ -149,6 +149,12 @@ fn route(f: gpu.Family, m: u32, n: u32, k: u32) Route {
     return .qmv;
 }
 
+/// Refuses, as encodeRows does, a projection of `rows` rows whose MLX route
+/// is not ported, without encoding anything.
+pub fn checkRows(p: Pipelines, q: Q4, rows: u32) !void {
+    if (rows > 1 and route(p.family, rows, q.out_dim, q.in_dim) == .unported) return error.ProjectionRouteNotPorted;
+}
+
 /// y[rows, out_dim] = x[rows, in_dim] · qᵀ, BF16, with the kernel MLX picks
 /// for `rows` rows on this GPU family; error.ProjectionRouteNotPorted where
 /// that kernel is not ported. `x` and `y` must not alias.

@@ -48,6 +48,12 @@ pub const Pipelines = struct {
 
 /// mixed[rows, 2048] = the block inputs; inject[rows, 4] = the per-stream
 /// write-back scales. The final mixer has no inject rows: pass null for it.
+/// Refuses, as encodeMix does, `rows` rows whose routes are not ported.
+pub fn checkRows(p: Pipelines, hc: *const weights.HyperConnection, rows: u32) !void {
+    try linear.checkRows(p.linear, hc.down, rows);
+    try linear.checkRows(p.linear, hc.up, rows);
+}
+
 pub fn encodeMix(
     ws: *metal.Workspace,
     p: Pipelines,

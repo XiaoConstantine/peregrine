@@ -62,6 +62,11 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearAtten
     return encodeRows(ws, p, la, conv_state, recurrent_state, 1, x, y);
 }
 
+/// Refuses, as encodeRows does, `rows` rows whose routes are not ported.
+pub fn checkRows(p: Pipelines, la: *const weights.LinearAttention, rows: u32) !void {
+    for ([_]weights.Q4{ la.in_qkv, la.in_z, la.in_a, la.in_b, la.out_proj }) |q| try linear.checkRows(p.linear, q, rows);
+}
+
 /// y[rows, 2048] = gdn(x[rows, 2048]) as one mlx-lm call over `rows` tokens.
 pub fn encodeRows(
     ws: *metal.Workspace,

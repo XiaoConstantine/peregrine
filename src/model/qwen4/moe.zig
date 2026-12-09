@@ -122,11 +122,19 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: me
     return encodeRows(ws, p, moe, x, 1, y);
 }
 
+/// Refuses, as encodeRows does, `rows` rows whose routes are not ported.
+pub fn checkRows(p: Pipelines, moe: *const weights.Moe, rows: u32) !void {
+    if (rows > 1 and routerRoute(p.family, rows, moe.gate_proj.experts) == .unported) return error.RouterRouteNotPorted;
+    if (rows * top_k / moe.gate_proj.experts >= 4 and (moe.gate_proj.out_dim % 32 != 0 or p.family.nax())) return error.ExpertRouteNotPorted;
+    for ([_]weights.Q4{ moe.shared_gate_proj, moe.shared_up_proj, moe.shared_expert_gate, moe.shared_down_proj }) |q| try linear.checkRows(p.linear, q, rows);
+}
+
 /// y[rows, 2048] = moe(x[rows, 2048]) as one mlx-lm call over `rows` tokens.
-/// Only the router and the shared expert's projections change route with
-/// the row count, and the experts: per slot below 128 rows, and from 128
-/// rows (MLX's B / E >= 4) over the slots sorted by expert with
-/// gather_qmm_rhs, as mlx-lm's SwitchGLU sorts them.
+/// The router and the shared expert's projections change route with the row
+/// count, and so do the experts. mlx-lm's SwitchGLU sorts the slots by
+/// expert from 8 rows (64 slots), which leaves each slot's gather_qmv result
+/// unchanged; from 128 rows (MLX's B / E >= 4) MLX runs the sorted slots
+/// through gather_qmm_rhs instead.
 pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, rows: u32, y: metal.Buffer) !void {
     const experts = moe.gate_proj.experts;
     const inter = moe.gate_proj.out_dim;

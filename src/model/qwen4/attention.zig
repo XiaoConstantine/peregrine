@@ -424,6 +424,17 @@ fn gemm(ws: *metal.Workspace, pipeline: metal.Pipeline, a: metal.Buffer, b: meta
 /// y[rows, 2048] = attention(x[rows, 2048]) for the tokens at positions
 /// pos.., which the caches hold `pos` tokens before, as one mlx-lm call
 /// over `rows` tokens does. Writes those rows of every cache.
+/// Refuses, as encodeRows does, `rows` rows after `pos` cached tokens whose
+/// routes are not ported.
+pub fn checkRows(p: Pipelines, sa: *const weights.SparseAttention, pos: u32, rows: u32) !void {
+    if (rows == 1) {
+        if (route(p, pos) == null) return error.AttentionRouteNotPorted;
+        return;
+    }
+    if (rowsRoute(p, pos, rows) == null) return error.AttentionRouteNotPorted;
+    for ([_]weights.Q4{ sa.q_proj, sa.k_proj, sa.v_proj, sa.index_qk_proj, sa.o_proj }) |q| try linear.checkRows(p.linear, q, rows);
+}
+
 pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, rows: u32, x: metal.Buffer, y: metal.Buffer) !void {
     if (rows == 1) return encode(ws, p, sa, cache, pos, x, y);
     if (sa.q_proj.out_dim != heads * head_dim * 2 or sa.k_proj.out_dim != kv_heads * head_dim or

@@ -22,8 +22,9 @@ from mlx_lm.models.cache import ArraysCache
 from mlx_lm.models.qwen4_exp.layers import GatedDeltaNet
 
 D, HEAD, KH, VH = 2048, 128, 16, 32
-# Projection routes change at 2, 3, 9, 17 and 18 rows; 3, 13 and 19 are the
-# golden prompts' prefill lengths; 64 and 128 are larger prefills.
+# Projection routes change at 2, 3, 9, 17 and 18 rows; 13 and 19 sit inside
+# routes (the release prompts prefill 4, 14 and 20 rows, which the
+# end-to-end gate covers); 64 and 128 are larger prefills.
 COUNTS = [2, 3, 9, 13, 17, 18, 19, 64, 128]
 CONV = 2 * KH * HEAD + VH * HEAD
 

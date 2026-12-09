@@ -1,10 +1,11 @@
 //! Qwen4-35B-A3B greedy generation on mlx-lm's generate_step schedule (mlx-lm
 //! qwen4_exp Model and the argmax sampler). `prefill` runs all prompt tokens
 //! but the last as calls of up to 2048 rows that only fill the caches;
-//! `step` feeds one token. Each call is one command buffer: the embedding
-//! tiled to 4 hyper streams, 40 layers of hyper mix, GDN or sparse attention,
-//! inject, hyper mix, MoE, inject (PLE first on its layer); a step then adds
-//! the final mixer, lm_head, and argmax of logits - logsumexp(logits).
+//! `step` feeds one token. Both run the embedding tiled to 4 hyper streams,
+//! 40 layers of hyper mix, GDN or sparse attention, inject, hyper mix, MoE,
+//! inject (PLE first on its layer); a step then adds the final mixer,
+//! lm_head, and argmax of logits - logsumexp(logits). A step is one command
+//! buffer; a prefill call is one per layer.
 
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
@@ -87,7 +88,10 @@ const LayerState = union(enum) {
 };
 
 /// One sequence's decode state for up to `capacity` tokens. After a failed
-/// step it is inconsistent: drop it.
+/// step or prefill it is inconsistent: drop it, and never retry on it or
+/// keep it as a prefix. (A prefill refuses unported routes before it
+/// changes anything, but a failure while encoding or running a layer can
+/// leave earlier layers updated.)
 pub const State = struct {
     hyper: metal.Buffer, // BF16 [4, 2048]
     x: metal.Buffer,
@@ -166,19 +170,42 @@ pub const Model = struct {
 
     /// Feeds all of `ids` but the last as generate_step does: calls of up to
     /// 2048 tokens that only update the caches. Feed the last through `step`.
-    pub fn prefill(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32) !void {
+    /// Its scratch is freed on return, so the decode pool keeps only
+    /// one-token buffers.
+    pub fn prefill(self: *const Model, device: *metal.Device, queue: *metal.Queue, s: *State, ids: []const u32) !void {
+        // GDN and attention layers keep their own pools, so neither resizes
+        // the other's buffers on every layer.
+        var pools: [2]metal.ScratchPool = .{ .{}, .{} };
+        defer for (&pools) |*pl| pl.deinit();
         var rest = ids;
         while (rest.len > 1) {
             const n: u32 = @intCast(@min(prefill_step, rest.len - 1));
-            try self.prefillChunk(device, queue, pool, s, rest[0..n]);
+            try self.prefillChunk(device, queue, &pools, s, rest[0..n]);
             rest = rest[n..];
         }
     }
 
-    fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32) !void {
+    /// Refuses a call of `rows` rows at `pos` that some layer cannot run as
+    /// MLX does, before anything is staged or written.
+    fn checkRows(self: *const Model, pos: u32, rows: u32) !void {
+        const p = self.pipelines;
+        for (&self.weights.layers) |*layer| {
+            if (layer.ple) |*pl| try ple.checkRows(p.ple, pl, rows);
+            try hyper.checkRows(p.hyper, &layer.attn_hc, rows);
+            try hyper.checkRows(p.hyper, &layer.mlp_hc, rows);
+            switch (layer.mixer) {
+                .linear => |*la| try gdn.checkRows(p.gdn, la, rows),
+                .sparse => |*sa| try attention.checkRows(p.attention, sa, pos, rows),
+            }
+            try moe.checkRows(p.moe, &layer.moe, rows);
+        }
+    }
+
+    fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, ids: []const u32) !void {
         const rows: u32 = @intCast(ids.len);
         if (s.pos + rows > s.capacity) return error.ContextFull;
         for (ids) |id| if (id >= inv.vocab) return error.InvalidToken;
+        try self.checkRows(s.pos, rows);
         var staged = try device.createSharedBuffer(rows * @sizeOf(ple.Staged));
         defer staged.destroy();
         var id_buf = try device.createSharedBuffer(rows * 4);
@@ -186,10 +213,7 @@ pub const Model = struct {
         @memcpy(id_buf.slice(u32)[0..rows], ids);
         for (ids, staged.slice(ple.Staged)[0..rows]) |id, *st| st.* = try ple.gather(&self.tables, ple.nextRows(&s.ple, id));
         // One command buffer per layer, as the 9B prefill: scratch then
-        // lives for one layer instead of all 40. GDN and attention layers
-        // keep their own scratch pools, so neither resizes the other's.
-        var sparse_pool: metal.ScratchPool = .{};
-        defer sparse_pool.deinit();
+        // lives for one layer instead of all 40.
         var rows_bufs: [4]metal.Buffer = undefined;
         for (&rows_bufs, [_]usize{ inv.hc_dim, inv.hidden, inv.hidden, inv.hc_count }, 0..) |*b, width, i| {
             errdefer for (rows_bufs[0..i]) |*done| done.destroy();
@@ -198,7 +222,7 @@ pub const Model = struct {
         defer for (&rows_bufs) |*b| b.destroy();
         const h, const x, const y, const inject = rows_bufs;
         for (&self.weights.layers, &s.layers, 0..) |*layer, *ls, i| {
-            var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, if (ls.* == .sparse) &sparse_pool else pool);
+            var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, &pools[@intFromBool(ls.* == .sparse)]);
             if (i == 0) encodeEmbed(&ws, self.pipelines, self.weights, id_buf, rows, h) catch |err| {
                 ws.abort();
                 return err;
@@ -330,12 +354,12 @@ test "the greedy head picks as mlx-lm's sampler does" {
 
 // Needs the real checkpoint: PEREGRINE_QWEN4_DIR names it and
 // PEREGRINE_QWEN4_PARITY a JSON object of cases {prompt_ids, greedy,
-// logits_sha256?} and its schedule pin. Under generate_step's schedule (the
+// logits_sha256} and its schedule pin. Under generate_step's schedule (the
 // release golden, qwen4_golden.py) the prompt goes through `prefill`, then
 // its last token through `step`. Under the T=1 pin (qwen4_t1_golden.py)
-// every prompt token goes through `step`. A logits digest, when present,
-// covers the BF16 logits of every step in order, so it catches rounding
-// changes the ids hide.
+// every prompt token goes through `step`. The logits digest covers the BF16
+// logits of every step in order, so it catches rounding changes the ids
+// hide; a case without one fails.
 test "qwen4 greedy decode matches mlx-lm token for token" {
     const dir = std.mem.span(std.c.getenv("PEREGRINE_QWEN4_DIR") orelse return error.SkipZigTest);
     const parity_path = std.mem.span(std.c.getenv("PEREGRINE_QWEN4_PARITY") orelse return error.SkipZigTest);
@@ -374,7 +398,7 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
         cases += 1;
         const prompt = case.value_ptr.object.get("prompt_ids").?.array.items;
         const expected = case.value_ptr.object.get("greedy").?.array.items;
-        const digest = if (case.value_ptr.object.get("logits_sha256")) |d| d.string else null;
+        const digest = (case.value_ptr.object.get("logits_sha256") orelse return error.MissingLogitsDigest).string;
         try std.testing.expect(prompt.len > 0 and expected.len > 0);
         const ids = try gpa.alloc(u32, prompt.len);
         defer gpa.free(ids);
@@ -383,7 +407,7 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
         defer s.deinit();
         var sha: std.crypto.hash.sha2.Sha256 = .init(.{});
         var next: u32 = undefined;
-        if (batched) try model.prefill(&device, &queue, &pool, &s, ids);
+        if (batched) try model.prefill(&device, &queue, &s, ids);
         for (ids[if (batched) ids.len - 1 else 0..]) |t| {
             next = try model.step(&device, &queue, &pool, &s, t);
             sha.update(s.logits.slice(u8)[0 .. inv.vocab * 2]);
@@ -397,11 +421,21 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
             sha.update(s.logits.slice(u8)[0 .. inv.vocab * 2]);
         } else true;
         const hex = std.fmt.bytesToHex(sha.finalResult(), .lower);
-        const logits_match = ids_match and (digest == null or std.mem.eql(u8, &hex, digest.?));
+        const logits_match = ids_match and std.mem.eql(u8, &hex, digest);
         if (ids_match and !logits_match) std.debug.print("{s}: ids match, logits digest {s} differs from mlx-lm's\n", .{ case.key_ptr.*, &hex });
-        if (logits_match) std.debug.print("{s}: {d} tokens{s} match\n", .{ case.key_ptr.*, expected.len, if (digest != null) " and all logits" else "" });
+        if (logits_match) std.debug.print("{s}: {d} tokens and all logits match\n", .{ case.key_ptr.*, expected.len });
         failed = failed or !logits_match;
     }
     try std.testing.expect(cases > 0);
     if (failed) return error.TestUnexpectedResult;
+
+    // 2 rows after 2047 tokens read 2049 keys, past the indexer budget,
+    // which is not ported: refused before the PLE history or position move.
+    var s = try State.init(&device, attention.index_budget + 1);
+    defer s.deinit();
+    s.pos = attention.index_budget - 1;
+    const before = s.ple.history;
+    try std.testing.expectError(error.AttentionRouteNotPorted, model.prefill(&device, &queue, &s, &.{ 1, 2, 3 }));
+    try std.testing.expectEqual(before, s.ple.history);
+    try std.testing.expectEqual(attention.index_budget - 1, s.pos);
 }
