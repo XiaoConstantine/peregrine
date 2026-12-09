@@ -177,7 +177,19 @@ pub const Model = struct {
         // the other's buffers on every layer.
         var pools: [2]metal.ScratchPool = .{ .{}, .{} };
         defer for (&pools) |*pl| pl.deinit();
+        // Every chunk's capacity, ids and routes are checked before the
+        // first one writes anything.
+        var pos = s.pos;
         var rest = ids;
+        while (rest.len > 1) {
+            const n: u32 = @intCast(@min(prefill_step, rest.len - 1));
+            if (pos + n > s.capacity) return error.ContextFull;
+            for (rest[0..n]) |id| if (id >= inv.vocab) return error.InvalidToken;
+            try self.checkRows(pos, n);
+            pos += n;
+            rest = rest[n..];
+        }
+        rest = ids;
         while (rest.len > 1) {
             const n: u32 = @intCast(@min(prefill_step, rest.len - 1));
             try self.prefillChunk(device, queue, &pools, s, rest[0..n]);
@@ -186,7 +198,7 @@ pub const Model = struct {
     }
 
     /// Refuses a call of `rows` rows at `pos` that some layer cannot run as
-    /// MLX does, before anything is staged or written.
+    /// MLX does.
     fn checkRows(self: *const Model, pos: u32, rows: u32) !void {
         const p = self.pipelines;
         for (&self.weights.layers) |*layer| {
@@ -203,9 +215,6 @@ pub const Model = struct {
 
     fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, ids: []const u32) !void {
         const rows: u32 = @intCast(ids.len);
-        if (s.pos + rows > s.capacity) return error.ContextFull;
-        for (ids) |id| if (id >= inv.vocab) return error.InvalidToken;
-        try self.checkRows(s.pos, rows);
         var staged = try device.createSharedBuffer(rows * @sizeOf(ple.Staged));
         defer staged.destroy();
         var id_buf = try device.createSharedBuffer(rows * 4);
@@ -256,7 +265,20 @@ pub const Model = struct {
 fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, id: u32, staged: *const ple.Staged) !void {
     try encodeEmbed(ws, p, w, try ws.u32buf(id), 1, s.hyper);
     const staged_buf = try ws.valueBuf(ple.Staged, staged.*);
-    for (&w.layers, &s.layers) |*layer, *ls| try encodeLayer(ws, p, layer, ls, s, 1, staged_buf, s.hyper, s.x, s.y, s.inject);
+    // Layers come in groups of three GDN and one attention layer; only the
+    // first group has PLE, so every later group allocates the same scratch.
+    // Each group reuses the second group's buffers after the barrier that
+    // ends a layer: 40 layers of private scratch in one command buffer
+    // fail with Insufficient Memory from 2048 cached tokens on a 28 GB Mac.
+    comptime std.debug.assert(inv.ple_layer < 4 and inv.num_layers % 4 == 0);
+    var group_mark: ?usize = null;
+    for (&w.layers, &s.layers, 0..) |*layer, *ls, i| {
+        try encodeLayer(ws, p, layer, ls, s, 1, staged_buf, s.hyper, s.x, s.y, s.inject);
+        // The final mixer keeps the last group's slots, so its buffers and the
+        // layers' do not evict each other from step to step.
+        if (inv.isLinear(i) or i + 1 == inv.num_layers) continue;
+        if (group_mark) |mark| ws.resetReusableScratchTo(mark) else group_mark = ws.scratchMark();
+    }
     try hyper.encodeMix(ws, p.hyper, &w.final_mixer, 1, s.hyper, s.x, null);
     ws.barrier();
     try linear.encode(ws, p.linear, w.lm_head, s.x, s.logits);
@@ -429,13 +451,18 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     try std.testing.expect(cases > 0);
     if (failed) return error.TestUnexpectedResult;
 
-    // 2 rows after 2047 tokens read 2049 keys, past the indexer budget,
-    // which is not ported: refused before the PLE history or position move.
-    var s = try State.init(&device, attention.index_budget + 1);
+    // 2051 tokens prefill 2048 rows, then 2 rows over 2050 keys, past the
+    // indexer budget, which is not ported: the whole request is refused
+    // before the first chunk moves the PLE history or the position. Only
+    // where the first chunk's routes are ported, so the second refuses.
+    model.checkRows(0, prefill_step) catch return;
+    const long = try gpa.alloc(u32, attention.index_budget + 3);
+    defer gpa.free(long);
+    @memset(long, 1);
+    var s = try State.init(&device, attention.index_budget + 3);
     defer s.deinit();
-    s.pos = attention.index_budget - 1;
     const before = s.ple.history;
-    try std.testing.expectError(error.AttentionRouteNotPorted, model.prefill(&device, &queue, &s, &.{ 1, 2, 3 }));
+    try std.testing.expectError(error.AttentionRouteNotPorted, model.prefill(&device, &queue, &s, long));
     try std.testing.expectEqual(before, s.ple.history);
-    try std.testing.expectEqual(attention.index_budget - 1, s.pos);
+    try std.testing.expectEqual(@as(u32, 0), s.pos);
 }
