@@ -83,6 +83,12 @@ const Qwen4Config = struct {
         output_gate_type: ?[]const u8 = null,
         hidden_act: []const u8 = "silu",
         tie_word_embeddings: bool = false,
+        // Off, mlx-lm attends past the budget through routes not ported: a
+        // dense key mask without sparse attention; without the fused kernel,
+        // a gather (decode, and prefill from sparse_prefill_min_context)
+        // or the mask.
+        sparse_attention: bool = true,
+        sparse_prefill_fused: bool = true,
     },
     quantization: Quantization,
 };
@@ -213,6 +219,8 @@ fn verifyQwen4(gpa: std.mem.Allocator, bytes: []const u8) !void {
         // Python `or`: an empty output_gate_type also falls back to hidden_act.
         std.mem.eql(u8, if (tc.output_gate_type) |t| (if (t.len > 0) t else tc.hidden_act) else tc.hidden_act, "sigmoid") and
         !tc.tie_word_embeddings and
+        tc.sparse_attention and
+        tc.sparse_prefill_fused and
         qwen4LayerScheduleIsStandard(tc.layer_types, tc.full_attention_interval, tc.num_hidden_layers);
     if (!exact) return error.NotQwen4_35B_A3B;
 }
@@ -326,6 +334,10 @@ test "detect checks the effective Qwen4 schedule, seed, and rotary fraction" {
     // The nested fraction is the one mlx-lm reads; missing means 1.0.
     try std.testing.expectError(error.NotQwen4_35B_A3B, detectConfig(comptime replaceOnce(qwen4_config_json, "\"partial_rotary_factor\": 0.25,\n            \"rope_theta\"", "\"rope_theta\"")));
     try std.testing.expectError(error.NotQwen4_35B_A3B, detectConfig(comptime replaceOnce(qwen4_config_json, "\"partial_rotary_factor\": 0.25,\n            \"rope_theta\"", "\"partial_rotary_factor\": 0.249,\n            \"rope_theta\"")));
+    // Only sparse attention with the fused prefill kernel is ported.
+    try std.testing.expectError(error.NotQwen4_35B_A3B, detectConfig(comptime replaceOnce(qwen4_config_json, "\"split_ngram_parts\"", "\"sparse_attention\": false,\n\"split_ngram_parts\"")));
+    try std.testing.expectError(error.NotQwen4_35B_A3B, detectConfig(comptime replaceOnce(qwen4_config_json, "\"split_ngram_parts\"", "\"sparse_prefill_fused\": false,\n\"split_ngram_parts\"")));
+    try std.testing.expectEqual(ModelKind.qwen4_35b_a3b, try detectConfig(comptime replaceOnce(qwen4_config_json, "\"split_ngram_parts\"", "\"sparse_attention\": true,\n\"split_ngram_parts\"")));
 }
 
 test "detect applies mlx-lm defaults for omitted Qwen4 fields" {

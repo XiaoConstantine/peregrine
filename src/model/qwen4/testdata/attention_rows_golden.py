@@ -6,7 +6,7 @@ checks:
 
 Draws the layer as attention_golden.py does, from the splitmix64 stream that
 test_inputs.zig also draws. Then, per case, x [rows, 2048] and, when the case
-has a prefix, random caches of 256 rows holding `prefix` tokens. One
+has a prefix, random caches of `cap` rows holding `prefix` tokens. One
 Attention call over the rows with mask "causal", as mlx-lm's prefill makes
 it. Prints the sha256 of y (bf16 [rows, 2048]), then the cache rows the call
 wrote: keys and values [2, rows, 256], indexer raw keys and block keys
@@ -20,6 +20,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx_lm.models.cache import KVCache
+from mlx_lm.kernels import sparse_attention
+from mlx_lm.models.qwen4_exp import layers
 from mlx_lm.models.qwen4_exp.layers import Attention
 
 D, H, KVH, HD, IH, ID, CAP = 2048, 16, 2, 256, 4, 128, 256
@@ -27,8 +29,12 @@ D, H, KVH, HD, IH, ID, CAP = 2048, 16, 2, 256, 4, 128, 256
 # from 5; 4, 14 and 20 are the golden prompts' prefills; 64 and 128 align the
 # GEMM tiles; prefixes move the causal diagonal; 120 + 9 is 129 keys, past
 # one softmax SIMD group; 2047 is the last unfused count at position 0, and
-# 2048 takes the fused full kernel.
+# 2048 takes the fused full kernel. Past 2048 keys the indexer selects and
+# the fused sparse kernel attends: 2049 keys; 2060, whose first rows see 510
+# complete blocks of the 512 picked and whose zero scores tie at the cutoff;
+# 3064 keys over 64 rows; a 2048-row chunk after a full one.
 CASES = [(0, 2), (0, 4), (0, 5), (0, 14), (0, 20), (0, 64), (0, 65), (0, 128), (50, 3), (100, 20), (120, 9), (0, 2047), (0, 2048)]
+CASES = [(p, r, CAP) for p, r in CASES] + [(2047, 2, 2304), (2040, 20, 2304), (3000, 64, 3328), (2048, 2048, 4096)]
 
 
 class Stream:
@@ -102,22 +108,28 @@ def main():
     scale_rows(attn.indexer.index_qk_proj, IH * ID, ID)
     attn.eval()
 
-    for prefix, rows in CASES:
+    # Past the budget the fused sparse kernel must run, not the masked path.
+    fused = []
+    indexed = sparse_attention.indexed_attention
+    layers.sparse_attention.indexed_attention = lambda *a, **k: fused.append(indexed(*a, **k)) or fused[-1]
+    for prefix, rows, cap in CASES:
         x = rng.bf16(rows * D, 125, 4).reshape(1, rows, D)
         kv, idx = KVCache(), KVCache()
         if prefix:
-            kv.keys = rng.bf16(KVH * CAP * HD, 125, 4).reshape(1, KVH, CAP, HD)
-            kv.values = rng.bf16(KVH * CAP * HD, 125, 4).reshape(1, KVH, CAP, HD)
-            idx.keys = rng.bf16(CAP * ID, 105, 40).reshape(1, 1, CAP, ID)
-            idx.values = rng.bf16(CAP * ID, 125, 4).reshape(1, 1, CAP, ID)
+            kv.keys = rng.bf16(KVH * cap * HD, 125, 4).reshape(1, KVH, cap, HD)
+            kv.values = rng.bf16(KVH * cap * HD, 125, 4).reshape(1, KVH, cap, HD)
+            idx.keys = rng.bf16(cap * ID, 105, 40).reshape(1, 1, cap, ID)
+            idx.values = rng.bf16(cap * ID, 125, 4).reshape(1, 1, cap, ID)
             kv.offset = idx.offset = prefix
+        fused.clear()
         y = attn(x, "causal", [kv, idx])  # create_attention_mask for rows > 1
+        assert (len(fused) == 1 and fused[0] is not None) == (prefix + rows > 2048)
         mx.eval(y, kv.keys, kv.values, idx.keys, idx.values)
         new = slice(prefix, prefix + rows)
         h = hashlib.sha256(np.array(y.reshape(-1).view(mx.uint16)).tobytes())
         for a in (kv.keys[0, :, new], kv.values[0, :, new], idx.keys[0, 0, new], idx.values[0, 0, new]):
             h.update(np.array(a.view(mx.uint16)).tobytes())
-        print(f'.{{ {prefix}, {rows}, "{h.hexdigest()}" }},')
+        print(f'.{{ {prefix}, {rows}, {cap}, "{h.hexdigest()}" }},')
 
 
 if __name__ == "__main__":

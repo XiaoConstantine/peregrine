@@ -346,11 +346,13 @@ kernel void qwen4_sdpa_2pass_2_bf16(
     }
 }
 
-// The indexer's score of each complete key block for one query: the sum over
-// its 4 heads of relu(q . block key), over sqrt(128), in f32. MLX runs q [4,
-// 128] @ keys^T as a steel GEMM (8x8 simdgroup MMAs over k in order, from 0),
-// then maximum, a 4-row col_reduce_small and a divide. Block b's key is
-// row 4b + 3 of `keys`. 4 SIMD groups of 8 blocks per threadgroup.
+// The indexer's score of each complete key block for each query row: the sum
+// over its 4 heads of relu(q . block key), over sqrt(128), in f32. MLX runs
+// q [4 * rows, 128] @ keys^T as a steel GEMM (8x8 simdgroup MMAs over k in
+// order, from 0), then maximum, a 4-row col_reduce_small and a divide.
+// Row r's q is [4, 128] at q + 512 r, its scores [n] at scores + n r. Block
+// b's key is row 4b + 3 of `keys`. 4 SIMD groups of 8 blocks per
+// threadgroup, (n + 31) / 32 threadgroups per row.
 kernel void qwen4_index_scores(
     device const bfloat *q [[buffer(0)]],
     device const bfloat *keys [[buffer(1)]],
@@ -364,8 +366,12 @@ kernel void qwen4_index_scores(
     threadgroup float qf[8 * 128];      // rows 4..7 are zero
     threadgroup float kt[4][8 * 128];   // 8 block keys per SIMD group
     threadgroup float dots[4][8 * 8];   // [head][block]
+    const uint tiles = (n + 31) / 32;
+    const uint row = tg / tiles;
+    q += row * 4 * 128;
+    scores += row * n;
     for (uint i = tid; i < 8 * 128; i += 128) qf[i] = i < 4 * 128 ? static_cast<float>(q[i]) : 0.0f;
-    const uint first = tg * 32 + simd_gid * 8;
+    const uint first = tg % tiles * 32 + simd_gid * 8;
     for (uint i = simd_lid; i < 8 * 128; i += 32) {
         const uint b = first + i / 128;
         kt[simd_gid][i] = b < n ? static_cast<float>(keys[(4 * b + 3) * 128 + i % 128]) : 0.0f;
@@ -395,28 +401,41 @@ kernel void qwen4_index_scores(
 }
 
 // Block i's selection key, unique and larger for better blocks: the score's
-// bits (scores are >= 0; -0 counts as 0), then ~i, so ties go to lower i.
-static ulong qwen4_index_key(device const float *scores, uint i)
+// bits plus 1 (scores are >= 0; -0 counts as 0), or 0 for a block not
+// complete before the query (MLX's -inf), then ~i, so ties go to lower i.
+static ulong qwen4_index_key(device const float *scores, uint i, uint complete)
 {
     const float s = scores[i];
-    const uint bits = s == 0.0f ? 0u : as_type<uint>(s);
+    const uint bits = i >= complete ? 0u : s == 0.0f ? 1u : as_type<uint>(s) + 1;
     return (ulong(bits) << 32) | ulong(~i);
 }
 
-// The keys sparse attention reads for one query, as MLX's indexer picks them:
-// the k = min(512, n) blocks of highest score (a stable sort: ties go to the
-// lower block), best first, then the query's own partial block, 4 rows each;
-// rows past `pos` are ~0u. One 1024-thread threadgroup: radix-select the k-th
-// largest (score, -block) key, then rank the k picked.
+// The keys sparse attention reads for each query row, as MLX's indexer picks
+// them: the k = min(512, n) blocks of highest score (a stable sort: ties go
+// to the lower block), best first, then the query's own partial block, 4
+// rows each. Row r is the query at pos + r, its n scores at scores + n r and
+// its keys at rows + 2304 r. Blocks not complete before the query score -inf
+// and are picked last, as ~0u; so are rows past the query, and the padding
+// up to 2304, which the fused sparse kernel reads. One 1024-thread
+// threadgroup per row: radix-select the k-th largest (score, -block) key,
+// then rank the k picked. Past the selection, a chunked top k (MLX's
+// argpartition over 4096-block chunks) keeps the same blocks in the same
+// order, so this selects over all n at once.
 kernel void qwen4_index_select(
     device const float *scores [[buffer(0)]],
     device uint *rows [[buffer(1)]],
     constant uint &n [[buffer(2)]],
     constant uint &pos [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
     constexpr uint threads = 1024;
+    constexpr uint stride = 2304;
     const uint k = min(n, 512u);
+    const uint q_pos = pos + row;
+    const uint complete = (q_pos + 1) / 4;
+    scores += row * n;
+    rows += row * stride;
     threadgroup atomic_uint hist[256];
     threadgroup uint bins[256];
     threadgroup ulong picked[512];
@@ -430,7 +449,7 @@ kernel void qwen4_index_select(
         for (uint d = tid; d < 256; d += threads) atomic_store_explicit(&hist[d], 0, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = tid; i < n; i += threads) {
-            const ulong v = qwen4_index_key(scores, i);
+            const ulong v = qwen4_index_key(scores, i, complete);
             if ((v & mask) == prefix) atomic_fetch_add_explicit(&hist[(v >> shift) & 255], 1, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -457,7 +476,7 @@ kernel void qwen4_index_select(
     if (tid == 0) atomic_store_explicit(&count, 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < n; i += threads) {
-        const ulong v = qwen4_index_key(scores, i);
+        const ulong v = qwen4_index_key(scores, i, complete);
         if (v >= prefix) picked[atomic_fetch_add_explicit(&count, 1, memory_order_relaxed)] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -466,11 +485,12 @@ kernel void qwen4_index_select(
         uint rank = 0;
         for (uint j = 0; j < k; j++) rank += picked[j] > v;
         const uint block = ~uint(v);
-        for (uint c = 0; c < 4; c++) rows[rank * 4 + c] = block * 4 + c;
+        for (uint c = 0; c < 4; c++) rows[rank * 4 + c] = v >> 32 == 0 ? ~0u : block * 4 + c;
     } else if (tid < k + 4) {
-        const uint t = n * 4 + (tid - k);
-        rows[k * 4 + (tid - k)] = t <= pos ? t : ~0u;
+        const uint t = complete * 4 + (tid - k);
+        rows[k * 4 + (tid - k)] = t <= q_pos ? t : ~0u;
     }
+    for (uint j = k * 4 + 4 + tid; j < stride; j += threads) rows[j] = ~0u;
 }
 
 // out[r, h, d] = attn[r, h, d] * sigmoid(gate), the gate being dims

@@ -451,11 +451,12 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     try std.testing.expect(cases > 0);
     if (failed) return error.TestUnexpectedResult;
 
-    // 2051 tokens prefill 2048 rows, then 2 rows over 2050 keys, past the
-    // indexer budget, which is not ported: the whole request is refused
-    // before the first chunk moves the PLE history or the position. Only
-    // where the first chunk's routes are ported, so the second refuses.
+    // 2051 tokens prefill 2048 rows, then 2 rows over 2050 keys. Where the
+    // sparse kernel cannot launch, that second chunk is refused, and so is
+    // the whole request, before the first chunk moves the PLE history or the
+    // position. Only where the first chunk's routes are ported.
     model.checkRows(0, prefill_step) catch return;
+    model.pipelines.attention.sparse_ok = false;
     const long = try gpa.alloc(u32, attention.index_budget + 3);
     defer gpa.free(long);
     @memset(long, 1);

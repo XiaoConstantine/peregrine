@@ -17,7 +17,9 @@
 //! `encodeRows` runs one mlx-lm call over several prompt tokens (mask
 //! "causal"), as prefill does: sdpa_vector over up to 4 rows, else MLX's
 //! unfused q kᵀ, softmax, probs v with its own GEMM and softmax kernels
-//! (qwen4_prefill_attn.metal). It refuses the routes that are not ported.
+//! (qwen4_prefill_attn.metal). Past the budget the indexer picks keys for
+//! every row, and mlx-lm's fused sparse kernel (qwen4_sparse_attn.metal)
+//! reads only those. It refuses the routes that are not ported.
 
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
@@ -35,6 +37,9 @@ const index_heads = 4;
 pub const index_budget = 2048;
 /// The keys sparse attention reads: the picked blocks and the own block.
 const sparse_keys = (index_budget / 4 + 1) * 4;
+/// A query's row in the selection: sparse_keys padded to the fused sparse
+/// kernel's 256-key blocks.
+const sparse_stride = 2304;
 const eps: f32 = 1e-6;
 const log2_theta: f32 = @floatCast(std.math.log2(@as(f64, 1e7)));
 
@@ -86,6 +91,10 @@ pub const Pipelines = struct {
     /// 2048 rows at position 0, and whether it launches MLX's 256 threads.
     fused: metal.Pipeline,
     fused_ok: bool,
+    /// mlx-lm's fused sparse prefill attention, and whether it launches
+    /// its 256 threads.
+    sparse: metal.Pipeline,
+    sparse_ok: bool,
     family: gpu.Family,
     linear: linear.Pipelines,
 
@@ -150,6 +159,8 @@ pub const Pipelines = struct {
             .{ .index = 301, .value = true }, .{ .index = 302, .value = false }, .{ .index = 303, .value = false },
         }, &.{.{ .index = 304, .value = 0 }});
         errdefer fused.destroy();
+        var sparse = try device.createPipeline(library, "qwen4_sparse_attn_bf16");
+        errdefer sparse.destroy();
         const family = gpu.Family.of(device);
         return .{
             .class = family.class,
@@ -177,6 +188,8 @@ pub const Pipelines = struct {
             .mask = mask,
             .fused = fused,
             .fused_ok = fused.maxThreads() >= 256,
+            .sparse = sparse,
+            .sparse_ok = sparse.maxThreads() >= 256,
             .family = family,
             .linear = try linear.Pipelines.init(device, library),
         };
@@ -201,6 +214,7 @@ pub const Pipelines = struct {
         self.scale.destroy();
         self.mask.destroy();
         self.fused.destroy();
+        self.sparse.destroy();
         self.linear.deinit();
     }
 };
@@ -317,7 +331,7 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
         ws.barrier();
         const n_blocks = (pos + 1) / 4;
         const scores = try ws.scratch(n_blocks * 4);
-        const rows = try ws.scratch(sparse_keys * 4);
+        const rows = try ws.scratch(sparse_stride * 4);
         try ws.cmd.dispatch1DWithThreadgroup(p.scores, &.{ iq, cache.index_values, scores, try ws.u32buf(n_blocks) }, (n_blocks + 31) / 32 * 128, 128);
         ws.barrier();
         try ws.cmd.dispatch1DWithThreadgroup(p.select, &.{ scores, rows, try ws.u32buf(n_blocks), try ws.u32buf(pos) }, 1024, 1024);
@@ -344,19 +358,32 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
 /// cached tokens, with mask "causal" (scaled_dot_product_attention.cpp
 /// use_fallback, fast.cpp): sdpa_vector while rows * 8 <= 32, else the
 /// unfused q kᵀ, softmax, probs v, and from 2048 rows over as many keys the
-/// fused full kernel. Null where MLX's route is not ported: past the
-/// indexer budget (a key mask), sdpa_vector_2pass, sdpa_split (5-8 rows
-/// over 128 or more keys), the fused kernel's 'd' tiles, NAX kernels, other
-/// GPU classes' GEMM tiles ('g', 'p', 'd'),
-/// and gemv_wide, which takes q kᵀ from generation 15 below 16 rows; and
-/// where the softmax pipeline cannot launch MLX's threadgroup. So on the
-/// test Mac's medium class the ported routes reach every prompt up to the
-/// budget; on 'g', 'p' and 'd' only up to 4 rows.
-pub const RowsRoute = enum { vector, unfused, fused };
+/// fused full kernel. Past the indexer budget, mlx-lm's fused sparse kernel
+/// on every GPU class; its simdgroup_matrix variant, as off NAX GPUs the
+/// indexer's scores. Null where MLX's route is not ported: sdpa_vector_2pass,
+/// sdpa_split (5-8 rows over 128 or more keys), the fused kernel's 'd'
+/// tiles, NAX kernels (and the sparse kernel's tensor_ops variant), other
+/// GPU classes' GEMM tiles ('g', 'p', 'd'), and gemv_wide, which takes
+/// q kᵀ from generation 15 below 16 rows; and where a pipeline cannot
+/// launch MLX's threadgroup. Past the budget, calls of more than 16 rows
+/// score 4096-block chunks; the last chunk's q kᵀ (M = 4 rows, N its t
+/// blocks, K 128) takes gemv when t is 1, and split-K when M and N are at
+/// most K (matmul.cpp), which round differently from the steel GEMM ported
+/// and pick other blocks, so those are refused too. So on the test Mac's
+/// medium class the ported routes reach every prompt but those; on 'g', 'p'
+/// and 'd' only up to 4 rows within the budget.
+pub const RowsRoute = enum { vector, unfused, fused, sparse };
 
 fn rowsRoute(p: Pipelines, pos: u32, rows: u32) ?RowsRoute {
     const keys = pos + rows;
-    if (rows < 2 or keys > index_budget) return null;
+    if (rows < 2) return null;
+    if (keys > index_budget) {
+        if (!p.index_ok or p.family.nax() or !p.sparse_ok) return null;
+        const n = keys / 4;
+        const tail = n % 4096;
+        if (rows > 16 and n > 4096 and (tail == 1 or (rows <= 32 and tail >= 2 and tail <= 128))) return null;
+        return .sparse;
+    }
     if (rows * (heads / kv_heads) <= 32) {
         return if ((sdpaBlocks(p.class, p.limits, keys) orelse 1) == 0) .vector else null;
     }
@@ -480,6 +507,38 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
     // Block keys: the window ending at each row, roped at its first token.
     try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, rows, index_dim, index_dim, pos * index_dim, 0);
     switch (kind) {
+        .sparse => {
+            // MLX's indexer for every row, as decode's: the query normed
+            // and roped at its position, block scores, top blocks (the
+            // ones not complete before the row last), then attention over
+            // the picked keys alone.
+            const n_blocks = keys / 4;
+            const iq = try ws.scratch(rows * index_heads * index_dim * 2);
+            const scores = try ws.scratch(rows * n_blocks * 4);
+            const picked = try ws.scratch(rows * sparse_stride * 4);
+            for (0..index_heads) |h| {
+                const off: u32 = @intCast(h * index_dim);
+                try rmsRows(ws, p, iqk, sa.index_q_norm, iq, index_dim, rows, (index_heads + 1) * index_dim, index_heads * index_dim, off, off);
+            }
+            ws.barrier();
+            try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
+            try ropeRows(ws, p, iq, @intCast(pos), index_dim, 0, rows * index_heads, index_heads);
+            ws.barrier();
+            try ws.cmd.dispatch1DWithThreadgroup(p.scores, &.{ iq, cache.index_values, scores, try ws.u32buf(n_blocks) }, rows * ((n_blocks + 31) / 32) * 128, 128);
+            ws.barrier();
+            try ws.cmd.dispatch1DWithThreadgroup(p.select, &.{ scores, picked, try ws.u32buf(n_blocks), try ws.u32buf(pos) }, rows * 1024, 1024);
+            ws.barrier();
+            const bindings = [_]metal.IndexedBuffer{
+                .{ .index = 0, .buffer = q },
+                .{ .index = 1, .buffer = cache.keys },
+                .{ .index = 2, .buffer = cache.values },
+                .{ .index = 3, .buffer = picked },
+                .{ .index = 4, .buffer = try ws.f32buf(1.0 / 16.0) },
+                .{ .index = 5, .buffer = try ws.u32buf(cache.capacity) },
+                .{ .index = 6, .buffer = attn },
+            };
+            try ws.cmd.dispatchThreadgroups3D(p.sparse, &bindings, .{ .x = 1, .y = rows * (heads / 8), .z = 1 }, .{ .x = 256, .y = 1, .z = 1 });
+        },
         .fused => {
             // 32-query blocks over 16-key blocks, both aligned at 2048 rows.
             const kv: [3]i64 = .{ kv_heads * kv_stride, kv_stride, head_dim };
@@ -555,7 +614,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
     }
     ws.barrier();
     try ws.cmd.dispatch1D(p.gate, &.{ attn, qg, gated, try ws.u32buf(rows * width) }, rows * width);
-    try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
+    if (kind != .sparse) try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
     ws.barrier();
     try linear.encodeRows(ws, p.linear, sa.o_proj, gated, rows, y);
 }
@@ -627,7 +686,7 @@ test "the indexer picks blocks as MLX sums and orders their scores" {
         }
     }
     const scores = try bufs.alloc(n * 4);
-    const rows = try bufs.alloc(sparse_keys * 4);
+    const rows = try bufs.alloc(sparse_stride * 4);
 
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
@@ -674,15 +733,27 @@ test "attention over several rows takes MLX's route" {
         p.limits = full;
         p.softmax_limit = 1024;
         p.fused_ok = true;
+        p.index_ok = true;
+        p.sparse_ok = true;
         p.family = gpu.Family.parse("air64_v27");
         break :blk p;
     };
     // Each row: cached tokens, rows, and MLX's route.
     const cases = .{
-        .{ 0, 2, .vector }, .{ 0, 4, .vector },  .{ 1020, 4, .vector },  .{ 0, 5, .unfused },  .{ 119, 8, .unfused },
-        .{ 120, 8, null },  .{ 0, 9, .unfused }, .{ 0, 2047, .unfused }, .{ 0, 2048, .fused }, .{ 1, 2048, null },
+        .{ 0, 2, .vector },    .{ 0, 4, .vector },    .{ 1020, 4, .vector },    .{ 0, 5, .unfused },  .{ 119, 8, .unfused },
+        .{ 120, 8, null },     .{ 0, 9, .unfused },   .{ 0, 2047, .unfused },   .{ 0, 2048, .fused }, .{ 1, 2048, .sparse },
+        .{ 2046, 2, .vector }, .{ 2047, 2, .sparse }, .{ 2048, 2048, .sparse },
     };
     inline for (cases) |c| try std.testing.expectEqual(@as(?RowsRoute, c[2]), rowsRoute(v27, c[0], c[1]));
+    // Past 4096 blocks, more than 16 rows score in chunks. The last chunk's
+    // block count: 1 takes gemv, 2-128 split-K up to 32 rows; 0 and 129 the
+    // GEMM ported. 16 rows score all blocks at once.
+    const chunked = .{
+        .{ 16367, 17, .sparse }, .{ 16371, 17, null }, .{ 16375, 17, null },    .{ 16879, 17, null },  .{ 16883, 17, .sparse },
+        .{ 16860, 32, null },    .{ 16355, 33, null }, .{ 16359, 33, .sparse }, .{ 16260, 128, null }, .{ 16264, 128, .sparse },
+        .{ 16388, 16, .sparse },
+    };
+    inline for (chunked) |c| try std.testing.expectEqual(@as(?RowsRoute, c[2]), rowsRoute(v27, c[0], c[1]));
     var p = v27;
     // Max and Ultra take sdpa_vector_2pass from 1024 keys.
     p.class = 's';
@@ -701,9 +772,15 @@ test "attention over several rows takes MLX's route" {
     try std.testing.expectEqual(@as(?RowsRoute, .fused), rowsRoute(p, 0, 2048));
     p.class = 'd';
     try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 2048));
+    // Past the budget every class takes the sparse kernel.
+    try std.testing.expectEqual(@as(?RowsRoute, .sparse), rowsRoute(p, 2047, 2));
+    p.sparse_ok = false;
+    try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 2047, 2));
+    p.sparse_ok = true;
     p.class = 's';
     p.family = gpu.Family.parse("applegpu_g17s");
     try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 16));
+    try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 2047, 2));
     p.family = gpu.Family.parse("air64_v27");
     p.limits.single = 1023;
     try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 4));
@@ -732,29 +809,32 @@ test "attention over several rows matches mlx-lm bit for bit" {
     defer pool.deinit();
 
     // The draw order and digests match testdata/attention_rows_golden.py.
-    const cases = [_]struct { u32, u32, *const [64]u8 }{
-        .{ 0, 2, "341b5e243dbefb4e9b4971530a7ae2fdd21450c74e531d8e862c28594531cabe" },
-        .{ 0, 4, "75e7b20583a7fc29f02a0c163541461273268d4760d82ce8c1b486ddb7f117f5" },
-        .{ 0, 5, "a4615dfb3c29c614c248dbb6d622dba2d3a3db644cf75357454e8093a93685cb" },
-        .{ 0, 14, "ef55625022310db24fabe2572d321076f3300aac944c24362c968a4731b9983b" },
-        .{ 0, 20, "117559b7164c3bdee89f3d714d2704eba0b7f27d1db932e418f21bd00af91764" },
-        .{ 0, 64, "56260671e036bd236764f35644844dbde62bf168a3b435ef3e7c9cc9dca671c1" },
-        .{ 0, 65, "56d442abfb43f8843567814558b4a20c75b0c5bd2f9100cfbdf1a76466632c68" },
-        .{ 0, 128, "1ecc1c90463be150c88e33053922dce7b402ea12d1b4f4cfe983afc6e159b0ff" },
-        .{ 50, 3, "b649df671f768eecdb33f780bb8ebafc7136d4690cd4e2e8fd26d609c46db944" },
-        .{ 100, 20, "9f10604ba8931aeabe39be52dc024c8b3c3923941832e38dee92f2bce970cb28" },
-        .{ 120, 9, "84daba932396aba7efa16d930a1cb7d0c2673260f53344f2d56770ec0536067a" },
-        .{ 0, 2047, "ab2e57258ca5376081c58911f8923eb924c8bb21f938f5b2660502f476b19614" },
-        .{ 0, 2048, "f8289162eadf0fb9e0467997a2e1e7dd099cc907705962537f72f01d4ff5c706" },
+    const cases = [_]struct { u32, u32, u32, *const [64]u8 }{
+        .{ 0, 2, 256, "341b5e243dbefb4e9b4971530a7ae2fdd21450c74e531d8e862c28594531cabe" },
+        .{ 0, 4, 256, "75e7b20583a7fc29f02a0c163541461273268d4760d82ce8c1b486ddb7f117f5" },
+        .{ 0, 5, 256, "a4615dfb3c29c614c248dbb6d622dba2d3a3db644cf75357454e8093a93685cb" },
+        .{ 0, 14, 256, "ef55625022310db24fabe2572d321076f3300aac944c24362c968a4731b9983b" },
+        .{ 0, 20, 256, "117559b7164c3bdee89f3d714d2704eba0b7f27d1db932e418f21bd00af91764" },
+        .{ 0, 64, 256, "56260671e036bd236764f35644844dbde62bf168a3b435ef3e7c9cc9dca671c1" },
+        .{ 0, 65, 256, "56d442abfb43f8843567814558b4a20c75b0c5bd2f9100cfbdf1a76466632c68" },
+        .{ 0, 128, 256, "1ecc1c90463be150c88e33053922dce7b402ea12d1b4f4cfe983afc6e159b0ff" },
+        .{ 50, 3, 256, "b649df671f768eecdb33f780bb8ebafc7136d4690cd4e2e8fd26d609c46db944" },
+        .{ 100, 20, 256, "9f10604ba8931aeabe39be52dc024c8b3c3923941832e38dee92f2bce970cb28" },
+        .{ 120, 9, 256, "84daba932396aba7efa16d930a1cb7d0c2673260f53344f2d56770ec0536067a" },
+        .{ 0, 2047, 256, "ab2e57258ca5376081c58911f8923eb924c8bb21f938f5b2660502f476b19614" },
+        .{ 0, 2048, 256, "f8289162eadf0fb9e0467997a2e1e7dd099cc907705962537f72f01d4ff5c706" },
+        .{ 2047, 2, 2304, "d09f3e5dfefc043dd6b0d978ddb19fd9cb064b534eeb5ff91db1d1f36efc631c" },
+        .{ 2040, 20, 2304, "aa867fb48a2c3453d8c7a50578382cc4d577d0977b4c3f4fa6f05140fcf7efa2" },
+        .{ 3000, 64, 3328, "5d838a4a37e466077a17fbca818e2ef26b941b4a6c36791b5598dc625e0cf5ee" },
+        .{ 2048, 2048, 4096, "09ab9e231bc25cc0a7c2bedb3dc6285831432ca884f4f6f4d458ac09396a057e" },
     };
-    const capacity = 256;
     var bufs: inputs.Buffers = .{ .device = &device };
     defer bufs.deinit();
     var rng: inputs.Stream = .{ .s = 0x515341 };
     const sa = try drawLayer(&bufs, &rng);
     const y = try bufs.alloc(2048 * hidden * 2);
     for (cases) |c| {
-        const prefix, const rows, const want = c;
+        const prefix, const rows, const capacity, const want = c;
         const fresh = @max(capacity, rows);
         var case_bufs: inputs.Buffers = .{ .device = &device };
         defer case_bufs.deinit();
