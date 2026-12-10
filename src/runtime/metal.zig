@@ -487,6 +487,14 @@ pub const Workspace = struct {
     scratch_pool: *ScratchPool,
     n: usize = 0,
     const_n: usize = 0,
+    /// Bind one constant buffer per distinct 32-bit value in this command
+    /// buffer, so a long encode does not allocate thousands of 4-byte
+    /// buffers. Constants are immutable once encoded, so sharing them is
+    /// safe; off by default.
+    reuse_scalars: bool = false,
+    scalar_count: usize = 0,
+    scalar_bits: [256]u32 = undefined,
+    scalar_bufs: [256]Buffer = undefined,
 
     pub fn beginWithScratchPool(device: *Device, queue: *Queue, scratch_pool: *ScratchPool) Error!Workspace {
         return .{ .device = device, .queue = queue, .cmd = try queue.beginCommandBuffer(), .scratch_pool = scratch_pool };
@@ -518,18 +526,28 @@ pub const Workspace = struct {
     }
 
     pub fn u32buf(self: *Workspace, v: u32) Error!Buffer {
+        if (self.reuse_scalars) for (self.scalar_bits[0..self.scalar_count], self.scalar_bufs[0..self.scalar_count]) |bits, b| {
+            if (bits == v) return b;
+        };
         var b = try self.constant(@sizeOf(u32));
         b.slice(u32)[0] = v;
+        if (self.reuse_scalars and self.scalar_count < self.scalar_bits.len) {
+            self.scalar_bits[self.scalar_count] = v;
+            self.scalar_bufs[self.scalar_count] = b;
+            self.scalar_count += 1;
+        }
         return b;
     }
 
     pub fn f32buf(self: *Workspace, v: f32) Error!Buffer {
+        if (self.reuse_scalars) return self.u32buf(@bitCast(v));
         var b = try self.constant(@sizeOf(f32));
         b.slice(f32)[0] = v;
         return b;
     }
 
     pub fn valueBuf(self: *Workspace, comptime T: type, v: T) Error!Buffer {
+        if ((T == i32 or T == u32 or T == f32) and self.reuse_scalars) return self.u32buf(@bitCast(v));
         var b = try self.constant(@sizeOf(T));
         b.slice(T)[0] = v;
         return b;
@@ -562,6 +580,7 @@ pub const Workspace = struct {
     fn freePool(self: *Workspace) void {
         self.n = 0;
         self.const_n = 0;
+        self.scalar_count = 0;
     }
 };
 

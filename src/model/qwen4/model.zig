@@ -252,6 +252,10 @@ pub const Model = struct {
         if (s.pos >= s.capacity) return error.ContextFull;
         const staged = try ple.gather(&self.tables, ple.nextRows(&s.ple, id));
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, pool);
+        // About 3,000 scalar bindings per step would otherwise each take a
+        // shared buffer, which past 3,000 cached tokens overflows a 20 GB
+        // GPU working set (Insufficient Memory).
+        ws.reuse_scalars = true;
         encode(&ws, self.pipelines, self.weights, s, id, &staged) catch |err| {
             ws.abort();
             return err;
