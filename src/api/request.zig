@@ -4,6 +4,7 @@ const std = @import("std");
 
 const response = @import("response.zig");
 const qwen_chat = @import("../qwen_chat.zig");
+const qwen4_chat = @import("../qwen4_chat.zig");
 const response_format = @import("../response_format.zig");
 const stop_sequences = @import("../stop_sequences.zig");
 
@@ -27,6 +28,15 @@ pub const ChatParams = struct {
 };
 
 pub fn parseChatParams(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32) !ChatParams {
+    return parseChat(gpa, body, default_new_tokens, max_new_tokens, .qwen35);
+}
+
+/// parseChatParams with Qwen4's chat template.
+pub fn parseQwen4ChatParams(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32) !ChatParams {
+    return parseChat(gpa, body, default_new_tokens, max_new_tokens, .qwen4);
+}
+
+fn parseChat(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32, comptime template: enum { qwen35, qwen4 }) !ChatParams {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
     defer parsed.deinit();
     const root = switch (parsed.value) {
@@ -39,7 +49,13 @@ pub fn parseChatParams(gpa: std.mem.Allocator, body: []const u8, default_new_tok
     const stop = try stop_sequences.parse(gpa, &root);
     errdefer stop_sequences.free(gpa, stop);
 
-    const rendered = try qwen_chat.renderRequestPrompt(gpa, &root);
+    const rendered: qwen_chat.Prompt = switch (template) {
+        .qwen35 => try qwen_chat.renderRequestPrompt(gpa, &root),
+        .qwen4 => blk: {
+            const p = try qwen4_chat.render(gpa, &root);
+            break :blk .{ .text = p.text, .thinking_disabled = p.effort == .off };
+        },
+    };
     errdefer rendered.deinit(gpa);
 
     return .{

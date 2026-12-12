@@ -235,6 +235,16 @@ fn generationErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
                 .{ caps.max_total, caps.max_new_cap },
             ) catch "prompt plus max_new_tokens exceeds available sequence capacity",
         },
+        error.ContextTooLarge => .{
+            .status = .bad_request,
+            .code = "context_too_long",
+            .message = "prompt plus max_new_tokens needs more GPU memory than this device has for the model",
+        },
+        error.AttentionRouteNotPorted, error.ProjectionRouteNotPorted, error.RouterRouteNotPorted, error.ExpertRouteNotPorted => .{
+            .status = .not_implemented,
+            .code = "unsupported_on_device",
+            .message = "this prompt needs a kernel route not ported for this GPU; nothing was computed",
+        },
         error.InvalidModelOutput, error.MalformedModelOutput, error.InvalidToolCall => .{
             .status = .unprocessable_entity,
             .code = "invalid_model_output",

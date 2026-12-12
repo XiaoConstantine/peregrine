@@ -267,7 +267,7 @@ fn appendChatMessage(
     return written;
 }
 
-fn chatMessageRole(obj: *const std.json.ObjectMap) ![]const u8 {
+pub fn chatMessageRole(obj: *const std.json.ObjectMap) ![]const u8 {
     return switch (obj.get("role") orelse return error.MissingMessageRole) {
         .string => |s| s,
         else => error.MalformedChatRequest,
@@ -460,7 +460,7 @@ fn checkedContentLenAdd(lhs: usize, rhs: usize) !usize {
     return std.math.add(usize, lhs, rhs) catch return error.MalformedChatRequest;
 }
 
-fn chatContentText(value: std.json.Value) ![]const u8 {
+pub fn chatContentText(value: std.json.Value) ![]const u8 {
     const obj = switch (value) {
         .object => |object| object,
         else => return error.UnsupportedMessageContent,

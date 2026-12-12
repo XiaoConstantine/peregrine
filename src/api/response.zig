@@ -11,7 +11,12 @@ const stop_sequences = @import("../stop_sequences.zig");
 const utf8_prefix = @import("../utf8_prefix.zig");
 const monotonicNowNs = runtime_time.monotonicNowNs;
 
-pub const MODEL_ID = "qwen3.5-9b-4bit";
+/// A served model's API id and the other names requests may use for it.
+pub const ServedModel = struct { id: []const u8, aliases: []const []const u8 };
+pub const qwen35_9b: ServedModel = .{ .id = "qwen3.5-9b-4bit", .aliases = &.{ "qwen3.5-9b-q4", "mlx-community/Qwen3.5-9B-4bit" } };
+pub const qwen4_35b_a3b: ServedModel = .{ .id = "qwen4-35b-a3b-4bit", .aliases = &.{"mlx-community/Qwen4-35B-A3B-4bit-text"} };
+/// The model this process serves, set once at startup before serving.
+pub var served: ServedModel = qwen35_9b;
 const me_response =
     "{\"object\":\"user\",\"id\":\"user_peregrine_local\",\"email\":\"local@peregrine.invalid\",\"name\":\"Peregrine Local User\",\"orgs\":{\"object\":\"list\",\"data\":[],\"has_more\":false}}";
 const DEFAULT_SERVICE_TIER = "default";
@@ -23,15 +28,10 @@ pub const sse_ct = [_]http.Header{
 } ++ api_error.cors_headers;
 
 pub fn isServedModelId(id: []const u8) bool {
-    const aliases = [_][]const u8{
-        MODEL_ID,
-        "qwen3.5-9b-q4",
-        "mlx-community/Qwen3.5-9B-4bit",
-    };
-    for (aliases) |alias| {
+    for ([_][]const []const u8{ &.{served.id}, served.aliases }) |names| for (names) |alias| {
         if (std.mem.eql(u8, id, alias)) return true;
         if (percentDecodedEql(id, alias)) return true;
-    }
+    };
     return false;
 }
 
@@ -144,6 +144,10 @@ pub const ChatTokenSink = struct {
     consumed_token_count: usize = 0,
     emitted_tool_call: bool = false,
     assistant_state: AssistantStreamState = .visible,
+    /// Visible text is emitted as is, never scanned for <think> or
+    /// <tool_call> (Qwen4 chat: content is everything after the first
+    /// </think>, or all output with thinking off).
+    literal_visible: bool = false,
     pending_bytes: std.ArrayList(u8) = .empty,
     assistant_bytes: std.ArrayList(u8) = .empty,
     tool_call_bytes: std.ArrayList(u8) = .empty,
@@ -227,6 +231,11 @@ pub const ChatTokenSink = struct {
         while (true) {
             switch (self.assistant_state) {
                 .visible => {
+                    if (self.literal_visible) {
+                        try self.emitVisibleDelta(self.assistant_bytes.items);
+                        self.assistant_bytes.clearRetainingCapacity();
+                        return;
+                    }
                     const marker = nextAssistantMarker(self.assistant_bytes.items) orelse {
                         const hold_len = if (final) 0 else controlMarkerSuffixLen(self.assistant_bytes.items);
                         const emit_len = self.assistant_bytes.items.len - hold_len;
@@ -326,6 +335,18 @@ fn buildChatJson(
     const output_text = try response_format.validateOutput(gpa, c.text, response_format_validation);
     var assistant = try parseAssistantOutputOrContent(gpa, output_text, expose_reasoning);
     defer assistant.deinit(gpa);
+    return buildChatJsonOutput(gpa, c, assistant);
+}
+
+/// Responds with an already split assistant output, without response-format
+/// validation.
+pub fn respondChatJsonOutput(gpa: std.mem.Allocator, req: *http.Server.Request, c: Completion, assistant: AssistantOutput) !void {
+    const body = try buildChatJsonOutput(gpa, c, assistant);
+    defer gpa.free(body);
+    try req.respond(body, .{ .keep_alive = true, .extra_headers = &json_ct });
+}
+
+fn buildChatJsonOutput(gpa: std.mem.Allocator, c: Completion, assistant: AssistantOutput) ![]u8 {
     var metadata = try initChatSseMetadata(gpa);
     defer metadata.deinit(gpa);
 
@@ -335,7 +356,8 @@ fn buildChatJson(
     try appendJsonEscaped(gpa, &out, metadata.id);
     try out.appendSlice(gpa, "\",\"object\":\"chat.completion\",\"created\":");
     try out.print(gpa, "{d}", .{metadata.created});
-    try out.appendSlice(gpa, ",\"model\":\"" ++ MODEL_ID ++ "\",\"service_tier\":\"" ++ DEFAULT_SERVICE_TIER ++ "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",");
+    try appendModelField(gpa, &out);
+    try out.appendSlice(gpa, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",");
     if (assistant.tool_call) |call| {
         try out.appendSlice(gpa, "\"content\":null");
         if (assistant.reasoning_content) |reasoning| {
@@ -463,7 +485,16 @@ pub fn finishReason(c: Completion) []const u8 {
 }
 
 fn appendModelObject(gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-    try out.appendSlice(gpa, "{\"id\":\"" ++ MODEL_ID ++ "\",\"object\":\"model\",\"created\":0,\"owned_by\":\"peregrine\"}");
+    try out.appendSlice(gpa, "{\"id\":\"");
+    try out.appendSlice(gpa, served.id);
+    try out.appendSlice(gpa, "\",\"object\":\"model\",\"created\":0,\"owned_by\":\"peregrine\"}");
+}
+
+/// `,"model":"<id>","service_tier":"default"`.
+fn appendModelField(gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+    try out.appendSlice(gpa, ",\"model\":\"");
+    try out.appendSlice(gpa, served.id);
+    try out.appendSlice(gpa, "\",\"service_tier\":\"" ++ DEFAULT_SERVICE_TIER ++ "\"");
 }
 
 fn appendJsonEscaped(gpa: std.mem.Allocator, list: *std.ArrayList(u8), s: []const u8) !void {
@@ -532,7 +563,8 @@ fn appendSseChunk(
     finish_reason: ?[]const u8,
 ) !void {
     try appendChatSsePrefix(gpa, out, metadata);
-    try out.appendSlice(gpa, ",\"model\":\"" ++ MODEL_ID ++ "\",\"service_tier\":\"" ++ DEFAULT_SERVICE_TIER ++ "\",\"choices\":[{\"index\":0,\"delta\":");
+    try appendModelField(gpa, out);
+    try out.appendSlice(gpa, ",\"choices\":[{\"index\":0,\"delta\":");
     try out.appendSlice(gpa, delta_json);
     try out.appendSlice(gpa, ",\"finish_reason\":");
     if (finish_reason) |reason| {
@@ -547,7 +579,8 @@ fn appendSseChunk(
 
 fn appendSseUsage(gpa: std.mem.Allocator, out: *std.ArrayList(u8), metadata: ChatSseMetadata, c: Completion) !void {
     try appendChatSsePrefix(gpa, out, metadata);
-    try out.appendSlice(gpa, ",\"model\":\"" ++ MODEL_ID ++ "\",\"service_tier\":\"" ++ DEFAULT_SERVICE_TIER ++ "\",\"choices\":[],\"usage\":");
+    try appendModelField(gpa, out);
+    try out.appendSlice(gpa, ",\"choices\":[],\"usage\":");
     try appendUsageValue(gpa, out, c);
     try out.appendSlice(gpa, "}\n\n");
 }
@@ -795,4 +828,46 @@ test "buildChatJson emits valid tool call response JSON" {
     const choices = root.get("choices").?.array;
     const choice = choices.items[0].object;
     try std.testing.expectEqualStrings("tool_calls", choice.get("finish_reason").?.string);
+}
+
+test "literal_visible streams markers after the reasoning as content" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { text: []const u8, thinking: bool, reasoning: []const u8, content: []const u8 }{
+        .{ .text = "<tool_call><function=demo></function></tool_call>", .thinking = false, .reasoning = "", .content = "<tool_call><function=demo></function></tool_call>" },
+        .{ .text = "<tool_call>example</tool_call>", .thinking = false, .reasoning = "", .content = "<tool_call>example</tool_call>" },
+        .{ .text = "A<think>B</think>C", .thinking = false, .reasoning = "", .content = "A<think>B</think>C" },
+        .{ .text = "R</think>A<think>B</think>C", .thinking = true, .reasoning = "R", .content = "A<think>B</think>C" },
+    };
+    for (cases) |c| {
+        var buf: [64 * 1024]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        var stream: http.BodyWriter = .{ .http_protocol_output = &w, .state = .none, .writer = .{ .buffer = &.{}, .vtable = &.{ .drain = http.BodyWriter.noneDrain } } };
+        var sink: ChatTokenSink = .{
+            .gpa = a,
+            .tok = undefined,
+            .stream = &stream,
+            .metadata = .{ .id = &.{}, .created = 0 },
+            .expose_reasoning = c.thinking,
+            .assistant_state = if (c.thinking) .reasoning else .visible,
+            .literal_visible = true,
+        };
+        // One byte at a time, so markers arrive split.
+        for (0..c.text.len) |i| try sink.emitDelta(c.text[i..][0..1]);
+        try sink.flushFinal();
+        var content: std.ArrayList(u8) = .empty;
+        var reasoning: std.ArrayList(u8) = .empty;
+        var lines = std.mem.tokenizeScalar(u8, w.buffered(), '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "data: ")) continue;
+            const ev = try std.json.parseFromSliceLeaky(std.json.Value, a, line["data: ".len..], .{});
+            const delta = ev.object.get("choices").?.array.items[0].object.get("delta").?.object;
+            try std.testing.expect(delta.get("tool_calls") == null);
+            if (delta.get("content")) |v| try content.appendSlice(a, v.string);
+            if (delta.get("reasoning_content")) |v| try reasoning.appendSlice(a, v.string);
+        }
+        try std.testing.expectEqualStrings(c.content, content.items);
+        try std.testing.expectEqualStrings(c.reasoning, reasoning.items);
+    }
 }

@@ -1,6 +1,7 @@
 //! Aggregates model/runtime unit tests that need the src/ module root.
 
 test {
+    _ = @import("api/response.zig");
     _ = @import("model/argmax.zig");
     _ = @import("model/block_attn.zig");
     _ = @import("model/block_linear.zig");
@@ -28,4 +29,6 @@ test {
     _ = @import("server/prefix_persist.zig");
     _ = @import("server/metrics.zig");
     _ = @import("server/decode_loop.zig");
+    _ = @import("server/qwen4.zig");
+    _ = @import("qwen4_chat.zig");
 }

@@ -12,8 +12,7 @@ const metal = @import("runtime/metal.zig");
 const runtime_time = @import("runtime/time.zig");
 const config = @import("model/config.zig");
 const safetensors = @import("model/safetensors.zig");
-const qwen4_inventory = @import("model/qwen4/inventory.zig");
-const qwen4_weights = @import("model/qwen4/weights.zig");
+const qwen4_server = @import("server/qwen4.zig");
 const model_mod = @import("model/model.zig");
 const mtp_mod = @import("model/mtp.zig");
 const prefill_mod = @import("model/prefill.zig");
@@ -131,22 +130,13 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     log.info("loading {s}", .{model_dir});
     var repo = try safetensors.Repository.open(gpa, io, model_dir);
     defer repo.deinit();
-    if (kind == .qwen4_35b_a3b) {
-        try qwen4_inventory.validate(&repo);
-        var q4_device = try metal.Device.create();
-        defer q4_device.destroy();
-        var q4_queue = try q4_device.createQueue();
-        defer q4_queue.destroy();
-        const t0 = monotonicNowNs();
-        var weights = try qwen4_weights.Weights.upload(gpa, &q4_device, &q4_queue, &repo);
-        defer weights.deinit(gpa);
-        log.info("qwen4 weights resident: {d:.2} GiB GPU in {d:.0} ms (PLE tables stay mmap'd)", .{
-            @as(f64, @floatFromInt(q4_device.memory.current)) / (1 << 30),
-            msFromNs(monotonicNowNs() - t0),
-        });
-        log.err("{s} is a complete Qwen4-35B-A3B checkpoint; its forward pass is not implemented yet", .{model_dir});
-        return error.ModelNotYetSupported;
-    }
+    if (kind == .qwen4_35b_a3b) return qwen4_server.run(gpa, io, model_dir, &repo, host, port, .{
+        .max_total_tokens = options.max_total_tokens,
+        .default_new_tokens = options.default_new_tokens,
+        .max_new_tokens = options.max_new_tokens,
+        .max_active_connections = options.max_active_connections,
+        .socket_timeout_seconds = options.socket_timeout_seconds,
+    });
     var device = try metal.Device.create();
     defer device.destroy();
     var queue = try device.createQueue();
