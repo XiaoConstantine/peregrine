@@ -103,6 +103,8 @@ pub const Completion = struct {
     prompt_tokens: usize,
     completion_tokens: usize,
     hit_max: bool,
+    /// Tool calls in the output (Qwen4); Qwen3.5 reports its call itself.
+    tool_calls: usize = 0,
 };
 
 pub const ToolCall = struct {
@@ -124,6 +126,8 @@ pub const AssistantOutput = struct {
     content: []const u8,
     reasoning_content: ?[]const u8 = null,
     tool_call: ?ToolCall = null,
+    /// Calls next to the content (Qwen4), borrowed.
+    tool_calls: []const ToolCall = &.{},
 
     pub fn deinit(self: *AssistantOutput, gpa: std.mem.Allocator) void {
         if (self.tool_call) |*call| call.deinit(gpa);
@@ -144,10 +148,6 @@ pub const ChatTokenSink = struct {
     consumed_token_count: usize = 0,
     emitted_tool_call: bool = false,
     assistant_state: AssistantStreamState = .visible,
-    /// Visible text is emitted as is, never scanned for <think> or
-    /// <tool_call> (Qwen4 chat: content is everything after the first
-    /// </think>, or all output with thinking off).
-    literal_visible: bool = false,
     pending_bytes: std.ArrayList(u8) = .empty,
     assistant_bytes: std.ArrayList(u8) = .empty,
     tool_call_bytes: std.ArrayList(u8) = .empty,
@@ -231,11 +231,6 @@ pub const ChatTokenSink = struct {
         while (true) {
             switch (self.assistant_state) {
                 .visible => {
-                    if (self.literal_visible) {
-                        try self.emitVisibleDelta(self.assistant_bytes.items);
-                        self.assistant_bytes.clearRetainingCapacity();
-                        return;
-                    }
                     const marker = nextAssistantMarker(self.assistant_bytes.items) orelse {
                         const hold_len = if (final) 0 else controlMarkerSuffixLen(self.assistant_bytes.items);
                         const emit_len = self.assistant_bytes.items.len - hold_len;
@@ -366,29 +361,43 @@ fn buildChatJsonOutput(gpa: std.mem.Allocator, c: Completion, assistant: Assista
             try out.append(gpa, '"');
         }
         try out.appendSlice(gpa, ",\"refusal\":null");
-        try out.appendSlice(gpa, ",\"tool_calls\":[{\"id\":\"");
-        try appendJsonEscaped(gpa, &out, call.id);
-        try out.appendSlice(gpa, "\",\"type\":\"function\",\"function\":{\"name\":\"");
-        try appendJsonEscaped(gpa, &out, call.name);
-        try out.appendSlice(gpa, "\",\"arguments\":\"");
-        try appendJsonEscaped(gpa, &out, call.arguments_json);
-        try out.appendSlice(gpa, "\"}}]},\"finish_reason\":\"tool_calls\"}],");
+        try out.appendSlice(gpa, ",\"tool_calls\":[");
+        try appendToolCallObject(gpa, &out, call);
+        try out.appendSlice(gpa, "]},\"finish_reason\":\"tool_calls\"}],");
     } else {
-        try out.appendSlice(gpa, "\"content\":\"");
-        try appendJsonEscaped(gpa, &out, assistant.content);
-        try out.append(gpa, '"');
+        if (assistant.tool_calls.len > 0 and assistant.content.len == 0) {
+            try out.appendSlice(gpa, "\"content\":null");
+        } else {
+            try out.appendSlice(gpa, "\"content\":\"");
+            try appendJsonEscaped(gpa, &out, assistant.content);
+            try out.append(gpa, '"');
+        }
         if (assistant.reasoning_content) |reasoning| {
             try out.appendSlice(gpa, ",\"reasoning_content\":\"");
             try appendJsonEscaped(gpa, &out, reasoning);
             try out.append(gpa, '"');
         }
-        try out.appendSlice(gpa, ",\"refusal\":null,\"tool_calls\":[]");
-        try out.print(gpa, "}},\"finish_reason\":\"{s}\"}}],", .{finishReason(c)});
+        try out.appendSlice(gpa, ",\"refusal\":null,\"tool_calls\":[");
+        for (assistant.tool_calls, 0..) |call, i| {
+            if (i > 0) try out.append(gpa, ',');
+            try appendToolCallObject(gpa, &out, call);
+        }
+        try out.print(gpa, "]}},\"finish_reason\":\"{s}\"}}],", .{finishReason(c)});
     }
     try out.appendSlice(gpa, "\"usage\":");
     try appendUsageValue(gpa, &out, c);
     try out.appendSlice(gpa, ",\"metadata\":{}}");
     return out.toOwnedSlice(gpa);
+}
+
+fn appendToolCallObject(gpa: std.mem.Allocator, out: *std.ArrayList(u8), call: ToolCall) !void {
+    try out.appendSlice(gpa, "{\"id\":\"");
+    try appendJsonEscaped(gpa, out, call.id);
+    try out.appendSlice(gpa, "\",\"type\":\"function\",\"function\":{\"name\":\"");
+    try appendJsonEscaped(gpa, out, call.name);
+    try out.appendSlice(gpa, "\",\"arguments\":\"");
+    try appendJsonEscaped(gpa, out, call.arguments_json);
+    try out.appendSlice(gpa, "\"}}");
 }
 
 pub fn writeSseRole(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata) !void {
@@ -481,7 +490,8 @@ pub fn writeSseDone(stream: *http.BodyWriter) !void {
 }
 
 pub fn finishReason(c: Completion) []const u8 {
-    return if (c.hit_max) "length" else "stop";
+    if (c.hit_max) return "length";
+    return if (c.tool_calls > 0) "tool_calls" else "stop";
 }
 
 fn appendModelObject(gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
@@ -828,46 +838,4 @@ test "buildChatJson emits valid tool call response JSON" {
     const choices = root.get("choices").?.array;
     const choice = choices.items[0].object;
     try std.testing.expectEqualStrings("tool_calls", choice.get("finish_reason").?.string);
-}
-
-test "literal_visible streams markers after the reasoning as content" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const cases = [_]struct { text: []const u8, thinking: bool, reasoning: []const u8, content: []const u8 }{
-        .{ .text = "<tool_call><function=demo></function></tool_call>", .thinking = false, .reasoning = "", .content = "<tool_call><function=demo></function></tool_call>" },
-        .{ .text = "<tool_call>example</tool_call>", .thinking = false, .reasoning = "", .content = "<tool_call>example</tool_call>" },
-        .{ .text = "A<think>B</think>C", .thinking = false, .reasoning = "", .content = "A<think>B</think>C" },
-        .{ .text = "R</think>A<think>B</think>C", .thinking = true, .reasoning = "R", .content = "A<think>B</think>C" },
-    };
-    for (cases) |c| {
-        var buf: [64 * 1024]u8 = undefined;
-        var w = std.Io.Writer.fixed(&buf);
-        var stream: http.BodyWriter = .{ .http_protocol_output = &w, .state = .none, .writer = .{ .buffer = &.{}, .vtable = &.{ .drain = http.BodyWriter.noneDrain } } };
-        var sink: ChatTokenSink = .{
-            .gpa = a,
-            .tok = undefined,
-            .stream = &stream,
-            .metadata = .{ .id = &.{}, .created = 0 },
-            .expose_reasoning = c.thinking,
-            .assistant_state = if (c.thinking) .reasoning else .visible,
-            .literal_visible = true,
-        };
-        // One byte at a time, so markers arrive split.
-        for (0..c.text.len) |i| try sink.emitDelta(c.text[i..][0..1]);
-        try sink.flushFinal();
-        var content: std.ArrayList(u8) = .empty;
-        var reasoning: std.ArrayList(u8) = .empty;
-        var lines = std.mem.tokenizeScalar(u8, w.buffered(), '\n');
-        while (lines.next()) |line| {
-            if (!std.mem.startsWith(u8, line, "data: ")) continue;
-            const ev = try std.json.parseFromSliceLeaky(std.json.Value, a, line["data: ".len..], .{});
-            const delta = ev.object.get("choices").?.array.items[0].object.get("delta").?.object;
-            try std.testing.expect(delta.get("tool_calls") == null);
-            if (delta.get("content")) |v| try content.appendSlice(a, v.string);
-            if (delta.get("reasoning_content")) |v| try reasoning.appendSlice(a, v.string);
-        }
-        try std.testing.expectEqualStrings(c.content, content.items);
-        try std.testing.expectEqualStrings(c.reasoning, reasoning.items);
-    }
 }

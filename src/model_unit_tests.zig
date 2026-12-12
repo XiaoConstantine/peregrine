@@ -31,4 +31,5 @@ test {
     _ = @import("server/decode_loop.zig");
     _ = @import("server/qwen4.zig");
     _ = @import("qwen4_chat.zig");
+    _ = @import("utf8_prefix.zig");
 }

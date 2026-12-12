@@ -1,8 +1,9 @@
 //! The OpenAI-compatible chat server for Qwen4-35B-A3B: GET /health,
 //! /v1/models and /v1/models/{id}; POST /v1/chat/completions, as JSON or
 //! SSE. Greedy decode on mlx-lm's generate_step schedule, so the output
-//! matches mlx-lm token for token. One sequence decodes at a time, under the
-//! decode lock; it has no prefix cache, MTP or tools yet.
+//! matches mlx-lm token for token, and tool calls in the format of Qwen4's
+//! template. One sequence decodes at a time, under the decode lock; it has
+//! no prefix cache or MTP yet.
 
 const std = @import("std");
 const Io = std.Io;
@@ -21,6 +22,7 @@ const api_response = @import("../api/response.zig");
 const errors = @import("errors.zig");
 const generation_limits = @import("generation_limits.zig");
 const stop_sequences = @import("../stop_sequences.zig");
+const qwen4_chat = @import("../qwen4_chat.zig");
 
 const log = std.log.scoped(.peregrine_serve);
 
@@ -187,49 +189,218 @@ pub const Sink = struct {
     stopped: *const fn (context: *anyopaque) bool,
 };
 
-/// The JSON response's sink: decodes the new tokens and finds a stop
-/// sequence in the bytes they could complete.
-const TextStop = struct {
-    gpa: std.mem.Allocator,
-    tok: *const Tokenizer,
-    stop: []const []const u8,
-    bytes: std.ArrayList(u8) = .empty,
-    consumed: usize = 0,
-    seen: bool = false,
+/// Qwen4's output split as mlx-lm's text reader splits it with tools:
+/// reasoning (with thinking on) until the first </think>, then content.
+/// With tools offered, each <tool_call>...</tool_call>, in content or
+/// reasoning, is one call, stripped; one left open ends with the output; and
+/// newlines right after a call or the reasoning are dropped. Any other marker, such as a
+/// later <think>, stays text.
+const Reader = struct {
+    tools: bool,
+    state: State,
+    previous: State = .content,
+    after_call: bool = false,
+    held: std.ArrayList(u8) = .empty,
+    call: std.ArrayList(u8) = .empty,
 
-    fn emit(context: *anyopaque, generated: []const u32) anyerror!void {
-        const self: *TextStop = @ptrCast(@alignCast(context));
-        const decoded = try self.tok.decode(self.gpa, generated[self.consumed..]);
-        defer self.gpa.free(decoded);
-        self.consumed = generated.len;
-        const old = self.bytes.items.len;
-        try self.bytes.appendSlice(self.gpa, decoded);
-        for (self.stop) |s| {
-            if (s.len == 0) continue;
-            if (std.mem.indexOfPos(u8, self.bytes.items, old -| (s.len - 1), s) != null) self.seen = true;
+    const State = enum { reasoning, content, call };
+    /// `next` null returns to the state the call started in.
+    const Marker = struct { text: []const u8, next: ?State };
+
+    /// What a read added.
+    const Out = struct {
+        content: std.ArrayList(u8) = .empty,
+        reasoning: std.ArrayList(u8) = .empty,
+        calls: std.ArrayList([]u8) = .empty,
+
+        fn deinit(self: *Out, gpa: std.mem.Allocator) void {
+            for (self.calls.items) |c| gpa.free(c);
+            self.calls.deinit(gpa);
+            self.reasoning.deinit(gpa);
+            self.content.deinit(gpa);
+        }
+    };
+
+    fn deinit(self: *Reader, gpa: std.mem.Allocator) void {
+        self.call.deinit(gpa);
+        self.held.deinit(gpa);
+    }
+
+    fn markers(self: *const Reader) []const Marker {
+        const think_end: Marker = .{ .text = "</think>", .next = .content };
+        const call_start: Marker = .{ .text = "<tool_call>", .next = .call };
+        return switch (self.state) {
+            .reasoning => if (self.tools) &.{ think_end, call_start } else &.{think_end},
+            .content => if (self.tools) &.{call_start} else &.{},
+            .call => &.{.{ .text = "</tool_call>", .next = null }},
+        };
+    }
+
+    /// Reads `bytes`, holding back a tail that could start a marker.
+    fn feed(self: *Reader, gpa: std.mem.Allocator, bytes: []const u8, out: *Out) !void {
+        try self.held.appendSlice(gpa, bytes);
+        const text = self.held.items;
+        var pos: usize = 0;
+        while (true) {
+            var found: ?struct { index: usize, marker: Marker } = null;
+            var hold: usize = 0;
+            for (self.markers()) |m| {
+                if (std.mem.indexOf(u8, text[pos..], m.text)) |i| {
+                    if (found == null or i < found.?.index) found = .{ .index = i, .marker = m };
+                }
+                hold = @max(hold, partialMarkerLen(text[pos..], m.text));
+            }
+            const f = found orelse {
+                try self.add(gpa, text[pos .. text.len - hold], out);
+                pos = text.len - hold;
+                break;
+            };
+            try self.add(gpa, text[pos..][0..f.index], out);
+            pos += f.index + f.marker.text.len;
+            const to = f.marker.next orelse self.previous;
+            if (self.state == .call) try self.close(gpa, out);
+            // mlx-lm drops the newlines after a block: a call, or with tools
+            // the reasoning (without tools, content stays literal).
+            self.after_call = to == .content and (self.state == .call or (self.state == .reasoning and self.tools));
+            self.previous = self.state;
+            self.state = to;
+        }
+        std.mem.copyForwards(u8, self.held.items, text[pos..]);
+        self.held.items.len -= pos;
+    }
+
+    /// Reads the held tail and closes an open call.
+    fn finish(self: *Reader, gpa: std.mem.Allocator, out: *Out) !void {
+        try self.add(gpa, self.held.items, out);
+        self.held.clearRetainingCapacity();
+        try self.close(gpa, out);
+    }
+
+    fn add(self: *Reader, gpa: std.mem.Allocator, text: []const u8, out: *Out) !void {
+        switch (self.state) {
+            .reasoning => try out.reasoning.appendSlice(gpa, text),
+            .call => try self.call.appendSlice(gpa, text),
+            .content => {
+                var t = text;
+                if (self.after_call) {
+                    while (t.len > 0 and (t[0] == '\r' or t[0] == '\n')) t = t[1..];
+                    if (t.len > 0) self.after_call = false;
+                }
+                try out.content.appendSlice(gpa, t);
+            },
         }
     }
 
-    fn stopped(context: *anyopaque) bool {
-        const self: *TextStop = @ptrCast(@alignCast(context));
-        return self.seen;
+    fn close(self: *Reader, gpa: std.mem.Allocator, out: *Out) !void {
+        const t = qwen4_chat.trim(self.call.items);
+        if (t.len > 0) {
+            const owned = try gpa.dupe(u8, t);
+            errdefer gpa.free(owned);
+            try out.calls.append(gpa, owned);
+        }
+        self.call.clearRetainingCapacity();
+    }
+
+    /// The longest tail of `text` that starts `marker`.
+    fn partialMarkerLen(text: []const u8, marker: []const u8) usize {
+        var n = @min(text.len, marker.len - 1);
+        while (n > 0) : (n -= 1) if (std.mem.endsWith(u8, text, marker[0..n])) return n;
+        return 0;
     }
 };
 
-fn sinkStopped(context: *anyopaque) bool {
-    const sink: *api_response.ChatTokenSink = @ptrCast(@alignCast(context));
-    return sink.stop_seen;
-}
+/// The response as it is generated, for JSON and SSE alike: each step's new
+/// tokens are decoded, text a stop sequence could still start is held back,
+/// and the rest goes through the Reader. With `sse` set, each piece is
+/// streamed as it is read.
+const Output = struct {
+    gpa: std.mem.Allocator,
+    tok: *const Tokenizer,
+    stop: []const []const u8,
+    /// The offered tools, which type the calls' arguments.
+    tools: std.json.Value,
+    reader: Reader,
+    sse: ?struct { stream: *http.BodyWriter, metadata: api_response.ChatSseMetadata } = null,
+    pending: std.ArrayList(u8) = .empty,
+    consumed: usize = 0,
+    fed: usize = 0,
+    stop_seen: bool = false,
+    content: std.ArrayList(u8) = .empty,
+    reasoning: std.ArrayList(u8) = .empty,
+    calls: std.ArrayList(api_response.ToolCall) = .empty,
 
-/// The generated text split as the SSE stream emits it: with thinking on,
-/// everything before the first `</think>` is reasoning, kept raw, and the
-/// rest content; with it off, all content.
-fn split(text: []const u8, thinking: bool) api_response.AssistantOutput {
-    if (!thinking) return .{ .content = text };
-    const close = "</think>";
-    const end = std.mem.indexOf(u8, text, close) orelse return .{ .content = "", .reasoning_content = text };
-    return .{ .content = text[end + close.len ..], .reasoning_content = text[0..end] };
-}
+    fn deinit(self: *Output) void {
+        for (self.calls.items) |*c| c.deinit(self.gpa);
+        self.calls.deinit(self.gpa);
+        self.reasoning.deinit(self.gpa);
+        self.content.deinit(self.gpa);
+        self.pending.deinit(self.gpa);
+        self.reader.deinit(self.gpa);
+    }
+
+    fn sink(self: *Output) Sink {
+        return .{ .context = self, .emit = emit, .stopped = stopped };
+    }
+
+    fn emit(context: *anyopaque, generated: []const u32) anyerror!void {
+        const self: *Output = @ptrCast(@alignCast(context));
+        if (self.stop_seen) return;
+        const decoded = try self.tok.decode(self.gpa, generated[self.consumed..]);
+        defer self.gpa.free(decoded);
+        self.consumed = generated.len;
+        try self.pending.appendSlice(self.gpa, decoded);
+        const d = stop_sequences.streamEmitDecision(self.pending.items, self.stop);
+        self.stop_seen = d.stop_seen;
+        if (d.emit_len == 0) return;
+        var piece: Reader.Out = .{};
+        defer piece.deinit(self.gpa);
+        try self.reader.feed(self.gpa, self.pending.items[0..d.emit_len], &piece);
+        self.fed += d.emit_len;
+        std.mem.copyForwards(u8, self.pending.items, self.pending.items[d.emit_len..]);
+        self.pending.items.len -= d.emit_len;
+        try self.publish(&piece);
+    }
+
+    fn stopped(context: *anyopaque) bool {
+        const self: *Output = @ptrCast(@alignCast(context));
+        return self.stop_seen;
+    }
+
+    /// Reads the rest of the output, cut at a stop sequence, and closes it.
+    fn finish(self: *Output, generated: []const u32, prompt_tokens: usize, max_new: u32, stop_tokens: []const []const u32) !api_response.Completion {
+        const decoded = try self.tok.decode(self.gpa, generated);
+        defer self.gpa.free(decoded);
+        const cut = stop_sequences.apply(decoded, self.stop);
+        var piece: Reader.Out = .{};
+        defer piece.deinit(self.gpa);
+        try self.reader.feed(self.gpa, cut.text[@min(self.fed, cut.text.len)..], &piece);
+        try self.reader.finish(self.gpa, &piece);
+        try self.publish(&piece);
+        return .{
+            .text = self.content.items,
+            .prompt_tokens = prompt_tokens,
+            .completion_tokens = generated.len,
+            .hit_max = generated.len == max_new and !cut.stopped and !stop_sequences.generatedEndsWith(generated, stop_tokens),
+            .tool_calls = self.calls.items.len,
+        };
+    }
+
+    fn publish(self: *Output, piece: *const Reader.Out) !void {
+        try self.content.appendSlice(self.gpa, piece.content.items);
+        try self.reasoning.appendSlice(self.gpa, piece.reasoning.items);
+        const first = self.calls.items.len;
+        for (piece.calls.items) |text| {
+            var call = try qwen4_chat.parseToolCall(self.gpa, text, self.tools, self.calls.items.len) orelse continue;
+            errdefer call.deinit(self.gpa);
+            try self.calls.append(self.gpa, call);
+        }
+        const sse = self.sse orelse return;
+        if (piece.reasoning.items.len > 0) try api_response.writeSseReasoning(self.gpa, sse.stream, sse.metadata, piece.reasoning.items);
+        if (piece.content.items.len > 0) try api_response.writeSseContent(self.gpa, sse.stream, sse.metadata, piece.content.items);
+        for (self.calls.items[first..], first..) |call, i| try api_response.writeSseToolCall(self.gpa, sse.stream, sse.metadata, call, i);
+        if (piece.reasoning.items.len > 0 or piece.content.items.len > 0 or self.calls.items.len > first) try api_response.flushSse(sse.stream);
+    }
+};
 
 /// A prefilled sequence, ready to decode its first token.
 pub const Sequence = struct {
@@ -281,6 +452,16 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     const stop_tokens = try stop_sequences.encode(gpa, ctx.tok, params.stop);
     defer stop_sequences.freeTokenSequences(gpa, stop_tokens);
     const thinking = !params.thinking_disabled;
+    var tools: ?std.json.Parsed(std.json.Value) = if (params.tools) |t| try std.json.parseFromSlice(std.json.Value, gpa, t, .{}) else null;
+    defer if (tools) |*t| t.deinit();
+    var out: Output = .{
+        .gpa = gpa,
+        .tok = ctx.tok,
+        .stop = params.stop,
+        .tools = if (tools) |t| t.value else .null,
+        .reader = .{ .tools = tools != null, .state = if (thinking) .reasoning else .content },
+    };
+    defer out.deinit();
 
     ctx.decode_lock.lockUncancelable(ctx.io);
     defer ctx.decode_lock.unlock(ctx.io);
@@ -289,19 +470,13 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     defer seq.deinit();
 
     if (!params.stream) {
-        var text_stop: TextStop = .{ .gpa = gpa, .tok = ctx.tok, .stop = params.stop };
-        defer text_stop.bytes.deinit(gpa);
-        const n = try seq.decode(ctx.model, ctx.device, ctx.queue, &ctx.pool, gen, stop_tokens, .{ .context = &text_stop, .emit = TextStop.emit, .stopped = TextStop.stopped });
-        const decoded = try ctx.tok.decode(gpa, gen[0..n]);
-        defer gpa.free(decoded);
-        const stopped = stop_sequences.apply(decoded, params.stop);
-        const c: api_response.Completion = .{
-            .text = stopped.text,
-            .prompt_tokens = ids.len,
-            .completion_tokens = n,
-            .hit_max = n == max_new and !stopped.stopped and !stop_sequences.generatedEndsWith(gen[0..n], stop_tokens),
-        };
-        return api_response.respondChatJsonOutput(gpa, req, c, split(stopped.text, thinking));
+        const n = try seq.decode(ctx.model, ctx.device, ctx.queue, &ctx.pool, gen, stop_tokens, out.sink());
+        const c = try out.finish(gen[0..n], ids.len, max_new, stop_tokens);
+        return api_response.respondChatJsonOutput(gpa, req, c, .{
+            .content = out.content.items,
+            .reasoning_content = if (thinking) out.reasoning.items else null,
+            .tool_calls = out.calls.items,
+        });
     }
 
     var body_buf: [16 * 1024]u8 = undefined;
@@ -312,21 +487,11 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     defer metadata.deinit(gpa);
     try api_response.writeSseRole(gpa, &stream, metadata);
     try api_response.flushSse(&stream);
-    var sink: api_response.ChatTokenSink = .{
-        .gpa = gpa,
-        .tok = ctx.tok,
-        .stream = &stream,
-        .metadata = metadata,
-        .stop_sequences = params.stop,
-        .expose_reasoning = thinking,
-        .assistant_state = if (thinking) .reasoning else .visible,
-        .literal_visible = true,
-    };
-    defer sink.deinit();
-    const n = seq.decode(ctx.model, ctx.device, ctx.queue, &ctx.pool, gen, stop_tokens, .{ .context = &sink, .emit = api_response.ChatTokenSink.emitOpaque, .stopped = sinkStopped }) catch |e| {
+    out.sse = .{ .stream = &stream, .metadata = metadata };
+    const n = seq.decode(ctx.model, ctx.device, ctx.queue, &ctx.pool, gen, stop_tokens, out.sink()) catch |e| {
         return finishWithError(&stream, &ended, e);
     };
-    finish(gpa, ctx, &stream, metadata, &sink, gen[0..n], ids.len, max_new, params, thinking, stop_tokens) catch |e| {
+    finish(&out, gen[0..n], ids.len, max_new, params.stream_include_usage, stop_tokens) catch |e| {
         return finishWithError(&stream, &ended, e);
     };
     ended = true;
@@ -339,38 +504,38 @@ fn finishWithError(stream: *http.BodyWriter, ended: *bool, e: anyerror) !void {
     ended.* = true;
 }
 
-fn finish(
-    gpa: std.mem.Allocator,
-    ctx: *Context,
-    stream: *http.BodyWriter,
-    metadata: api_response.ChatSseMetadata,
-    sink: *api_response.ChatTokenSink,
-    generated: []const u32,
-    prompt_tokens: usize,
-    max_new: u32,
-    params: *const api_request.ChatParams,
-    thinking: bool,
-    stop_tokens: []const []const u32,
-) !void {
-    const decoded = try ctx.tok.decode(gpa, generated);
-    defer gpa.free(decoded);
-    const stopped = stop_sequences.apply(decoded, params.stop);
-    const c: api_response.Completion = .{
-        .text = stopped.text,
-        .prompt_tokens = prompt_tokens,
-        .completion_tokens = generated.len,
-        .hit_max = generated.len == max_new and !stopped.stopped and !stop_sequences.generatedEndsWith(generated, stop_tokens),
+fn finish(out: *Output, generated: []const u32, prompt_tokens: usize, max_new: u32, include_usage: bool, stop_tokens: []const []const u32) !void {
+    const sse = out.sse.?;
+    const c = try out.finish(generated, prompt_tokens, max_new, stop_tokens);
+    try api_response.writeSseFinish(out.gpa, sse.stream, sse.metadata, api_response.finishReason(c));
+    if (include_usage) try api_response.writeSseUsage(out.gpa, sse.stream, sse.metadata, c);
+    try api_response.writeSseDone(sse.stream);
+    try sse.stream.end();
+}
+
+test "Reader splits reasoning, content and tool calls as mlx-lm does" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { text: []const u8, tools: bool, thinking: bool, reasoning: []const u8, content: []const u8, calls: []const []const u8 }{
+        .{ .text = "Let me check.\n\n<tool_call>\n<function=f>\n</function>\n</tool_call>\r\n\nDone", .tools = true, .thinking = false, .reasoning = "", .content = "Let me check.\n\nDone", .calls = &.{"<function=f>\n</function>"} },
+        .{ .text = "R<tool_call>x</tool_call>\nS</think>A<tool_call>y</tool_call><tool_call>  </tool_call>", .tools = true, .thinking = true, .reasoning = "R\nS", .content = "A", .calls = &.{ "x", "y" } },
+        .{ .text = "A<tool_call>\n<function=f>\n", .tools = true, .thinking = false, .reasoning = "", .content = "A", .calls = &.{"<function=f>"} },
+        .{ .text = "<tool_call>x</tool_call>", .tools = false, .thinking = false, .reasoning = "", .content = "<tool_call>x</tool_call>", .calls = &.{} },
+        .{ .text = "R</think>A<think>B</think>C<tool_call", .tools = true, .thinking = true, .reasoning = "R", .content = "A<think>B</think>C<tool_call", .calls = &.{} },
+        .{ .text = "R</think>\r\n\n Done", .tools = true, .thinking = true, .reasoning = "R", .content = " Done", .calls = &.{} },
+        .{ .text = "R</think>\n<tool_call><function=f></function></tool_call>\nDone", .tools = true, .thinking = true, .reasoning = "R", .content = "Done", .calls = &.{"<function=f></function>"} },
+        .{ .text = "R</think>\n\nDone", .tools = false, .thinking = true, .reasoning = "R", .content = "\n\nDone", .calls = &.{} },
     };
-    const assistant = split(stopped.text, thinking);
-    try sink.flushFinal();
-    if (assistant.reasoning_content) |reasoning| if (sink.reasoning_emitted_len < reasoning.len) {
-        try api_response.writeSseReasoning(gpa, stream, metadata, reasoning[sink.reasoning_emitted_len..]);
+    for (cases) |c| for ([_]usize{ c.text.len, 1 }) |step| {
+        var reader: Reader = .{ .tools = c.tools, .state = if (c.thinking) .reasoning else .content };
+        defer reader.deinit(gpa);
+        var out: Reader.Out = .{};
+        defer out.deinit(gpa);
+        var i: usize = 0;
+        while (i < c.text.len) : (i += step) try reader.feed(gpa, c.text[i..@min(i + step, c.text.len)], &out);
+        try reader.finish(gpa, &out);
+        try std.testing.expectEqualStrings(c.reasoning, out.reasoning.items);
+        try std.testing.expectEqualStrings(c.content, out.content.items);
+        try std.testing.expectEqual(c.calls.len, out.calls.items.len);
+        for (c.calls, out.calls.items) |want, got| try std.testing.expectEqualStrings(want, got);
     };
-    if (!sink.stop_seen and sink.emitted_len < assistant.content.len) {
-        try api_response.writeSseContent(gpa, stream, metadata, assistant.content[sink.emitted_len..]);
-    }
-    try api_response.writeSseFinish(gpa, stream, metadata, api_response.finishReason(c));
-    if (params.stream_include_usage) try api_response.writeSseUsage(gpa, stream, metadata, c);
-    try api_response.writeSseDone(stream);
-    try stream.end();
 }

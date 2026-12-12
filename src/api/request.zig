@@ -19,8 +19,11 @@ pub const ChatParams = struct {
     thinking_disabled: bool,
     response_format_validation: response_format.Validation,
     stop: [][]u8,
+    /// The offered tools as JSON (Qwen4), for typing the calls' arguments.
+    tools: ?[]u8 = null,
 
     pub fn deinit(self: *const ChatParams, gpa: std.mem.Allocator) void {
+        if (self.tools) |t| gpa.free(t);
         if (self.cache_prefix_prompt) |prefix| gpa.free(prefix);
         gpa.free(self.prompt);
         stop_sequences.free(gpa, self.stop);
@@ -49,10 +52,13 @@ fn parseChat(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, 
     const stop = try stop_sequences.parse(gpa, &root);
     errdefer stop_sequences.free(gpa, stop);
 
+    var tools: ?[]u8 = null;
+    errdefer if (tools) |t| gpa.free(t);
     const rendered: qwen_chat.Prompt = switch (template) {
         .qwen35 => try qwen_chat.renderRequestPrompt(gpa, &root),
         .qwen4 => blk: {
             const p = try qwen4_chat.render(gpa, &root);
+            tools = p.tools;
             break :blk .{ .text = p.text, .thinking_disabled = p.effort == .off };
         },
     };
@@ -67,6 +73,7 @@ fn parseChat(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, 
         .thinking_disabled = rendered.thinking_disabled,
         .response_format_validation = rendered.response_format_validation,
         .stop = stop,
+        .tools = tools,
     };
 }
 
