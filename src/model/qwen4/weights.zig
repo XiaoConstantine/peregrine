@@ -1,7 +1,8 @@
 //! Qwen4-35B-A3B weights resident on the GPU. Call after inventory.validate,
 //! which guarantees every name, dtype and shape used here. The 16 PLE n-gram
-//! tables (11.5 GB) are not uploaded: each token reads 16 rows of them, so
-//! they are served from the mmap'd shards.
+//! tables (11.5 GB) and the input embedding (284 MB) are not uploaded: each
+//! token reads 16 rows of the first and one of the second, so they are
+//! served from the mmap'd shards (model.Embed, ple.tables).
 
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
@@ -80,7 +81,6 @@ pub const Layer = struct {
 
 pub const Weights = struct {
     owned: std.ArrayList(metal.Buffer),
-    embed: Q4,
     lm_head: Q4,
     final_mixer: HyperConnection,
     layers: [inv.num_layers]Layer,
@@ -91,7 +91,6 @@ pub const Weights = struct {
 
         var self: Weights = .{
             .owned = .empty,
-            .embed = try up.q4("model.embed_tokens"),
             .lm_head = try up.q4("lm_head"),
             .final_mixer = try up.hyper("model.hyper_connection_mixer"),
             .layers = undefined,

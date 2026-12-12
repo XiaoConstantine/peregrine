@@ -25,6 +25,8 @@ void prg_device_destroy(PrgDevice *device);
 // The GPU architecture name (e.g. "applegpu_g15s"), NUL-terminated and
 // truncated to `capacity`. Returns its full length.
 size_t prg_device_architecture(PrgDevice *device, char *out, size_t capacity);
+// MTLDevice recommendedMaxWorkingSetSize, in bytes.
+uint64_t prg_device_recommended_working_set(PrgDevice *device);
 
 PrgQueue *prg_queue_create(PrgDevice *device);
 void prg_queue_destroy(PrgQueue *queue);

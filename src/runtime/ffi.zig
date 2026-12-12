@@ -13,6 +13,7 @@ pub const Pipeline = opaque {};
 pub extern fn prg_device_create() ?*Device;
 pub extern fn prg_device_destroy(device: *Device) void;
 pub extern fn prg_device_architecture(device: *Device, out: [*]u8, capacity: usize) usize;
+pub extern fn prg_device_recommended_working_set(device: *Device) u64;
 
 pub extern fn prg_queue_create(device: *Device) ?*Queue;
 pub extern fn prg_queue_destroy(queue: *Queue) void;

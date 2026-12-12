@@ -137,6 +137,12 @@ pub const Device = struct {
         return buf[0..@min(len, buf.len -| 1)];
     }
 
+    /// Metal's recommended working set: the bytes the GPU can keep
+    /// resident.
+    pub fn recommendedWorkingSet(self: *const Device) u64 {
+        return ffi.prg_device_recommended_working_set(self.handle);
+    }
+
     pub fn createQueue(self: *Device) Error!Queue {
         const handle = ffi.prg_queue_create(self.handle) orelse return error.QueueCreateFailed;
         return .{ .handle = handle };

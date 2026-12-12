@@ -105,7 +105,19 @@ pub const State = struct {
     pos: u32 = 0,
     capacity: u32,
 
-    pub fn init(device: *metal.Device, capacity: u32) !State {
+    /// Bytes each token of capacity takes: keys and values of the 10
+    /// attention layers, and their indexer raw and block keys.
+    const per_token = inv.num_layers / 4 * (2 * inv.num_kv_heads * inv.head_dim * 2 + 2 * attention.index_dim * 2);
+
+    /// Bytes `init` allocates for `capacity` tokens.
+    fn sizeFor(capacity: u64) u64 {
+        const fixed = (inv.hc_dim + 2 * inv.hidden + inv.hc_count + inv.vocab + 1) * 2 + 4 + ple.conv_state_bytes;
+        const linear_layers = inv.num_layers / 4 * 3;
+        return fixed + linear_layers * (gdn.conv_state_bytes + gdn.recurrent_state_bytes) + capacity * per_token;
+    }
+
+    /// Allocates without admission; sequences take Model.initState.
+    fn init(device: *metal.Device, capacity: u32) !State {
         var self: State = undefined;
         var owned_buf: [8 + 4 * inv.num_layers]metal.Buffer = undefined;
         var owned: std.ArrayList(metal.Buffer) = .initBuffer(&owned_buf);
@@ -162,11 +174,30 @@ pub const State = struct {
     }
 };
 
-/// The model's resident weights, the mmap'd PLE tables, and its pipelines.
+/// The model's resident weights, its mmap'd input embedding and PLE tables,
+/// and its pipelines.
 pub const Model = struct {
     weights: *const weights.Weights,
+    embed: Embed,
     tables: [inv.ngram_heads]ple.Table,
     pipelines: Pipelines,
+
+    /// A sequence's state for up to `capacity` tokens, admitted once before
+    /// its caches are allocated: a decode command must keep the weights,
+    /// the state and its scratch in the GPU's working set, or it fails with
+    /// Insufficient Memory. Refuses with ContextTooLarge otherwise.
+    pub fn initState(self: *const Model, device: *metal.Device, capacity: u32) !State {
+        if (self.maxCapacity(device) < capacity) return error.ContextTooLarge;
+        return State.init(device, capacity);
+    }
+
+    /// The largest capacity initState admits on `device`.
+    pub fn maxCapacity(self: *const Model, device: *const metal.Device) u64 {
+        var resident: u64 = 0;
+        for (self.weights.owned.items) |b| resident += b.length;
+        const used = resident + State.sizeFor(0) + decode_reserve;
+        return (device.recommendedWorkingSet() -| used) / State.per_token;
+    }
 
     /// Feeds all of `ids` but the last as generate_step does: calls of up to
     /// 2048 tokens that only update the caches. Feed the last through `step`.
@@ -217,9 +248,13 @@ pub const Model = struct {
         const rows: u32 = @intCast(ids.len);
         var staged = try device.createSharedBuffer(rows * @sizeOf(ple.Staged));
         defer staged.destroy();
-        var id_buf = try device.createSharedBuffer(rows * 4);
-        defer id_buf.destroy();
-        @memcpy(id_buf.slice(u32)[0..rows], ids);
+        var embed_rows: [3]metal.Buffer = undefined;
+        for (&embed_rows, [_]usize{ embed_row, embed_group_row, embed_group_row }, 0..) |*b, width, i| {
+            errdefer for (embed_rows[0..i]) |*done| done.destroy();
+            b.* = try device.createSharedBuffer(rows * width);
+        }
+        defer for (&embed_rows) |*b| b.destroy();
+        try self.embed.stage(ids, embed_rows);
         for (ids, staged.slice(ple.Staged)[0..rows]) |id, *st| st.* = try ple.gather(&self.tables, ple.nextRows(&s.ple, id));
         // One command buffer per layer, as the 9B prefill: scratch then
         // lives for one layer instead of all 40.
@@ -232,7 +267,7 @@ pub const Model = struct {
         const h, const x, const y, const inject = rows_bufs;
         for (&self.weights.layers, &s.layers, 0..) |*layer, *ls, i| {
             var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, &pools[@intFromBool(ls.* == .sparse)]);
-            if (i == 0) encodeEmbed(&ws, self.pipelines, self.weights, id_buf, rows, h) catch |err| {
+            if (i == 0) encodeEmbed(&ws, self.pipelines, embed_rows, rows, h) catch |err| {
                 ws.abort();
                 return err;
             };
@@ -253,10 +288,9 @@ pub const Model = struct {
         const staged = try ple.gather(&self.tables, ple.nextRows(&s.ple, id));
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, pool);
         // About 3,000 scalar bindings per step would otherwise each take a
-        // shared buffer, which past 3,000 cached tokens overflows a 20 GB
-        // GPU working set (Insufficient Memory).
+        // shared buffer.
         ws.reuse_scalars = true;
-        encode(&ws, self.pipelines, self.weights, s, id, &staged) catch |err| {
+        encode(&ws, self.pipelines, self.weights, self.embed, s, id, &staged) catch |err| {
             ws.abort();
             return err;
         };
@@ -266,8 +300,10 @@ pub const Model = struct {
     }
 };
 
-fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, id: u32, staged: *const ple.Staged) !void {
-    try encodeEmbed(ws, p, w, try ws.u32buf(id), 1, s.hyper);
+fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, embed: Embed, s: *State, id: u32, staged: *const ple.Staged) !void {
+    const rows: [3]metal.Buffer = .{ try ws.valueBuf([embed_row]u8, undefined), try ws.valueBuf([embed_group_row]u8, undefined), try ws.valueBuf([embed_group_row]u8, undefined) };
+    try embed.stage(&.{id}, rows);
+    try encodeEmbed(ws, p, rows, 1, s.hyper);
     const staged_buf = try ws.valueBuf(ple.Staged, staged.*);
     // Layers come in groups of three GDN and one attention layer; only the
     // first group has PLE, so every later group allocates the same scratch.
@@ -290,10 +326,58 @@ fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *Sta
     try encodeHead(ws, p, s.logits, s.lse, s.next);
 }
 
-fn encodeEmbed(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, ids: metal.Buffer, rows: u32, h: metal.Buffer) !void {
-    try ws.cmd.dispatch1D(p.embed, &.{ w.embed.weight, w.embed.scales, w.embed.biases, ids, h, try ws.u32buf(rows) }, rows * inv.hidden / 2);
+/// The rows `Embed.stage` copied into `staged`, tiled over the 4 hyper
+/// streams of `h`.
+fn encodeEmbed(ws: *metal.Workspace, p: Pipelines, staged: [3]metal.Buffer, rows: u32, h: metal.Buffer) !void {
+    try ws.cmd.dispatch1D(p.embed, &.{ staged[0], staged[1], staged[2], h, try ws.u32buf(rows) }, rows * inv.hidden / 2);
     ws.barrier();
 }
+
+/// A q4 row of the input embedding: 2048 packed nibbles, and its 32 BF16
+/// scales or biases.
+const embed_row = inv.hidden / 2;
+const embed_group_row = inv.hidden / 64 * 2;
+
+/// The input embedding, served from the mapping like the PLE tables: each
+/// token reads one row, so the 284 MB table stays off the GPU, whose working
+/// set the weights nearly fill on a 20 GB GPU.
+pub const Embed = struct {
+    weight: []const u8,
+    scales: []const u8,
+    biases: []const u8,
+
+    /// The checkpoint's table. Call after inventory.validate.
+    pub fn init(repo: *const safetensors.Repository) !Embed {
+        const get = struct {
+            fn f(r: *const safetensors.Repository, name: []const u8, len: usize) ![]const u8 {
+                const bytes = try r.mappedBytes(r.get(name) orelse return error.MissingTensor);
+                if (bytes.len != len) return error.InvalidTable;
+                return bytes;
+            }
+        }.f;
+        return .{
+            .weight = try get(repo, "model.embed_tokens.weight", inv.vocab * embed_row),
+            .scales = try get(repo, "model.embed_tokens.scales", inv.vocab * embed_group_row),
+            .biases = try get(repo, "model.embed_tokens.biases", inv.vocab * embed_group_row),
+        };
+    }
+
+    /// Copies the rows of `ids`, which must be below the vocabulary size,
+    /// into `out` (weight, scales, biases), one after another.
+    fn stage(self: Embed, ids: []const u32, out: [3]metal.Buffer) !void {
+        for ([_][]const u8{ self.weight, self.scales, self.biases }, out, [_]usize{ embed_row, embed_group_row, embed_group_row }) |table, b, width| {
+            const dst = b.slice(u8);
+            if (dst.len < ids.len * width) return error.InputBufferTooSmall;
+            for (ids, 0..) |id, i| @memcpy(dst[i * width ..][0..width], table[id * width ..][0..width]);
+        }
+    }
+};
+
+/// Room a sequence leaves beyond the weights and its state: decode scratch
+/// (about 2 MB), Metal's own footprint, and headroom. Conservative, not a
+/// physical limit: on air64_v27 (20.04 GB working set) a decode command
+/// failed with 19.99 GB tracked and ran at 19.91 GB.
+const decode_reserve = 256 << 20;
 
 /// One layer over `rows` tokens at the state's position, on hyper states
 /// `h` [rows, 8192].
@@ -403,7 +487,7 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     defer library.destroy();
     var w = try weights.Weights.upload(gpa, &device, &queue, &repo);
     defer w.deinit(gpa);
-    var model: Model = .{ .weights = &w, .tables = try ple.tables(&repo), .pipelines = try Pipelines.init(&device, library) };
+    var model: Model = .{ .weights = &w, .embed = try Embed.init(&repo), .tables = try ple.tables(&repo), .pipelines = try Pipelines.init(&device, library) };
     defer model.pipelines.deinit();
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
@@ -429,7 +513,9 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
         const ids = try gpa.alloc(u32, prompt.len);
         defer gpa.free(ids);
         for (ids, prompt) |*id, t| id.* = @intCast(t.integer);
-        var s = try State.init(&device, @intCast(prompt.len + expected.len));
+        // 4096 spare tokens: decode must fit the reserved caches, not just
+        // the ones used.
+        var s = try model.initState(&device, @intCast(prompt.len + expected.len + 4096));
         defer s.deinit();
         var sha: std.crypto.hash.sha2.Sha256 = .init(.{});
         var next: u32 = undefined;
@@ -455,6 +541,26 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     try std.testing.expect(cases > 0);
     if (failed) return error.TestUnexpectedResult;
 
+    // At the largest admitted capacity a sequence prefills one row (a route
+    // every GPU class takes) and decodes, with
+    // a fresh decode pool and with the warm one; one token more is refused
+    // before any cache is allocated. Only where that capacity stays small.
+    const max = model.maxCapacity(&device);
+    if (max <= 1 << 17) {
+        const before_refusal = device.memory.current;
+        try std.testing.expectError(error.ContextTooLarge, model.initState(&device, @intCast(max + 1)));
+        try std.testing.expectEqual(before_refusal, device.memory.current);
+        var fresh: metal.ScratchPool = .{};
+        defer fresh.deinit();
+        for ([_]*metal.ScratchPool{ &fresh, &pool }) |decode_pool| {
+            var s = try model.initState(&device, @intCast(max));
+            defer s.deinit();
+            try model.prefill(&device, &queue, &s, &.{ 248319, 0 });
+            var t: u32 = 1;
+            for (0..3) |_| t = try model.step(&device, &queue, decode_pool, &s, t);
+        }
+    }
+
     // 2051 tokens prefill 2048 rows, then 2 rows over 2050 keys. Where the
     // sparse kernel cannot launch, that second chunk is refused, and so is
     // the whole request, before the first chunk moves the PLE history or the
@@ -470,4 +576,19 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     try std.testing.expectError(error.AttentionRouteNotPorted, model.prefill(&device, &queue, &s, long));
     try std.testing.expectEqual(before, s.ple.history);
     try std.testing.expectEqual(@as(u32, 0), s.pos);
+}
+
+test "State.sizeFor counts what State.init allocates" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    for ([_]u32{ 1, 300 }) |capacity| {
+        const before = device.memory.current;
+        var s = try State.init(&device, capacity);
+        defer s.deinit();
+        try std.testing.expectEqual(State.sizeFor(capacity), device.memory.current - before);
+    }
+    try std.testing.expectEqual(@as(u64, 25_600), State.per_token);
 }
