@@ -157,6 +157,61 @@ pub const State = struct {
         return self;
     }
 
+    /// The bytes a snapshot at `pos` holds.
+    pub fn snapshotBytes(pos: u32) usize {
+        const linear_layers = inv.num_layers / 4 * 3;
+        return ple.conv_state_bytes + linear_layers * (gdn.conv_state_bytes + gdn.recurrent_state_bytes) + @as(usize, pos) * per_token;
+    }
+
+    /// A host copy of what carries over between calls at the current
+    /// position: the PLE conv state and history, each GDN layer's conv and
+    /// recurrent state, and each attention layer's first `pos` rows of keys,
+    /// values and indexer keys. The rest of the state is rewritten by every
+    /// call. Take it only between calls, after a successful one.
+    pub fn snapshot(self: *const State, gpa: std.mem.Allocator) !Snapshot {
+        const bytes = try gpa.alloc(u8, snapshotBytes(self.pos));
+        var w: usize = 0;
+        self.copyPersistent(bytes, &w, .save);
+        std.debug.assert(w == bytes.len);
+        return .{ .pos = self.pos, .history = self.ple.history, .bytes = bytes };
+    }
+
+    /// Puts `snap` into this fresh state, which must not have run.
+    pub fn restore(self: *State, snap: *const Snapshot) !void {
+        if (self.pos != 0) return error.StateNotFresh;
+        if (snap.pos > self.capacity) return error.ContextFull;
+        self.pos = snap.pos;
+        self.ple.history = snap.history;
+        var r: usize = 0;
+        self.copyPersistent(snap.bytes, &r, .load);
+        std.debug.assert(r == snap.bytes.len);
+    }
+
+    fn copyPersistent(self: *const State, bytes: []u8, at: *usize, dir: enum { save, load }) void {
+        const move = struct {
+            fn f(host: []u8, i: *usize, gpu: []u8, d: @TypeOf(dir)) void {
+                const h = host[i.*..][0..gpu.len];
+                if (d == .save) @memcpy(h, gpu) else @memcpy(gpu, h);
+                i.* += gpu.len;
+            }
+        }.f;
+        move(bytes, at, self.ple.conv.slice(u8)[0..ple.conv_state_bytes], dir);
+        const row = inv.head_dim * 2;
+        for (&self.layers) |*layer| switch (layer.*) {
+            .linear => |s| {
+                move(bytes, at, s.conv.slice(u8)[0..gdn.conv_state_bytes], dir);
+                move(bytes, at, s.recurrent.slice(u8)[0..gdn.recurrent_state_bytes], dir);
+            },
+            // Keys and values are [kv_heads, capacity, head_dim].
+            .sparse => |c| {
+                for ([_]metal.Buffer{ c.keys, c.values }) |b| for (0..inv.num_kv_heads) |h| {
+                    move(bytes, at, b.slice(u8)[h * c.capacity * row ..][0 .. self.pos * row], dir);
+                };
+                for ([_]metal.Buffer{ c.index_keys, c.index_values }) |b| move(bytes, at, b.slice(u8)[0 .. self.pos * attention.index_dim * 2], dir);
+            },
+        };
+    }
+
     pub fn deinit(self: *State) void {
         for ([_]*metal.Buffer{ &self.hyper, &self.x, &self.y, &self.inject, &self.logits, &self.lse, &self.next, &self.ple.conv }) |b| b.destroy();
         for (&self.layers) |*layer| switch (layer.*) {
@@ -173,6 +228,21 @@ pub const State = struct {
         };
     }
 };
+
+/// A state's position and the host copy State.snapshot took.
+pub const Snapshot = struct {
+    pos: u32,
+    history: [2]u32,
+    bytes: []u8,
+
+    pub fn deinit(self: *Snapshot, gpa: std.mem.Allocator) void {
+        gpa.free(self.bytes);
+    }
+};
+
+/// Prefill calls start at multiples of this many tokens, so a state
+/// snapshotted at one continues exactly as a cold prefill would.
+pub const snapshot_step = prefill_step;
 
 /// The model's resident weights, its mmap'd input embedding and PLE tables,
 /// and its pipelines.
@@ -208,8 +278,20 @@ pub const Model = struct {
         // the other's buffers on every layer.
         var pools: [2]metal.ScratchPool = .{ .{}, .{} };
         defer for (&pools) |*pl| pl.deinit();
-        // Every chunk's capacity, ids and routes are checked before the
-        // first one writes anything.
+        try self.checkPrefill(s, ids);
+        var rest = ids;
+        while (rest.len > 1) {
+            const n: u32 = @intCast(@min(prefill_step, rest.len - 1));
+            try self.prefillChunk(device, queue, &pools, s, rest[0..n]);
+            rest = rest[n..];
+        }
+    }
+
+    /// Checks every chunk `prefill(s, ids)` would run, its capacity, ids and
+    /// routes, before the first one writes anything. A prefill split at
+    /// multiples of 2048 tokens runs the same chunks, so checking the whole
+    /// prompt first covers its parts.
+    pub fn checkPrefill(self: *const Model, s: *const State, ids: []const u32) !void {
         var pos = s.pos;
         var rest = ids;
         while (rest.len > 1) {
@@ -218,12 +300,6 @@ pub const Model = struct {
             for (rest[0..n]) |id| if (id >= inv.vocab) return error.InvalidToken;
             try self.checkRows(pos, n);
             pos += n;
-            rest = rest[n..];
-        }
-        rest = ids;
-        while (rest.len > 1) {
-            const n: u32 = @intCast(@min(prefill_step, rest.len - 1));
-            try self.prefillChunk(device, queue, &pools, s, rest[0..n]);
             rest = rest[n..];
         }
     }
@@ -537,6 +613,34 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
         if (ids_match and !logits_match) std.debug.print("{s}: ids match, logits digest {s} differs from mlx-lm's\n", .{ case.key_ptr.*, &hex });
         if (logits_match) std.debug.print("{s}: {d} tokens and all logits match\n", .{ case.key_ptr.*, expected.len });
         failed = failed or !logits_match;
+
+        // Resumed from a snapshot at the prefill's last 2048-token boundary,
+        // in a fresh state of another capacity, the request gives the same
+        // logits as the cold run.
+        const b = (ids.len - 1) / snapshot_step * snapshot_step;
+        if (!batched or b == 0 or !logits_match) continue;
+        var snap = blk: {
+            var a = try model.initState(&device, @intCast(ids.len + expected.len + 4096));
+            defer a.deinit();
+            try model.prefill(&device, &queue, &a, ids[0 .. b + 1]);
+            break :blk try a.snapshot(gpa);
+        };
+        defer snap.deinit(gpa);
+        var r = try model.initState(&device, @intCast(ids.len + expected.len + 7));
+        defer r.deinit();
+        try r.restore(&snap);
+        try model.prefill(&device, &queue, &r, ids[b..]);
+        var rsha: std.crypto.hash.sha2.Sha256 = .init(.{});
+        next = try model.step(&device, &queue, &pool, &r, ids[ids.len - 1]);
+        rsha.update(r.logits.slice(u8)[0 .. inv.vocab * 2]);
+        for (expected) |_| {
+            next = try model.step(&device, &queue, &pool, &r, next);
+            rsha.update(r.logits.slice(u8)[0 .. inv.vocab * 2]);
+        }
+        const rhex = std.fmt.bytesToHex(rsha.finalResult(), .lower);
+        const resumed_match = std.mem.eql(u8, &rhex, digest);
+        std.debug.print("{s}: resumed at {d}: logits {s}\n", .{ case.key_ptr.*, b, if (resumed_match) "match" else "differ" });
+        failed = failed or !resumed_match;
     }
     try std.testing.expect(cases > 0);
     if (failed) return error.TestUnexpectedResult;

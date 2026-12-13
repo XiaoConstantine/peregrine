@@ -105,6 +105,8 @@ pub const Completion = struct {
     hit_max: bool,
     /// Tool calls in the output (Qwen4); Qwen3.5 reports its call itself.
     tool_calls: usize = 0,
+    /// Prompt tokens restored from the prefix cache (Qwen4).
+    cached_tokens: usize = 0,
 };
 
 pub const ToolCall = struct {
@@ -598,8 +600,8 @@ fn appendSseUsage(gpa: std.mem.Allocator, out: *std.ArrayList(u8), metadata: Cha
 fn appendUsageValue(gpa: std.mem.Allocator, out: *std.ArrayList(u8), c: Completion) !void {
     try out.print(
         gpa,
-        "{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":0}},\"completion_tokens_details\":{{\"reasoning_tokens\":0,\"audio_tokens\":0,\"accepted_prediction_tokens\":0,\"rejected_prediction_tokens\":0}}}}",
-        .{ c.prompt_tokens, c.completion_tokens, c.prompt_tokens + c.completion_tokens },
+        "{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens_details\":{{\"reasoning_tokens\":0,\"audio_tokens\":0,\"accepted_prediction_tokens\":0,\"rejected_prediction_tokens\":0}}}}",
+        .{ c.prompt_tokens, c.completion_tokens, c.prompt_tokens + c.completion_tokens, c.cached_tokens },
     );
 }
 

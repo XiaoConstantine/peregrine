@@ -2,8 +2,10 @@
 //! /v1/models and /v1/models/{id}; POST /v1/chat/completions, as JSON or
 //! SSE. Greedy decode on mlx-lm's generate_step schedule, so the output
 //! matches mlx-lm token for token, and tool calls in the format of Qwen4's
-//! template. One sequence decodes at a time, under the decode lock; it has
-//! no prefix cache or MTP yet.
+//! template. One sequence decodes at a time, under the decode lock. Prompts
+//! resume from snapshots taken at 2048-token prefill boundaries of earlier
+//! prompts, where a cold prefill starts a call too, so a cached request
+//! matches a cold one bit for bit. No MTP yet.
 
 const std = @import("std");
 const Io = std.Io;
@@ -36,6 +38,8 @@ pub const Options = struct {
     max_total_tokens: usize,
     default_new_tokens: u32,
     max_new_tokens: u32,
+    /// Snapshot tokens the prefix cache keeps in all.
+    prefix_cache_tokens: usize,
     max_active_connections: usize,
     socket_timeout_seconds: u32,
 };
@@ -52,6 +56,8 @@ const Context = struct {
     decode_lock: Io.Mutex = .init,
     /// The decode scratch, used under decode_lock.
     pool: metal.ScratchPool = .{},
+    /// Used under decode_lock.
+    cache: PrefixCache,
 
     fn caps(self: *const Context) errors.TokenCaps {
         return .{ .default_new = self.options.default_new_tokens, .max_new_cap = self.options.max_new_tokens, .max_total = self.options.max_total_tokens };
@@ -88,8 +94,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .tok = &tok,
         .options = options,
         .connection_slots = .{ .permits = options.max_active_connections },
+        .cache = .{ .budget = options.prefix_cache_tokens },
     };
     defer ctx.pool.deinit();
+    defer ctx.cache.deinit(ctx.gpa);
 
     const address = try net.IpAddress.parse(host, port);
     var server = try address.listen(io, .{ .reuse_address = true });
@@ -324,6 +332,8 @@ const Output = struct {
     pending: std.ArrayList(u8) = .empty,
     consumed: usize = 0,
     fed: usize = 0,
+    /// Prompt tokens the prefix cache restored, for the usage.
+    cached: usize = 0,
     stop_seen: bool = false,
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
@@ -382,6 +392,7 @@ const Output = struct {
             .completion_tokens = generated.len,
             .hit_max = generated.len == max_new and !cut.stopped and !stop_sequences.generatedEndsWith(generated, stop_tokens),
             .tool_calls = self.calls.items.len,
+            .cached_tokens = self.cached,
         };
     }
 
@@ -402,22 +413,100 @@ const Output = struct {
     }
 };
 
+/// Snapshots of recent prompts at prefill boundaries, keyed by the tokens
+/// before them, least recently used first; up to `budget` snapshot tokens
+/// in all.
+const PrefixCache = struct {
+    budget: usize,
+    entries: std.ArrayList(Entry) = .empty,
+    tokens: usize = 0,
+
+    const Entry = struct { ids: []u32, snap: qwen4.Snapshot };
+
+    fn deinit(self: *PrefixCache, gpa: std.mem.Allocator) void {
+        for (self.entries.items) |*e| free(gpa, e);
+        self.entries.deinit(gpa);
+    }
+
+    fn free(gpa: std.mem.Allocator, e: *Entry) void {
+        gpa.free(e.ids);
+        e.snap.deinit(gpa);
+    }
+
+    /// The longest snapshot that `ids` continues with at least one more
+    /// token, now the most recently used.
+    fn lookup(self: *PrefixCache, ids: []const u32) ?*const qwen4.Snapshot {
+        var best: ?usize = null;
+        for (self.entries.items, 0..) |e, i| {
+            if (e.ids.len >= ids.len or !std.mem.startsWith(u32, ids, e.ids)) continue;
+            if (best == null or e.ids.len > self.entries.items[best.?].ids.len) best = i;
+        }
+        const e = self.entries.orderedRemove(best orelse return null);
+        self.entries.appendAssumeCapacity(e);
+        return &self.entries.items[self.entries.items.len - 1].snap;
+    }
+
+    /// Evicts the entry for `ids`, then the least recently used, until a
+    /// snapshot after `ids` fits the budget; false, evicting nothing, when
+    /// none can. Call before taking the snapshot, so memory peaks at the
+    /// budget.
+    fn makeRoom(self: *PrefixCache, gpa: std.mem.Allocator, ids: []const u32) bool {
+        if (ids.len > self.budget) return false;
+        for (self.entries.items, 0..) |e, i| if (std.mem.eql(u32, e.ids, ids)) {
+            self.remove(gpa, i);
+            break;
+        };
+        while (self.tokens + ids.len > self.budget) self.remove(gpa, 0);
+        return true;
+    }
+
+    fn remove(self: *PrefixCache, gpa: std.mem.Allocator, i: usize) void {
+        const e = &self.entries.items[i];
+        self.tokens -= e.ids.len;
+        free(gpa, e);
+        _ = self.entries.orderedRemove(i);
+    }
+
+    /// Keeps `snap`, the state after `ids`, which makeRoom made room for.
+    /// Takes ownership; a failed allocation leaves it uncached, since the
+    /// cache only speeds requests up.
+    fn insert(self: *PrefixCache, gpa: std.mem.Allocator, ids: []const u32, snap: qwen4.Snapshot) void {
+        var e: Entry = .{ .ids = gpa.dupe(u32, ids) catch &.{}, .snap = snap };
+        if (e.ids.len != ids.len) return free(gpa, &e);
+        self.entries.append(gpa, e) catch return free(gpa, &e);
+        self.tokens += ids.len;
+    }
+};
+
 /// A prefilled sequence, ready to decode its first token.
 pub const Sequence = struct {
     state: qwen4.State,
     last: u32,
+    /// Prompt tokens restored from the cache.
+    cached: u32 = 0,
 
     /// Admits a sequence of `ids` plus up to `max_new` generated tokens and
-    /// prefills all of `ids` but the last, as generate_step does. Refuses
-    /// before writing anything when the GPU cannot hold it or a route is not
-    /// ported.
-    pub fn start(model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, ids: []const u32, max_new: u32) !Sequence {
+    /// prefills all of `ids` but the last, as generate_step does: from the
+    /// longest cached snapshot it continues, stopping at the last
+    /// 2048-token boundary to snapshot it. Refuses before any response when
+    /// the GPU cannot hold it or a route is not ported.
+    pub fn start(gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, cache: *PrefixCache, ids: []const u32, max_new: u32) !Sequence {
         if (ids.len == 0) return error.EmptyInput;
         if (ids[ids.len - 1] >= inventory.vocab) return error.InvalidToken;
         var state = try model.initState(device, std.math.cast(u32, ids.len + max_new) orelse return error.SequenceTooLong);
         errdefer state.deinit();
-        try model.prefill(device, queue, &state, ids);
-        return .{ .state = state, .last = ids[ids.len - 1] };
+        if (cache.lookup(ids)) |snap| try state.restore(snap);
+        const cached = state.pos;
+        // The whole rest is checked before either part runs, so a refused
+        // request computes and caches nothing.
+        try model.checkPrefill(&state, ids[state.pos..]);
+        const boundary = (ids.len - 1) / qwen4.snapshot_step * qwen4.snapshot_step;
+        if (boundary > state.pos and cache.makeRoom(gpa, ids[0..boundary])) {
+            try model.prefill(device, queue, &state, ids[state.pos .. boundary + 1]);
+            if (state.snapshot(gpa)) |snap| cache.insert(gpa, ids[0..boundary], snap) else |_| {}
+        }
+        try model.prefill(device, queue, &state, ids[state.pos..]);
+        return .{ .state = state, .last = ids[ids.len - 1], .cached = cached };
     }
 
     pub fn deinit(self: *Sequence) void {
@@ -466,8 +555,9 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     ctx.decode_lock.lockUncancelable(ctx.io);
     defer ctx.decode_lock.unlock(ctx.io);
     // Admission and prefill come first, so a refusal is a plain HTTP error.
-    var seq = try Sequence.start(ctx.model, ctx.device, ctx.queue, ids, max_new);
+    var seq = try Sequence.start(gpa, ctx.model, ctx.device, ctx.queue, &ctx.cache, ids, max_new);
     defer seq.deinit();
+    out.cached = seq.cached;
 
     if (!params.stream) {
         const n = try seq.decode(ctx.model, ctx.device, ctx.queue, &ctx.pool, gen, stop_tokens, out.sink());
@@ -538,4 +628,35 @@ test "Reader splits reasoning, content and tool calls as mlx-lm does" {
         try std.testing.expectEqual(c.calls.len, out.calls.items.len);
         for (c.calls, out.calls.items) |want, got| try std.testing.expectEqualStrings(want, got);
     };
+}
+
+test "PrefixCache returns the longest continued prefix and evicts the least recently used" {
+    const gpa = std.testing.allocator;
+    var cache: PrefixCache = .{ .budget = 6 };
+    defer cache.deinit(gpa);
+    const put = struct {
+        fn f(c: *PrefixCache, ids: []const u32) !void {
+            try std.testing.expect(c.makeRoom(std.testing.allocator, ids));
+            c.insert(std.testing.allocator, ids, .{ .pos = @intCast(ids.len), .history = .{ 0, 0 }, .bytes = try std.testing.allocator.alloc(u8, 1) });
+        }
+    }.f;
+    try put(&cache, &.{ 1, 2 });
+    try put(&cache, &.{ 1, 2, 3, 4 });
+    // A prompt must continue past a snapshot by at least its last token.
+    try std.testing.expectEqual(@as(u32, 2), cache.lookup(&.{ 1, 2, 3, 4 }).?.pos);
+    try std.testing.expectEqual(@as(u32, 4), cache.lookup(&.{ 1, 2, 3, 4, 5 }).?.pos);
+    try std.testing.expect(cache.lookup(&.{ 1, 9, 3 }) == null);
+    // {1,2} was used last; fitting 3 more tokens evicts {1,2,3,4}.
+    _ = cache.lookup(&.{ 1, 2, 7 });
+    try put(&cache, &.{ 5, 6, 7 });
+    try std.testing.expectEqual(@as(usize, 5), cache.tokens);
+    try std.testing.expectEqual(@as(u32, 2), cache.lookup(&.{ 1, 2, 3, 4, 5 }).?.pos);
+    // Replacing the most recently used entry evicts nothing else.
+    _ = cache.lookup(&.{ 5, 6, 7, 8 });
+    try put(&cache, &.{ 5, 6, 7 });
+    try std.testing.expectEqual(@as(usize, 5), cache.tokens);
+    try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+    // A prefix over the budget is refused before any snapshot or eviction.
+    try std.testing.expect(!cache.makeRoom(gpa, &.{ 1, 2, 3, 4, 5, 6, 7 }));
+    try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
 }

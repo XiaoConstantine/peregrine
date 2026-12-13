@@ -134,6 +134,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .max_total_tokens = options.max_total_tokens,
         .default_new_tokens = options.default_new_tokens,
         .max_new_tokens = options.max_new_tokens,
+        .prefix_cache_tokens = options.prefix_cache_tokens,
         .max_active_connections = options.max_active_connections,
         .socket_timeout_seconds = options.socket_timeout_seconds,
     });
