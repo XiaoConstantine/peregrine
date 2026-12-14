@@ -1,4 +1,4 @@
-//! Optional resident copies of the input and n-gram tables. Each command
+//! Optional resident copies of the input and n-gram tables. A decode step
 //! consumes the previous command's [token, previous, older] and produces
 //! the same triple for its successor, without a host read between them.
 const std = @import("std");
@@ -43,11 +43,14 @@ pub const bytes = blk: {
 pub const Tables = struct {
     buffers: [sizes.len]metal.Buffer,
     lookup: metal.Pipeline,
+    prompt: metal.Pipeline,
 
     pub fn init(device: *metal.Device, library: metal.Library, embed: [3][]const u8, tables: *const [inv.ngram_heads]ple.Table) !Tables {
         var result: Tables = undefined;
-        result.lookup = try device.createPipeline(library, "qwen4_lookup");
+        result.lookup = try device.createPipelineWithBoolConstants(library, "qwen4_lookup", &.{.{ .index = 6, .value = true }});
         errdefer result.lookup.destroy();
+        result.prompt = try device.createPipelineWithBoolConstants(library, "qwen4_lookup", &.{.{ .index = 6, .value = false }});
+        errdefer result.prompt.destroy();
         // Allocate all six buffers before paging in any of the tables.
         for (&result.buffers, sizes, 0..) |*buf, length, i| {
             errdefer for (result.buffers[0..i]) |*b| b.destroy();
@@ -66,7 +69,20 @@ pub const Tables = struct {
 
     pub fn deinit(self: *Tables) void {
         for (&self.buffers) |*b| b.destroy();
+        self.prompt.destroy();
         self.lookup.destroy();
+    }
+
+    /// Upload just the checked token IDs and two predecessors. Keep the
+    /// gathered rows in a private buffer until the PLE layer consumes them.
+    pub fn encodePrompt(self: *const Tables, ws: *metal.Workspace, history: [2]u32, ids: []const u32, hyper: metal.Buffer, staged: metal.Buffer) !void {
+        const input = try ws.constant((ids.len + 2) * @sizeOf(u32));
+        const tokens = input.slice(u32);
+        tokens[0..2].* = history;
+        @memcpy(tokens[2..], ids);
+        const args = self.buffers ++ [_]metal.Buffer{ input, hyper, staged, try ws.valueBuf(Params, layout.params) };
+        try gpu.dispatchRows(ws, self.prompt, &args, inv.hidden / 2, 32, @intCast(ids.len));
+        ws.barrier();
     }
 
     pub fn encode(self: *const Tables, ws: *metal.Workspace, input: metal.Buffer, next: metal.Buffer, hyper: metal.Buffer) !metal.Buffer {
@@ -77,7 +93,7 @@ pub const Tables = struct {
     }
 
     pub fn encodeRow(self: *const Tables, ws: *metal.Workspace, input: metal.Buffer, next: metal.Buffer, hyper: metal.Buffer, staged: metal.Buffer, row: usize) !void {
-        const args = self.buffers ++ [_]metal.Buffer{ input, next, hyper, staged, try ws.valueBuf(Params, layout.params) };
-        try gpu.dispatchRow(ws, self.lookup, row, &args, &.{ 0, 0, 0, 0, 0, 0, 0, 0, inv.hc_dim * 2, @sizeOf(ple.Staged), 0 }, inv.hidden / 2, 32);
+        const args = self.buffers ++ [_]metal.Buffer{ input, hyper, staged, try ws.valueBuf(Params, layout.params), next };
+        try gpu.dispatchRow(ws, self.lookup, row, &args, &.{ 0, 0, 0, 0, 0, 0, 0, inv.hc_dim * 2, @sizeOf(ple.Staged), 0, 0 }, inv.hidden / 2, 32);
     }
 };

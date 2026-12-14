@@ -333,7 +333,7 @@ pub const Model = struct {
     pipelines: Pipelines,
     resident: ?lookup.Tables = null,
 
-    /// Keep the memory-mapped tables for prefill and CPU staging. Only
+    /// Keep the memory-mapped tables for the CPU staging path. Only
     /// reserve a GPU copy if it leaves room for the requested context,
     /// both rolling states, prefill temporaries and decode headroom.
     pub fn init(device: *metal.Device, library: metal.Library, w: *const weights.Weights, repo: *const safetensors.Repository, capacity: u32) !Model {
@@ -440,16 +440,10 @@ pub const Model = struct {
 
     fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32) !void {
         const rows: u32 = @intCast(ids.len);
-        var staged = try device.createSharedBuffer(rows * @sizeOf(ple.Staged));
+        const bytes = rows * @sizeOf(ple.Staged);
+        var staged = if (self.resident != null) try device.createPrivateBuffer(bytes) else try device.createSharedBuffer(bytes);
         defer staged.destroy();
-        var embed_rows: [3]metal.Buffer = undefined;
-        for (&embed_rows, [_]usize{ embed_row, embed_group_row, embed_group_row }, 0..) |*b, width, i| {
-            errdefer for (embed_rows[0..i]) |*done| done.destroy();
-            b.* = try device.createSharedBuffer(rows * width);
-        }
-        defer for (&embed_rows) |*b| b.destroy();
-        try self.embed.stage(ids, embed_rows);
-        for (ids, staged.slice(ple.Staged)[0..rows]) |id, *st| st.* = try ple.gather(&self.tables, ple.nextRows(&s.ple, id));
+        var ple_state = s.ple;
         // These live across all layers, separately from reusable layer scratch.
         var rows_bufs: [4]metal.Buffer = undefined;
         for (&rows_bufs, [_]usize{ inv.hc_dim, inv.hidden, inv.hidden, inv.hc_count }, 0..) |*b, width, i| {
@@ -471,7 +465,16 @@ pub const Model = struct {
         ws.recycle_intermediates = true;
         {
             errdefer ws.abort();
-            try encodeEmbed(&ws, self.pipelines, embed_rows, rows, h);
+            if (self.resident) |*tables| {
+                try tables.encodePrompt(&ws, ple_state.history, ids, h, staged);
+                ple_state.history = .{ if (ids.len == 1) ple_state.history[1] else ids[ids.len - 2], ids[ids.len - 1] };
+            } else {
+                var embed_rows: [3]metal.Buffer = undefined;
+                for (&embed_rows, [_]usize{ embed_row, embed_group_row, embed_group_row }) |*b, width| b.* = try ws.constant(rows * width);
+                try self.embed.stage(ids, embed_rows);
+                for (ids, staged.slice(ple.Staged)) |id, *st| st.* = try ple.gather(&self.tables, ple.nextRows(&ple_state, id));
+                try encodeEmbed(&ws, self.pipelines, embed_rows, rows, h);
+            }
             var first: usize = 0;
             while (true) : (first += group) {
                 const end = first + group;
@@ -489,6 +492,7 @@ pub const Model = struct {
             submitted -= 1;
             try pending[submitted].wait();
         }
+        s.ple.history = ple_state.history;
         s.pos += rows;
     }
 
@@ -942,6 +946,10 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
             c.serial.deinit();
         }
     };
+    // Borrow the same model for an independent reference, staging both
+    // prompt and decode rows on the CPU. Only the owner deinitializes it.
+    var cpu = model.*;
+    cpu.resident = null;
     const cases = try gpa.alloc(Case, max_batch);
     defer gpa.free(cases);
     var initialized: usize = 0;
@@ -950,14 +958,15 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
         const prompt = try gpa.alloc(u32, pos + 1);
         defer gpa.free(prompt);
         for (prompt, 0..) |*t, j| t.* = @intCast((i * 4099 + j * 13 + 1) % inv.vocab);
+        // Exercise an EOS inside a chunk and just before a chunk boundary.
+        if (pos == 5 or pos == 2050) prompt[pos - 3] = ple.eos;
         c.state = try model.initState(device, pos + 16);
         errdefer c.state.deinit();
         try model.prefill(device, queue, &c.state, prompt);
-        var prefix = try c.state.snapshot(gpa);
-        defer prefix.deinit(gpa);
-        c.serial = try model.initState(device, pos + 16);
+        c.serial = try cpu.initState(device, pos + 16);
         errdefer c.serial.deinit();
-        try c.serial.restore(&prefix);
+        try cpu.prefill(device, queue, &c.serial, prompt);
+        try std.testing.expectEqual(c.serial.ple.history, c.state.ple.history);
         c.token = prompt[pos];
         c.stream = try DecodeStream.init(device, &c.state, c.token);
         initialized += 1;
@@ -987,7 +996,7 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
             for (rounds[r - 1]) |j| {
                 const c = &cases[j];
                 const token = c.stream.accept();
-                c.token = try model.step(device, queue, pool, &c.serial, c.token);
+                c.token = try cpu.step(device, queue, pool, &c.serial, c.token);
                 try std.testing.expectEqual(c.serial.pos, c.state.pos);
                 try std.testing.expectEqual(c.token, token);
                 try std.testing.expectEqual(c.serial.ple.history, c.state.ple.history);

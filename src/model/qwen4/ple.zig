@@ -1,9 +1,9 @@
 //! Qwen4 PLE (mlx-lm qwen4_exp PLELayer and NGramEmbedding; kernels in
 //! qwen4_ple.metal), for one token or as one mlx-lm call over several. The token and the two before
 //! it hash to one row of each of 16 n-gram tables: heads 0-7 by the bigram,
-//! 8-15 by the trigram. The tables (11.5 GB) stay in the mmap'd checkpoint:
-//! the CPU copies the 16 rows into the command buffer, and the GPU does the
-//! rest and adds the result to the hyper state.
+//! 8-15 by the trigram. The optional resident tables serve both prefill and
+//! decode. The CPU fallback gathers the same rows from the mapped checkpoint
+//! into the same packed layout.
 
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");

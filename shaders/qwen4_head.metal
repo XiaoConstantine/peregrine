@@ -45,8 +45,12 @@ struct Qwen4LookupParams {
 };
 
 // Each SIMD group dequantizes 64 embedding values. The first sixteen
-// also gather one packed PLE row each, in the layout used by prefill.
+// also gather one packed PLE row each in the same layout as ple.gather.
 // The sampler later fills next[0]. Only this kernel writes next[1..2].
+// The decode buffer is [current, previous, older]. A prefill grid
+// reads overlapping triples from [older, previous, prompt ...].
+constant bool qwen4_lookup_step [[function_constant(6)]];
+
 kernel void qwen4_lookup(
     device const uint8_t *w [[buffer(0)]],
     device const bfloat *scales [[buffer(1)]],
@@ -55,24 +59,30 @@ kernel void qwen4_lookup(
     device const uint *ps [[buffer(4)]],
     device const uint *pb [[buffer(5)]],
     device const uint *input [[buffer(6)]],
-    device uint *next [[buffer(7)]],
-    device bfloat *hyper [[buffer(8)]],
-    device uint *staged [[buffer(9)]],
-    constant Qwen4LookupParams &p [[buffer(10)]],
-    uint h [[threadgroup_position_in_grid]],
+    device bfloat *hyper [[buffer(7)]],
+    device uint *staged [[buffer(8)]],
+    constant Qwen4LookupParams &p [[buffer(9)]],
+    device uint *next [[buffer(10), function_constant(qwen4_lookup_step)]],
+    uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    const uint id = input[0];
+    const uint h = group.x;
+    if (!qwen4_lookup_step) {
+        input += group.y;
+        hyper += group.y * 8192;
+        staged += group.y * 16 * 18;
+    }
+    const uint id = input[qwen4_lookup_step ? 0 : 2];
     qwen4_embed_byte(w, scales, biases, hyper, id, h * 32 + lane);
     if (h >= 16) return;
     const uint prev = input[1];
-    if (h == 0 && lane == 0) {
+    if (qwen4_lookup_step && h == 0 && lane == 0) {
         next[1] = id;
         next[2] = prev;
     }
     // ple.nextRows: eight heads hash bigrams and eight hash trigrams.
     // No n-gram can look across an EOS.
-    const uint older = prev == p.eos ? p.eos : input[2];
+    const uint older = prev == p.eos ? p.eos : input[qwen4_lookup_step ? 2 : 0];
     ulong mixed = ulong(id) * p.multipliers[0] ^ ulong(prev) * p.multipliers[1];
     if (h >= 8) mixed ^= ulong(older) * p.multipliers[2];
     const uint row = p.offsets[h] + uint(mixed % p.rows[h]);

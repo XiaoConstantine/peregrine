@@ -575,7 +575,8 @@ pub const Workspace = struct {
         return b;
     }
 
-    fn constant(self: *Workspace, length: usize) Error!Buffer {
+    /// Host-written input kept alive across all stages of this workspace.
+    pub fn constant(self: *Workspace, length: usize) Error!Buffer {
         const b = try self.scratch_pool.getConstant(self.device, self.const_n, length);
         self.const_n += 1;
         return b;
