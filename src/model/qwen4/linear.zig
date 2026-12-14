@@ -156,7 +156,7 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, c
     if (y.length < @as(usize, count) * q.out_dim * 2) return error.OutputBufferTooSmall;
     const native = p.native orelse return error.UnsupportedDevice;
     // Limit live accumulators to four rows, even at the widest batch.
-    const groups: u32 = if (count <= 4) 1 else 2;
+    const groups: u32 = (count + 3) / 4;
     const width = (count + groups - 1) / groups;
     const args = [_]metal.Buffer{ q.weight, q.scales, q.biases, x, y, try ws.u32buf(q.in_dim), try ws.u32buf(q.out_dim), try ws.u32buf(count) };
     const threads = groups * 32;
@@ -402,19 +402,19 @@ test "multi-row projections match mlx-lm bit for bit at every route boundary" {
         var batch_rng: inputs.Stream = .{ .s = 0xB47C };
         for ([_]u32{ 1, 127, 2048 }, [_]u32{ 2048, 512, 4096 }) |n, k| {
             const q = try buffers.q4(&batch_rng, 1, n, k);
-            const x = try buffers.bf16(&batch_rng, 8 * k, 125, 4, null);
-            const y = try buffers.alloc(8 * n * 2);
+            const x = try buffers.bf16(&batch_rng, gpu.max_batch * k, 125, 4, null);
+            const y = try buffers.alloc(gpu.max_batch * n * 2);
             const one = try buffers.alloc(k * 2);
             const out = try buffers.alloc(n * 2);
-            const expected = try buffers.alloc(8 * n * 2);
-            for (0..8) |row| {
+            const expected = try buffers.alloc(gpu.max_batch * n * 2);
+            for (0..gpu.max_batch) |row| {
                 @memcpy(one.slice(u16), x.slice(u16)[row * k ..][0..k]);
                 var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
                 try encode(&ws, p, q, one, out);
                 try ws.commitAndWait();
                 @memcpy(expected.slice(u16)[row * n ..][0..n], out.slice(u16));
             }
-            for (2..9) |count| {
+            for (2..gpu.max_batch + 1) |count| {
                 // Catch omitted stores on a partially overlapping tile and
                 // accidental writes into a stream outside this batch.
                 for (y.slice(u16), expected.slice(u16)) |*dst, v| dst.* = ~v;

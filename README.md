@@ -41,9 +41,14 @@ native MLX.
 
 When the GPU working set has room for the input embedding and PLE tables,
 the M5 Ultra server keeps 29.11 GiB of weights on the GPU and decodes up
-to eight requests together. Each request keeps its own state and can enter
-or leave on any decode round. With less room, the server uses 18.12 GiB of
-GPU weights and looks up rows on the CPU, serving one generation at a time.
+to eight requests together by default. Use
+`./scripts/run-qwen4 --qwen4-max-batch 16` to raise the limit for a busy
+server. Limits from 1 through 32 are supported. Wider batches can increase
+aggregate throughput while slowing each stream. Each request keeps its own
+state and can enter or leave on any decode round.
+
+With less room, the server uses 18.12 GiB of GPU weights and looks up
+rows on the CPU, serving one generation at a time.
 Set `PEREGRINE_QWEN4_CPU_LOOKUP=1` to force that path. The startup log
 reports the lookup mode and batch limit.
 

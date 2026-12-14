@@ -42,6 +42,8 @@ pub const Options = struct {
     prefill_chunk_tokens: usize = model_mod.DEFAULT_BATCHED_PREFILL_CHUNK_TOKENS,
     prefill_chunk_group_size: usize = model_mod.DEFAULT_BATCHED_PREFILL_CHUNK_GROUP_SIZE,
     max_active_connections: usize = 32,
+    /// Qwen4 decode streams per GPU submission. CPU lookup stays serial.
+    qwen4_max_batch: usize = 8,
     socket_timeout_seconds: u32 = 30,
     prewarm_prompt_file: ?[]const u8 = null,
     prewarm_request_file: ?[]const u8 = null,
@@ -68,6 +70,8 @@ pub const Options = struct {
             self.default_new_tokens > self.max_new_tokens or
             self.max_new_tokens > self.max_total_tokens or
             self.max_active_connections == 0 or
+            self.qwen4_max_batch == 0 or
+            self.qwen4_max_batch > qwen4_server.max_batch or
             self.socket_timeout_seconds == 0 or
             self.socket_timeout_seconds > MAX_SOCKET_TIMEOUT_SECONDS)
         {
@@ -136,6 +140,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .max_new_tokens = options.max_new_tokens,
         .prefix_cache_tokens = options.prefix_cache_tokens,
         .max_active_connections = options.max_active_connections,
+        .batch_limit = options.qwen4_max_batch,
         .socket_timeout_seconds = options.socket_timeout_seconds,
     });
     var device = try metal.Device.create();

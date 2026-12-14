@@ -1021,11 +1021,12 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
     // prompt and decode rows on the CPU. Only the owner deinitializes it.
     var cpu = model.*;
     cpu.resident = null;
-    const cases = try gpa.alloc(Case, max_batch);
+    const positions = [_]u32{ 0, 1, 1022, 2047, 2048, 2050, 5, 17 };
+    const cases = try gpa.alloc(Case, positions.len);
     defer gpa.free(cases);
     var initialized: usize = 0;
     defer for (cases[0..initialized]) |*c| c.deinit();
-    for (cases, [_]u32{ 0, 1, 1022, 2047, 2048, 2050, 5, 17 }, 0..) |*c, pos, i| {
+    for (cases, positions, 0..) |*c, pos, i| {
         const prompt = try gpa.alloc(u32, pos + 1);
         defer gpa.free(prompt);
         for (prompt, 0..) |*t, j| t.* = @intCast((i * 4099 + j * 13 + 1) % inv.vocab);

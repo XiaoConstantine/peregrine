@@ -8,7 +8,7 @@ pub const std_options: std.Options = .{ .log_level = .info };
 
 const USAGE =
     \\usage:
-    \\  peregrine serve <dir> [--host H] [--port P] [--agent-optimized] [--max-total-tokens N] [--default-new-tokens N] [--max-new-tokens N] [--prefix-cache-tokens N] [--prefill-chunk-tokens N] [--prefill-chunk-group N] [--max-active-connections N] [--socket-timeout-s N] [--prewarm-prompt-file FILE] [--prewarm-request-file FILE] [--prefix-state-file FILE] [--no-prefix-state] [--mtp-dir DIR]
+    \\  peregrine serve <dir> [--host H] [--port P] [--agent-optimized] [--max-total-tokens N] [--default-new-tokens N] [--max-new-tokens N] [--prefix-cache-tokens N] [--prefill-chunk-tokens N] [--prefill-chunk-group N] [--max-active-connections N] [--qwen4-max-batch N] [--socket-timeout-s N] [--prewarm-prompt-file FILE] [--prewarm-request-file FILE] [--prefix-state-file FILE] [--no-prefix-state] [--mtp-dir DIR]
     \\  peregrine mtp-bench <target-dir> <mtp-dir> [--prompt TEXT|--prompt-file FILE] [--tokens N]
     \\
 ;
@@ -99,6 +99,8 @@ fn parseServe(argv: []const []const u8) error{ Usage, BadNumber }!ServeArgs {
             overrides.prefill_chunk_group_size = out.options.prefill_chunk_group_size;
         } else if (std.mem.eql(u8, argv[i], "--max-active-connections")) {
             out.options.max_active_connections = try nextInt(usize, argv, &i);
+        } else if (std.mem.eql(u8, argv[i], "--qwen4-max-batch")) {
+            out.options.qwen4_max_batch = try nextInt(usize, argv, &i);
         } else if (std.mem.eql(u8, argv[i], "--socket-timeout-s")) {
             out.options.socket_timeout_seconds = try nextInt(u32, argv, &i);
         } else if (std.mem.eql(u8, argv[i], "--prewarm-prompt-file")) {
@@ -162,7 +164,7 @@ test "serve args parse agent optimized defaults" {
     try std.testing.expectEqual(@as(usize, agent_optimized_prefill_chunk_group_size), parsed.options.prefill_chunk_group_size);
 }
 
-test "serve args keep explicit agent optimized overrides" {
+test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     const args = [_][]const u8{
         "peregrine",
         "serve",
@@ -189,6 +191,11 @@ test "serve args keep explicit agent optimized overrides" {
     try std.testing.expectEqual(@as(usize, 8_192), parsed.options.prefix_cache_tokens);
     try std.testing.expectEqual(@as(usize, 800), parsed.options.prefill_chunk_tokens);
     try std.testing.expectEqual(@as(usize, 4), parsed.options.prefill_chunk_group_size);
+    try std.testing.expectEqual(@as(usize, 8), parsed.options.qwen4_max_batch);
+    const batch = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--qwen4-max-batch" };
+    try std.testing.expectEqual(@as(usize, 32), (try parseServe(&(batch ++ .{"32"}))).options.qwen4_max_batch);
+    for ([_][]const u8{ "0", "33" }) |width|
+        try std.testing.expectError(error.Usage, parseServe(&(batch ++ .{width})));
 }
 
 fn exitUsage() noreturn {

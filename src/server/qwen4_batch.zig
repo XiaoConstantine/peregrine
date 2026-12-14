@@ -430,6 +430,7 @@ pub const Engine = struct {
     queue: *metal.Queue,
     model: *const qwen4.Model,
     cache: PrefixCache,
+    batch_limit: usize,
     pools: [2]metal.ScratchPool = .{ .{}, .{} },
     turn: u1 = 0,
 
@@ -439,12 +440,21 @@ pub const Engine = struct {
     tail: ?*Request = null,
     stopping: bool = false,
 
-    pub fn init(io: Io, gpa: std.mem.Allocator, device: *metal.Device, queue: *metal.Queue, model: *const qwen4.Model, budget: usize) Engine {
-        return .{ .io = io, .gpa = gpa, .device = device, .queue = queue, .model = model, .cache = .{ .budget = budget } };
+    pub fn init(io: Io, gpa: std.mem.Allocator, device: *metal.Device, queue: *metal.Queue, model: *const qwen4.Model, budget: usize, batch_limit: usize) Engine {
+        std.debug.assert(batch_limit >= 1 and batch_limit <= qwen4.max_batch);
+        return .{
+            .io = io,
+            .gpa = gpa,
+            .device = device,
+            .queue = queue,
+            .model = model,
+            .cache = .{ .budget = budget },
+            .batch_limit = batch_limit,
+        };
     }
 
     pub fn limit(self: *const Engine) usize {
-        return if (self.model.resident != null) qwen4.max_batch else 1;
+        return if (self.model.resident != null) self.batch_limit else 1;
     }
 
     pub fn start(self: *Engine) !std.Thread {

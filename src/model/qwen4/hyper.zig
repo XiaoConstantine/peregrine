@@ -135,9 +135,9 @@ fn encodeMixImpl(
         u.in_dim == rank and u.out_dim == width and d.experts == 1 and u.experts == 1)
     {
         const act = try ws.scratch(rows * rank * 2);
-        // From four streams, two tiles reuse weights while keeping the
-        // Ultra occupied. Keep smaller batches independent.
-        const tile = if (rows >= 4) (rows + 1) / 2 else 1;
+        // Use at least two tiles to keep the Ultra occupied and cap
+        // each at four rows so its mix fits in one SIMD group.
+        const tile = if (rows >= 4) @min(4, (rows + 1) / 2) else 1;
         const pair = p.decode[tile - 1];
         const groups = (rows + tile - 1) / tile;
         const count = try ws.u32buf(rows);

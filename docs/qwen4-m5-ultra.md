@@ -69,6 +69,13 @@ contributes 128 durations and 127 gaps. The gap excludes the delay before
 the first command starts. This is why GPU time plus gap can be lower than
 the wall time per round.
 
+The server defaults to eight concurrent decode streams with GPU lookup.
+Set `--qwen4-max-batch N` on `./scripts/run-qwen4` or `peregrine serve` to
+choose a limit from 1 to 32. The connection limit and available GPU memory
+may further restrict admission. For an interactive server, choose a limit
+based on the slowest per-stream rate your clients can tolerate. A larger
+limit helps only when that many clients are generating at once.
+
 To exercise changing membership, start the server and run
 `./scripts/check-qwen4-batching`. A short request joins a longer stream.
 The check compares JSON, streaming chunks and token usage with isolated
@@ -161,6 +168,43 @@ cache.
 
 Each width ran three times. More simultaneous requests increase total
 throughput while reducing the rate each client sees.
+
+### Wider batches on a busy server
+
+A second test kept the number of clients fixed. Each trial started 32
+streaming requests together. The 32 distinct programming prompts were
+44 to 46 tokens long and each generated 256 tokens. The server used a
+64-connection limit and a one-token prefix cache too small to hold a
+snapshot. All 288 timed responses matched the isolated responses,
+including individual streamed choices and usage. Each column reports
+the median of three trials. Time to first content starts at the request
+and excludes the initial role-only event from the definition of content.
+
+| Decode limit | HTTP output tok/s | Median client time to first content | Last client's time to first content |
+| ---: | ---: | ---: | ---: |
+| 8 | 677.9 | 4.72 s | 9.38 s |
+| 16 | 764.9 | 2.98 s | 6.02 s |
+| 32 | 814.9 | 0.74 s | 1.64 s |
+
+In a separate fixed-batch run with the wider kernels, each cell shows
+aggregate tok/s followed by tok/s per stream. Wider batches shortened the
+queue in the HTTP test while reducing the rate of each active stream.
+
+| Active streams | 128 rows | 2,048 rows |
+| ---: | ---: | ---: |
+| 8 | 740.8 (92.6) | 679.7 (85.0) |
+| 16 | 849.3 (53.1) | 785.6 (49.1) |
+| 32 | 926.4 (29.0) | 848.0 (26.5) |
+
+Run `./scripts/run-qwen4 bench --batch 32 3 128 2048` for the last row.
+
+For a prompt-heavy test, eight clients started together at the default
+decode limit. Each sent 8,197 to 8,199 uncached prompt tokens and received
+64 output tokens. The server admits one prompt at a time and interleaves
+decode for active clients. Over three trials the first response began at
+0.79 s, the median client waited 3.94 s and the last waited 7.14 s. Total
+output throughput including prefill was 68.7 tok/s. All 24 responses
+matched the serial runs.
 
 ### Reusing temporary buffers on the server
 

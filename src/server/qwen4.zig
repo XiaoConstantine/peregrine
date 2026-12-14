@@ -35,7 +35,10 @@ const max_body = 1 << 20;
 const health_body = "peregrine ok (qwen4-35b-a3b) - GET /health, /v1/models, /v1/models/{id}; POST /v1/chat/completions\n";
 const health_headers = api_error.cors_headers ++ [_]http.Header{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }};
 
+pub const max_batch = qwen4.max_batch;
+
 pub const Options = struct {
+    batch_limit: usize,
     max_total_tokens: usize,
     default_new_tokens: u32,
     max_new_tokens: u32,
@@ -90,10 +93,11 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         model.maxCapacity(&device),
     });
 
+    const batch_limit = @min(options.batch_limit, options.max_active_connections);
     var ctx: Context = .{
         .io = io,
         .gpa = std.heap.smp_allocator,
-        .engine = batch.Engine.init(io, std.heap.smp_allocator, &device, &queue, &model, options.prefix_cache_tokens),
+        .engine = batch.Engine.init(io, std.heap.smp_allocator, &device, &queue, &model, options.prefix_cache_tokens, batch_limit),
         .tok = &tok,
         .options = options,
         .connection_slots = .{ .permits = options.max_active_connections },

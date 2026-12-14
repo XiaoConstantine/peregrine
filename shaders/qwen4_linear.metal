@@ -140,12 +140,13 @@ kernel void qwen4_qmv_batch(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    // Each SIMD group owns up to B streams for the same two output
-    // features. Give the second group a smaller tile for batches of
-    // five or seven so no stream is computed twice.
-    x += sg * B * k;
-    y += sg * B * n;
-    if (B > 2 && sg != 0 && count < 2 * B)
+    // Divide the rows as evenly as possible between groups of up to
+    // four streams. Give the first groups B rows and the rest B - 1.
+    const uint full = count - ((count + 3) / 4) * (B - 1);
+    const uint first = sg * (B - 1) + min(sg, full);
+    x += first * k;
+    y += first * n;
+    if (B > 2 && sg >= full)
         qwen4_qmv_tile<B - 1>(w, scales, biases, x, y, k, n, tg * 2, lane);
     else
         qwen4_qmv_tile<B>(w, scales, biases, x, y, k, n, tg * 2, lane);
