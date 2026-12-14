@@ -141,22 +141,14 @@ kernel void qwen4_gdn_qk_norm_bf16(
 // consumer stops early the completed input state is still usable.
 constant bool qwen4_gdn_next [[function_constant(5)]];
 
-// A single decode row needs no temporal tiling. Each lane convolves
-// the four consecutive channels it will contribute to the RMS reduction.
-kernel void qwen4_gdn_conv_norm(
-    device const bfloat *qkv [[buffer(0)]],
-    device bfloat *state [[buffer(1)]],
-    device const bfloat4 *taps [[buffer(2)]],
-    device bfloat *out [[buffer(3)]],
-    constant float &eps [[buffer(4)]],
-    device bfloat *next [[buffer(5), function_constant(qwen4_gdn_next)]],
-    uint head [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]])
+// Each lane convolves the four consecutive channels it will contribute
+// to the RMS reduction. Keep the rounded SiLU and both BF16 norm steps.
+METAL_FUNC void qwen4_conv_head(
+    device const bfloat *qkv, device const bfloat *state, device const bfloat4 *taps,
+    device bfloat *dst, bool write_state, uint head, uint lane, float eps, thread bfloat *values)
 {
     constexpr uint width = QWEN4_GDN_CONV_DIM;
     const uint base = head * QWEN4_GDN_HEAD_DIM + lane * 4;
-    device bfloat *dst = qwen4_gdn_next ? next : state;
-    bfloat values[4];
     for (uint i = 0; i < 4; ++i) {
         const uint c = base + i;
         const bfloat4 in(state[c], state[width + c], state[2 * width + c], qkv[c]);
@@ -164,9 +156,26 @@ kernel void qwen4_gdn_conv_norm(
         float acc = 0;
         for (uint t = 0; t < 4; ++t) acc += float(in[t]) * w[t];
         values[i] = qwen4_silu(bfloat(acc));
-        for (uint t = 0; t < 3; ++t) dst[t * width + c] = in[t + 1];
+        if (write_state) {
+            for (uint t = 0; t < 3; ++t) dst[t * width + c] = in[t + 1];
+        }
     }
     if (head < 2 * QWEN4_GDN_K_HEADS) qwen4_normalize_qk(values, head, eps);
+}
+
+// Updating history in place requires a single writer for each Q/K head.
+kernel void qwen4_gdn_conv_norm(
+    device const bfloat *qkv [[buffer(0)]],
+    device bfloat *state [[buffer(1)]],
+    device const bfloat4 *taps [[buffer(2)]],
+    device bfloat *out [[buffer(3)]],
+    constant float &eps [[buffer(4)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    bfloat values[4];
+    qwen4_conv_head(qkv, state, taps, state, true, head, lane, eps, values);
+    const uint base = head * QWEN4_GDN_HEAD_DIM + lane * 4;
     for (uint i = 0; i < 4; ++i) out[base + i] = values[i];
 }
 
@@ -186,6 +195,14 @@ METAL_FUNC void qwen4_gated_norm(Input y, device const bfloat *z, device const b
 
 constant bool qwen4_fuse_norm [[function_constant(4)]];
 
+// A queued command reads the head built locally for this token. Other
+// routes consume the materialized convolution one row at a time.
+METAL_FUNC float qwen4_gdn_input(
+    threadgroup const bfloat *local, device const bfloat *conv, uint t, uint i)
+{
+    return qwen4_gdn_next ? float(local[i]) : float(conv[t * QWEN4_GDN_CONV_DIM + i]);
+}
+
 // The packed gated-delta kernel (gated_delta_step_packed_btree; MIT, see
 // LICENSE-MLX). On Ultra, eight lanes share a value row to reduce register
 // pressure. The last level of the local reduction moves to a shuffle, keeping
@@ -203,6 +220,10 @@ kernel void qwen4_gdn_recurrence(
     device const bfloat *weight [[buffer(7), function_constant(qwen4_fuse_norm)]],
     constant float &eps [[buffer(8), function_constant(qwen4_fuse_norm)]],
     device float *next [[buffer(9), function_constant(qwen4_gdn_next)]],
+    device const bfloat *history [[buffer(10), function_constant(qwen4_gdn_next)]],
+    device const bfloat4 *taps [[buffer(11), function_constant(qwen4_gdn_next)]],
+    device bfloat *updated [[buffer(12), function_constant(qwen4_gdn_next)]],
+    constant float &qk_eps [[buffer(13), function_constant(qwen4_gdn_next)]],
     uint tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simds [[simdgroups_per_threadgroup]],
@@ -230,9 +251,25 @@ kernel void qwen4_gdn_recurrence(
     device float *s_ = state + offset;
     device float *dst = qwen4_gdn_next ? next + offset : s_;
 
+    // Queued decode has separate input and output histories. Three SIMD
+    // groups can prepare Q, K and V locally while the others load state.
+    // Two value heads consume each Q/K head. Only the first updates it.
+    threadgroup bfloat local[3][QWEN4_GDN_HEAD_DIM];
+    if (qwen4_gdn_next && simd_gid < 3) {
+        const uint head = simd_gid < 2 ? simd_gid * QWEN4_GDN_K_HEADS + hk_idx
+                                     : 2 * QWEN4_GDN_K_HEADS + hv_idx;
+        static_assert(QWEN4_GDN_V_HEADS == 2 * QWEN4_GDN_K_HEADS);
+        const bool write = simd_gid == 2 || (hv_idx & 1) == 0;
+        bfloat values[4];
+        qwen4_conv_head(conv, history, taps, updated, write, head, lane, qk_eps, values);
+        for (uint i = 0; i < 4; ++i) local[simd_gid][lane * 4 + i] = values[i];
+    }
     threadgroup bfloat core[QWEN4_GDN_HEAD_DIM];
     float st[values_per_lane];
     for (int i = 0; i < values_per_lane; ++i) st[i] = s_[i];
+    if (qwen4_gdn_next) threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const bfloat *q_local = local[0] + lane_in_row * values_per_lane;
+    threadgroup const bfloat *k_local = local[1] + lane_in_row * values_per_lane;
 
     for (uint t = 0; t < (qwen4_fuse_norm ? 1u : rows); ++t) {
         const float gt = g[t * QWEN4_GDN_V_HEADS + hv_idx];
@@ -242,7 +279,7 @@ kernel void qwen4_gdn_recurrence(
             for (int i = 0; i < 4; ++i) {
                 int e = pb * 4 + i;
                 st[e] = st[e] * gt;
-                acc += st[e] * static_cast<float>(k_[t * QWEN4_GDN_CONV_DIM + e]);
+                acc += st[e] * qwen4_gdn_input(k_local, k_, t, e);
             }
             part[pb] = acc;
         }
@@ -252,14 +289,14 @@ kernel void qwen4_gdn_recurrence(
         kv_mem += simd_shuffle_xor(kv_mem, 2);
         if constexpr (lanes_per_row == 8) kv_mem += simd_shuffle_xor(kv_mem, 4);
 
-        auto delta = (static_cast<float>(v_[t * QWEN4_GDN_CONV_DIM + dv_idx]) - kv_mem) * static_cast<float>(beta[t * QWEN4_GDN_V_HEADS + hv_idx]);
+        auto delta = (qwen4_gdn_input(local[2], v_, t, dv_idx) - kv_mem) * static_cast<float>(beta[t * QWEN4_GDN_V_HEADS + hv_idx]);
 
         for (int pb = 0; pb < partials_per_lane; ++pb) {
             float acc = 0.0f;
             for (int i = 0; i < 4; ++i) {
                 int e = pb * 4 + i;
-                st[e] = st[e] + static_cast<float>(k_[t * QWEN4_GDN_CONV_DIM + e]) * delta;
-                acc += st[e] * static_cast<float>(q_[t * QWEN4_GDN_CONV_DIM + e]);
+                st[e] = st[e] + qwen4_gdn_input(k_local, k_, t, e) * delta;
+                acc += st[e] * qwen4_gdn_input(q_local, q_, t, e);
             }
             part[pb] = acc;
         }

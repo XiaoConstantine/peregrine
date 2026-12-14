@@ -32,7 +32,6 @@ pub const Pipelines = struct {
     gates: metal.Pipeline,
     qk_norm: metal.Pipeline,
     conv_norm: metal.Pipeline,
-    conv_norm_next: metal.Pipeline,
     project_gates: metal.Pipeline,
     recurrence: metal.Pipeline,
     recurrence_norm: metal.Pipeline,
@@ -47,10 +46,8 @@ pub const Pipelines = struct {
         errdefer gates.destroy();
         var qk_norm = try device.createPipeline(library, "qwen4_gdn_qk_norm_bf16");
         errdefer qk_norm.destroy();
-        var conv_norm = try device.createPipelineWithBoolConstants(library, "qwen4_gdn_conv_norm", &.{.{ .index = 5, .value = false }});
+        var conv_norm = try device.createPipeline(library, "qwen4_gdn_conv_norm");
         errdefer conv_norm.destroy();
-        var conv_norm_next = try device.createPipelineWithBoolConstants(library, "qwen4_gdn_conv_norm", &.{.{ .index = 5, .value = true }});
-        errdefer conv_norm_next.destroy();
         var project_gates = try device.createPipeline(library, "qwen4_gdn_project_gates");
         errdefer project_gates.destroy();
         const name = if (gpu.Family.of(device).m5Ultra()) "qwen4_gdn_recurrence_8_bf16" else "qwen4_gdn_recurrence_bf16";
@@ -73,7 +70,6 @@ pub const Pipelines = struct {
             .gates = gates,
             .qk_norm = qk_norm,
             .conv_norm = conv_norm,
-            .conv_norm_next = conv_norm_next,
             .project_gates = project_gates,
             .recurrence = recurrence,
             .recurrence_norm = recurrence_norm,
@@ -88,7 +84,6 @@ pub const Pipelines = struct {
         self.gates.destroy();
         self.qk_norm.destroy();
         self.conv_norm.destroy();
-        self.conv_norm_next.destroy();
         self.project_gates.destroy();
         self.recurrence.destroy();
         self.recurrence_norm.destroy();
@@ -177,16 +172,14 @@ pub const Stream = struct { src: State, dst: ?State };
 /// Batch the projections, then address each stream's two independent
 /// states. Neither convolution nor recurrence advances across streams.
 pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer) !void {
+    if (streams.len == 0 or streams.len > gpu.max_batch) return error.InvalidBatch;
     const rows: u32 = @intCast(streams.len);
     const qkv = try ws.scratch(rows * conv_dim * 2);
     const z = try ws.scratch(rows * value_dim * 2);
-    const conv = try ws.scratch(rows * conv_dim * 2);
     const g = try ws.scratch(rows * v_heads * 4);
     const beta = try ws.scratch(rows * v_heads * 2);
     const normed = try ws.scratch(rows * value_dim * 2);
 
-    // Only QKV feeds the convolution. Start the small gate projections
-    // alongside QKV, then overlap Z with convolution and Q/K normalization.
     const a = la.in_a;
     const b = la.in_b;
     try gpu.dispatchRows(ws, p.project_gates, &.{
@@ -194,26 +187,32 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, la: *const weights.Linear
         x,        la.a_log_f32, la.dt_bias, g,        beta,
     }, v_heads * 32, 32, rows);
     try linear.encodeBatch(ws, p.linear, la.in_qkv, x, rows, qkv);
-    ws.barrier();
+
+    // Only an in-place update needs to materialize convolved QKV. For
+    // that path, overlap Z with convolution and Q/K normalization.
+    const inplace = rows == 1 and streams[0].dst == null;
+    if (inplace) ws.barrier();
     try linear.encodeBatch(ws, p.linear, la.in_z, x, rows, z);
-    for (streams, 0..) |stream, i| {
-        const args = [_]metal.Buffer{ qkv, stream.src.conv, la.conv_weight, conv, try ws.f32buf(qk_eps) };
-        if (stream.dst) |dst| {
-            if (dst.conv.length < conv_state_bytes or dst.recurrent.length < recurrent_state_bytes) return error.OutputBufferTooSmall;
-            try gpu.dispatchRow(ws, p.conv_norm_next, i, &(args ++ [_]metal.Buffer{dst.conv}), &.{ conv_dim * 2, 0, 0, conv_dim * 2, 0, 0 }, conv_dim / 4, 32);
-        } else {
-            std.debug.assert(rows == 1);
-            try ws.cmd.dispatch1DWithThreadgroup(p.conv_norm, &args, conv_dim / 4, 32);
-        }
+    const conv = if (inplace) try ws.scratch(conv_dim * 2) else qkv;
+    if (inplace) {
+        try ws.cmd.dispatch1DWithThreadgroup(p.conv_norm, &.{ qkv, streams[0].src.conv, la.conv_weight, conv, try ws.f32buf(qk_eps) }, conv_dim / 4, 32);
     }
     ws.barrier();
     // One 1024-thread group per value head for the fused RMSNormGated.
     const threads = 8 * head_dim;
     for (streams, 0..) |stream, i| {
         const args = [_]metal.Buffer{ conv, g, beta, stream.src.recurrent, normed, try ws.u32buf(1), z, la.norm, try ws.f32buf(eps) };
-        if (stream.dst) |dst| {
-            try gpu.dispatchRow(ws, p.recurrence_norm_next, i, &(args ++ [_]metal.Buffer{dst.recurrent}), &.{ conv_dim * 2, v_heads * 4, v_heads * 2, 0, value_dim * 2, 0, value_dim * 2, 0, 0, 0 }, v_heads * threads, threads);
-        } else try ws.cmd.dispatch1DWithThreadgroup(p.recurrence_norm, &args, v_heads * threads, threads);
+        if (inplace) {
+            try ws.cmd.dispatch1DWithThreadgroup(p.recurrence_norm, &args, v_heads * threads, threads);
+        } else {
+            const dst = stream.dst orelse return error.InvalidLinearAttention;
+            if (dst.conv.length < conv_state_bytes or dst.recurrent.length < recurrent_state_bytes) return error.OutputBufferTooSmall;
+            const state = [_]metal.Buffer{ dst.recurrent, stream.src.conv, la.conv_weight, dst.conv, try ws.f32buf(qk_eps) };
+            try gpu.dispatchRow(ws, p.recurrence_norm_next, i, &(args ++ state), &.{
+                conv_dim * 2, v_heads * 4, v_heads * 2, 0, value_dim * 2, 0, value_dim * 2,
+                0,            0,           0,           0, 0,             0, 0,
+            }, v_heads * threads, threads);
+        }
     }
     ws.barrier();
     try linear.encodeBatch(ws, p.linear, la.out_proj, normed, rows, y);
@@ -246,14 +245,29 @@ test "gated deltanet decode matches mlx-lm bit for bit over three tokens" {
     const x = try bufs.alloc(hidden * 2);
     const y = try bufs.alloc(steps * hidden * 2);
     const y_step = try bufs.alloc(hidden * 2);
+    const queued_y = try bufs.alloc(hidden * 2);
+    const queued: State = .{ .conv = try bufs.alloc(conv_state_bytes), .recurrent = try bufs.alloc(recurrent_state_bytes) };
 
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
     for (0..steps) |t| {
         @memcpy(x.slice(u16)[0..hidden], xs.slice(u16)[t * hidden ..][0..hidden]);
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        if (p.linear.family.m5Ultra()) {
+            // Read the same state both ways. Q/K head pairs may only
+            // publish one history, and the input must remain unchanged.
+            const src: State = .{ .conv = conv_state, .recurrent = state };
+            try encodeInto(&ws, p, &la, src, queued, 1, x, queued_y);
+            try ws.commitAndWait();
+            ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        }
         try encode(&ws, p, &la, conv_state, state, x, y_step);
         try ws.commitAndWait();
+        if (p.linear.family.m5Ultra()) {
+            try std.testing.expectEqualSlices(u16, y_step.slice(u16), queued_y.slice(u16));
+            try std.testing.expectEqualSlices(u16, conv_state.slice(u16), queued.conv.slice(u16));
+            try std.testing.expectEqualSlices(u32, state.slice(u32), queued.recurrent.slice(u32));
+        }
         @memcpy(y.slice(u16)[t * hidden ..][0..hidden], y_step.slice(u16)[0..hidden]);
     }
 
