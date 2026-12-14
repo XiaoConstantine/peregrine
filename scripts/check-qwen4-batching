@@ -75,6 +75,7 @@ def main():
         prompt("List the integers 1 through 20, one per line.", 50, True, stop=["\n5", "\n6"]),
         prompt("What is 17 + 25? Reply with the number only.", 18),
         prompt("列出100种水果。", 93, True),
+        prompt("Only give the answer to 2 + 2.", 1, True),
         prompt(long_prompt, 32),
         prompt(long_prompt, 32, True),
     ]

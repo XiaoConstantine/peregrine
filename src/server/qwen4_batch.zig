@@ -266,8 +266,11 @@ const Slot = struct {
     closed: bool = false,
     failure: ?anyerror = null,
 
-    fn activate(self: *Slot, e: *Engine) !void {
-        if (e.model.resident == null) return self.runAlone(e);
+    fn activate(self: *Slot, e: *Engine, busy: bool) !void {
+        // An idle worker can answer a one-token request in place. There
+        // is no successor to queue, so it needs no second rolling state.
+        // A request joining other streams still shares their next round.
+        if (e.model.resident == null or (!busy and self.gen.out.len == 1)) return self.runAlone(e);
         self.stream = qwen4.DecodeStream.init(e.device, &self.seq.state, self.seq.last) catch |err| switch (err) {
             // If even the second rolling state is unavailable, use the
             // model's staging fallback with the already prefilled sequence.
@@ -468,7 +471,7 @@ pub const Engine = struct {
                         .gen = .{ .out = job.out, .stop_tokens = job.stop_tokens, .sink = job.sinkForWorker() },
                     };
                     const slot = &entry.*.?;
-                    slot.activate(self) catch |err| slot.fail(err);
+                    slot.activate(self, busy) catch |err| slot.fail(err);
                 } else if (!busy) return;
             }
             rounds.step();
