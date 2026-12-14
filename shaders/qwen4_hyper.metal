@@ -151,7 +151,7 @@ kernel void qwen4_hc_down_gate(
         partial[b][sg][lane] = qwen4_qdot_words<16>(bits, xv, scale, bias, sum);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // The last group can overlap one input, as in qwen4_qmv_batch.
+    // On an odd count, only the first group stores the overlapping row.
     if (sg >= B || sg < skip) return;
     float y = 0;
     for (uint block = 0; block < 16; ++block) y += partial[sg][block][lane];

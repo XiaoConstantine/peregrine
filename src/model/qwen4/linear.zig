@@ -159,7 +159,8 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, c
     const groups: u32 = if (count <= 4) 1 else 2;
     const width = (count + groups - 1) / groups;
     const args = [_]metal.Buffer{ q.weight, q.scales, q.biases, x, y, try ws.u32buf(q.in_dim), try ws.u32buf(q.out_dim), try ws.u32buf(count) };
-    try gpu.dispatchRows(ws, native.batch[width - 2], &args, ((q.out_dim + 1) / 2) * 32, 32, groups);
+    const threads = groups * 32;
+    try ws.cmd.dispatch1DWithThreadgroup(native.batch[width - 2], &args, ((q.out_dim + 1) / 2) * threads, threads);
 }
 
 /// MLX's gather_qmv_fast: slot i projects x + (i / x_group) * x_stride (in

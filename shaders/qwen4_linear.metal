@@ -95,27 +95,11 @@ kernel void qwen4_qmv_aligned(
 // qmv_fast accumulator, 16 values per lane and increasing 512-wide blocks.
 // In particular, never switch to the prefill QMM for a larger batch.
 template<uint B>
-kernel void qwen4_qmv_batch(
-    device const ushort4 *w [[buffer(0)]],
-    device const bfloat *scales [[buffer(1)]],
-    device const bfloat *biases [[buffer(2)]],
-    device const bfloat *x [[buffer(3)]],
-    device bfloat *y [[buffer(4)]],
-    constant uint &k [[buffer(5)]],
-    constant uint &n [[buffer(6)]],
-    constant uint &count [[buffer(7)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]])
+METAL_FUNC void qwen4_qmv_tile(
+    device const ushort4 *w, device const bfloat *scales, device const bfloat *biases,
+    device const bfloat *x, device bfloat *y, uint k, uint n, uint col, uint lane)
 {
     constexpr uint R = 2;
-    const uint col = tg.x * R;
-    // Two groups of three or four streams cover batches of 5..8. On an
-    // odd count, overlap one input row so every dot has a valid operand.
-    // Only the first group stores the overlapping output.
-    const uint first = min(tg.y * B, count - B);
-    const uint skip = tg.y * B - first;
-    x += first * k;
-    y += first * n;
     float result[B][R] = {};
     for (uint base = lane * 16; base < k; base += 512) {
         ushort4 bits[R];
@@ -137,9 +121,34 @@ kernel void qwen4_qmv_batch(
     for (uint b = 0; b < B; ++b) {
         for (uint r = 0; r < R; ++r) {
             const float value = simd_sum(result[b][r]);
-            if (lane == 0 && b >= skip && col + r < n) y[b * n + col + r] = bfloat(value);
+            if (lane == 0 && col + r < n) y[b * n + col + r] = bfloat(value);
         }
     }
+}
+
+template<uint B>
+kernel void qwen4_qmv_batch(
+    device const ushort4 *w [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device const bfloat *biases [[buffer(2)]],
+    device const bfloat *x [[buffer(3)]],
+    device bfloat *y [[buffer(4)]],
+    constant uint &k [[buffer(5)]],
+    constant uint &n [[buffer(6)]],
+    constant uint &count [[buffer(7)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    // Each SIMD group owns up to B streams for the same two output
+    // features. Give the second group a smaller tile for batches of
+    // five or seven so no stream is computed twice.
+    x += sg * B * k;
+    y += sg * B * n;
+    if (B > 2 && sg != 0 && count < 2 * B)
+        qwen4_qmv_tile<B - 1>(w, scales, biases, x, y, k, n, tg * 2, lane);
+    else
+        qwen4_qmv_tile<B>(w, scales, biases, x, y, k, n, tg * 2, lane);
 }
 
 template [[host_name("qwen4_qmv_batch_2")]] kernel decltype(qwen4_qmv_batch<2>) qwen4_qmv_batch<2>;
