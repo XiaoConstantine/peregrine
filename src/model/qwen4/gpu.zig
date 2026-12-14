@@ -7,6 +7,9 @@
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
 
+/// The widest decode projection processes eight independent rows.
+pub const max_batch = 8;
+
 pub const Family = struct {
     gen: u32,
     class: u8,

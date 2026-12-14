@@ -295,17 +295,24 @@ fn route(p: Pipelines, pos: u32) ?u32 {
 const q_bytes = heads * head_dim * 2;
 const kv_bytes = kv_heads * head_dim * 2;
 
-/// Runs SDPA (including the two-pass merge if needed) over `n` keys of
+const Merge = struct {
+    partials: metal.Buffer,
+    sums: metal.Buffer,
+    maxs: metal.Buffer,
+    count: metal.Buffer,
+};
+
+/// Runs SDPA, deferring any two-pass merge, over `n` keys of
 /// the caches: key i is row `rows[i]` (~0u: skipped) when `rows` is set,
 /// else row i. Both routes apply the output gate after BF16 rounding.
-fn attend(ws: *metal.Workspace, p: Pipelines, blocks: u32, q: metal.Buffer, qg: metal.Buffer, cache: Cache, n: u32, rows: ?metal.Buffer, gated: metal.Buffer, stream: usize) !void {
+fn attend(ws: *metal.Workspace, p: Pipelines, blocks: u32, q: metal.Buffer, qg: metal.Buffer, cache: Cache, n: u32, rows: ?metal.Buffer, gated: metal.Buffer, stream: usize) !?Merge {
     const common = [_]metal.Buffer{ try ws.valueBuf(i32, @intCast(n)), try ws.u32buf(cache.capacity * head_dim), try ws.f32buf(1.0 / 16.0) };
     const used: usize = @intFromBool(rows != null);
     if (blocks == 0) {
         const args = [_]metal.Buffer{ q, cache.keys, cache.values, gated, try ws.valueBuf(i32, heads / kv_heads) } ++ common ++ [_]metal.Buffer{ qg, rows orelse q };
         const strides = [_]usize{ q_bytes, 0, 0, q_bytes, 0, 0, 0, 0, q_bytes * 2, 0 };
         try gpu.dispatchRow(ws, if (rows == null) p.sdpa else p.sdpa_sparse, stream, args[0 .. 9 + used], strides[0 .. 9 + used], heads * 1024, 1024);
-        return;
+        return null;
     }
     const partials = try ws.scratch(heads * blocks * head_dim * 2);
     const sums = try ws.scratch(heads * blocks * 4);
@@ -314,8 +321,7 @@ fn attend(ws: *metal.Workspace, p: Pipelines, blocks: u32, q: metal.Buffer, qg: 
     const args = [_]metal.Buffer{ q, cache.keys, cache.values, partials, sums, maxs, count } ++ common ++ [_]metal.Buffer{rows orelse q};
     const strides = [_]usize{ q_bytes, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     try gpu.dispatchRow(ws, if (rows == null) p.sdpa_blocks else p.sdpa_blocks_sparse, stream, args[0 .. 10 + used], strides[0 .. 10 + used], kv_heads * blocks * 256, 256);
-    ws.barrier();
-    try gpu.dispatchRow(ws, p.sdpa_merge, stream, &.{ partials, sums, maxs, gated, count, qg }, &.{ 0, 0, 0, q_bytes, 0, q_bytes * 2 }, heads * 1024, 1024);
+    return .{ .partials = partials, .sums = sums, .maxs = maxs, .count = count };
 }
 
 /// Row r of `rows`: x + in_offset + r * in_stride normalized into
@@ -359,6 +365,7 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, sa: *const weights.Sparse
             cache.index_keys.length < cache.capacity * index_dim * 2 or cache.index_values.length < cache.capacity * index_dim * 2)
             return error.InputBufferTooSmall;
     }
+    if (streams.len == 0 or streams.len > gpu.max_batch) return error.InvalidBatch;
     const count: u32 = @intCast(streams.len);
     const qg = try ws.scratch(count * q_bytes * 2);
     const k = try ws.scratch(count * kv_bytes);
@@ -387,16 +394,39 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, sa: *const weights.Sparse
         }, groups * 64, 64);
     }
     ws.barrier();
+    // Different streams have disjoint caches and scratch. Submit each
+    // phase across the batch before the one barrier its consumers need.
+    var scores: [gpu.max_batch]?metal.Buffer = @splat(null);
+    var picked: [gpu.max_batch]?metal.Buffer = @splat(null);
+    var sparse = false;
     for (streams, 0..) |s, i| {
-        const blocks = route(p, s.pos).?;
-        if (s.pos + 1 > index_budget) {
-            const n_blocks = (s.pos + 1) / 4;
-            const scores = try ws.scratch(n_blocks * 4);
-            const rows = try ws.scratch(sparse_stride * 4);
-            try pickBlocks(ws, p, iq, s.cache.index_values, scores, rows, n_blocks, s.pos, 1, @intCast(i));
-            try attend(ws, p, blocks, q, qg, s.cache, sparse_keys, rows, gated, i);
-        } else {
-            try attend(ws, p, blocks, q, qg, s.cache, s.pos + 1, null, gated, i);
+        if (s.pos + 1 <= index_budget) continue;
+        const n = (s.pos + 1) / 4;
+        scores[i] = try ws.scratch(n * 4);
+        picked[i] = try ws.scratch(sparse_stride * 4);
+        try scoreBlocks(ws, p, iq, s.cache.index_values, scores[i].?, n, @intCast(i), 1);
+        sparse = true;
+    }
+    if (sparse) {
+        ws.barrier();
+        for (streams, 0..) |s, i| {
+            const dst = picked[i] orelse continue;
+            try selectBlocks(ws, p, scores[i].?, dst, (s.pos + 1) / 4, s.pos, 0, 1);
+        }
+        ws.barrier();
+    }
+    var merges: [gpu.max_batch]?Merge = undefined;
+    var two_pass = false;
+    for (streams, 0..) |s, i| {
+        const n = if (picked[i] != null) sparse_keys else s.pos + 1;
+        merges[i] = try attend(ws, p, route(p, s.pos).?, q, qg, s.cache, n, picked[i], gated, i);
+        two_pass = two_pass or merges[i] != null;
+    }
+    if (two_pass) {
+        ws.barrier();
+        for (merges[0..count], 0..) |merge, i| {
+            const b = merge orelse continue;
+            try gpu.dispatchRow(ws, p.sdpa_merge, i, &.{ b.partials, b.sums, b.maxs, gated, b.count, qg }, &.{ 0, 0, 0, q_bytes, 0, q_bytes * 2 }, heads * 1024, 1024);
         }
     }
     ws.barrier();
@@ -448,33 +478,41 @@ fn softmaxGroup(keys: u32) u32 {
 
 const GemmParams = gpu.GemmParams;
 
-fn pickBlocks(ws: *metal.Workspace, p: Pipelines, iq: metal.Buffer, keys: metal.Buffer, scores: metal.Buffer, picked: metal.Buffer, n: u32, pos: u32, rows: u32, input_row: u32) !void {
+fn scoreBlocks(ws: *metal.Workspace, p: Pipelines, iq: metal.Buffer, keys: metal.Buffer, scores: metal.Buffer, n: u32, input_row: u32, count: u32) !void {
+    const tiles = (n + 31) / 32;
+    const score_args = [_]metal.IndexedBuffer{
+        .{ .index = 0, .buffer = iq, .offset = input_row * index_heads * index_dim * 2 },
+        .{ .index = 1, .buffer = keys },
+        .{ .index = 2, .buffer = scores },
+        .{ .index = 3, .buffer = try ws.u32buf(n) },
+    };
+    if (p.native) |native| {
+        const bindings = score_args ++ [_]metal.IndexedBuffer{.{ .index = 4, .buffer = try ws.u32buf(count) }};
+        try ws.cmd.dispatchThreadgroups3D(native.scores, &bindings, .{ .x = tiles, .y = (count + 3) / 4 }, .{ .x = 32 });
+    } else {
+        try ws.cmd.dispatchThreadgroups3D(p.scores, &score_args, .{ .x = count * tiles }, .{ .x = 128 });
+    }
+}
+
+fn selectBlocks(ws: *metal.Workspace, p: Pipelines, scores: metal.Buffer, picked: metal.Buffer, n: u32, pos: u32, first: u32, count: u32) !void {
+    try ws.cmd.dispatchThreadgroups3D(p.select, &.{
+        .{ .index = 0, .buffer = scores },
+        .{ .index = 1, .buffer = picked, .offset = first * sparse_stride * 4 },
+        .{ .index = 2, .buffer = try ws.u32buf(n) },
+        .{ .index = 3, .buffer = try ws.u32buf(pos) },
+    }, .{ .x = count }, .{ .x = 1024 });
+}
+
+fn pickBlocks(ws: *metal.Workspace, p: Pipelines, iq: metal.Buffer, keys: metal.Buffer, scores: metal.Buffer, picked: metal.Buffer, n: u32, pos: u32, rows: u32) !void {
     // Each query is independent. Reuse the score matrix after selection.
     const batch: u32 = @intCast(scores.length / (n * @sizeOf(f32)));
     if (batch == 0) return error.OutputBufferTooSmall;
-    const tiles = (n + 31) / 32;
     var first: u32 = 0;
     while (first < rows) : (first += batch) {
         const count = @min(rows - first, batch);
-        const score_args = [_]metal.IndexedBuffer{
-            .{ .index = 0, .buffer = iq, .offset = (input_row + first) * index_heads * index_dim * 2 },
-            .{ .index = 1, .buffer = keys },
-            .{ .index = 2, .buffer = scores },
-            .{ .index = 3, .buffer = try ws.u32buf(n) },
-        };
-        if (p.native) |native| {
-            const bindings = score_args ++ [_]metal.IndexedBuffer{.{ .index = 4, .buffer = try ws.u32buf(count) }};
-            try ws.cmd.dispatchThreadgroups3D(native.scores, &bindings, .{ .x = tiles, .y = (count + 3) / 4 }, .{ .x = 32 });
-        } else {
-            try ws.cmd.dispatchThreadgroups3D(p.scores, &score_args, .{ .x = count * tiles }, .{ .x = 128 });
-        }
+        try scoreBlocks(ws, p, iq, keys, scores, n, first, count);
         ws.barrier();
-        try ws.cmd.dispatchThreadgroups3D(p.select, &.{
-            .{ .index = 0, .buffer = scores },
-            .{ .index = 1, .buffer = picked, .offset = first * sparse_stride * 4 },
-            .{ .index = 2, .buffer = try ws.u32buf(n) },
-            .{ .index = 3, .buffer = try ws.u32buf(pos + first) },
-        }, .{ .x = count }, .{ .x = 1024 });
+        try selectBlocks(ws, p, scores, picked, n, pos + first, first, count);
         ws.barrier();
     }
 }
@@ -635,7 +673,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
             try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
             try ropeRows(ws, p, iq, @intCast(pos), index_dim, 0, rows * index_heads, index_heads);
             ws.barrier();
-            try pickBlocks(ws, p, iq, cache.index_values, scores, picked, n_blocks, pos, rows, 0);
+            try pickBlocks(ws, p, iq, cache.index_values, scores, picked, n_blocks, pos, rows);
             const bindings = [_]metal.IndexedBuffer{
                 .{ .index = 0, .buffer = q },
                 .{ .index = 1, .buffer = cache.keys },
@@ -820,7 +858,7 @@ test "the indexer picks blocks as MLX sums and orders their scores" {
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
     var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-    try pickBlocks(&ws, p, iq, keys, scores, rows, n, pos, queries, 0);
+    try pickBlocks(&ws, p, iq, keys, scores, rows, n, pos, queries);
     try ws.commitAndWait();
 
     for (0..queries) |r| {

@@ -20,6 +20,7 @@ const attention = @import("attention.zig");
 const moe = @import("moe.zig");
 const ple = @import("ple.zig");
 const lookup = @import("lookup.zig");
+const gpu = @import("gpu.zig");
 
 const head_threads = 1024;
 /// generate_step's prefill_step_size.
@@ -209,10 +210,10 @@ pub const State = struct {
 
     fn copyPersistent(self: *const State, bytes: []u8, at: *usize, dir: enum { save, load }) void {
         const move = struct {
-            fn f(host: []u8, i: *usize, gpu: []u8, d: @TypeOf(dir)) void {
-                const h = host[i.*..][0..gpu.len];
-                if (d == .save) @memcpy(h, gpu) else @memcpy(gpu, h);
-                i.* += gpu.len;
+            fn f(host: []u8, i: *usize, buf: []u8, d: @TypeOf(dir)) void {
+                const h = host[i.*..][0..buf.len];
+                if (d == .save) @memcpy(h, buf) else @memcpy(buf, h);
+                i.* += buf.len;
             }
         }.f;
         move(bytes, at, self.ple.conv.slice(u8)[0..ple.conv_state_bytes], dir);
@@ -273,7 +274,7 @@ pub const Snapshot = struct {
 /// snapshotted at one continues exactly as a cold prefill would.
 pub const snapshot_step = prefill_step;
 
-pub const max_batch = 8;
+pub const max_batch = gpu.max_batch;
 
 const Lane = struct {
     src: *State,
@@ -600,11 +601,9 @@ pub const Model = struct {
         const logits = try ws.scratch(count * inv.vocab * 2);
         try linear.encodeBatch(ws, p.linear, self.weights.lm_head, x, count, logits);
         ws.barrier();
-        for (lanes, 0..) |lane, i| {
-            try attention.copyRows(ws, p.attention, logits, lane.dst.logits, inv.vocab, 1, @intCast(i * inv.vocab), 0, 0, 0);
-        }
-        ws.barrier();
-        for (lanes) |lane| try encodeHead(ws, p, lane.dst.logits, lane.dst.lse, lane.dst.next);
+        var heads: [max_batch]Head = undefined;
+        for (lanes, 0..) |lane, i| heads[i] = .{ .logits = lane.dst.logits, .lse = lane.dst.lse, .next = lane.dst.next };
+        try encodeHeads(ws, p, logits, heads[0..count]);
     }
 
     fn decodeStaged(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, context: anytype) !void {
@@ -788,15 +787,31 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
 
 /// next = argmax(logits - logsumexp(logits)) over `vocab` BF16 logits.
 fn encodeHead(ws: *metal.Workspace, p: Pipelines, logits: metal.Buffer, lse: metal.Buffer, next: metal.Buffer) !void {
+    return encodeHeads(ws, p, null, &.{.{ .logits = logits, .lse = lse, .next = next }});
+}
+
+const Head = struct { logits: metal.Buffer, lse: metal.Buffer, next: metal.Buffer };
+
+/// With packed projections, save each stream's logits in parallel with the
+/// first reduction. All rows use the same two barriers as a single token.
+fn encodeHeads(ws: *metal.Workspace, p: Pipelines, packed_logits: ?metal.Buffer, heads: []const Head) !void {
     const tiles = 512;
-    const partial = try ws.scratch(head_threads / 32 * 2 * @sizeOf(f32));
-    const best = try ws.scratch(tiles * 2 * @sizeOf(u32));
+    var partial: [max_batch]metal.Buffer = undefined;
+    var best: [max_batch]metal.Buffer = undefined;
     const count = try ws.u32buf(inv.vocab);
-    try ws.cmd.dispatch1DWithThreadgroup(p.lse_tiles, &.{ logits, partial, count }, head_threads, 32);
+    const groups = try ws.u32buf(tiles);
+    for (heads, 0..) |h, i| {
+        partial[i] = try ws.scratch(head_threads / 32 * 2 * @sizeOf(f32));
+        best[i] = try ws.scratch(tiles * 2 * @sizeOf(u32));
+        if (packed_logits) |logits| {
+            try attention.copyRows(ws, p.attention, logits, h.logits, inv.vocab, 1, @intCast(i * inv.vocab), 0, 0, 0);
+            try gpu.dispatchRow(ws, p.lse_tiles, i, &.{ logits, partial[i], count }, &.{ inv.vocab * 2, 0, 0 }, head_threads, 32);
+        } else try ws.cmd.dispatch1DWithThreadgroup(p.lse_tiles, &.{ h.logits, partial[i], count }, head_threads, 32);
+    }
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.arg_tiles, &.{ logits, partial, best, count, lse }, tiles * 32, 32);
+    for (heads, 0..) |h, i| try ws.cmd.dispatch1DWithThreadgroup(p.arg_tiles, &.{ h.logits, partial[i], best[i], count, h.lse }, tiles * 32, 32);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.arg_merge, &.{ best, next, try ws.u32buf(tiles) }, 32, 32);
+    for (heads, 0..) |h, i| try ws.cmd.dispatch1DWithThreadgroup(p.arg_merge, &.{ best[i], h.next, groups }, 32, 32);
 }
 
 test "the greedy head picks as mlx-lm's sampler does" {
