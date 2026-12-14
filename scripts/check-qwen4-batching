@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Check a local Qwen4 server against serial completions, including SSE deltas."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+import json
+from threading import Event
+
+
+def prompt(text, limit, stream=False, **kwargs):
+    data = dict(model="qwen4-35b-a3b-4bit", messages=[dict(role="user", content=text)],
+                max_tokens=limit, temperature=0, stream=stream, **kwargs)
+    if stream:
+        data["stream_options"] = dict(include_usage=True)
+    return data
+
+
+def request(port, data, started=None, disconnect=False):
+    conn = HTTPConnection("127.0.0.1", port, timeout=90)
+    try:
+        conn.request("POST", "/v1/chat/completions", json.dumps(data),
+                     {"Content-Type": "application/json"})
+        r = conn.getresponse()
+        if r.status != 200:
+            raise RuntimeError((r.status, r.read()[:300]))
+        if data["stream"]:
+            chunks = []
+            for line in r:
+                if not line.startswith(b"data: "):
+                    continue
+                if line.strip() == b"data: [DONE]":
+                    break
+                item = json.loads(line[6:])
+                if "error" in item:
+                    raise RuntimeError(item["error"])
+                chunks.append(item["choices"])
+                if len(chunks) == 3:
+                    if started:
+                        started.set()
+                    if disconnect:
+                        r.close()
+                        return
+            else:
+                raise RuntimeError("SSE response ended without [DONE]")
+        else:
+            item = json.load(r)
+            chunks = [item["choices"]]
+        usage = item["usage"]
+        # A warm request can have a different cache hit count.
+        cached = usage.pop("prompt_tokens_details", {}).get("cached_tokens", 0)
+        return chunks, usage, cached
+    finally:
+        conn.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--reference-port", type=int, help="default: same server")
+    parser.add_argument("--serial", action="store_true", help="allow serialized CPU lookup")
+    args = parser.parse_args()
+    long_prompt = "Count these marks.\n" + " ." * 4250 + "\nReply only with the word IVORY."
+    tool = dict(type="function", function=dict(name="temperature", description="Get air temperature",
+                parameters=dict(type="object", properties=dict(city=dict(type="string")), required=["city"])))
+    cases = [
+        prompt("Write a detailed Python tutorial on heapsort with many examples and tests.", 384, True),
+        prompt("Only give the answer to 3 + 4.", 1),
+        prompt("Only give the answer to 5 + 8.", 2, True),
+        prompt("Spell antidisestablishmentarianism.", 3),
+        prompt("Explain why kites fly.", 50, True, enable_thinking=True),
+        prompt("What is the temperature in Seoul? Use the tool.", 72, True, tools=[tool]),
+        prompt("Repeat exactly: abcdefghijklmnopqrstuvwxyz", 42, stop="hij"),
+        prompt("List the integers 1 through 20, one per line.", 50, True, stop=["\n5", "\n6"]),
+        prompt("What is 17 + 25? Reply with the number only.", 18),
+        prompt("列出100种水果。", 93, True),
+        prompt(long_prompt, 32),
+        prompt(long_prompt, 32, True),
+    ]
+    reference = [request(args.reference_port or args.port, c)[:2] for c in cases]
+    print(f"Collected {len(cases)} serial responses.")
+    started = Event()
+    with ThreadPoolExecutor(len(cases) + 1) as pool:
+        lead = pool.submit(request, args.port, cases[0], started)
+        assert started.wait(30), "no stream to join"
+        # A later, much shorter request should finish during the first one.
+        short = request(args.port, cases[1])
+        if not args.serial:
+            assert not lead.done(), "late request waited for the first stream to finish"
+        others = [pool.submit(request, args.port, data) for data in cases[2:]]
+        dropped = pool.submit(request, args.port, cases[0], disconnect=True)
+        results = [lead.result(), short] + [f.result() for f in others]
+        dropped.result()
+    for i, result in enumerate(results):
+        assert result[:2] == reference[i], f"request {i} differs from isolated generation"
+    assert max(r[2] for r in results[-2:]) == 4096, "expected a 4096-token cache hit"
+    assert request(args.port, cases[8])[:2] == reference[8], "post-disconnect mismatch"
+    print("All JSON, SSE chunks and usage matched. Prefix reuse and disconnect recovery passed.")
+
+
+if __name__ == "__main__":
+    main()

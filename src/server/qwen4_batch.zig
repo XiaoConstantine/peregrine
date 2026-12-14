@@ -1,0 +1,496 @@
+//! One worker owns the Metal queue, scratch pools and prefix cache. Each
+//! connection submits a prompt and consumes its own growing token prefix.
+//! Tokenization, text stops, response formatting and I/O stay off the worker.
+
+const std = @import("std");
+const Io = std.Io;
+const metal = @import("../runtime/metal.zig");
+const inventory = @import("../model/qwen4/inventory.zig");
+const qwen4 = @import("../model/qwen4/model.zig");
+const stop_sequences = @import("../stop_sequences.zig");
+
+/// generation_config.json's eos_token_id: <|im_end|>, <|endoftext|>.
+const eos = [_]u32{ 248046, 248044 };
+
+/// Receives the ids generated so far after each step, and says when their
+/// text has reached a stop sequence.
+pub const Sink = struct {
+    context: *anyopaque,
+    emit: *const fn (context: *anyopaque, generated: []const u32) anyerror!void,
+    stopped: *const fn (context: *anyopaque) bool,
+};
+
+/// Snapshots of recent prompts at prefill boundaries, keyed by the tokens
+/// before them, least recently used first; up to `budget` snapshot tokens
+/// in all.
+const PrefixCache = struct {
+    budget: usize,
+    entries: std.ArrayList(Entry) = .empty,
+    tokens: usize = 0,
+
+    const Entry = struct { ids: []u32, snap: qwen4.Snapshot };
+
+    fn deinit(self: *PrefixCache, gpa: std.mem.Allocator) void {
+        for (self.entries.items) |*e| free(gpa, e);
+        self.entries.deinit(gpa);
+    }
+
+    fn free(gpa: std.mem.Allocator, e: *Entry) void {
+        gpa.free(e.ids);
+        e.snap.deinit(gpa);
+    }
+
+    /// The longest snapshot that `ids` continues with at least one more
+    /// token, now the most recently used.
+    fn lookup(self: *PrefixCache, ids: []const u32) ?*const qwen4.Snapshot {
+        var best: ?usize = null;
+        for (self.entries.items, 0..) |e, i| {
+            if (e.ids.len >= ids.len or !std.mem.startsWith(u32, ids, e.ids)) continue;
+            if (best == null or e.ids.len > self.entries.items[best.?].ids.len) best = i;
+        }
+        const e = self.entries.orderedRemove(best orelse return null);
+        self.entries.appendAssumeCapacity(e);
+        return &self.entries.items[self.entries.items.len - 1].snap;
+    }
+
+    /// Evicts the entry for `ids`, then the least recently used, until a
+    /// snapshot after `ids` fits the budget; false, evicting nothing, when
+    /// none can. Call before taking the snapshot, so memory peaks at the
+    /// budget.
+    fn makeRoom(self: *PrefixCache, gpa: std.mem.Allocator, ids: []const u32) bool {
+        if (ids.len > self.budget) return false;
+        for (self.entries.items, 0..) |e, i| if (std.mem.eql(u32, e.ids, ids)) {
+            self.remove(gpa, i);
+            break;
+        };
+        while (self.tokens + ids.len > self.budget) self.remove(gpa, 0);
+        return true;
+    }
+
+    fn remove(self: *PrefixCache, gpa: std.mem.Allocator, i: usize) void {
+        const e = &self.entries.items[i];
+        self.tokens -= e.ids.len;
+        free(gpa, e);
+        _ = self.entries.orderedRemove(i);
+    }
+
+    /// Keeps `snap`, the state after `ids`, which makeRoom made room for.
+    /// Takes ownership; a failed allocation leaves it uncached, since the
+    /// cache only speeds requests up.
+    fn insert(self: *PrefixCache, gpa: std.mem.Allocator, ids: []const u32, snap: qwen4.Snapshot) void {
+        var e: Entry = .{ .ids = gpa.dupe(u32, ids) catch &.{}, .snap = snap };
+        if (e.ids.len != ids.len) return free(gpa, &e);
+        self.entries.append(gpa, e) catch return free(gpa, &e);
+        self.tokens += ids.len;
+    }
+};
+
+/// State for one prompt and its continuation.
+pub const Sequence = struct {
+    state: qwen4.State,
+    last: u32,
+    /// Prompt tokens restored from the cache.
+    cached: u32 = 0,
+
+    /// Admits a sequence of `ids` plus up to `max_new` generated tokens and
+    /// prefills all of `ids` but the last, as generate_step does: from the
+    /// longest cached snapshot it continues, stopping at the last
+    /// 2048-token boundary to snapshot it. Refuses before any response when
+    /// the GPU cannot hold it or a route is not ported.
+    pub fn start(gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, cache: *PrefixCache, ids: []const u32, max_new: u32) !Sequence {
+        var seq = try begin(model, device, cache, ids, max_new);
+        errdefer seq.deinit();
+        while (!try seq.advance(gpa, model, device, queue, cache, ids)) {}
+        return seq;
+    }
+
+    fn begin(model: *const qwen4.Model, device: *metal.Device, cache: *PrefixCache, ids: []const u32, max_new: u32) !Sequence {
+        if (ids.len == 0) return error.EmptyInput;
+        if (ids[ids.len - 1] >= inventory.vocab) return error.InvalidToken;
+        var state = try model.initState(device, std.math.cast(u32, ids.len + max_new) orelse return error.SequenceTooLong);
+        errdefer state.deinit();
+        if (cache.lookup(ids)) |snap| try state.restore(snap);
+        // Validate all chunks before computing or caching any of them.
+        try model.checkPrefill(&state, ids[state.pos..]);
+        return .{ .state = state, .last = ids[ids.len - 1], .cached = state.pos };
+    }
+
+    /// Yield to running decodes between the same chunks used in cold prefill.
+    /// Only take a snapshot at the last whole boundary of this prompt.
+    fn advance(self: *Sequence, gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, cache: *PrefixCache, ids: []const u32) !bool {
+        const start_pos: usize = self.state.pos;
+        const end = @min(ids.len - 1, start_pos + qwen4.snapshot_step);
+        if (end == start_pos) return true;
+        try model.prefill(device, queue, &self.state, ids[start_pos .. end + 1]);
+        const boundary = (ids.len - 1) / qwen4.snapshot_step * qwen4.snapshot_step;
+        if (end == boundary and cache.makeRoom(gpa, ids[0..end])) {
+            if (self.state.snapshot(gpa)) |snap| cache.insert(gpa, ids[0..end], snap) else |_| {}
+        }
+        return end == ids.len - 1;
+    }
+
+    pub fn deinit(self: *Sequence) void {
+        self.state.deinit();
+    }
+
+    /// Greedy tokens into `out` until an EOS (not kept), `out` is full, or a
+    /// stop sequence ends the output's tokens or the sink's text. Returns how
+    /// many it wrote.
+    pub fn decode(self: *Sequence, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, out: []u32, stop_tokens: []const []const u32, sink: Sink) !usize {
+        if (out.len == 0) return 0;
+        var gen: Generation = .{ .out = out, .stop_tokens = stop_tokens, .sink = sink };
+        try model.decodeBounded(device, queue, pools, &self.state, self.last, out.len, &gen);
+        return gen.n;
+    }
+};
+
+const Generation = struct {
+    out: []u32,
+    stop_tokens: []const []const u32,
+    sink: Sink,
+    n: usize = 0,
+    pub fn token(g: *@This(), t: u32) !bool {
+        if (std.mem.indexOfScalar(u32, &eos, t) != null) return false;
+        g.out[g.n] = t;
+        g.n += 1;
+        try g.sink.emit(g.sink.context, g.out[0..g.n]);
+        return g.n < g.out.len and !g.sink.stopped(g.sink.context) and !stop_sequences.generatedEndsWith(g.out[0..g.n], g.stop_tokens);
+    }
+};
+
+/// Lives on the connection thread's stack through close(). The engine mutex
+/// protects queue links, status and publication of the output length. Only
+/// the worker writes out, and it never changes a published prefix.
+pub const Request = struct {
+    engine: *Engine,
+    ids: []const u32,
+    out: []u32,
+    stop_tokens: []const []const u32,
+    next: ?*Request = null,
+    changed: Io.Condition = .init,
+    cached: ?u32 = null,
+    produced: usize = 0,
+    cancelled: bool = false,
+    done: bool = false,
+    failure: ?anyerror = null,
+
+    pub fn submit(self: *Request) !u32 {
+        if (self.out.len == 0) return error.EmptyInput;
+        if (self.ids.len + self.out.len > std.math.maxInt(u32)) return error.SequenceTooLong;
+        const e = self.engine;
+        e.mutex.lockUncancelable(e.io);
+        defer e.mutex.unlock(e.io);
+        if (e.tail) |tail| tail.next = self else e.head = self;
+        e.tail = self;
+        e.ready.signal(e.io);
+        while (self.cached == null and !self.done) self.changed.waitUncancelable(e.io, &e.mutex);
+        return self.cached orelse return self.failure.?;
+    }
+
+    /// The connection can fall behind (for example, during a socket write).
+    /// Replay each prefix in order so text stops and SSE chunks stay identical.
+    pub fn consume(self: *Request, sink: Sink) !usize {
+        const e = self.engine;
+        var n: usize = 0;
+        while (true) {
+            e.mutex.lockUncancelable(e.io);
+            while (n == self.produced and !self.done) self.changed.waitUncancelable(e.io, &e.mutex);
+            const end = self.produced;
+            const failure = self.failure;
+            e.mutex.unlock(e.io);
+            if (n == end) {
+                if (failure) |err| return err;
+                return n;
+            }
+            while (n < end) {
+                n += 1;
+                try sink.emit(sink.context, self.out[0..n]);
+                if (sink.stopped(sink.context)) {
+                    self.close();
+                    return n;
+                }
+            }
+        }
+    }
+
+    /// Also runs on a disconnected client. A command already in flight must
+    /// retire before the connection may free its prompt and output buffers.
+    pub fn close(self: *Request) void {
+        const e = self.engine;
+        e.mutex.lockUncancelable(e.io);
+        defer e.mutex.unlock(e.io);
+        self.cancelled = true;
+        while (!self.done) self.changed.waitUncancelable(e.io, &e.mutex);
+    }
+
+    fn admit(self: *Request, cached: u32) void {
+        const e = self.engine;
+        e.mutex.lockUncancelable(e.io);
+        defer e.mutex.unlock(e.io);
+        self.cached = cached;
+        self.changed.signal(e.io);
+    }
+
+    fn finish(self: *Request, failure: ?anyerror) void {
+        const e = self.engine;
+        e.mutex.lockUncancelable(e.io);
+        defer e.mutex.unlock(e.io);
+        self.failure = failure;
+        self.done = true;
+        self.changed.signal(e.io);
+    }
+
+    fn sinkForWorker(self: *Request) Sink {
+        return .{ .context = self, .emit = publish, .stopped = stopped };
+    }
+
+    fn publish(context: *anyopaque, ids: []const u32) !void {
+        const self: *Request = @ptrCast(@alignCast(context));
+        const e = self.engine;
+        e.mutex.lockUncancelable(e.io);
+        defer e.mutex.unlock(e.io);
+        self.produced = ids.len;
+        self.changed.signal(e.io);
+    }
+
+    fn stopped(context: *anyopaque) bool {
+        const self: *Request = @ptrCast(@alignCast(context));
+        const e = self.engine;
+        e.mutex.lockUncancelable(e.io);
+        defer e.mutex.unlock(e.io);
+        return self.cancelled;
+    }
+};
+
+/// A slot stays at a stable address until all GPU references retire. Batch
+/// rows are compacted every round, independently of these slot indices.
+const Slot = struct {
+    job: *Request,
+    seq: Sequence,
+    gen: Generation,
+    stream: ?qwen4.DecodeStream = null,
+    closed: bool = false,
+    failure: ?anyerror = null,
+
+    fn advance(self: *Slot, e: *Engine) !void {
+        if (!try self.seq.advance(e.gpa, e.model, e.device, e.queue, &e.cache, self.job.ids)) return;
+        if (e.model.resident == null) return self.runAlone(e);
+        self.stream = qwen4.DecodeStream.init(e.device, &self.seq.state, self.seq.last) catch |err| switch (err) {
+            // If even the second rolling state is unavailable, use the
+            // model's staging fallback with the already prefilled sequence.
+            error.BufferCreateFailed => return self.runAlone(e),
+            else => return err,
+        };
+        self.job.admit(self.seq.cached);
+    }
+
+    fn runAlone(self: *Slot, e: *Engine) !void {
+        self.job.admit(self.seq.cached);
+        try e.model.decodeBounded(e.device, e.queue, &e.pools, &self.seq.state, self.seq.last, self.gen.out.len, &self.gen);
+        self.closed = true;
+    }
+
+    fn fail(self: *Slot, err: anyerror) void {
+        self.closed = true;
+        self.failure = err;
+    }
+
+    fn release(self: *Slot) void {
+        if (self.stream) |*stream| {
+            std.debug.assert(stream.pending == 0);
+            stream.deinit();
+        }
+        self.seq.deinit();
+        self.job.finish(self.failure);
+    }
+};
+
+const Flight = struct {
+    cmd: metal.PendingCommandBuffer,
+    slots: [qwen4.max_batch]*Slot,
+    count: usize,
+
+    fn complete(self: *Flight) void {
+        self.cmd.wait() catch |err| {
+            for (self.slots[0..self.count]) |s| {
+                s.stream.?.pending -= 1;
+                s.fail(err);
+            }
+            return;
+        };
+        for (self.slots[0..self.count]) |s| {
+            const stream = &s.stream.?;
+            if (s.closed) {
+                // The previous step ended this stream. Discard its successor.
+                stream.pending -= 1;
+                continue;
+            }
+            const more = s.gen.token(stream.accept()) catch |err| {
+                s.fail(err);
+                continue;
+            };
+            s.closed = !more;
+        }
+    }
+};
+
+pub const Engine = struct {
+    io: Io,
+    gpa: std.mem.Allocator,
+    device: *metal.Device,
+    queue: *metal.Queue,
+    model: *const qwen4.Model,
+    cache: PrefixCache,
+    pools: [2]metal.ScratchPool = .{ .{}, .{} },
+    turn: u1 = 0,
+
+    mutex: Io.Mutex = .init,
+    ready: Io.Condition = .init,
+    head: ?*Request = null,
+    tail: ?*Request = null,
+    stopping: bool = false,
+
+    pub fn init(io: Io, gpa: std.mem.Allocator, device: *metal.Device, queue: *metal.Queue, model: *const qwen4.Model, budget: usize) Engine {
+        return .{ .io = io, .gpa = gpa, .device = device, .queue = queue, .model = model, .cache = .{ .budget = budget } };
+    }
+
+    pub fn limit(self: *const Engine) usize {
+        return if (self.model.resident != null) qwen4.max_batch else 1;
+    }
+
+    pub fn start(self: *Engine) !std.Thread {
+        return std.Thread.spawn(.{ .stack_size = 16 << 20 }, run, .{self});
+    }
+
+    pub fn shutdown(self: *Engine, worker: std.Thread) void {
+        self.mutex.lockUncancelable(self.io);
+        self.stopping = true;
+        self.ready.signal(self.io);
+        self.mutex.unlock(self.io);
+        worker.join();
+        self.cache.deinit(self.gpa);
+        for (&self.pools) |*pool| pool.deinit();
+    }
+
+    /// Leave the oldest request queued if it fits alone but needs a running
+    /// sequence to release memory. Only an idle worker waits here.
+    fn take(self: *Engine, busy: bool) ?*Request {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.head == null and !busy and !self.stopping) self.ready.waitUncancelable(self.io, &self.mutex);
+        const job = self.head orelse return null;
+        const capacity: u32 = @intCast(job.ids.len + job.out.len);
+        if (busy and capacity <= self.model.maxCapacity(self.device) and !self.model.canCoexist(self.device, capacity)) return null;
+        self.head = job.next;
+        if (self.head == null) self.tail = null;
+        return job;
+    }
+
+    fn run(self: *Engine) void {
+        var slots: [qwen4.max_batch]?Slot = @splat(null);
+        const active = slots[0..self.limit()];
+        var pending: ?Flight = null;
+        while (true) {
+            var filling: ?*Slot = null;
+            var empty: ?*?Slot = null;
+            var busy = false;
+            for (active) |*entry| {
+                if (entry.*) |*s| {
+                    if (!s.closed or (s.stream != null and s.stream.?.pending != 0)) {
+                        busy = true;
+                        if (s.stream == null) filling = s;
+                        continue;
+                    }
+                    s.release();
+                    entry.* = null;
+                }
+                if (empty == null) empty = entry;
+            }
+
+            // Admit at most one prompt and prefill at most one chunk per
+            // decode round. Keep the longest matching snapshot available
+            // to the next prompt in FIFO order.
+            if (filling == null and empty != null) {
+                if (self.take(busy)) |job| {
+                    const seq = Sequence.begin(self.model, self.device, &self.cache, job.ids, @intCast(job.out.len)) catch |err| {
+                        job.finish(err);
+                        continue;
+                    };
+                    empty.?.* = .{
+                        .job = job,
+                        .seq = seq,
+                        .gen = .{ .out = job.out, .stop_tokens = job.stop_tokens, .sink = job.sinkForWorker() },
+                    };
+                    filling = &empty.?.*.?;
+                } else if (!busy) return;
+            }
+            if (filling) |s| {
+                if (pending) |*prior| prior.complete();
+                pending = null;
+                s.advance(self) catch |err| s.fail(err);
+            }
+
+            // Ordinarily commit N+1 before waiting for N. Each flight keeps
+            // its own row map so membership can change at every submission.
+            const next = self.submitRound(active);
+            if (pending) |*prior| prior.complete();
+            pending = next;
+        }
+    }
+
+    fn submitRound(self: *Engine, active: []?Slot) ?Flight {
+        var streams: [qwen4.max_batch]*qwen4.DecodeStream = undefined;
+        var flight: Flight = .{ .cmd = undefined, .slots = undefined, .count = 0 };
+        for (active) |*entry| {
+            const s = if (entry.*) |*slot| slot else continue;
+            if (s.closed or s.stream == null) continue;
+            if (Request.stopped(s.job)) {
+                s.closed = true;
+                continue;
+            }
+            const stream = &s.stream.?;
+            if (s.gen.n + stream.pending >= s.gen.out.len) continue;
+            streams[flight.count] = stream;
+            flight.slots[flight.count] = s;
+            flight.count += 1;
+        }
+        if (flight.count == 0) return null;
+        flight.cmd = self.model.submitBatch(self.device, self.queue, &self.pools[self.turn], streams[0..flight.count]) catch |err| {
+            for (flight.slots[0..flight.count]) |s| s.fail(err);
+            return null;
+        };
+        self.turn ^= 1;
+        return flight;
+    }
+};
+
+test "PrefixCache returns the longest continued prefix and evicts the least recently used" {
+    const gpa = std.testing.allocator;
+    var cache: PrefixCache = .{ .budget = 6 };
+    defer cache.deinit(gpa);
+    const put = struct {
+        fn f(c: *PrefixCache, ids: []const u32) !void {
+            try std.testing.expect(c.makeRoom(std.testing.allocator, ids));
+            c.insert(std.testing.allocator, ids, .{ .pos = @intCast(ids.len), .history = .{ 0, 0 }, .bytes = try std.testing.allocator.alloc(u8, 1) });
+        }
+    }.f;
+    try put(&cache, &.{ 1, 2 });
+    try put(&cache, &.{ 1, 2, 3, 4 });
+    // A prompt must continue past a snapshot by at least its last token.
+    try std.testing.expectEqual(@as(u32, 2), cache.lookup(&.{ 1, 2, 3, 4 }).?.pos);
+    try std.testing.expectEqual(@as(u32, 4), cache.lookup(&.{ 1, 2, 3, 4, 5 }).?.pos);
+    try std.testing.expect(cache.lookup(&.{ 1, 9, 3 }) == null);
+    // {1,2} was used last; fitting 3 more tokens evicts {1,2,3,4}.
+    _ = cache.lookup(&.{ 1, 2, 7 });
+    try put(&cache, &.{ 5, 6, 7 });
+    try std.testing.expectEqual(@as(usize, 5), cache.tokens);
+    try std.testing.expectEqual(@as(u32, 2), cache.lookup(&.{ 1, 2, 3, 4, 5 }).?.pos);
+    // Replacing the most recently used entry evicts nothing else.
+    _ = cache.lookup(&.{ 5, 6, 7, 8 });
+    try put(&cache, &.{ 5, 6, 7 });
+    try std.testing.expectEqual(@as(usize, 5), cache.tokens);
+    try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+    // A prefix over the budget is refused before any snapshot or eviction.
+    try std.testing.expect(!cache.makeRoom(gpa, &.{ 1, 2, 3, 4, 5, 6, 7 }));
+    try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+}

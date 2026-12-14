@@ -25,7 +25,7 @@ installation, set `DEVELOPER_DIR` to its `Contents/Developer` directory.
 
 On first run this installs what is missing (Zig 0.16, the Metal toolchain,
 and `mlx-community/Qwen4-35B-A3B-4bit-text` at the revision Peregrine is
-tested against, about 20 GB), builds `ReleaseFast`, and serves the model on
+tested against, about 31 GB), builds `ReleaseFast`, and serves the model on
 `http://127.0.0.1:8080/v1` as `qwen4-35b-a3b-4bit`. The startup log prints how
 many tokens fit the GPU. Thinking is off unless a request sets
 `enable_thinking` or `reasoning_effort`; tools work through the OpenAI `tools`
@@ -39,6 +39,18 @@ If you previously set `MLX_METAL_GPU_ARCH=air64_v27`, run
 available for comparison. Its floating-point reductions can differ from
 native MLX.
 
+When the GPU working set has room for the input embedding and PLE tables,
+the M5 Ultra server keeps 29.11 GiB of weights on the GPU and decodes up
+to eight requests together. Each request keeps its own state and can enter
+or leave on any decode round. With less room, the server uses 18.12 GiB of
+GPU weights and looks up rows on the CPU, serving one generation at a time.
+Set `PEREGRINE_QWEN4_CPU_LOOKUP=1` to force that path. The startup log
+reports the lookup mode and batch limit.
+
+Run `./scripts/check-qwen4-batching` against a local server with the
+default settings to compare simultaneous JSON and streaming responses with
+isolated runs. Use `--serial` for the CPU lookup path.
+
 To check Qwen4 against mlx-lm on your GPU, generate cases there with mlx
 0.32.5 and mlx-lm 9e1accb, then run the parity test. Native kernels round
 differently on each GPU, so cases made on another Mac do not apply.
@@ -48,12 +60,14 @@ python src/model/qwen4/testdata/qwen4_golden.py "$CKPT" 20 2048 4097 > cases.jso
 PEREGRINE_QWEN4_DIR="$CKPT" PEREGRINE_QWEN4_PARITY=$PWD/cases.json zig build test --summary line
 ```
 
-Measure uncached prefill with the model resident in memory. Use the default
-lengths, supply a run count and token counts, or tokenize your own file.
+Measure uncached prefill and greedy decode with the model resident in
+memory. Use `--batch N` to time N simultaneous GPU decode streams and
+compare their tokens and final logits with isolated runs.
 
 ```sh
 ./scripts/run-qwen4 bench
 ./scripts/run-qwen4 bench 5 128 512 2048 8192
+./scripts/run-qwen4 bench --batch 4 5 128 2048
 ./scripts/run-qwen4 bench --prompt-file src/model/qwen4/inventory.zig
 ```
 

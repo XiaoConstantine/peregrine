@@ -370,6 +370,14 @@ pub const Model = struct {
         return State.init(device, capacity);
     }
 
+    /// Additional streams also need to fit alongside every live cache,
+    /// both versions of their rolling state and a prefill's temporary buffers.
+    pub fn canCoexist(self: *const Model, device: *const metal.Device, capacity: u32) bool {
+        if (self.resident == null) return false;
+        const extra = State.sizeFor(capacity) + State.rolling_bytes + decode_reserve + prefill_reserve;
+        return device.memory.current + extra <= device.recommendedWorkingSet();
+    }
+
     /// The largest capacity initState admits on `device`.
     pub fn maxCapacity(self: *const Model, device: *const metal.Device) u64 {
         var resident: u64 = 0;

@@ -22,7 +22,7 @@ Setup, each step only when needed:
   metal:      the Metal toolchain via Xcode (set DEVELOPER_DIR for a custom install)
   checkpoint: \$PEREGRINE_QWEN4_REPO, --repo, or $MODEL at
               revision $REVISION in the Hugging Face cache, downloaded with
-              the hf CLI (installed into $CACHE/venv if missing); about 20 GB
+              the hf CLI (installed into $CACHE/venv if missing); about 31 GB
 
 Defaults:
   host:              127.0.0.1
@@ -34,6 +34,9 @@ Defaults:
 
 Other flags, such as --max-total-tokens N or --prefix-cache-tokens N, are
 passed to 'peregrine serve' and override the defaults.
+
+On M5 Ultra the server batches up to eight streams when the input tables
+fit on the GPU. Set PEREGRINE_QWEN4_CPU_LOOKUP=1 for serial CPU lookup.
 
 The bench command measures uncached prefill with resident weights. It runs
 one warmup per length, followed by RUNS timed samples (default 5 at 128,
@@ -112,7 +115,7 @@ hf_cli() {
 find_checkpoint() {
   local snapshot="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}/models--${MODEL//\//--}/snapshots/$REVISION"
   if [[ ! -f "$snapshot/config.json" || ! -f "$snapshot/model.safetensors.index.json" ]]; then
-    say "downloading $MODEL ($REVISION), about 20 GB..."
+    say "downloading $MODEL ($REVISION), about 31 GB..."
     "$(hf_cli)" download "$MODEL" --revision "$REVISION" >&2
   fi
   [[ -f "$snapshot/config.json" ]] || die "the download did not produce $snapshot"
