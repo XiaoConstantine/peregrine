@@ -272,19 +272,19 @@ pub const Pipelines = struct {
 };
 
 pub const Limits = struct { single: usize, first: usize, merge: usize };
+const merge_threads = 256;
 
 /// MLX's attention route (scaled_dot_product_attention.cpp) for one query
 /// over `keys` keys with GQA 8: 0 for sdpa_vector, else sdpa_vector_2pass's
 /// block count; null where MLX's route is not ported, including when the
-/// chosen route's pipelines cannot launch its 1024-thread (single, merge)
-/// or 256-thread (first pass) threadgroups.
+/// chosen route's pipelines cannot launch their threadgroups.
 fn sdpaBlocks(class: u8, limits: Limits, keys: u32) ?u32 {
     const blocks: u32 = switch (class) {
         's' => if (keys < 1024) 0 else if (keys == 1024) 64 else if (keys <= 8192) 128 else return null,
         'd' => if (keys < 1024) 0 else if (keys < 16384) 128 else return null,
         else => if (keys < 4096) 0 else 64,
     };
-    const fits = if (blocks == 0) limits.single >= 1024 else limits.first >= 256 and limits.merge >= 1024;
+    const fits = if (blocks == 0) limits.single >= 1024 else limits.first >= 256 and limits.merge >= merge_threads;
     return if (fits) blocks else null;
 }
 
@@ -436,7 +436,8 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, sa: *const weights.Sparse
         ws.barrier();
         for (merges[0..count], 0..) |merge, i| {
             const b = merge orelse continue;
-            try gpu.dispatchRow(ws, p.sdpa_merge, i, &.{ b.partials, b.sums, b.maxs, gated, b.count, qg }, &.{ 0, 0, 0, q_bytes, 0, q_bytes * 2 }, heads * 1024, 1024);
+            const threads = heads * (head_dim / 4) * 32; // Four features per SIMD group.
+            try gpu.dispatchRow(ws, p.sdpa_merge, i, &.{ b.partials, b.sums, b.maxs, gated, b.count, qg }, &.{ 0, 0, 0, q_bytes, 0, q_bytes * 2 }, threads, merge_threads);
         }
     }
     ws.barrier();
@@ -805,10 +806,10 @@ test "decode attention takes MLX's route for each GPU class" {
     try std.testing.expectEqual(@as(?u32, null), sdpaBlocks('s', full, 8193));
     // Only the chosen route's pipelines must launch.
     const limited = .{
-        .{ Limits{ .single = 1023, .first = 1024, .merge = 1024 }, 1023, null }, .{ Limits{ .single = 1023, .first = 1024, .merge = 1024 }, 1024, 64 },
-        .{ Limits{ .single = 1024, .first = 255, .merge = 1024 }, 1024, null },  .{ Limits{ .single = 1024, .first = 255, .merge = 1024 }, 1023, 0 },
-        .{ Limits{ .single = 1024, .first = 256, .merge = 1023 }, 1024, null },  .{ Limits{ .single = 1024, .first = 256, .merge = 512 }, 1023, 0 },
-        .{ Limits{ .single = 1024, .first = 256, .merge = 1024 }, 1024, 64 },
+        .{ Limits{ .single = 1023, .first = 1024, .merge = 1024 }, 1023, null },             .{ Limits{ .single = 1023, .first = 1024, .merge = 1024 }, 1024, 64 },
+        .{ Limits{ .single = 1024, .first = 255, .merge = 1024 }, 1024, null },              .{ Limits{ .single = 1024, .first = 255, .merge = 1024 }, 1023, 0 },
+        .{ Limits{ .single = 1024, .first = 256, .merge = merge_threads - 1 }, 1024, null }, .{ Limits{ .single = 1024, .first = 256, .merge = 512 }, 1023, 0 },
+        .{ Limits{ .single = 1024, .first = 256, .merge = merge_threads }, 1024, 64 },
     };
     inline for (limited) |c| try std.testing.expectEqual(@as(?u32, c[2]), sdpaBlocks('s', c[0], c[1]));
 }
@@ -1234,7 +1235,7 @@ fn expectGolden(class: u8, prefix: u32, capacity: u32, golden: []const u8) !void
     // MLX takes a route that is not ported when the chosen route's pipelines
     // cannot launch; encode refuses before it writes anything.
     var limited = p;
-    limited.limits = .{ .single = 1023, .first = 255, .merge = 1023 };
+    limited.limits = .{ .single = 1023, .first = 255, .merge = merge_threads - 1 };
     limited.sparse_limits = limited.limits;
     {
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);

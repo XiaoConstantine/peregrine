@@ -237,26 +237,6 @@ kernel void qwen4_prepare_decode(
     }
 }
 
-// Transpose four components at a time. Both SDPA routes use the same
-// final SIMD reduction. The single pass also applies its per-lane factor.
-// Round the attention result before the BF16 sigmoid gate.
-template<bool weighted>
-METAL_FUNC void qwen4_finish_sdpa(
-    thread float *o, threadgroup float4 *tile, float factor, float sum,
-    device const bfloat *gate, device bfloat *out, uint sg, uint lane)
-{
-    for (uint i = 0; i < 8; i += 4) {
-        tile[lane * 32 + sg] = float4(o[i], o[i + 1], o[i + 2], o[i + 3]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float4 v = tile[sg * 32 + lane];
-        if constexpr (weighted) v *= factor;
-        v = simd_sum(v);
-        if (sum != 0) v /= sum;
-        if (lane < 4) out[i + lane] = bfloat(v[lane]) * qwen4_sigmoid(gate[i + lane]);
-        if (i == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-}
-
 // sdpa_vector (kernels/sdpa_vector.h; MIT, see LICENSE-MLX) for D = V = 256,
 // 16 query heads, no mask, no sinks, no window: one 1024-thread threadgroup
 // per query row and head. Key i of KV head h is k + h * head_stride + i * 256.
@@ -321,18 +301,34 @@ kernel void qwen4_sdpa_vector_bf16(
         for (int j = 0; j < v_per_thread; j++) o[j] = o[j] * factor + exp_score * values[row * D + j];
     }
 
+    // Transpose four components at a time. Publish the first half
+    // alongside the scores so both can use the same barrier.
+    const uint src = simd_lid * BN + simd_gid;
+    const uint dst = simd_gid * BD + simd_lid;
+    outputs[src] = float4(o[0], o[1], o[2], o[3]);
     if (simd_lid == 0) {
         max_scores[simd_gid] = max_score;
         sum_exp_scores[simd_gid] = sum_exp_score;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     max_score = max_scores[simd_lid];
-    U new_max = simd_max(max_score);
-    U factor = fast::exp(max_score - new_max);
+    U factor = fast::exp(max_score - simd_max(max_score));
     sum_exp_score = simd_sum(sum_exp_scores[simd_lid] * factor);
-
-    qwen4_finish_sdpa<true>(o, outputs, factor, sum_exp_score,
-        qg + group * 512 + 256 + simd_gid * v_per_thread, out, simd_gid, simd_lid);
+    float4 lo = simd_sum(outputs[dst] * factor);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    outputs[src] = float4(o[4], o[5], o[6], o[7]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 hi = simd_sum(outputs[dst] * factor);
+    if (sum_exp_score != 0) {
+        lo /= sum_exp_score;
+        hi /= sum_exp_score;
+    }
+    // Apply the sigmoid gate only after rounding to BF16.
+    if (simd_lid < 4) {
+        device const bfloat *gate = qg + group * 512 + 256 + simd_gid * v_per_thread;
+        out[simd_lid] = bfloat(lo[simd_lid]) * qwen4_sigmoid(gate[simd_lid]);
+        out[simd_lid + 4] = bfloat(hi[simd_lid]) * qwen4_sigmoid(gate[simd_lid + 4]);
+    }
 }
 
 // sdpa_vector_2pass_1 (kernels/sdpa_vector.h; MIT, see LICENSE-MLX) for
@@ -403,55 +399,44 @@ kernel void qwen4_sdpa_2pass_1_bf16(
 }
 
 // sdpa_vector_2pass_2 (kernels/sdpa_vector.h; MIT, see LICENSE-MLX) for
-// D = 256: one 1024-thread threadgroup per query head merges its `blocks`
-// partials (a multiple of 32); SIMD group g takes blocks g, g + 32, ...
+// D = 256. A SIMD group merges four features. Give lane i the same
+// blocks i, i + 32, ... as the reference reduction. Loading four
+// consecutive partials per lane avoids a threadgroup transpose.
 kernel void qwen4_sdpa_2pass_2_bf16(
-    device const bfloat *partials [[buffer(0)]],
+    device const bfloat4 *partials [[buffer(0)]],
     device const float *sums [[buffer(1)]],
     device const float *maxs [[buffer(2)]],
     device bfloat *out [[buffer(3)]],
     constant int &blocks [[buffer(4)]],
     device const bfloat *qg [[buffer(5)]],
-    uint head [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]])
+    uint group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint simds [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
 {
-    constexpr int D = 256;
-    constexpr int BN = 32;
-    constexpr int BD = 32;
-    constexpr int elem_per_thread = D / BD;
-
-    typedef float U;
-    thread U o[elem_per_thread];
-    threadgroup float4 outputs[BN * BD];
-
-    partials += head * blocks * D + simd_gid * D + simd_lid * elem_per_thread;
+    constexpr uint D = 256;
+    constexpr uint features = 4;
+    const uint offset = (group * simds + sg) * features;
+    const uint head = offset / D;
+    const uint d = offset % D;
     sums += head * blocks;
     maxs += head * blocks;
-    out += head * D + simd_gid * elem_per_thread;
-    for (int i = 0; i < elem_per_thread; i++) o[i] = 0;
+    partials += (head * blocks * D + d) / features;
 
-    U sum_exp_score = 0.0;
-    U max_score = -FLT_MAX; // Limits<float>::finite_min
-    for (int b = 0; b < blocks / BN; ++b) max_score = max(max_score, maxs[simd_lid + BN * b]);
-    max_score = simd_max(max_score);
-
-    for (int b = 0; b < blocks / BN; ++b) {
-        U factor = fast::exp(maxs[simd_lid + BN * b] - max_score);
-        sum_exp_score += factor * sums[simd_lid + BN * b];
+    float maximum = -FLT_MAX;
+    for (uint i = lane; i < uint(blocks); i += 32) maximum = max(maximum, maxs[i]);
+    maximum = simd_max(maximum);
+    float normalizer = 0;
+    float4 v = 0;
+    for (uint i = lane; i < uint(blocks); i += 32) {
+        const float factor = fast::exp(maxs[i] - maximum);
+        normalizer += factor * sums[i];
+        v += factor * float4(partials[i * (D / features)]);
     }
-    sum_exp_score = simd_sum(sum_exp_score);
-
-    for (int b = 0; b < blocks / BN; ++b) {
-        U factor = fast::exp(maxs[simd_gid] - max_score);
-        for (int i = 0; i < elem_per_thread; i++) o[i] += factor * static_cast<U>(partials[i]);
-        maxs += BN;
-        sums += BN;
-        partials += BN * D;
-    }
-
-    qwen4_finish_sdpa<false>(o, outputs, 1.0f, sum_exp_score,
-        qg + head * 512 + 256 + simd_gid * elem_per_thread, out, simd_gid, simd_lid);
+    normalizer = simd_sum(normalizer);
+    v = simd_sum(v);
+    if (normalizer != 0) v /= normalizer;
+    if (lane < features) out[offset + lane] = bfloat(v[lane]) * qwen4_sigmoid(qg[head * 512 + 256 + d + lane]);
 }
 
 // The indexer's score of each complete key block for each query row: the sum
