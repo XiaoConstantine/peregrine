@@ -521,6 +521,8 @@ kernel void qwen4_index_rank(
     }
     const uint score = uint(qwen4_index_key(scores, block, n) >> 32);
     uint before = 0;
+    // Overlap independent score loads on the longer decode rows.
+    #pragma clang loop unroll_count(4)
     for (uint i = lane; i < n; i += 32) {
         const uint other = uint(qwen4_index_key(scores, i, n) >> 32);
         before += uint(other > score || (other == score && i < block));
