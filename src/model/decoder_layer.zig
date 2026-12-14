@@ -47,6 +47,7 @@ const CorePipelines = struct {
     qmv_gate_up_silu_bf16: metal.Pipeline,
     qmv_gate_up_silu2_bf16: metal.Pipeline,
     qmm_m32n64_nt_bf16: metal.Pipeline,
+    mlp_gate_up_q4: metal.Pipeline,
     qmm_m32n64_nt_residual_add_bf16: metal.Pipeline,
     mlx_nt_bf16: mlx_nt.Pipelines,
     mlx_nt_64_64_add_bf16: metal.Pipeline,
@@ -74,6 +75,8 @@ const CorePipelines = struct {
         errdefer qmv_gate_up_silu2_bf16.destroy();
         var qmm_m32n64_nt_bf16 = try device.createPipeline(library, "linear_q4_affine_group64_prefill_qmm_m32n64_nt_bf16_tiles_bf16");
         errdefer qmm_m32n64_nt_bf16.destroy();
+        var mlp_gate_up_q4 = try device.createPipeline(library, "mlp_gate_up_q4_prefill_packed_bf16");
+        errdefer mlp_gate_up_q4.destroy();
         var qmm_m32n64_nt_residual_add_bf16 = try device.createPipeline(library, "linear_q4_affine_group64_prefill_qmm_m32n64_nt_bf16_tiles_residual_add_bf16");
         errdefer qmm_m32n64_nt_residual_add_bf16.destroy();
         var mlx_nt_bf16 = try mlx_nt.Pipelines.createConservative(device, library);
@@ -92,6 +95,7 @@ const CorePipelines = struct {
             .qmv_gate_up_silu_bf16 = qmv_gate_up_silu_bf16,
             .qmv_gate_up_silu2_bf16 = qmv_gate_up_silu2_bf16,
             .qmm_m32n64_nt_bf16 = qmm_m32n64_nt_bf16,
+            .mlp_gate_up_q4 = mlp_gate_up_q4,
             .qmm_m32n64_nt_residual_add_bf16 = qmm_m32n64_nt_residual_add_bf16,
             .mlx_nt_bf16 = mlx_nt_bf16,
             .mlx_nt_64_64_add_bf16 = mlx_nt_64_64_add_bf16,
@@ -110,6 +114,7 @@ const CorePipelines = struct {
         self.qmv_gate_up_silu_bf16.destroy();
         self.qmv_gate_up_silu2_bf16.destroy();
         self.qmm_m32n64_nt_bf16.destroy();
+        self.mlp_gate_up_q4.destroy();
         self.qmm_m32n64_nt_residual_add_bf16.destroy();
         self.mlx_nt_bf16.destroy();
         self.mlx_nt_64_64_add_bf16.destroy();
@@ -337,7 +342,7 @@ pub const LayerPipelines = struct {
 
     fn mlpPreparedBf16Pipes(self: LayerPipelines) block_mlp.PreparedMlpBf16Pipelines {
         return .{
-            .qmm_m32n64_nt = self.core.qmm_m32n64_nt_bf16,
+            .qmm_m32n64_nt = self.core.mlp_gate_up_q4,
             .silu_mul_pair = self.core.silu_mul_pair_bf16,
             .qmm_m32n64_nt_residual_add = self.core.qmm_m32n64_nt_residual_add_bf16,
             .mlx_nt = self.core.mlx_nt_bf16,

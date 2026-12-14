@@ -764,7 +764,8 @@ template <
     uint WN,
     uint PAD_A,
     uint PAD_B,
-    bool ADD_RESIDUAL
+    bool ADD_RESIDUAL,
+    bool PACKED_MLP = false
 >
 METAL_FUNC void q4_affine_group64_qmm_nt_bf16_tile_impl(
     device const bfloat *input,
@@ -832,7 +833,22 @@ METAL_FUNC void q4_affine_group64_qmm_nt_bf16_tile_impl(
     const device uchar *weight_bytes = reinterpret_cast<const device uchar *>(weight);
 
     for (uint k_base = 0; k_base < in_dim; k_base += TILE_K) {
-        for (uint load = 0; load < LHS_LOADS_PER_THREAD; load += 1) {
+        if constexpr (PACKED_MLP) {
+            static_assert(TILE_M == 32 && TILE_N == 64 && TILE_K == 32 && THREADS == 256);
+            // One aligned activation vector and one packed Q4 word per lane.
+            const uint row = row_base + local_tid / 8;
+            const uint col = (local_tid % 8) * 4;
+            *(threadgroup bfloat4 *)(lhs_tile + (local_tid / 8) * LHS_LD + col) = row < token_count
+                ? *(device const bfloat4 *)(input + (ulong)row * 4096 + k_base + col) : bfloat4(0);
+            const uint o = col_base + local_tid / 4;
+            const uint packed = weight[o * 512 + k_base / 8 + local_tid % 4];
+            const uint meta = o * 64 + k_base / 64;
+            const float scale = float(scales[meta]), bias = float(biases[meta]);
+            for (uint z = 0; z < 8; z++) {
+                rhs_tile[(local_tid / 4) * RHS_LD + (local_tid % 4) * 8 + z] =
+                    bfloat(scale * float((packed >> (4 * z)) & 15u) + bias);
+            }
+        } else for (uint load = 0; load < LHS_LOADS_PER_THREAD; load += 1) {
             const uint lhs_index = local_tid * LHS_LOADS_PER_THREAD + load;
             const uint lhs_row = lhs_index / TILE_K;
             const uint lhs_col = lhs_index - lhs_row * TILE_K;
@@ -842,7 +858,7 @@ METAL_FUNC void q4_affine_group64_qmm_nt_bf16_tile_impl(
                 (global_row < token_count) ? input[(ulong)global_row * in_dim + global_col] : bfloat(0.0f);
         }
 
-        for (uint load = 0; load < RHS_PACK_LOADS_PER_THREAD; load += 1) {
+        if constexpr (!PACKED_MLP) for (uint load = 0; load < RHS_PACK_LOADS_PER_THREAD; load += 1) {
             const uint rhs_pack_index = local_tid * RHS_PACK_LOADS_PER_THREAD + load;
             const uint local_out = rhs_pack_index / (TILE_K / 2);
             const uint local_k_byte = rhs_pack_index - local_out * (TILE_K / 2);
@@ -947,6 +963,30 @@ kernel void linear_q4_affine_group64_prefill_qmm_m32n64_nt_bf16_tiles_bf16(
     threadgroup bfloat lhs_tile[32 * (32 + 8)];
     threadgroup bfloat rhs_tile[64 * (32 + 8)];
     q4_affine_group64_qmm_nt_bf16_tile_impl<32, 64, 32, 2, 4, 8, 8, false>(
+        input, weight, scales, biases, output, output, lhs_tile, rhs_tile, token_count, out_dim, in_dim,
+        simd_lane_id, simdgroup_index, threads_per_threadgroup, local_tid, threadgroup_index
+    );
+}
+
+kernel void mlp_gate_up_q4_prefill_packed_bf16(
+    device const bfloat *input [[buffer(0)]],
+    device const uint *weight [[buffer(1)]],
+    device const bfloat *scales [[buffer(2)]],
+    device const bfloat *biases [[buffer(3)]],
+    device bfloat *output [[buffer(4)]],
+    constant uint &token_count [[buffer(5)]],
+    constant uint &out_dim [[buffer(6)]],
+    constant uint &in_dim [[buffer(7)]],
+    ushort simd_lane_id [[thread_index_in_simdgroup]],
+    ushort simdgroup_index [[simdgroup_index_in_threadgroup]],
+    uint threads_per_threadgroup [[threads_per_threadgroup]],
+    uint local_tid [[thread_index_in_threadgroup]],
+    uint threadgroup_index [[threadgroup_position_in_grid]]
+) {
+    if (out_dim != 12288 || in_dim != 4096) return;
+    threadgroup bfloat lhs_tile[32 * (32 + 8)];
+    threadgroup bfloat rhs_tile[64 * (32 + 8)];
+    q4_affine_group64_qmm_nt_bf16_tile_impl<32, 64, 32, 2, 4, 8, 8, false, true>(
         input, weight, scales, biases, output, output, lhs_tile, rhs_tile, token_count, out_dim, in_dim,
         simd_lane_id, simdgroup_index, threads_per_threadgroup, local_tid, threadgroup_index
     );
