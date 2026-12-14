@@ -18,14 +18,29 @@ const rank = 256;
 const eps: f32 = 1e-6;
 const norm_threads = 512;
 
+const Decode = struct {
+    down: metal.Pipeline,
+    up: metal.Pipeline,
+
+    fn init(device: *metal.Device, library: metal.Library, comptime b: u32) !Decode {
+        var down = try device.createPipeline(library, std.fmt.comptimePrint("qwen4_hc_down_gate_{d}", .{b}));
+        errdefer down.destroy();
+        return .{ .down = down, .up = try device.createPipeline(library, std.fmt.comptimePrint("qwen4_hc_up_mix_{d}", .{b})) };
+    }
+
+    fn deinit(self: *Decode) void {
+        self.down.destroy();
+        self.up.destroy();
+    }
+};
+
 pub const Pipelines = struct {
     norm: metal.Pipeline,
     inject_norm: metal.Pipeline,
     gate: metal.Pipeline,
     mix: metal.Pipeline,
     inject: metal.Pipeline,
-    down_gate: metal.Pipeline,
-    up_mix: metal.Pipeline,
+    decode: [4]Decode,
     linear: linear.Pipelines,
 
     pub fn init(device: *metal.Device, library: metal.Library) !Pipelines {
@@ -39,11 +54,13 @@ pub const Pipelines = struct {
         errdefer mix.destroy();
         var inject = try device.createPipeline(library, "qwen4_hc_inject_bf16");
         errdefer inject.destroy();
-        var down_gate = try device.createPipeline(library, "qwen4_hc_down_gate");
-        errdefer down_gate.destroy();
-        var up_mix = try device.createPipeline(library, "qwen4_hc_up_mix");
-        errdefer up_mix.destroy();
-        return .{ .down_gate = down_gate, .up_mix = up_mix, .norm = norm, .inject_norm = inject_norm, .gate = gate, .mix = mix, .inject = inject, .linear = try linear.Pipelines.init(device, library) };
+        var decode: [4]Decode = undefined;
+        inline for (&decode, 0..) |*pair, i| {
+            errdefer for (decode[0..i]) |*d| d.deinit();
+            pair.* = try Decode.init(device, library, i + 1);
+        }
+        errdefer for (&decode) |*d| d.deinit();
+        return .{ .decode = decode, .norm = norm, .inject_norm = inject_norm, .gate = gate, .mix = mix, .inject = inject, .linear = try linear.Pipelines.init(device, library) };
     }
 
     pub fn deinit(self: *Pipelines) void {
@@ -52,8 +69,7 @@ pub const Pipelines = struct {
         self.gate.destroy();
         self.mix.destroy();
         self.inject.destroy();
-        self.down_gate.destroy();
-        self.up_mix.destroy();
+        for (&self.decode) |*d| d.deinit();
         self.linear.deinit();
     }
 };
@@ -85,6 +101,7 @@ pub fn encodeMix(
 
 /// Independent sequences follow the one-token mixer's QMV reductions.
 pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, hc: *const weights.HyperConnection, rows: u32, hyper: metal.Buffer, mixed: metal.Buffer, inject: ?metal.Buffer, previous: ?Residual) !void {
+    if (rows > gpu.max_batch) return error.InvalidBatch;
     return encodeMixImpl(ws, p, hc, rows, hyper, mixed, inject, previous, true);
 }
 
@@ -118,9 +135,19 @@ fn encodeMixImpl(
         u.in_dim == rank and u.out_dim == width and d.experts == 1 and u.experts == 1)
     {
         const act = try ws.scratch(rows * rank * 2);
-        try gpu.dispatchRows(ws, p.down_gate, &.{ d.weight, d.scales, d.biases, normed, act, inject orelse act }, d.out_dim * 512, 512, rows);
+        // Two tiles keep the Ultra occupied while reusing weights. For
+        // small batches the extra work of an overlapping row costs more
+        // than it saves, so keep those rows independent.
+        const tile = switch (rows) {
+            4, 6, 7, 8 => (rows + 1) / 2,
+            else => 1,
+        };
+        const pair = p.decode[tile - 1];
+        const groups = (rows + tile - 1) / tile;
+        const count = try ws.u32buf(rows);
+        try gpu.dispatchRows(ws, pair.down, &.{ d.weight, d.scales, d.biases, normed, act, inject orelse act, count }, d.out_dim * 512, 512, groups);
         ws.barrier();
-        return gpu.dispatchRows(ws, p.up_mix, &.{ u.weight, u.scales, u.biases, act, normed, mixed }, hidden * 32, 64, rows);
+        return gpu.dispatchRows(ws, pair.up, &.{ u.weight, u.scales, u.biases, act, normed, mixed, count }, hidden * 32, 64, groups);
     }
     const down = try ws.scratch(rows * hc.down.out_dim * 2);
     const act = try ws.scratch(rows * rank * 2);
@@ -185,6 +212,32 @@ test "hyper-connection mix and inject match mlx-lm bit for bit" {
     try std.testing.expectEqualSlices(u8, golden[0 .. 2 * hidden], std.mem.sliceAsBytes(mixed.slice(u16)[0..hidden]));
     try std.testing.expectEqualSlices(u8, golden[2 * hidden ..][0 .. 2 * streams], std.mem.sliceAsBytes(inject.slice(u16)[0..streams]));
     try std.testing.expectEqualSlices(u8, golden[2 * (hidden + streams) ..], std.mem.sliceAsBytes(hyper.slice(u16)[0..width]));
+
+    if (!p.linear.family.m5Ultra()) return;
+    // Reusing each packed row must leave both the stream gates and every
+    // rounded product in the mix identical to isolated decode.
+    const batch = try bufs.bf16(&rng, gpu.max_batch * width, 125, 4, null);
+    const mixes = try bufs.alloc(gpu.max_batch * hidden * 2);
+    const gates = try bufs.alloc(gpu.max_batch * streams * 2);
+    var want_mix: [gpu.max_batch * hidden]u16 = undefined;
+    var want_gate: [gpu.max_batch * streams]u16 = undefined;
+    for (0..gpu.max_batch) |i| {
+        @memcpy(hyper.slice(u16), batch.slice(u16)[i * width ..][0..width]);
+        var serial = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encodeMix(&serial, p, &hc, 1, hyper, mixed, inject, null);
+        try serial.commitAndWait();
+        @memcpy(want_mix[i * hidden ..][0..hidden], mixed.slice(u16));
+        @memcpy(want_gate[i * streams ..][0..streams], inject.slice(u16));
+    }
+    for (2..gpu.max_batch + 1) |n| {
+        @memset(mixes.slice(u16), 0x7fff);
+        @memset(gates.slice(u16), 0x7fff);
+        var parallel = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encodeBatch(&parallel, p, &hc, @intCast(n), batch, mixes, gates, null);
+        try parallel.commitAndWait();
+        try std.testing.expectEqualSlices(u16, want_mix[0 .. n * hidden], mixes.slice(u16)[0 .. n * hidden]);
+        try std.testing.expectEqualSlices(u16, want_gate[0 .. n * streams], gates.slice(u16)[0 .. n * streams]);
+    }
 }
 
 test "hyper-connection mix and inject over several rows match mlx-lm bit for bit" {
