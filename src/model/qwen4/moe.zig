@@ -18,6 +18,9 @@ const Native = struct {
     experts: metal.Pipeline,
     gather: metal.Pipeline,
     grouped_qmv: metal.Pipeline,
+    shared_pair: metal.Pipeline,
+    routed_pair: metal.Pipeline,
+    down_combine: metal.Pipeline,
 
     fn init(device: *metal.Device, library: metal.Library) !Native {
         var router = try device.createPipeline(library, "qwen4_router_nax");
@@ -26,7 +29,21 @@ const Native = struct {
         errdefer experts.destroy();
         var gather = try device.createPipelineWithBoolConstants(library, "qwen4_experts_nax", &.{.{ .index = 203, .value = true }});
         errdefer gather.destroy();
-        return .{ .router = router, .experts = experts, .gather = gather, .grouped_qmv = try device.createPipeline(library, "qwen4_grouped_qmv") };
+        var grouped_qmv = try device.createPipeline(library, "qwen4_grouped_qmv");
+        errdefer grouped_qmv.destroy();
+        var shared_pair = try device.createPipelineWithBoolConstants(library, "qwen4_moe_pair", &.{.{ .index = 3, .value = false }});
+        errdefer shared_pair.destroy();
+        var routed_pair = try device.createPipelineWithBoolConstants(library, "qwen4_moe_pair", &.{.{ .index = 3, .value = true }});
+        errdefer routed_pair.destroy();
+        return .{
+            .router = router,
+            .experts = experts,
+            .gather = gather,
+            .grouped_qmv = grouped_qmv,
+            .shared_pair = shared_pair,
+            .routed_pair = routed_pair,
+            .down_combine = try device.createPipeline(library, "qwen4_moe_down_combine"),
+        };
     }
 
     fn deinit(self: *Native) void {
@@ -34,6 +51,9 @@ const Native = struct {
         self.experts.destroy();
         self.gather.destroy();
         self.grouped_qmv.destroy();
+        self.shared_pair.destroy();
+        self.routed_pair.destroy();
+        self.down_combine.destroy();
     }
 };
 
@@ -185,6 +205,13 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
     if (x.length < rows * hidden * 2) return error.InputBufferTooSmall;
     if (y.length < rows * hidden * 2) return error.OutputBufferTooSmall;
 
+    if (rows == 1 and inter == 512 and shared_inter == 512 and experts == 256 and
+        moe.shared_gate_proj.in_dim == hidden and moe.shared_up_proj.in_dim == hidden and
+        moe.shared_up_proj.out_dim == inter and moe.up_proj.in_dim == hidden and moe.up_proj.out_dim == inter and
+        moe.down_proj.in_dim == inter and moe.down_proj.out_dim == hidden)
+    {
+        if (p.native) |native| return encodeDecode(ws, p, native, moe, x, y);
+    }
     const logits = try ws.scratch(rows * experts * 4);
     const ids = try ws.scratch(slots * 4);
     const probs = try ws.scratch(slots * 4);
@@ -198,8 +225,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
     const sh_scale = try ws.scratch(rows * 2);
 
     if (rows == 1) {
-        const router_groups = std.math.divCeil(usize, experts, 16) catch unreachable;
-        try ws.cmd.dispatch1DWithThreadgroup(p.router, &.{ moe.router, x, logits, try ws.u32buf(hidden), try ws.u32buf(experts) }, router_groups * 128, 128);
+        try ws.cmd.dispatch1DWithThreadgroup(p.router, &.{ moe.router, x, logits }, experts * 32, 64);
     } else {
         try encodeRouterRows(ws, p, moe, x, rows, logits);
     }
@@ -261,6 +287,36 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
     if (inv) |indices| {
         try ws.cmd.dispatch1DWithThreadgroup(p.combine_sorted, &(bindings ++ [_]metal.Buffer{indices}), rows * hidden, 256);
     } else try ws.cmd.dispatch1DWithThreadgroup(p.combine, &bindings, rows * hidden, 256);
+}
+
+// Only the routed expert depends on the router. Overlap shared SwiGLU
+// and its down projection with routing and top-k respectively.
+fn encodeDecode(ws: *metal.Workspace, p: Pipelines, native: Native, moe: *const weights.Moe, x: metal.Buffer, y: metal.Buffer) !void {
+    const experts = 256;
+    const inter = 512;
+    const logits = try ws.scratch(experts * 4);
+    const ids = try ws.scratch(top_k * 4);
+    const probs = try ws.scratch(top_k * 4);
+    const sh_act = try ws.scratch(inter * 2);
+    const sh_scale = try ws.scratch(2);
+    const shared = try ws.scratch(hidden * 2);
+    const act = try ws.scratch(top_k * inter * 2);
+
+    const sg = moe.shared_gate_proj;
+    const su = moe.shared_up_proj;
+    const g = moe.gate_proj;
+    const u = moe.up_proj;
+    const d = moe.down_proj;
+    try ws.cmd.dispatch1DWithThreadgroup(p.router, &.{ moe.router, x, logits }, experts * 32, 64);
+    try ws.cmd.dispatch1DWithThreadgroup(native.shared_pair, &.{ sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases, x, sh_act }, inter * 32, 64);
+    try linear.encode(ws, p.linear, moe.shared_expert_gate, x, sh_scale);
+    ws.barrier();
+    try ws.cmd.dispatch1DWithThreadgroup(p.topk, &.{ logits, ids, probs, try ws.u32buf(experts) }, 32, 32);
+    try linear.encode(ws, p.linear, moe.shared_down_proj, sh_act, shared);
+    ws.barrier();
+    try ws.cmd.dispatch1DWithThreadgroup(native.routed_pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, x, act, ids }, top_k * inter * 32, 64);
+    ws.barrier();
+    try ws.cmd.dispatch1DWithThreadgroup(native.down_combine, &.{ d.weight, d.scales, d.biases, ids, act, probs, shared, sh_scale, y }, hidden / 8 * top_k * 32, top_k * 32);
 }
 
 // Rounding each expert up can add at most one tile per boundary.
@@ -506,7 +562,7 @@ test "sparse MoE matches mlx-lm bit for bit" {
     const ids = try bufs.alloc(top_k * 4);
     const probs = try bufs.alloc(top_k * 4);
     ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-    try ws.cmd.dispatch1DWithThreadgroup(p.router, &.{ moe.router, x, logits, try ws.u32buf(hidden), try ws.u32buf(experts) }, experts / 16 * 128, 128);
+    try ws.cmd.dispatch1DWithThreadgroup(p.router, &.{ moe.router, x, logits }, experts * 32, 64);
     ws.barrier();
     try ws.cmd.dispatch1DWithThreadgroup(p.topk, &.{ logits, ids, probs, try ws.u32buf(experts) }, 32, 32);
     try ws.commitAndWait();
@@ -517,6 +573,23 @@ test "sparse MoE matches mlx-lm bit for bit" {
     try std.testing.expectEqualSlices(u8, golden[0 .. top_k * 4], std.mem.sliceAsBytes(ids.slice(u32)[0..top_k]));
     try std.testing.expectEqualSlices(u8, golden[top_k * 4 ..][0 .. top_k * 4], std.mem.sliceAsBytes(probs.slice(f32)[0..top_k]));
     try std.testing.expectEqualSlices(u8, golden[top_k * 8 ..], std.mem.sliceAsBytes(y.slice(u16)[0..hidden]));
+
+    // Ordered keys must preserve signed-zero ties and place every NaN
+    // (regardless of its sign bit) behind even -inf.
+    const scores = logits.slice(f32)[0..experts];
+    @memset(scores, std.math.nan(f32));
+    scores[1] = -std.math.nan(f32);
+    scores[92] = -std.math.inf(f32);
+    scores[39] = -1;
+    scores[5] = -0.0;
+    scores[96] = 0;
+    scores[238] = std.math.inf(f32);
+    for ([_]u32{ experts, 244 }) |count| {
+        ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try ws.cmd.dispatch1DWithThreadgroup(p.topk, &.{ logits, ids, probs, try ws.u32buf(count) }, 32, 32);
+        try ws.commitAndWait();
+        try std.testing.expectEqualSlices(u32, &.{ 238, 5, 96, 39, 92, 0, 1, 2 }, ids.slice(u32)[0..top_k]);
+    }
 
     // Summation order: MLX adds the eight f32 terms first to last. At d = 0,
     // 1/8 - 1/8 + 2^-29 keeps 2^-29 (BF16 0x3100); any order that adds the

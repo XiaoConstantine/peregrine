@@ -1,4 +1,4 @@
-#include "qwen4.h"
+#include "qwen4_qmv.h"
 
 // Qwen4 sparse MoE for one decode token (mlx-lm qwen4_exp SparseMoeBlock):
 //   logits = x.astype(f32) @ router.T                     [256] f32
@@ -6,63 +6,63 @@
 //   w      = softmax(logits[idx])                         [8] f32
 //   out    = sum_i(f32(expert_idx[i](x)) * w[i]).astype(bf16)
 //   y      = out + sigmoid(shared_expert_gate(x)) * shared_expert(x)
-// The q4 projections run in qwen4_linear.metal.
+// Decode fuses the q4 projections with SwiGLU and the final weighted sum.
 
 constant constexpr uint QWEN4_TOP_K = 8;
 
 // MLX's gemv for M=1 with a transposed f32 matrix (kernels/gemv.h,
 // GEMVKernel<float, float, BM=4, BN=1, SM=1, SN=32, TM=4, TN=4>; MIT, see
 // LICENSE-MLX), which matmul picks for N=256, K=2048. The BF16 router weight
-// and input widen to f32 exactly, as their astype does. Each 128-thread
-// threadgroup is four SIMD groups of 4 rows; lane l reads k = 128i + 4l + t.
-// Requires in_dim % 128 == 0 and out_dim % 4 == 0.
+// and input widen to f32 exactly, as their astype does. Give each row
+// its own SIMD group for parallelism, keeping k = 128i + 4l + t per lane.
 kernel void qwen4_router_f32(
     device const bfloat *mat [[buffer(0)]],
     device const bfloat *x [[buffer(1)]],
     device float *logits [[buffer(2)]],
-    constant uint &in_dim [[buffer(3)]],
-    constant uint &out_dim [[buffer(4)]],
     uint tg [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint simds [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    constexpr int TM = 4;
-    constexpr int TN = 4;
-    uint out_row = tg * 16 + simd_gid * TM;
-    if (out_row >= out_dim) return;
-    mat += ulong(out_row) * in_dim;
-
-    float result[TM] = {0};
-    float inter[TN];
-    float v_coeff[TN];
-    for (uint bn = lane * TN; bn < in_dim; bn += 32 * TN) {
-        for (int tn = 0; tn < TN; tn++) v_coeff[tn] = float(x[bn + tn]);
-        for (int tm = 0; tm < TM; tm++) {
-            for (int tn = 0; tn < TN; tn++) inter[tn] = float(mat[tm * in_dim + bn + tn]);
-            for (int tn = 0; tn < TN; tn++) {
-                result[tm] += inter[tn] * v_coeff[tn];
-            }
-        }
+    const uint row = tg * simds + sg;
+    mat += row * 2048;
+    float result = 0;
+    for (uint k = lane * 4; k < 2048; k += 128) {
+        for (uint t = 0; t < 4; t++) result += float(mat[k + t]) * float(x[k + t]);
     }
-
-    for (int tm = 0; tm < TM; tm++) {
-        for (ushort sn = 16; sn >= 1; sn >>= 1) {
-            result[tm] += simd_shuffle_down(result[tm], sn);
-        }
-    }
-    if (lane == 0) {
-        for (int tm = 0; tm < TM; tm++) logits[out_row + tm] = result[tm];
-    }
+    for (ushort sn = 16; sn >= 1; sn >>= 1) result += simd_shuffle_down(result, sn);
+    if (lane == 0) logits[row] = result;
 }
 
-// Whether expert (a, ia) sorts before (b, ib) in MLX's stable ascending sort
-// of -logits: larger logits first, NaN last, ties by index.
-static inline bool qwen4_precedes(float a, uint ia, float b, uint ib) {
-    const bool an = isnan(a);
-    const bool bn = isnan(b);
-    if (an != bn) return bn;
-    if (!an && a != b) return a > b;
-    return ia < ib;
+// Unsigned keys let a SIMD maximum find the winning logit. NaNs sort
+// below -inf, signed zeros tie, and 0 is reserved for removed experts.
+static inline uint qwen4_logit_key(float v) {
+    if (isnan(v)) return 1;
+    const uint bits = as_type<uint>(v == 0 ? 0.0f : v);
+    return bits >> 31 ? ~bits : bits ^ 0x80000000u;
+}
+
+// Cache the row in registers. Resolve ties by reducing the original
+// indices of all lanes with a winning key, then remove just that index.
+template <uint N>
+METAL_FUNC void qwen4_pick_experts(device const float *logits, device uint *experts,
+                                    thread float *picked, uint count, uint lane) {
+    uint keys[N];
+    for (uint j = 0; j < N; ++j) {
+        const uint i = lane + 32 * j;
+        keys[j] = i < count ? qwen4_logit_key(logits[i]) : 0;
+    }
+    for (uint k = 0; k < QWEN4_TOP_K; ++k) {
+        uint key = 0;
+        for (uint j = 0; j < N; ++j) key = max(key, keys[j]);
+        key = simd_max(key);
+        uint i = UINT_MAX;
+        for (uint j = 0; j < N; ++j) if (key == keys[j]) i = min(i, lane + 32 * j);
+        i = simd_min(i);
+        for (uint j = 0; j < N; ++j) if (i == lane + 32 * j) keys[j] = 0;
+        picked[k] = logits[i];
+        if (lane == 0) experts[k] = i;
+    }
 }
 
 // One SIMD group per row: the top 8 experts in MLX's order, then MLX's softmax over
@@ -80,28 +80,8 @@ kernel void qwen4_moe_topk_f32(
     experts += row * QWEN4_TOP_K;
     weights += row * QWEN4_TOP_K;
     float picked[QWEN4_TOP_K];
-    uint taken = 0; // bit j: expert lane + 32j is already picked
-    for (uint k = 0; k < QWEN4_TOP_K; k++) {
-        float best = NAN;
-        uint best_i = UINT_MAX;
-        for (uint j = 0, i = lane; i < count; j++, i += 32) {
-            if (!(taken & (1u << j)) && (best_i == UINT_MAX || qwen4_precedes(logits[i], i, best, best_i))) {
-                best = logits[i];
-                best_i = i;
-            }
-        }
-        for (ushort m = 16; m >= 1; m >>= 1) {
-            const float other = simd_shuffle_xor(best, m);
-            const uint other_i = simd_shuffle_xor(best_i, m);
-            if (other_i != UINT_MAX && (best_i == UINT_MAX || qwen4_precedes(other, other_i, best, best_i))) {
-                best = other;
-                best_i = other_i;
-            }
-        }
-        if (best_i % 32 == lane) taken |= 1u << (best_i / 32);
-        picked[k] = best;
-        if (lane == 0) experts[k] = best_i;
-    }
+    if (count == 256) qwen4_pick_experts<8>(logits, experts, picked, 256, lane);
+    else qwen4_pick_experts<32>(logits, experts, picked, count, lane);
 
     float ld[4];
     for (uint i = 0; i < 4; i++) ld[i] = lane < 2 ? picked[lane * 4 + i] : -INFINITY;
@@ -226,4 +206,80 @@ kernel void qwen4_moe_combine_bf16(
     }
     const bfloat scaled = qwen4_sigmoid(shared_gate[r]) * shared[i_out];
     y[i_out] = bfloat(total) + scaled;
+}
+
+// Single-token decode. Reuse each 512-element input block between
+// projections, rounding both results to BF16 before applying SwiGLU.
+constant bool qwen4_routed [[function_constant(3)]];
+
+kernel void qwen4_moe_pair(
+    device const uchar *gate [[buffer(0)]],
+    device const bfloat *gs [[buffer(1)]],
+    device const bfloat *gb [[buffer(2)]],
+    device const uchar *up [[buffer(3)]],
+    device const bfloat *us [[buffer(4)]],
+    device const bfloat *ub [[buffer(5)]],
+    device const bfloat *x [[buffer(6)]],
+    device bfloat *act [[buffer(7)]],
+    device const uint *ids [[buffer(8), function_constant(qwen4_routed)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint simds [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint out = tg * simds + sg;
+    const uint row = qwen4_routed ? ids[out / 512] * 512 + out % 512 : out;
+    float g = 0, u = 0;
+    for (uint k = lane * 16; k < 2048; k += 512) {
+        float xv[16];
+        const float sum = qwen4_load_x<16>(x + k, xv);
+        const uint offset = row * 2048 + k;
+        const uint i = offset / 64;
+        g += qwen4_qdot<16>(gate + offset / 2, xv, gs[i], gb[i], sum);
+        u += qwen4_qdot<16>(up + offset / 2, xv, us[i], ub[i], sum);
+    }
+    const bfloat a = bfloat(simd_sum(g));
+    const bfloat b = bfloat(simd_sum(u));
+    if (lane == 0) act[out] = qwen4_silu(a) * b;
+}
+
+// Each SIMD group projects one expert. Share the rounded down projection
+// within the threadgroup, then reduce in the same order as moe_combine.
+kernel void qwen4_moe_down_combine(
+    device const uchar *w [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device const bfloat *biases [[buffer(2)]],
+    device const uint *ids [[buffer(3)]],
+    device const bfloat *act [[buffer(4)]],
+    device const float *weights [[buffer(5)]],
+    device const bfloat *shared [[buffer(6)]],
+    device const bfloat *shared_gate [[buffer(7)]],
+    device bfloat *y [[buffer(8)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint slot [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint rows = 8;
+    threadgroup bfloat routed[QWEN4_TOP_K][rows];
+    const uint out = tg * rows;
+    const uint row = ids[slot] * 2048 + out;
+    float xv[16];
+    const float sum = qwen4_load_x<16>(act + slot * 512 + lane * 16, xv);
+    for (uint r = 0; r < rows; ++r) {
+        const uint i = (row + r) * 8 + lane / 4;
+        const float v = qwen4_qdot<16>(w + (row + r) * 256 + lane * 8, xv, scales[i], biases[i], sum);
+        const bfloat result = bfloat(simd_sum(v));
+        if (lane == 0) routed[slot][r] = result;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (slot == 0 && lane < rows) {
+        float total = 0;
+        for (uint i = 0; i < QWEN4_TOP_K; i++) {
+            const float product = float(routed[i][lane]) * weights[i];
+            const float term = product + 0.0f;
+            total = term + total;
+        }
+        const bfloat scaled = qwen4_sigmoid(shared_gate[0]) * shared[out + lane];
+        y[out + lane] = bfloat(total) + scaled;
+    }
 }
