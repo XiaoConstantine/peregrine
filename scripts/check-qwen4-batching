@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
 from threading import Event
+from time import time_ns
 
 
 def prompt(text, limit, stream=False, **kwargs):
@@ -96,6 +97,25 @@ def main():
     assert max(r[2] for r in results[-2:]) == 4096, "expected a 4096-token cache hit"
     assert request(args.port, cases[8])[:2] == reference[8], "post-disconnect mismatch"
     print("All JSON, SSE chunks and usage matched. Prefix reuse and disconnect recovery passed.")
+
+    if not args.serial:
+        # A cold prefill can take many times as long as a short generation.
+        # The leading stream should make progress within each 2,048-row
+        # chunk, and should be released as soon as it finishes.
+        lead = prompt(cases[0]["messages"][0]["content"], 16, True)
+        cold = prompt(f"Sample {time_ns()}." + " ." * 8200 + " Reply with IVORY.", 1)
+        reference = request(args.reference_port or args.port, lead)
+        assert reference[1]["completion_tokens"] == 16
+        started = Event()
+        with ThreadPoolExecutor(1) as pool:
+            short = pool.submit(request, args.port, lead, started)
+            assert started.wait(30), "no stream to join"
+            join = request(args.port, cold)
+            assert join[2] == 0, "expected a cold prefill"
+            assert short.done(), "stream stalled during long prefill"
+            assert short.result()[:2] == reference[:2], "interleaved output differs"
+        assert request(args.reference_port or args.port, cold)[:2] == join[:2]
+        print("Active stream finished during cold prefill. Both responses matched.")
 
 
 if __name__ == "__main__":

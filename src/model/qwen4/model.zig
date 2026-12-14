@@ -190,25 +190,36 @@ pub const State = struct {
     /// values and indexer keys. The rest of the state is rewritten by every
     /// call. Take it only between calls, after a successful one.
     pub fn snapshot(self: *const State, gpa: std.mem.Allocator) !Snapshot {
+        return self.snapshotInterleaved(gpa, {});
+    }
+
+    /// As snapshot(), with a progress hook between layer groups so a
+    /// long host copy need not block unrelated streams on the same worker.
+    pub fn snapshotInterleaved(self: *const State, gpa: std.mem.Allocator, progress: anytype) !Snapshot {
         const bytes = try gpa.alloc(u8, snapshotBytes(self.pos));
         var w: usize = 0;
-        self.copyPersistent(bytes, &w, .save);
+        self.copyPersistent(bytes, &w, .save, progress);
         std.debug.assert(w == bytes.len);
         return .{ .pos = self.pos, .history = self.ple.history, .bytes = bytes };
     }
 
     /// Puts `snap` into this fresh state, which must not have run.
     pub fn restore(self: *State, snap: *const Snapshot) !void {
+        return self.restoreInterleaved(snap, {});
+    }
+
+    /// As restore(), with the same copy progress hook as snapshotInterleaved().
+    pub fn restoreInterleaved(self: *State, snap: *const Snapshot, progress: anytype) !void {
         if (self.pos != 0) return error.StateNotFresh;
         if (snap.pos > self.capacity) return error.ContextFull;
         self.pos = snap.pos;
         self.ple.history = snap.history;
         var r: usize = 0;
-        self.copyPersistent(snap.bytes, &r, .load);
+        self.copyPersistent(snap.bytes, &r, .load, progress);
         std.debug.assert(r == snap.bytes.len);
     }
 
-    fn copyPersistent(self: *const State, bytes: []u8, at: *usize, dir: enum { save, load }) void {
+    fn copyPersistent(self: *const State, bytes: []u8, at: *usize, dir: enum { save, load }, progress: anytype) void {
         const move = struct {
             fn f(host: []u8, i: *usize, buf: []u8, d: @TypeOf(dir)) void {
                 const h = host[i.*..][0..buf.len];
@@ -218,6 +229,7 @@ pub const State = struct {
         }.f;
         move(bytes, at, self.ple.conv.slice(u8)[0..ple.conv_state_bytes], dir);
         const row = inv.head_dim * 2;
+        var previous: usize = 0;
         for (&self.layers) |*layer| switch (layer.*) {
             .linear => |s| {
                 move(bytes, at, s.conv.slice(u8)[0..gdn.conv_state_bytes], dir);
@@ -229,6 +241,8 @@ pub const State = struct {
                     move(bytes, at, b.slice(u8)[h * c.capacity * row ..][0 .. self.pos * row], dir);
                 };
                 for ([_]metal.Buffer{ c.index_keys, c.index_values }) |b| move(bytes, at, b.slice(u8)[0 .. self.pos * attention.index_dim * 2], dir);
+                if (@TypeOf(progress) != void) progress.afterCacheCopy(previous, at.*);
+                previous = at.*;
             },
         };
     }
@@ -393,6 +407,13 @@ pub const Model = struct {
     /// Its scratch is freed on return, so the decode pool keeps only
     /// one-token buffers.
     pub fn prefill(self: *const Model, device: *metal.Device, queue: *metal.Queue, s: *State, ids: []const u32) !void {
+        return self.prefillInterleaved(device, queue, s, ids, {});
+    }
+
+    /// Notify progress.afterPrefillGroup(rows, submitted, total) after
+    /// submitting each group. Other work on the queue must have separate
+    /// state and scratch. Chunk boundaries and reduction order stay fixed.
+    pub fn prefillInterleaved(self: *const Model, device: *metal.Device, queue: *metal.Queue, s: *State, ids: []const u32, progress: anytype) !void {
         try self.checkPrefill(s, ids);
         if (ids.len <= 1) return;
         var pool: metal.ScratchPool = .{};
@@ -400,7 +421,7 @@ pub const Model = struct {
         var rest = ids;
         while (rest.len > 1) {
             const n: u32 = @intCast(@min(prefill_step, rest.len - 1));
-            try self.prefillChunk(device, queue, &pool, s, rest[0..n]);
+            try self.prefillChunk(device, queue, &pool, s, rest[0..n], progress);
             rest = rest[n..];
         }
     }
@@ -438,7 +459,7 @@ pub const Model = struct {
         }
     }
 
-    fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32) !void {
+    fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32, progress: anytype) !void {
         const rows: u32 = @intCast(ids.len);
         const bytes = rows * @sizeOf(ple.Staged);
         var staged = if (self.resident != null) try device.createPrivateBuffer(bytes) else try device.createSharedBuffer(bytes);
@@ -484,9 +505,14 @@ pub const Model = struct {
                 pending[submitted] = ws.cmd.commit();
                 submitted += 1;
                 ws.cmd = next;
+                if (@TypeOf(progress) != void) progress.afterPrefillGroup(rows, submitted, inv.num_layers / group);
             }
         }
-        try ws.commitAndWait();
+        // Keep the worker free to publish the last decode while the GPU
+        // runs the final group. The caller owns the pool until all are done.
+        var last = ws.commitPooled();
+        if (@TypeOf(progress) != void) progress.afterPrefillGroup(rows, submitted + 1, submitted + 1);
+        try last.wait();
         // A successful last command does not report earlier failures.
         while (submitted != 0) {
             submitted -= 1;

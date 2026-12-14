@@ -98,35 +98,27 @@ pub const Sequence = struct {
     /// 2048-token boundary to snapshot it. Refuses before any response when
     /// the GPU cannot hold it or a route is not ported.
     pub fn start(gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, cache: *PrefixCache, ids: []const u32, max_new: u32) !Sequence {
-        var seq = try begin(model, device, cache, ids, max_new);
-        errdefer seq.deinit();
-        while (!try seq.advance(gpa, model, device, queue, cache, ids)) {}
-        return seq;
+        return startInterleaved(gpa, model, device, queue, cache, ids, max_new, {});
     }
 
-    fn begin(model: *const qwen4.Model, device: *metal.Device, cache: *PrefixCache, ids: []const u32, max_new: u32) !Sequence {
+    fn startInterleaved(gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, cache: *PrefixCache, ids: []const u32, max_new: u32, progress: anytype) !Sequence {
         if (ids.len == 0) return error.EmptyInput;
         if (ids[ids.len - 1] >= inventory.vocab) return error.InvalidToken;
         var state = try model.initState(device, std.math.cast(u32, ids.len + max_new) orelse return error.SequenceTooLong);
         errdefer state.deinit();
-        if (cache.lookup(ids)) |snap| try state.restore(snap);
-        // Validate all chunks before computing or caching any of them.
+        if (cache.lookup(ids)) |snap| try state.restoreInterleaved(snap, progress);
+        const cached = state.pos;
+        // Check the entire prompt before computing or caching part of it.
         try model.checkPrefill(&state, ids[state.pos..]);
-        return .{ .state = state, .last = ids[ids.len - 1], .cached = state.pos };
-    }
-
-    /// Yield to running decodes between the same chunks used in cold prefill.
-    /// Only take a snapshot at the last whole boundary of this prompt.
-    fn advance(self: *Sequence, gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, cache: *PrefixCache, ids: []const u32) !bool {
-        const start_pos: usize = self.state.pos;
-        const end = @min(ids.len - 1, start_pos + qwen4.snapshot_step);
-        if (end == start_pos) return true;
-        try model.prefill(device, queue, &self.state, ids[start_pos .. end + 1]);
         const boundary = (ids.len - 1) / qwen4.snapshot_step * qwen4.snapshot_step;
-        if (end == boundary and cache.makeRoom(gpa, ids[0..end])) {
-            if (self.state.snapshot(gpa)) |snap| cache.insert(gpa, ids[0..end], snap) else |_| {}
+        if (boundary > state.pos and boundary <= cache.budget) {
+            try model.prefillInterleaved(device, queue, &state, ids[state.pos .. boundary + 1], progress);
+            if (cache.makeRoom(gpa, ids[0..boundary])) {
+                if (state.snapshotInterleaved(gpa, progress)) |snap| cache.insert(gpa, ids[0..boundary], snap) else |_| {}
+            }
         }
-        return end == ids.len - 1;
+        try model.prefillInterleaved(device, queue, &state, ids[state.pos..], progress);
+        return .{ .state = state, .last = ids[ids.len - 1], .cached = cached };
     }
 
     pub fn deinit(self: *Sequence) void {
@@ -272,8 +264,7 @@ const Slot = struct {
     closed: bool = false,
     failure: ?anyerror = null,
 
-    fn advance(self: *Slot, e: *Engine) !void {
-        if (!try self.seq.advance(e.gpa, e.model, e.device, e.queue, &e.cache, self.job.ids)) return;
+    fn activate(self: *Slot, e: *Engine) !void {
         if (e.model.resident == null) return self.runAlone(e);
         self.stream = qwen4.DecodeStream.init(e.device, &self.seq.state, self.seq.last) catch |err| switch (err) {
             // If even the second rolling state is unavailable, use the
@@ -334,6 +325,52 @@ const Flight = struct {
     }
 };
 
+/// Only one previous round can be awaiting publication. Keep each
+/// submission's own row map even if streams stop or join between them.
+const Rounds = struct {
+    engine: *Engine,
+    active: []?Slot,
+    pending: ?Flight = null,
+
+    fn drain(self: *Rounds) void {
+        if (self.pending) |*prior| prior.complete();
+        self.pending = null;
+        // Let finished connections return even in the middle of a long prompt.
+        for (self.active) |*entry| {
+            const s = if (entry.*) |*slot| slot else continue;
+            if (!s.closed or (s.stream != null and s.stream.?.pending != 0)) continue;
+            s.release();
+            entry.* = null;
+        }
+    }
+
+    fn step(self: *Rounds) void {
+        // Commit N+1 before waiting for N.
+        const next = self.engine.submitRound(self.active);
+        self.drain();
+        self.pending = next;
+    }
+
+    /// Check after each group of layers. Copying tens of megabytes of
+    /// cache on the CPU can hide a full independent round on the GPU.
+    pub fn afterCacheCopy(self: *Rounds, before: usize, after: usize) void {
+        const interval = 64 << 20;
+        if (after / interval != before / interval) self.step();
+    }
+
+    /// Put up to five decode rounds near the centers of equal stretches
+    /// of prefill work. Submit the next group before waiting on each round.
+    pub fn afterPrefillGroup(self: *Rounds, rows: u32, done: usize, groups: usize) void {
+        // Give active streams a turn while the CPU prepares the next
+        // chunk, including any prefix snapshot.
+        if (done == groups and rows == qwen4.snapshot_step) return self.step();
+        if (done == groups or rows < 128) return self.drain();
+        const rounds = 1 + rows / 512;
+        const end = done * rounds + groups / 2;
+        if (end / groups != (end - rounds) / groups) self.step() else self.drain();
+    }
+};
+
 pub const Engine = struct {
     io: Io,
     gpa: std.mem.Allocator,
@@ -389,52 +426,37 @@ pub const Engine = struct {
     fn run(self: *Engine) void {
         var slots: [qwen4.max_batch]?Slot = @splat(null);
         const active = slots[0..self.limit()];
-        var pending: ?Flight = null;
+        var rounds: Rounds = .{ .engine = self, .active = active };
         while (true) {
-            var filling: ?*Slot = null;
             var empty: ?*?Slot = null;
             var busy = false;
             for (active) |*entry| {
-                if (entry.*) |*s| {
-                    if (!s.closed or (s.stream != null and s.stream.?.pending != 0)) {
-                        busy = true;
-                        if (s.stream == null) filling = s;
-                        continue;
-                    }
-                    s.release();
-                    entry.* = null;
-                }
-                if (empty == null) empty = entry;
+                if (entry.* != null) {
+                    busy = true;
+                } else if (empty == null) empty = entry;
             }
 
-            // Admit at most one prompt and prefill at most one chunk per
-            // decode round. Keep the longest matching snapshot available
-            // to the next prompt in FIFO order.
-            if (filling == null and empty != null) {
+            // Admit one prompt in FIFO order. Existing streams keep running
+            // between groups of prefill layers, using separate scratch.
+            if (empty) |entry| {
                 if (self.take(busy)) |job| {
-                    const seq = Sequence.begin(self.model, self.device, &self.cache, job.ids, @intCast(job.out.len)) catch |err| {
+                    rounds.drain();
+                    const seq = Sequence.startInterleaved(self.gpa, self.model, self.device, self.queue, &self.cache, job.ids, @intCast(job.out.len), &rounds) catch |err| {
                         job.finish(err);
+                        rounds.step();
                         continue;
                     };
-                    empty.?.* = .{
+                    rounds.drain();
+                    entry.* = .{
                         .job = job,
                         .seq = seq,
                         .gen = .{ .out = job.out, .stop_tokens = job.stop_tokens, .sink = job.sinkForWorker() },
                     };
-                    filling = &empty.?.*.?;
+                    const slot = &entry.*.?;
+                    slot.activate(self) catch |err| slot.fail(err);
                 } else if (!busy) return;
             }
-            if (filling) |s| {
-                if (pending) |*prior| prior.complete();
-                pending = null;
-                s.advance(self) catch |err| s.fail(err);
-            }
-
-            // Ordinarily commit N+1 before waiting for N. Each flight keeps
-            // its own row map so membership can change at every submission.
-            const next = self.submitRound(active);
-            if (pending) |*prior| prior.complete();
-            pending = next;
+            rounds.step();
         }
     }
 
