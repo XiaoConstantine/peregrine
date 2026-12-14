@@ -32,8 +32,9 @@ pub const Pipelines = struct {
     ple: ple.Pipelines,
     linear: linear.Pipelines,
     embed: metal.Pipeline,
-    lse: metal.Pipeline,
-    argmax: metal.Pipeline,
+    lse_tiles: metal.Pipeline,
+    arg_tiles: metal.Pipeline,
+    arg_merge: metal.Pipeline,
 
     pub fn init(device: *metal.Device, library: metal.Library) !Pipelines {
         var h = try hyper.Pipelines.init(device, library);
@@ -50,13 +51,15 @@ pub const Pipelines = struct {
         errdefer l.deinit();
         var embed = try device.createPipeline(library, "qwen4_embed_bf16");
         errdefer embed.destroy();
-        var lse = try device.createPipeline(library, "qwen4_logsumexp_bf16");
-        errdefer lse.destroy();
-        var argmax = try device.createPipeline(library, "qwen4_logprob_argmax");
-        errdefer argmax.destroy();
-        // MLX sums at its pipeline's maximum width, and both head kernels
-        // need exactly 1024 threads; other widths would round differently.
-        if (lse.maxThreads() != head_threads or argmax.maxThreads() < head_threads) return error.UnsupportedDevice;
+        var lse_tiles = try device.createPipeline(library, "qwen4_lse_tiles");
+        errdefer lse_tiles.destroy();
+        var arg_tiles = try device.createPipeline(library, "qwen4_arg_tiles");
+        errdefer arg_tiles.destroy();
+        var arg_merge = try device.createPipeline(library, "qwen4_arg_merge");
+        errdefer arg_merge.destroy();
+        // We reproduce MLX's 1024-thread row in 32 independent groups.
+        // Where MLX takes a narrower row the FP32 reductions may differ.
+        if (lse_tiles.maxThreads() != head_threads) return error.UnsupportedDevice;
         return .{
             .hyper = h,
             .gdn = g,
@@ -65,8 +68,9 @@ pub const Pipelines = struct {
             .ple = pl,
             .linear = l,
             .embed = embed,
-            .lse = lse,
-            .argmax = argmax,
+            .lse_tiles = lse_tiles,
+            .arg_tiles = arg_tiles,
+            .arg_merge = arg_merge,
         };
     }
 
@@ -78,8 +82,9 @@ pub const Pipelines = struct {
         self.ple.deinit();
         self.linear.deinit();
         self.embed.destroy();
-        self.lse.destroy();
-        self.argmax.destroy();
+        self.lse_tiles.destroy();
+        self.arg_tiles.destroy();
+        self.arg_merge.destroy();
     }
 };
 
@@ -549,9 +554,15 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s
 
 /// next = argmax(logits - logsumexp(logits)) over `vocab` BF16 logits.
 fn encodeHead(ws: *metal.Workspace, p: Pipelines, logits: metal.Buffer, lse: metal.Buffer, next: metal.Buffer) !void {
-    try ws.cmd.dispatch1DWithThreadgroup(p.lse, &.{ logits, lse, try ws.valueBuf(i32, inv.vocab) }, head_threads, head_threads);
+    const tiles = 512;
+    const partial = try ws.scratch(head_threads / 32 * 2 * @sizeOf(f32));
+    const best = try ws.scratch(tiles * 2 * @sizeOf(u32));
+    const count = try ws.u32buf(inv.vocab);
+    try ws.cmd.dispatch1DWithThreadgroup(p.lse_tiles, &.{ logits, partial, count }, head_threads, 32);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.argmax, &.{ logits, lse, next, try ws.u32buf(inv.vocab) }, head_threads, head_threads);
+    try ws.cmd.dispatch1DWithThreadgroup(p.arg_tiles, &.{ logits, partial, best, count, lse }, tiles * 32, 32);
+    ws.barrier();
+    try ws.cmd.dispatch1DWithThreadgroup(p.arg_merge, &.{ best, next, try ws.u32buf(tiles) }, 32, 32);
 }
 
 test "the greedy head picks as mlx-lm's sampler does" {
@@ -590,6 +601,8 @@ test "the greedy head picks as mlx-lm's sampler does" {
         // All logits far below zero: a summation that reads unwritten
         // threadgroup slots returns -inf and id 0.
         .{ .fill = 0xc300, .a = 17, .va = 0xc2f0, .b = 18, .vb = 0xc300, .lse = 0xc2e7, .id = 17 },
+        // Larger tile, smaller id: tile order must not break a tie.
+        .{ .fill = 0, .a = 16383, .va = 0x3f80, .b = 16384, .vb = 0x3f81, .lse = 0x4147, .id = 16383 },
         // +inf - +inf is NaN, and NaN beats every number.
         .{ .fill = 0, .a = 17, .va = 0x7f80, .b = 18, .vb = 0, .lse = 0x7f80, .id = 17 },
     };

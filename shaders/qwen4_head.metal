@@ -31,23 +31,18 @@ kernel void qwen4_embed_bf16(
     }
 }
 
-// mx.logsumexp over the logits (logsumexp_looped, N_READS 4, f32). MLX
-// launches its pipeline's maximum; launch exactly 1024 threads, since the
-// final simd_max and simd_sum read all 32 slots of local_max and
-// local_normalizer.
-kernel void qwen4_logsumexp_bf16(
+// Preserve MLX's 1024-way loop and its exact two SIMD reductions. The
+// first 32 SIMD groups can run on separate cores.
+kernel void qwen4_lse_tiles(
     device const bfloat *in [[buffer(0)]],
-    device bfloat *out [[buffer(1)]],
+    device float2 *partial [[buffer(1)]],
     constant int &axis_size [[buffer(2)]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint lsize [[threads_per_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]])
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
 {
     constexpr int N_READS = 4;
-    threadgroup float local_max[32];
-    threadgroup float local_normalizer[32];
-
+    constexpr uint lsize = 1024;
+    const uint lid = group * 32 + lane;
     float prevmax;
     float maxval = -FLT_MAX; // Limits<float>::finite_min
     float normalizer = 0;
@@ -70,61 +65,62 @@ kernel void qwen4_logsumexp_bf16(
     normalizer *= fast::exp(prevmax - maxval);
     normalizer = simd_sum(normalizer);
 
-    prevmax = maxval;
-    if (simd_lane_id == 0) local_max[simd_group_id] = maxval;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    maxval = simd_max(local_max[simd_lane_id]);
-    normalizer *= fast::exp(prevmax - maxval);
-    if (simd_lane_id == 0) local_normalizer[simd_group_id] = normalizer;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    normalizer = simd_sum(local_normalizer[simd_lane_id]);
-
-    if (lid == 0) out[0] = isinf(maxval) ? bfloat(maxval) : bfloat(log(normalizer) + maxval);
+    if (lane == 0) partial[group] = float2(maxval, normalizer);
 }
 
-// MLX's ArgMax order (arg_reduce.metal): NaN beats any number, and ties,
-// NaN with NaN included, go to the smaller id. It is a total order, so the
-// reduction order cannot change the pick.
-static inline bool qwen4_argmax_better(bfloat v, uint i, bfloat bv, uint bi)
-{
-    return (isnan(float(v)) && (!isnan(float(bv)) || i < bi)) ||
-           (!isnan(float(bv)) && (v > bv || (v == bv && i < bi)));
+// Increasing BF16 keys, with signed zeros tied and all NaNs first.
+// A score of zero sorts below -inf, so empty lanes never win.
+static inline uint qwen4_rank(bfloat v) {
+    const uint bits = as_type<ushort>(v);
+    const uint mag = bits & 0x7fffu;
+    if (mag > 0x7f80u) return 0xffffu;
+    return bits >> 15 ? 0x8000u - mag : 0x8000u + mag;
 }
 
-// mx.argmax of logits - lse, both BF16, so the subtraction rounds and can tie
-// distinct logits. One 1024-thread threadgroup.
-kernel void qwen4_logprob_argmax(
+static inline uint2 qwen4_simd_best(uint2 v) {
+    const uint key = simd_max(v.x);
+    return uint2(key, simd_min(key == v.x ? v.y : UINT_MAX));
+}
+
+kernel void qwen4_arg_tiles(
     device const bfloat *logits [[buffer(0)]],
-    device const bfloat *lse [[buffer(1)]],
-    device uint *out [[buffer(2)]],
+    device const float2 *partial [[buffer(1)]],
+    device uint2 *best [[buffer(2)]],
     constant uint &n [[buffer(3)]],
-    uint tid [[thread_index_in_threadgroup]])
+    device bfloat *lse [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint groups [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]])
 {
-    threadgroup bfloat best_v[1024];
-    threadgroup uint best_i[1024];
-    const bfloat l = lse[0];
-    bfloat bv = bfloat(-INFINITY);
-    uint bi = 0;
-    for (uint i = tid; i < n; i += 1024) {
-        const bfloat v = logits[i] - l;
-        if (qwen4_argmax_better(v, i, bv, bi)) {
-            bv = v;
-            bi = i;
-        }
+    // Finish logsumexp independently in each SIMD group. The second
+    // reduction has the same lane order as MLX, including the rounding
+    // of l before subtracting it from each logit.
+    const float2 p = partial[lane];
+    const float maximum = simd_max(p.x);
+    const float normalizer = simd_sum(p.y * fast::exp(p.x - maximum));
+    const bfloat l = isinf(maximum) ? bfloat(maximum) : bfloat(log(normalizer) + maximum);
+    if (group == 0 && lane == 0) lse[0] = l;
+    uint2 b(0, UINT_MAX);
+    for (uint i = group * 32 + lane; i < n; i += groups * 32) {
+        const uint key = qwen4_rank(logits[i] - l);
+        if (key > b.x) b = uint2(key, i);
     }
-    best_v[tid] = bv;
-    best_i[tid] = bi;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = 512; stride > 0; stride /= 2) {
-        if (tid < stride) {
-            const bfloat v = best_v[tid + stride];
-            const uint i = best_i[tid + stride];
-            if (qwen4_argmax_better(v, i, best_v[tid], best_i[tid])) {
-                best_v[tid] = v;
-                best_i[tid] = i;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    b = qwen4_simd_best(b);
+    if (lane == 0) best[group] = b;
+}
+
+// Take the smallest winning id even across tiles.
+kernel void qwen4_arg_merge(
+    device const uint2 *best [[buffer(0)]],
+    device uint *next [[buffer(1)]],
+    constant uint &groups [[buffer(2)]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint2 b(0, UINT_MAX);
+    for (uint i = lane; i < groups; i += 32) {
+        const uint2 other = best[i];
+        if (other.x > b.x || (other.x == b.x && other.y < b.y)) b = other;
     }
-    if (tid == 0) out[0] = best_i[0];
+    b = qwen4_simd_best(b);
+    if (lane == 0) next[0] = b.y;
 }
