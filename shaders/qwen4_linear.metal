@@ -62,6 +62,35 @@ kernel void qwen4_grouped_qmv(
     }
 }
 
+// Dense decode, one SIMD group per pair of output rows. All rows are valid.
+kernel void qwen4_qmv_aligned(
+    device const uchar *w [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device const bfloat *biases [[buffer(2)]],
+    device const bfloat *x [[buffer(3)]],
+    device bfloat *y [[buffer(4)]],
+    constant uint &width [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint R = 2;
+    const uint row = tg * R;
+    float result[R] = {};
+    for (uint k = lane * 16; k < width; k += 512) {
+        float xv[16];
+        const float sum = qwen4_load_x<16>(x + k, xv);
+        for (uint r = 0; r < R; ++r) {
+            const uint offset = (row + r) * width + k;
+            const uint group = offset / 64;
+            result[r] += qwen4_qdot<16>(w + offset / 2, xv, scales[group], biases[group], sum);
+        }
+    }
+    for (uint r = 0; r < R; ++r) {
+        const float value = simd_sum(result[r]);
+        if (lane == 0) y[row + r] = bfloat(value);
+    }
+}
+
 // True for the gather (expert) specialization; dense projections bind no
 // expert ids or input stride and skip the slot arithmetic.
 constant bool qwen4_gather [[function_constant(0)]];

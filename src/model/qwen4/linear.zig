@@ -29,6 +29,7 @@ const row_kernels = [_][:0]const u8{
 const K = enum { qmv_fast, qmv_fast_pr, qmv, mma_32_1, mma_16_1, mma_16_2, qmm, qmm_aligned, splitk, splitk_aligned, splitk_accum };
 
 const Native = struct {
+    aligned: metal.Pipeline,
     wide: [7]metal.Pipeline, // 2..8 vectors per threadgroup
     qmv: metal.Pipeline,
     qmm: metal.Pipeline,
@@ -37,6 +38,8 @@ const Native = struct {
     tail64: metal.Pipeline,
 
     fn init(device: *metal.Device, library: metal.Library) !Native {
+        var aligned = try device.createPipeline(library, "qwen4_qmv_aligned");
+        errdefer aligned.destroy();
         var wide: [7]metal.Pipeline = undefined;
         inline for (0..wide.len) |i| {
             errdefer for (wide[0..i]) |*w| w.destroy();
@@ -52,6 +55,7 @@ const Native = struct {
         var tail32 = try device.createPipeline(library, "qwen4_qmm_nax_tail32");
         errdefer tail32.destroy();
         return .{
+            .aligned = aligned,
             .wide = wide,
             .qmv = qmv,
             .qmm = qmm,
@@ -62,6 +66,7 @@ const Native = struct {
     }
 
     fn deinit(self: *Native) void {
+        self.aligned.destroy();
         for (&self.wide) |*w| w.destroy();
         self.qmv.destroy();
         self.qmm.destroy();
@@ -122,6 +127,13 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, y: met
     if (q.experts != 1 or q.out_dim == 0 or !(fast or slow)) return error.UnsupportedQuantization;
     if (x.length < @as(usize, q.in_dim) * 2) return error.InputBufferTooSmall;
     if (y.length < @as(usize, q.out_dim) * 2) return error.OutputBufferTooSmall;
+    // The pair kernel uses a 32-bit element offset and has no partial
+    // output rows. Avoid clamping and slot arithmetic on dense projections.
+    if (fast and q.out_dim % 2 == 0 and @as(u64, q.in_dim) * q.out_dim <= std.math.maxInt(u32)) {
+        if (p.native) |native| {
+            return ws.cmd.dispatch1DWithThreadgroup(native.aligned, &.{ q.weight, q.scales, q.biases, x, y, try ws.u32buf(q.in_dim) }, q.out_dim / 2 * 32, 32);
+        }
+    }
     return dispatch(ws, if (fast) p.fast else p.slow, q, &.{}, x, y, 1);
 }
 
