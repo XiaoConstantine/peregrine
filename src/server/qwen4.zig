@@ -55,7 +55,7 @@ const Context = struct {
     connection_slots: Io.Semaphore,
     decode_lock: Io.Mutex = .init,
     /// The decode scratch, used under decode_lock.
-    pool: metal.ScratchPool = .{},
+    pools: [2]metal.ScratchPool = .{ .{}, .{} },
     /// Used under decode_lock.
     cache: PrefixCache,
 
@@ -104,7 +104,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .connection_slots = .{ .permits = options.max_active_connections },
         .cache = .{ .budget = options.prefix_cache_tokens },
     };
-    defer ctx.pool.deinit();
+    defer for (&ctx.pools) |*pl| pl.deinit();
     defer ctx.cache.deinit(ctx.gpa);
 
     const address = try net.IpAddress.parse(host, port);
@@ -524,18 +524,23 @@ pub const Sequence = struct {
     /// Greedy tokens into `out` until an EOS (not kept), `out` is full, or a
     /// stop sequence ends the output's tokens or the sink's text. Returns how
     /// many it wrote.
-    pub fn decode(self: *Sequence, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, out: []u32, stop_tokens: []const []const u32, sink: Sink) !usize {
-        var n: usize = 0;
-        var t = self.last;
-        while (n < out.len) {
-            t = try model.step(device, queue, pool, &self.state, t);
-            if (std.mem.indexOfScalar(u32, &eos, t) != null) break;
-            out[n] = t;
-            n += 1;
-            try sink.emit(sink.context, out[0..n]);
-            if (sink.stopped(sink.context) or stop_sequences.generatedEndsWith(out[0..n], stop_tokens)) break;
-        }
-        return n;
+    pub fn decode(self: *Sequence, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, out: []u32, stop_tokens: []const []const u32, sink: Sink) !usize {
+        if (out.len == 0) return 0;
+        var gen: struct {
+            out: []u32,
+            stop_tokens: []const []const u32,
+            sink: Sink,
+            n: usize = 0,
+            pub fn token(g: *@This(), t: u32) !bool {
+                if (std.mem.indexOfScalar(u32, &eos, t) != null) return false;
+                g.out[g.n] = t;
+                g.n += 1;
+                try g.sink.emit(g.sink.context, g.out[0..g.n]);
+                return g.n < g.out.len and !g.sink.stopped(g.sink.context) and !stop_sequences.generatedEndsWith(g.out[0..g.n], g.stop_tokens);
+            }
+        } = .{ .out = out, .stop_tokens = stop_tokens, .sink = sink };
+        try model.decode(device, queue, pools, &self.state, self.last, &gen);
+        return gen.n;
     }
 };
 
@@ -568,7 +573,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     out.cached = seq.cached;
 
     if (!params.stream) {
-        const n = try seq.decode(ctx.model, ctx.device, ctx.queue, &ctx.pool, gen, stop_tokens, out.sink());
+        const n = try seq.decode(ctx.model, ctx.device, ctx.queue, &ctx.pools, gen, stop_tokens, out.sink());
         const c = try out.finish(gen[0..n], ids.len, max_new, stop_tokens);
         return api_response.respondChatJsonOutput(gpa, req, c, .{
             .content = out.content.items,
@@ -586,7 +591,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     try api_response.writeSseRole(gpa, &stream, metadata);
     try api_response.flushSse(&stream);
     out.sse = .{ .stream = &stream, .metadata = metadata };
-    const n = seq.decode(ctx.model, ctx.device, ctx.queue, &ctx.pool, gen, stop_tokens, out.sink()) catch |e| {
+    const n = seq.decode(ctx.model, ctx.device, ctx.queue, &ctx.pools, gen, stop_tokens, out.sink()) catch |e| {
         return finishWithError(&stream, &ended, e);
     };
     finish(&out, gen[0..n], ids.len, max_new, params.stream_include_usage, stop_tokens) catch |e| {

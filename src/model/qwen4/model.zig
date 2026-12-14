@@ -1,7 +1,8 @@
 //! Qwen4-35B-A3B greedy generation on mlx-lm's generate_step schedule (mlx-lm
 //! qwen4_exp Model and the argmax sampler). `prefill` runs all prompt tokens
 //! but the last as calls of up to 2048 rows that only fill the caches;
-//! `step` feeds one token. Both run the embedding tiled to 4 hyper streams,
+//! `step` feeds one token, and `decode` runs steps, each encoded while the
+//! one before runs. Both run the embedding tiled to 4 hyper streams,
 //! 40 layers of hyper mix, GDN or sparse attention, inject, hyper mix, MoE,
 //! inject (PLE first on its layer); a step then adds the final mixer,
 //! lm_head, and argmax of logits - logsumexp(logits). A step is one command
@@ -370,28 +371,72 @@ pub const Model = struct {
     /// Feeds token `id` at the state's position and returns the greedy next
     /// token.
     pub fn step(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, id: u32) !u32 {
-        if (id >= inv.vocab) return error.InvalidToken;
+        var e = try self.encodeStep(device, queue, pool, s);
+        var pending = try self.submit(&e, s, id);
+        try pending.wait();
+        return s.next.slice(u32)[0];
+    }
+
+    /// Greedy decoding after `first`, the last token fed: passes each next
+    /// token to `context.token`, which returns whether to go on. While one
+    /// step runs, the next is encoded into the other pool, and only its
+    /// token's embedding and PLE rows wait for the result; the GPU would
+    /// otherwise idle for the whole encode between tokens. The tokens and
+    /// logits are step's.
+    pub fn decode(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, context: anytype) !void {
+        var e = try self.encodeStep(device, queue, &pools[0], s);
+        var pending = try self.submit(&e, s, first);
+        var i: usize = 1;
+        while (true) : (i ^= 1) {
+            var ahead: ?Encoded = null;
+            if (s.pos < s.capacity) ahead = self.encodeStep(device, queue, &pools[i], s) catch |err| {
+                pending.wait() catch {};
+                return err;
+            };
+            errdefer if (ahead) |*a| a.ws.abort();
+            try pending.wait();
+            if (!try context.token(s.next.slice(u32)[0])) {
+                if (ahead) |*a| a.ws.abort();
+                return;
+            }
+            var a = ahead orelse return error.ContextFull;
+            ahead = null;
+            pending = try self.submit(&a, s, s.next.slice(u32)[0]);
+        }
+    }
+
+    /// The step at the state's position, encoded before its token is known.
+    const Encoded = struct { ws: metal.Workspace, rows: [3]metal.Buffer, staged: metal.Buffer };
+
+    fn encodeStep(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State) !Encoded {
         if (s.pos >= s.capacity) return error.ContextFull;
-        const staged = try ple.gather(&self.tables, ple.nextRows(&s.ple, id));
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, pool);
         // About 3,000 scalar bindings per step would otherwise each take a
         // shared buffer.
         ws.reuse_scalars = true;
-        encode(&ws, self.pipelines, self.weights, self.embed, s, id, &staged) catch |err| {
-            ws.abort();
-            return err;
-        };
-        try ws.commitAndWait();
+        errdefer ws.abort();
+        const rows: [3]metal.Buffer = .{ try ws.valueBuf([embed_row]u8, undefined), try ws.valueBuf([embed_group_row]u8, undefined), try ws.valueBuf([embed_group_row]u8, undefined) };
+        const staged = try ws.valueBuf(ple.Staged, undefined);
+        try encode(&ws, self.pipelines, self.weights, s, rows, staged);
+        return .{ .ws = ws, .rows = rows, .staged = staged };
+    }
+
+    /// Writes token `id`'s rows into `e` and commits it. The position
+    /// advances now, so the next step can be encoded while this one runs.
+    fn submit(self: *const Model, e: *Encoded, s: *State, id: u32) !metal.PendingCommandBuffer {
+        errdefer e.ws.abort();
+        if (id >= inv.vocab) return error.InvalidToken;
+        try self.embed.stage(&.{id}, e.rows);
+        e.staged.slice(ple.Staged)[0] = try ple.gather(&self.tables, ple.nextRows(&s.ple, id));
         s.pos += 1;
-        return s.next.slice(u32)[0];
+        return e.ws.commitPooled();
     }
 };
 
-fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, embed: Embed, s: *State, id: u32, staged: *const ple.Staged) !void {
-    const rows: [3]metal.Buffer = .{ try ws.valueBuf([embed_row]u8, undefined), try ws.valueBuf([embed_group_row]u8, undefined), try ws.valueBuf([embed_group_row]u8, undefined) };
-    try embed.stage(&.{id}, rows);
+/// One token's step; `rows` and `staged` take its embedding and PLE rows
+/// before commit.
+fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, rows: [3]metal.Buffer, staged_buf: metal.Buffer) !void {
     try encodeEmbed(ws, p, rows, 1, s.hyper);
-    const staged_buf = try ws.valueBuf(ple.Staged, staged.*);
     // Layers come in groups of three GDN and one attention layer; only the
     // first group has PLE, so every later group allocates the same scratch.
     // Each group reuses the second group's buffers after the barrier that
@@ -578,6 +623,13 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     defer model.pipelines.deinit();
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
+    // Pools are 1.7 MB each; prefill keeps two more on the stack.
+    const pools = try gpa.create([2]metal.ScratchPool);
+    pools.* = .{ .{}, .{} };
+    defer {
+        for (pools) |*pl| pl.deinit();
+        gpa.destroy(pools);
+    }
 
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, parity_path, gpa, .limited(1 << 20));
     defer gpa.free(bytes);
@@ -607,18 +659,33 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
         var sha: std.crypto.hash.sha2.Sha256 = .init(.{});
         var next: u32 = undefined;
         if (batched) try model.prefill(&device, &queue, &s, ids);
-        for (ids[if (batched) ids.len - 1 else 0..]) |t| {
+        for (ids[if (batched) ids.len - 1 else 0 .. ids.len - 1]) |t| {
             next = try model.step(&device, &queue, &pool, &s, t);
             sha.update(s.logits.slice(u8)[0 .. inv.vocab * 2]);
         }
-        const ids_match = for (expected, 0..) |e, i| {
-            if (next != e.integer) {
-                std.debug.print("{s}: step {d} gives {d}, mlx-lm {d}\n", .{ case.key_ptr.*, i, next, e.integer });
-                break false;
+        // The server's pipelined decode, from the prompt's last token; the
+        // last step's logits count too.
+        var check: struct {
+            name: []const u8,
+            expected: []const std.json.Value,
+            logits: metal.Buffer,
+            sha: *std.crypto.hash.sha2.Sha256,
+            n: usize = 0,
+            ids_match: bool = true,
+            pub fn token(c: *@This(), t: u32) !bool {
+                c.sha.update(c.logits.slice(u8)[0 .. inv.vocab * 2]);
+                if (c.n == c.expected.len) return false;
+                if (t != c.expected[c.n].integer) {
+                    std.debug.print("{s}: step {d} gives {d}, mlx-lm {d}\n", .{ c.name, c.n, t, c.expected[c.n].integer });
+                    c.ids_match = false;
+                    return false;
+                }
+                c.n += 1;
+                return true;
             }
-            next = try model.step(&device, &queue, &pool, &s, next);
-            sha.update(s.logits.slice(u8)[0 .. inv.vocab * 2]);
-        } else true;
+        } = .{ .name = case.key_ptr.*, .expected = expected, .logits = s.logits, .sha = &sha };
+        try model.decode(&device, &queue, pools, &s, ids[ids.len - 1], &check);
+        const ids_match = check.ids_match;
         const hex = std.fmt.bytesToHex(sha.finalResult(), .lower);
         const logits_match = ids_match and std.mem.eql(u8, &hex, digest);
         if (ids_match and !logits_match) std.debug.print("{s}: ids match, logits digest {s} differs from mlx-lm's\n", .{ case.key_ptr.*, &hex });
@@ -658,21 +725,31 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
 
     // At the largest admitted capacity a sequence prefills one row (a route
     // every GPU class takes) and decodes, with
-    // a fresh decode pool and with the warm one; one token more is refused
+    // fresh decode pools and with the warm ones; one token more is refused
     // before any cache is allocated. Only where that capacity stays small.
     const max = model.maxCapacity(&device);
     if (max <= 1 << 17) {
         const before_refusal = device.memory.current;
         try std.testing.expectError(error.ContextTooLarge, model.initState(&device, @intCast(max + 1)));
         try std.testing.expectEqual(before_refusal, device.memory.current);
-        var fresh: metal.ScratchPool = .{};
-        defer fresh.deinit();
-        for ([_]*metal.ScratchPool{ &fresh, &pool }) |decode_pool| {
+        const fresh = try gpa.create([2]metal.ScratchPool);
+        fresh.* = .{ .{}, .{} };
+        defer {
+            for (fresh) |*pl| pl.deinit();
+            gpa.destroy(fresh);
+        }
+        for ([_]*[2]metal.ScratchPool{ fresh, pools }) |decode_pools| {
             var s = try model.initState(&device, @intCast(max));
             defer s.deinit();
             try model.prefill(&device, &queue, &s, &.{ 248319, 0 });
-            var t: u32 = 1;
-            for (0..3) |_| t = try model.step(&device, &queue, decode_pool, &s, t);
+            var three: struct {
+                n: u32 = 0,
+                pub fn token(c: *@This(), _: u32) !bool {
+                    c.n += 1;
+                    return c.n < 3;
+                }
+            } = .{};
+            try model.decode(&device, &queue, decode_pools, &s, 1, &three);
         }
     }
 
