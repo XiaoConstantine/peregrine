@@ -147,7 +147,8 @@ fn encodeMixImpl(
         const count = try ws.u32buf(rows);
         try gpu.dispatchRows(ws, pair.down, &.{ d.weight, d.scales, d.biases, normed, act, inject orelse act, count }, d.out_dim * 512, 512, groups);
         ws.barrier();
-        return gpu.dispatchRows(ws, pair.up, &.{ u.weight, u.scales, u.biases, act, normed, mixed, count }, hidden * 32, 64, groups);
+        // Four SIMD groups per threadgroup, two features per group.
+        return gpu.dispatchRows(ws, pair.up, &.{ u.weight, u.scales, u.biases, act, normed, mixed, count }, (hidden / 2) * 32, 128, groups);
     }
     const down = try ws.scratch(rows * hc.down.out_dim * 2);
     const act = try ws.scratch(rows * rank * 2);

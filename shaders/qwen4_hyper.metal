@@ -163,8 +163,9 @@ kernel void qwen4_hc_down_gate(
     }
 }
 
-// All four streams of one feature share the same 256 inputs. Keep the
-// slow QMV's eight values per lane and sum the four BF16 products in order.
+// A SIMD group produces two features for B tokens. Assign one lane
+// to each (token, feature, stream) so all four gates can run together.
+// Every dot still uses the slow QMV's eight values per lane.
 template<uint B>
 kernel void qwen4_hc_up_mix(
     device const uchar *w [[buffer(0)]],
@@ -178,30 +179,45 @@ kernel void qwen4_hc_up_mix(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    const uint d = tg.x * 2 + sg;
+    constexpr uint features = 2;
+    constexpr uint per_token = features * QWEN4_HC_STREAMS;
+    static_assert(B * per_token <= 32);
+    const uint d = (tg.x * 4 + sg) * features;
     const uint first = B == 1 ? tg.y : min(tg.y * B, count - B);
     const uint skip = tg.y * B - first;
-    bfloat output[B] = {};
     float xv[B][8], sum[B];
     for (uint b = 0; b < B; ++b)
         sum[b] = qwen4_load_x<8>(act + (first + b) * QWEN4_HC_RANK + lane * 8, xv[b]);
+
+    float selected = 0;
     for (uint s = 0; s < QWEN4_HC_STREAMS; ++s) {
-        const uint row = s * QWEN4_HIDDEN + d;
-        const uint base = row * QWEN4_HC_RANK + lane * 8;
-        const ushort2 bits = *((device const ushort2 *)(w + base / 2));
-        const float scale = scales[base / 64], bias = biases[base / 64];
-        for (uint b = 0; b < B; ++b) {
-            const float dot = qwen4_qdot_words<8>(bits, xv[b], scale, bias, sum[b]);
-            const bfloat up = bfloat(simd_sum(dot));
-            // Keep the multiply separate. A contracted add changes BF16 ties.
-            const bfloat product = qwen4_sigmoid(up) * normed[(first + b) * 8192 + row];
-            output[b] += product;
+        for (uint r = 0; r < features; ++r) {
+            const uint row = s * QWEN4_HIDDEN + d + r;
+            const uint base = row * QWEN4_HC_RANK + lane * 8;
+            const ushort2 bits = *((device const ushort2 *)(w + base / 2));
+            const float scale = scales[base / 64], bias = biases[base / 64];
+            for (uint b = 0; b < B; ++b) {
+                const float dot = qwen4_qdot_words<8>(bits, xv[b], scale, bias, sum[b]);
+                const float value = simd_sum(dot);
+                if (lane == b * per_token + r * QWEN4_HC_STREAMS + s) selected = value;
+            }
         }
     }
-    for (uint b = 0; b < B; ++b) {
-        if (lane == 0 && b >= skip)
-            mixed[(first + b) * QWEN4_HIDDEN + d] = output[b] * bfloat(1.0f / QWEN4_HC_STREAMS);
+
+    // Keep inactive lanes on a valid input. Shuffle the *rounded* BF16
+    // products and add in stream order, including the initial zero.
+    const uint b = min(lane / per_token, B - 1);
+    const uint feature = d + lane / QWEN4_HC_STREAMS % features;
+    const uint stream = lane % QWEN4_HC_STREAMS;
+    const uint row = (first + b) * 8192 + stream * QWEN4_HIDDEN + feature;
+    const bfloat product = qwen4_sigmoid(bfloat(selected)) * normed[row];
+    bfloat output = 0;
+    for (uint s = 0; s < QWEN4_HC_STREAMS; ++s) {
+        const ushort src = ushort(lane - stream + s);
+        output += as_type<bfloat>(simd_shuffle(as_type<ushort>(product), src));
     }
+    if (lane < B * per_token && stream == 0 && b >= skip)
+        mixed[(first + b) * QWEN4_HIDDEN + feature] = output * bfloat(1.0f / QWEN4_HC_STREAMS);
 }
 
 template [[host_name("qwen4_hc_down_gate_1")]] kernel decltype(qwen4_hc_down_gate<1>) qwen4_hc_down_gate<1>;
