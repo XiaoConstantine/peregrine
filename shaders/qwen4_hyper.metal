@@ -1,4 +1,4 @@
-#include "qwen4.h"
+#include "qwen4_qmv.h"
 
 // Qwen4 hyper connections (mlx-lm qwen4_exp GatedResidual and _inject) over
 // one or more rows. Each row's hyper state is 4 streams of 2048, stored as
@@ -118,4 +118,63 @@ kernel void qwen4_hc_inject_bf16(
     const uint r = i / (QWEN4_HC_STREAMS * cols);
     const bfloat4 scaled = y[r * cols + i % cols] * inject[i / cols];
     hyper[i] += scaled;
+}
+
+// One decode row. Each SIMD group handles one 512-element block of the
+// 8192-wide QMV. Add the 16 blocks in MLX's order before the lane reduction
+// and round the projection to BF16 before applying the gate.
+kernel void qwen4_hc_down_gate(
+    device const uchar *w [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device const bfloat *biases [[buffer(2)]],
+    device const bfloat *x [[buffer(3)]],
+    device bfloat *act [[buffer(4)]],
+    device bfloat *inject [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float partial[16][32];
+    float xv[16];
+    const uint k = sg * 512 + lane * 16;
+    const float sum = qwen4_load_x<16>(x + k, xv);
+    const uint base = row * 8192 + k;
+    partial[sg][lane] = qwen4_qdot<16>(w + base / 2, xv, scales[base / 64], biases[base / 64], sum);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    float y = 0;
+    for (uint block = 0; block < 16; ++block) y += partial[block][lane];
+    const bfloat v = bfloat(simd_sum(y)) / bfloat(QWEN4_HC_STREAMS);
+    if (lane == 0) {
+        if (row < QWEN4_HC_RANK) act[row] = qwen4_silu(v);
+        else inject[row - QWEN4_HC_RANK] = 2 * qwen4_sigmoid(v);
+    }
+}
+
+// All four streams of one feature share the same 256 inputs. Keep the
+// slow QMV's eight values per lane and sum the four BF16 products in order.
+kernel void qwen4_hc_up_mix(
+    device const uchar *w [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device const bfloat *biases [[buffer(2)]],
+    device const bfloat *act [[buffer(3)]],
+    device const bfloat *normed [[buffer(4)]],
+    device bfloat *mixed [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint d = tg * 2 + sg;
+    float xv[8];
+    const float sum = qwen4_load_x<8>(act + lane * 8, xv);
+    bfloat output = 0;
+    for (uint s = 0; s < QWEN4_HC_STREAMS; s++) {
+        const uint row = s * QWEN4_HIDDEN + d;
+        const uint base = row * QWEN4_HC_RANK + lane * 8;
+        const float dot = qwen4_qdot<8>(w + base / 2, xv, scales[base / 64], biases[base / 64], sum);
+        const bfloat up = bfloat(simd_sum(dot));
+        const bfloat product = qwen4_sigmoid(up) * normed[row];
+        output += product;
+    }
+    if (lane == 0) mixed[d] = output * bfloat(1.0f / QWEN4_HC_STREAMS);
 }

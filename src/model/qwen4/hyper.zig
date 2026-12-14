@@ -24,6 +24,8 @@ pub const Pipelines = struct {
     gate: metal.Pipeline,
     mix: metal.Pipeline,
     inject: metal.Pipeline,
+    down_gate: metal.Pipeline,
+    up_mix: metal.Pipeline,
     linear: linear.Pipelines,
 
     pub fn init(device: *metal.Device, library: metal.Library) !Pipelines {
@@ -37,7 +39,11 @@ pub const Pipelines = struct {
         errdefer mix.destroy();
         var inject = try device.createPipeline(library, "qwen4_hc_inject_bf16");
         errdefer inject.destroy();
-        return .{ .norm = norm, .inject_norm = inject_norm, .gate = gate, .mix = mix, .inject = inject, .linear = try linear.Pipelines.init(device, library) };
+        var down_gate = try device.createPipeline(library, "qwen4_hc_down_gate");
+        errdefer down_gate.destroy();
+        var up_mix = try device.createPipeline(library, "qwen4_hc_up_mix");
+        errdefer up_mix.destroy();
+        return .{ .down_gate = down_gate, .up_mix = up_mix, .norm = norm, .inject_norm = inject_norm, .gate = gate, .mix = mix, .inject = inject, .linear = try linear.Pipelines.init(device, library) };
     }
 
     pub fn deinit(self: *Pipelines) void {
@@ -46,6 +52,8 @@ pub const Pipelines = struct {
         self.gate.destroy();
         self.mix.destroy();
         self.inject.destroy();
+        self.down_gate.destroy();
+        self.up_mix.destroy();
         self.linear.deinit();
     }
 };
@@ -79,15 +87,25 @@ pub fn encodeMix(
     if (inject) |b| if (b.length < rows * streams * 2) return error.OutputBufferTooSmall;
 
     const normed = try ws.scratch(rows * width * 2);
-    const down = try ws.scratch(rows * hc.down.out_dim * 2);
-    const act = try ws.scratch(rows * rank * 2);
-    const up = try ws.scratch(rows * width * 2);
     const bindings = [_]metal.Buffer{ hyper, hc.norm, normed, try ws.f32buf(eps) };
     if (previous) |r| {
         if (r.y.length < rows * hidden * 2 or r.inject.length < rows * streams * 2) return error.InputBufferTooSmall;
         try ws.cmd.dispatch1DWithThreadgroup(p.inject_norm, &(bindings ++ [_]metal.Buffer{ r.y, r.inject }), rows * streams * norm_threads, norm_threads);
     } else try ws.cmd.dispatch1DWithThreadgroup(p.norm, &bindings, rows * streams * norm_threads, norm_threads);
     ws.barrier();
+    const d = hc.down;
+    const u = hc.up;
+    if (rows == 1 and p.linear.family.m5Ultra() and d.in_dim == width and
+        u.in_dim == rank and u.out_dim == width and d.experts == 1 and u.experts == 1)
+    {
+        const act = try ws.scratch(rank * 2);
+        try ws.cmd.dispatch1DWithThreadgroup(p.down_gate, &.{ d.weight, d.scales, d.biases, normed, act, inject orelse act }, d.out_dim * 512, 512);
+        ws.barrier();
+        return ws.cmd.dispatch1DWithThreadgroup(p.up_mix, &.{ u.weight, u.scales, u.biases, act, normed, mixed }, hidden * 32, 64);
+    }
+    const down = try ws.scratch(rows * hc.down.out_dim * 2);
+    const act = try ws.scratch(rows * rank * 2);
+    const up = try ws.scratch(rows * width * 2);
     try linear.encodeRows(ws, p.linear, hc.down, normed, rows, down);
     ws.barrier();
     // Without inject rows no gate thread writes buffer 2; `act` fills the slot.
