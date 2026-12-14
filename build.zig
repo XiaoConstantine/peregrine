@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the peregrine CLI");
     run_step.dependOn(&run_cmd.step);
 
-    // Measure just Qwen4 prefill, with no HTTP, decode, or prefix-cache hits.
+    // Time uncached prefill and greedy decode separately, without HTTP.
     const bench_mod = b.createModule(.{
         .root_source_file = b.path("src/qwen4_bench.zig"),
         .target = target,
@@ -57,7 +57,7 @@ pub fn build(b: *std.Build) void {
     const run_bench = b.addRunArtifact(bench);
     run_bench.step.dependOn(&install_metallib.step);
     if (b.args) |args| run_bench.addArgs(args);
-    b.step("bench-qwen4", "Benchmark uncached Qwen4 prompt processing").dependOn(&run_bench.step);
+    b.step("bench-qwen4", "Benchmark uncached Qwen4 prefill and greedy decode").dependOn(&run_bench.step);
 
     // `zig build fmt-check`
     const fmt = b.addFmt(.{ .paths = &.{ "src", "build.zig" }, .check = true });

@@ -1,6 +1,6 @@
 //! Time Model.prefill with the real checkpoint and a fresh state per run.
-//! The last prompt token goes through step outside the timer as in serve.
-//! Then, from that prompt, time serve's greedy decode of 128 tokens.
+//! Step the last prompt token outside the timer to check the first result.
+//! Then time 128 tokens of serial and pipelined decode from the same prompt.
 const std = @import("std");
 const metal = @import("runtime/metal.zig");
 const safetensors = @import("model/safetensors.zig");
@@ -64,12 +64,16 @@ pub fn main(init: std.process.Init) !void {
     var arch: [64]u8 = undefined;
     const f = model.pipelines.linear.family;
     print("GPU {s}, dispatch generation {d} class {c}, {d} runs after warmup\n", .{ device.architecture(&arch), f.gen, f.class, runs });
+    // Reserve room for decode and check the row count before computing
+    // rows + 1 or allocating the synthetic prompt.
+    const max_prompt = @min(model.maxCapacity(&device), max_tokens) -| decode_tokens;
     if (prompt) |ids| {
+        if (ids.len > max_prompt) return error.InvalidRows;
         return measure(init.io, &device, &queue, pool, pools, &model, ids, times);
     }
     for (args[3..]) |arg| {
         const rows = try std.fmt.parseInt(u32, arg, 10);
-        if (rows == 0) return error.InvalidRows;
+        if (rows == 0 or rows >= max_prompt) return error.InvalidRows;
         const ids = try gpa.alloc(u32, rows + 1);
         defer gpa.free(ids);
         var stream: Stream = .{ .s = 42 };
@@ -79,8 +83,6 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn measure(io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool, model: *const qwen4.Model, ids: []const u32, times: []f64) !void {
-    // The server's limit too; past it, attention sizes overflow u32.
-    if (ids.len + decode_tokens > @min(model.maxCapacity(device), max_tokens)) return error.InvalidRows;
     const rows: u32 = @intCast(ids.len - 1);
     const runs = times.len;
     var reference: [32]u8 = undefined;
@@ -122,7 +124,9 @@ fn measure(io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.
     for (0..2) |mode| for (0..2) |_| {
         var state = try model.initState(device, rows + 1 + decode_tokens);
         defer state.deinit();
-        try model.prefill(device, queue, &state, ids[0..rows]);
+        // prefill already leaves the last token for step or decode.
+        try model.prefill(device, queue, &state, ids);
+        if (state.pos != rows) return error.IncompletePrefill;
         var gen: struct {
             out: *[decode_tokens]u32,
             n: usize = 0,
@@ -138,6 +142,7 @@ fn measure(io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.
             while (try gen.token(try model.step(device, queue, pool, &state, t))) t = gen.out[gen.n - 1];
         } else try model.decode(device, queue, pools, &state, ids[rows], &gen);
         const ns = start.durationTo(Timestamp.now(io, .awake)).toNanoseconds();
+        if (gen.n != decode_tokens or gen.out[0] != next) return error.InconsistentDecode;
         ms_per_token[mode] = @as(f64, @floatFromInt(ns)) / 1e6 / decode_tokens;
         std.crypto.hash.sha2.Sha256.hash(state.logits.slice(u8), &logits[mode], .{});
     };

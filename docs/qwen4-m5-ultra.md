@@ -1,8 +1,7 @@
 # Qwen4 prefill on M5 Ultra
 
-Start the server with `./scripts/run-qwen4`. The startup log should include
-`GPU applegpu_g17d; Qwen4 kernels for generation 17 class d` and
-`qwen4 prefill uses M5 Ultra native Metal kernels (NAX)`.
+Start the server with `./scripts/run-qwen4`. The startup log should show
+`GPU applegpu_g17d` and `qwen4 prefill uses M5 Ultra native Metal kernels (NAX)`.
 An existing server keeps its original code until restarted. A nonempty
 `MLX_METAL_GPU_ARCH` overrides device detection, so unset any old
 `air64_v27` override before launching.
@@ -35,13 +34,38 @@ reports N rows. After timing, the benchmark processes the final token and
 checks the greedy token and SHA-256 digest of the full BF16 logits against
 the warmup. It also checks that temporary Metal buffers have been released.
 
+For each length, a separate decode benchmark starts from the same N
+prefilled rows. It feeds the last prompt token to `Model.step` or
+`Model.decode` and generates 128 tokens. Each mode runs once to warm up
+and once for timing, regardless of the prefill sample count. The benchmark
+checks the starting position and first generated token against the prefill
+run, then compares all 128 token IDs and the final logits across modes.
+
 ## Measurements
 
 Measured on one 64-core Apple M5 Ultra with 96 GiB of unified memory,
 macOS 27.2, Xcode 27.2 and Zig 0.16.0 in `ReleaseFast`. The checkpoint was
 `mlx-community/Qwen4-35B-A3B-4bit-text` at
-`a273992c21ffb7ce7fdfd67c360a6497d5bb364f`. Both builds used the same
-benchmark, five timed samples per row count, and no concurrent inference.
+`a273992c21ffb7ce7fdfd67c360a6497d5bb364f`. Each comparison used the same
+benchmark on both builds, five timed samples per row count, and no
+concurrent inference.
+
+### Native builds
+
+Both revisions below use `applegpu_g17d` and pipelined decode. The
+benchmark with the full prompt check ran against each revision's model
+and shaders. The first and final logits digests matched between builds
+at each length.
+
+| Prefill tokens | `635f888` median (ms) | `7d7ee24` median (ms) | `635f888` temporary MiB | `7d7ee24` temporary MiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 9.0 | 8.1 | 0.6 | 0.2 |
+| 128 | 43.7 | 33.4 | 141.5 | 25.5 |
+| 2,048 | 262.9 | 190.3 | 1,505.8 | 283.0 |
+| 4,096 | 529.1 | 390.2 | 1,533.8 | 283.0 |
+
+### Original compatibility build
+
 The original build was `67cbb6d` with the benchmark target and the thread
 address-space qualifiers needed to compile `mlx_gemm.metal` on this Xcode.
 It used `MLX_METAL_GPU_ARCH=air64_v27` as a compatibility override.
@@ -113,11 +137,28 @@ See [the MLX license](../shaders/LICENSE-MLX).
 
 ## Check numerical parity
 
+Use Zig 0.16.0 and full Xcode for the direct Zig commands. If the launcher
+installed Zig, add `$HOME/.cache/peregrine/zig-aarch64-macos-0.16.0` to the
+front of `PATH`. If the standalone Command Line Tools are selected, run
+`export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` first.
+
+For the M5 Ultra release check, use the existing `release-m5u.json` and
+`long2-m5u.json` generated on the target GPU. Point `GOLDENS` at their
+directory and `PEREGRINE_QWEN4_DIR` at the pinned checkpoint. Both runs
+should print a match for every case, including the long prompt restores.
+
+```sh
+unset MLX_METAL_GPU_ARCH
+export PEREGRINE_QWEN4_DIR=/path/to/Qwen4-35B-A3B-4bit-text
+GOLDENS=/path/to/native-goldens
+PEREGRINE_QWEN4_PARITY="$GOLDENS/release-m5u.json" zig build ci -Doptimize=ReleaseFast --summary all &&
+  PEREGRINE_QWEN4_PARITY="$GOLDENS/long2-m5u.json" zig build test -Doptimize=ReleaseFast --summary all
+```
+
+### Generate additional cases
+
 Use Python with MLX 0.32.5, mlx-lm at `9e1accb`, NumPy and tokenizers on
-the target Mac. Use Zig 0.16.0 and full Xcode for the Zig build. If your
-system uses the standalone Command Line Tools, set
-`export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` in the shell
-for the direct Zig command.
+the target Mac.
 
 ```sh
 unset MLX_METAL_GPU_ARCH

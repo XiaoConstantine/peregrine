@@ -37,7 +37,8 @@ passed to 'peregrine serve' and override the defaults.
 
 The bench command measures uncached prefill with resident weights. It runs
 one warmup per length, followed by RUNS timed samples (default 5 at 128,
-512, 2048 and 8192 rows). The final prompt token is outside the timer.
+512, 2048 and 8192 rows). The final prompt token starts a separate
+128-token decode benchmark, run both step by step and pipelined.
 Use --prompt-file to tokenize a local UTF-8 file without a chat template.
 EOF
 }
