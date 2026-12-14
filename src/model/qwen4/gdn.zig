@@ -127,16 +127,17 @@ pub fn encodeRows(
 pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearAttention, state: State, next: ?State, rows: u32, x: metal.Buffer, y: metal.Buffer) !void {
     const conv_state = state.conv;
     const recurrent_state = state.recurrent;
-    if (next) |dst| {
-        if (rows != 1 or !p.linear.family.m5Ultra() or la.in_a.in_dim != hidden or la.in_b.in_dim != hidden) return error.InvalidLinearAttention;
-        if (dst.conv.length < conv_state_bytes or dst.recurrent.length < recurrent_state_bytes) return error.OutputBufferTooSmall;
-    }
     // The kernels hard-code these shapes.
     if (la.in_qkv.out_dim != conv_dim or la.in_z.out_dim != value_dim or la.in_a.out_dim != v_heads or
         la.in_b.out_dim != v_heads or la.out_proj.in_dim != value_dim or la.out_proj.out_dim != hidden)
         return error.InvalidLinearAttention;
     if (rows == 0) return error.InvalidLinearAttention;
     if (conv_state.length < conv_state_bytes or recurrent_state.length < recurrent_state_bytes) return error.InputBufferTooSmall;
+
+    if (p.linear.family.m5Ultra() and rows == 1 and la.in_a.in_dim == hidden and la.in_b.in_dim == hidden) {
+        return encodeBatch(ws, p, la, &.{.{ .src = state, .dst = next }}, x, y);
+    }
+    if (next != null) return error.InvalidLinearAttention;
 
     const qkv = try ws.scratch(rows * conv_dim * 2);
     const z = try ws.scratch(rows * value_dim * 2);
@@ -151,48 +152,69 @@ pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearA
     const overlap_z = ultra and rows >= 128;
     try linear.encodeRows(ws, p.linear, la.in_qkv, x, rows, qkv);
     if (!overlap_z) try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
-    if (ultra and rows == 1 and la.in_a.in_dim == hidden and la.in_b.in_dim == hidden) {
-        const a = la.in_a;
-        const b = la.in_b;
-        try ws.cmd.dispatch1DWithThreadgroup(p.project_gates, &.{
-            a.weight, a.scales,     a.biases,   b.weight, b.scales, b.biases,
-            x,        la.a_log_f32, la.dt_bias, g,        beta,
-        }, v_heads * 32, 32);
-        ws.barrier();
-        const args = [_]metal.Buffer{ qkv, conv_state, la.conv_weight, conv, try ws.f32buf(qk_eps) };
-        if (next) |dst| {
-            try ws.cmd.dispatch1DWithThreadgroup(p.conv_norm_next, &(args ++ [_]metal.Buffer{dst.conv}), conv_dim / 4, 32);
-        } else try ws.cmd.dispatch1DWithThreadgroup(p.conv_norm, &args, conv_dim / 4, 32);
-    } else {
-        const a = try ws.scratch(rows * v_heads * 2);
-        const b = try ws.scratch(rows * v_heads * 2);
-        try linear.encodeRows(ws, p.linear, la.in_a, x, rows, a);
-        try linear.encodeRows(ws, p.linear, la.in_b, x, rows, b);
-        ws.barrier();
-        try ws.cmd.dispatch1DWithThreadgroup(p.conv, &.{ qkv, conv_state, la.conv_weight, conv, try ws.u32buf(rows) }, conv_dim * ((rows + 15) / 16), 128);
-        try ws.cmd.dispatch1D(p.gates, &.{ a, b, la.a_log_f32, la.dt_bias, g, beta, try ws.u32buf(rows * v_heads) }, rows * v_heads);
-        ws.barrier();
-        try ws.cmd.dispatch1DWithThreadgroup(p.qk_norm, &.{ conv, try ws.f32buf(qk_eps) }, rows * 2 * k_heads * 32, 32);
-    }
+    const a = try ws.scratch(rows * v_heads * 2);
+    const b = try ws.scratch(rows * v_heads * 2);
+    try linear.encodeRows(ws, p.linear, la.in_a, x, rows, a);
+    try linear.encodeRows(ws, p.linear, la.in_b, x, rows, b);
     ws.barrier();
-    if (ultra and rows == 1) {
-        // Eight lanes per value row, with all 128 rows of a head in
-        // the same threadgroup for the BF16 RMSNormGated input.
-        const threads = 8 * head_dim;
-        const args = [_]metal.Buffer{ conv, g, beta, recurrent_state, normed, try ws.u32buf(rows), z, la.norm, try ws.f32buf(eps) };
-        if (next) |dst| {
-            try ws.cmd.dispatch1DWithThreadgroup(p.recurrence_norm_next, &(args ++ [_]metal.Buffer{dst.recurrent}), v_heads * threads, threads);
-        } else try ws.cmd.dispatch1DWithThreadgroup(p.recurrence_norm, &args, v_heads * threads, threads);
-    } else {
-        const core = try ws.scratch(rows * value_dim * 2);
-        const lanes: u32 = if (ultra) 8 else 4;
-        try ws.cmd.dispatch1DWithThreadgroup(p.recurrence, &.{ conv, g, beta, recurrent_state, core, try ws.u32buf(rows) }, v_heads * head_dim * lanes, if (ultra) 256 else 64);
-        if (overlap_z) try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
-        ws.barrier();
-        try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(eps) }, rows * v_heads * 32, 32);
-    }
+    try ws.cmd.dispatch1DWithThreadgroup(p.conv, &.{ qkv, conv_state, la.conv_weight, conv, try ws.u32buf(rows) }, conv_dim * ((rows + 15) / 16), 128);
+    try ws.cmd.dispatch1D(p.gates, &.{ a, b, la.a_log_f32, la.dt_bias, g, beta, try ws.u32buf(rows * v_heads) }, rows * v_heads);
+    ws.barrier();
+    try ws.cmd.dispatch1DWithThreadgroup(p.qk_norm, &.{ conv, try ws.f32buf(qk_eps) }, rows * 2 * k_heads * 32, 32);
+    ws.barrier();
+    const core = try ws.scratch(rows * value_dim * 2);
+    const lanes: u32 = if (ultra) 8 else 4;
+    try ws.cmd.dispatch1DWithThreadgroup(p.recurrence, &.{ conv, g, beta, recurrent_state, core, try ws.u32buf(rows) }, v_heads * head_dim * lanes, if (ultra) 256 else 64);
+    if (overlap_z) try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
+    ws.barrier();
+    try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(eps) }, rows * v_heads * 32, 32);
     ws.barrier();
     try linear.encodeRows(ws, p.linear, la.out_proj, normed, rows, y);
+}
+
+pub const Stream = struct { src: State, dst: ?State };
+
+/// Batch the projections, then address each stream's two independent
+/// states. Neither convolution nor recurrence advances across streams.
+pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer) !void {
+    const rows: u32 = @intCast(streams.len);
+    const qkv = try ws.scratch(rows * conv_dim * 2);
+    const z = try ws.scratch(rows * value_dim * 2);
+    const conv = try ws.scratch(rows * conv_dim * 2);
+    const g = try ws.scratch(rows * v_heads * 4);
+    const beta = try ws.scratch(rows * v_heads * 2);
+    const normed = try ws.scratch(rows * value_dim * 2);
+
+    try linear.encodeBatch(ws, p.linear, la.in_qkv, x, rows, qkv);
+    try linear.encodeBatch(ws, p.linear, la.in_z, x, rows, z);
+    const a = la.in_a;
+    const b = la.in_b;
+    try gpu.dispatchRows(ws, p.project_gates, &.{
+        a.weight, a.scales,     a.biases,   b.weight, b.scales, b.biases,
+        x,        la.a_log_f32, la.dt_bias, g,        beta,
+    }, v_heads * 32, 32, rows);
+    ws.barrier();
+    for (streams, 0..) |stream, i| {
+        const args = [_]metal.Buffer{ qkv, stream.src.conv, la.conv_weight, conv, try ws.f32buf(qk_eps) };
+        if (stream.dst) |dst| {
+            if (dst.conv.length < conv_state_bytes or dst.recurrent.length < recurrent_state_bytes) return error.OutputBufferTooSmall;
+            try gpu.dispatchRow(ws, p.conv_norm_next, i, &(args ++ [_]metal.Buffer{dst.conv}), &.{ conv_dim * 2, 0, 0, conv_dim * 2, 0, 0 }, conv_dim / 4, 32);
+        } else {
+            std.debug.assert(rows == 1);
+            try ws.cmd.dispatch1DWithThreadgroup(p.conv_norm, &args, conv_dim / 4, 32);
+        }
+    }
+    ws.barrier();
+    // One 1024-thread group per value head for the fused RMSNormGated.
+    const threads = 8 * head_dim;
+    for (streams, 0..) |stream, i| {
+        const args = [_]metal.Buffer{ conv, g, beta, stream.src.recurrent, normed, try ws.u32buf(1), z, la.norm, try ws.f32buf(eps) };
+        if (stream.dst) |dst| {
+            try gpu.dispatchRow(ws, p.recurrence_norm_next, i, &(args ++ [_]metal.Buffer{dst.recurrent}), &.{ conv_dim * 2, v_heads * 4, v_heads * 2, 0, value_dim * 2, 0, value_dim * 2, 0, 0, 0 }, v_heads * threads, threads);
+        } else try ws.cmd.dispatch1DWithThreadgroup(p.recurrence_norm, &args, v_heads * threads, threads);
+    }
+    ws.barrier();
+    try linear.encodeBatch(ws, p.linear, la.out_proj, normed, rows, y);
 }
 
 test "gated deltanet decode matches mlx-lm bit for bit over three tokens" {

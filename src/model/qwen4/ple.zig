@@ -161,10 +161,19 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, s
 }
 
 pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, state: *const State, next: ?metal.Buffer, staged: metal.Buffer, rows: u32, hyper: metal.Buffer) !void {
-    if (next) |dst| if (dst.length < conv_state_bytes) return error.OutputBufferTooSmall;
+    return encodeBatch(ws, p, ple, &.{.{ .src = state.conv, .dst = next }}, staged, rows, hyper);
+}
+
+pub const Stream = struct { src: metal.Buffer, dst: ?metal.Buffer };
+
+/// A prefill spans time within one stream. A batch of decode steps has
+/// independent convolution states and one row per stream.
+pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, streams: []const Stream, staged: metal.Buffer, rows: u32, hyper: metal.Buffer) !void {
+    const batch = streams.len > 1;
+    if (streams.len == 0 or (batch and streams.len != rows)) return error.InvalidPle;
     if (ple.key_proj.out_dim != width or ple.key_proj.in_dim != hidden or ple.value_proj.out_dim != hidden or ple.value_proj.in_dim != hidden or rows == 0)
         return error.InvalidPle;
-    if (state.conv.length < conv_state_bytes or hyper.length < rows * width * 2 or staged.length < rows * @sizeOf(Staged)) return error.InputBufferTooSmall;
+    if (hyper.length < rows * width * 2 or staged.length < rows * @sizeOf(Staged)) return error.InputBufferTooSmall;
 
     const emb = try ws.scratch(rows * hidden * 2);
     const key = try ws.scratch(rows * width * 2);
@@ -177,8 +186,13 @@ pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, s
     try ws.cmd.dispatch1D(p.embed, &.{ staged, emb, try ws.u32buf(rows * heads * 64) }, rows * heads * 64);
     try rmsNorm(ws, p, hyper, ple.norm_query, query, rows);
     ws.barrier();
-    try linear.encodeRows(ws, p.linear, ple.key_proj, emb, rows, key);
-    try linear.encodeRows(ws, p.linear, ple.value_proj, emb, rows, value);
+    if (batch) {
+        try linear.encodeBatch(ws, p.linear, ple.key_proj, emb, rows, key);
+        try linear.encodeBatch(ws, p.linear, ple.value_proj, emb, rows, value);
+    } else {
+        try linear.encodeRows(ws, p.linear, ple.key_proj, emb, rows, key);
+        try linear.encodeRows(ws, p.linear, ple.value_proj, emb, rows, value);
+    }
     ws.barrier();
     try rmsNorm(ws, p, key, ple.norm_key, nkey, rows);
     ws.barrier();
@@ -186,10 +200,18 @@ pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, s
     ws.barrier();
     try rmsNorm(ws, p, gated, ple.norm_conv, normed, rows);
     ws.barrier();
-    const args = [_]metal.Buffer{ normed, state.conv, ple.conv_weight, gated, hyper, try ws.u32buf(rows) };
-    if (next) |dst| {
-        try ws.cmd.dispatch1DWithThreadgroup(p.conv_next, &(args ++ [_]metal.Buffer{dst}), width * 32, 128);
-    } else try ws.cmd.dispatch1DWithThreadgroup(p.conv, &args, width * 32, 128);
+    const tokens = try ws.u32buf(if (batch) 1 else rows);
+    for (streams, 0..) |stream, i| {
+        if (stream.src.length < conv_state_bytes) return error.InputBufferTooSmall;
+        const args = [_]metal.Buffer{ normed, stream.src, ple.conv_weight, gated, hyper, tokens };
+        if (stream.dst) |dst| {
+            if (dst.length < conv_state_bytes) return error.OutputBufferTooSmall;
+            try gpu.dispatchRow(ws, p.conv_next, i, &(args ++ [_]metal.Buffer{dst}), &.{ width * 2, 0, 0, width * 2, width * 2, 0, 0 }, width * 32, 128);
+        } else {
+            std.debug.assert(!batch);
+            try ws.cmd.dispatch1DWithThreadgroup(p.conv, &args, width * 32, 128);
+        }
+    }
 }
 
 test "the PLE gate sums its dot product as MLX does" {

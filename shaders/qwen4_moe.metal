@@ -19,12 +19,14 @@ kernel void qwen4_router_f32(
     device const bfloat *mat [[buffer(0)]],
     device const bfloat *x [[buffer(1)]],
     device float *logits [[buffer(2)]],
-    uint tg [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint simds [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    const uint row = tg * simds + sg;
+    const uint row = tg.x * simds + sg;
+    x += tg.y * 2048;
+    logits += tg.y * 256;
     mat += row * 2048;
     float result = 0;
     for (uint k = lane * 4; k < 2048; k += 128) {
@@ -222,12 +224,15 @@ kernel void qwen4_moe_pair(
     device const bfloat *x [[buffer(6)]],
     device bfloat *act [[buffer(7)]],
     device const uint *ids [[buffer(8), function_constant(qwen4_routed)]],
-    uint tg [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint simds [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    const uint out = tg * simds + sg;
+    const uint out = tg.x * simds + sg;
+    x += tg.y * 2048;
+    act += tg.y * (qwen4_routed ? QWEN4_TOP_K : 1) * 512;
+    if (qwen4_routed) ids += tg.y * QWEN4_TOP_K;
     const uint row = qwen4_routed ? ids[out / 512] * 512 + out % 512 : out;
     const bfloat2 v = qwen4_qmv_pair(gate, gs, gb, up, us, ub, x, row, lane);
     if (lane == 0) act[out] = qwen4_silu(v.x) * v.y;
@@ -245,13 +250,19 @@ kernel void qwen4_moe_down_combine(
     device const bfloat *shared [[buffer(6)]],
     device const bfloat *shared_gate [[buffer(7)]],
     device bfloat *y [[buffer(8)]],
-    uint tg [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint slot [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
     constexpr uint rows = 8;
     threadgroup bfloat routed[QWEN4_TOP_K][rows];
-    const uint out = tg * rows;
+    const uint out = tg.x * rows;
+    ids += tg.y * QWEN4_TOP_K;
+    act += tg.y * QWEN4_TOP_K * 512;
+    weights += tg.y * QWEN4_TOP_K;
+    shared += tg.y * 2048;
+    shared_gate += tg.y;
+    y += tg.y * 2048;
     const uint row = ids[slot] * 2048 + out;
     float xv[16];
     const float sum = qwen4_load_x<16>(act + slot * 512 + lane * 16, xv);

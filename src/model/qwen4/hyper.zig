@@ -80,6 +80,25 @@ pub fn encodeMix(
     inject: ?metal.Buffer,
     previous: ?Residual,
 ) !void {
+    return encodeMixImpl(ws, p, hc, rows, hyper, mixed, inject, previous, rows == 1);
+}
+
+/// Independent sequences follow the one-token mixer's QMV reductions.
+pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, hc: *const weights.HyperConnection, rows: u32, hyper: metal.Buffer, mixed: metal.Buffer, inject: ?metal.Buffer, previous: ?Residual) !void {
+    return encodeMixImpl(ws, p, hc, rows, hyper, mixed, inject, previous, true);
+}
+
+fn encodeMixImpl(
+    ws: *metal.Workspace,
+    p: Pipelines,
+    hc: *const weights.HyperConnection,
+    rows: u32,
+    hyper: metal.Buffer,
+    mixed: metal.Buffer,
+    inject: ?metal.Buffer,
+    previous: ?Residual,
+    decode: bool,
+) !void {
     const inject_rows: u32 = if (inject != null) streams else 0;
     if (hc.down.out_dim != rank + inject_rows or rows == 0) return error.InvalidHyperConnection;
     if (hyper.length < rows * width * 2) return error.InputBufferTooSmall;
@@ -95,13 +114,13 @@ pub fn encodeMix(
     ws.barrier();
     const d = hc.down;
     const u = hc.up;
-    if (rows == 1 and p.linear.family.m5Ultra() and d.in_dim == width and
+    if (decode and p.linear.family.m5Ultra() and d.in_dim == width and
         u.in_dim == rank and u.out_dim == width and d.experts == 1 and u.experts == 1)
     {
-        const act = try ws.scratch(rank * 2);
-        try ws.cmd.dispatch1DWithThreadgroup(p.down_gate, &.{ d.weight, d.scales, d.biases, normed, act, inject orelse act }, d.out_dim * 512, 512);
+        const act = try ws.scratch(rows * rank * 2);
+        try gpu.dispatchRows(ws, p.down_gate, &.{ d.weight, d.scales, d.biases, normed, act, inject orelse act }, d.out_dim * 512, 512, rows);
         ws.barrier();
-        return ws.cmd.dispatch1DWithThreadgroup(p.up_mix, &.{ u.weight, u.scales, u.biases, act, normed, mixed }, hidden * 32, 64);
+        return gpu.dispatchRows(ws, p.up_mix, &.{ u.weight, u.scales, u.biases, act, normed, mixed }, hidden * 32, 64, rows);
     }
     const down = try ws.scratch(rows * hc.down.out_dim * 2);
     const act = try ws.scratch(rows * rank * 2);

@@ -292,15 +292,19 @@ fn route(p: Pipelines, pos: u32) ?u32 {
     return sdpaBlocks(p.class, p.sparse_limits, sparse_keys);
 }
 
+const q_bytes = heads * head_dim * 2;
+const kv_bytes = kv_heads * head_dim * 2;
+
 /// Runs SDPA (including the two-pass merge if needed) over `n` keys of
 /// the caches: key i is row `rows[i]` (~0u: skipped) when `rows` is set,
 /// else row i. Both routes apply the output gate after BF16 rounding.
-fn attend(ws: *metal.Workspace, p: Pipelines, blocks: u32, q: metal.Buffer, qg: metal.Buffer, cache: Cache, n: u32, rows: ?metal.Buffer, gated: metal.Buffer) !void {
+fn attend(ws: *metal.Workspace, p: Pipelines, blocks: u32, q: metal.Buffer, qg: metal.Buffer, cache: Cache, n: u32, rows: ?metal.Buffer, gated: metal.Buffer, stream: usize) !void {
     const common = [_]metal.Buffer{ try ws.valueBuf(i32, @intCast(n)), try ws.u32buf(cache.capacity * head_dim), try ws.f32buf(1.0 / 16.0) };
     const used: usize = @intFromBool(rows != null);
     if (blocks == 0) {
         const args = [_]metal.Buffer{ q, cache.keys, cache.values, gated, try ws.valueBuf(i32, heads / kv_heads) } ++ common ++ [_]metal.Buffer{ qg, rows orelse q };
-        try ws.cmd.dispatch1DWithThreadgroup(if (rows == null) p.sdpa else p.sdpa_sparse, args[0 .. 9 + used], heads * 1024, 1024);
+        const strides = [_]usize{ q_bytes, 0, 0, q_bytes, 0, 0, 0, 0, q_bytes * 2, 0 };
+        try gpu.dispatchRow(ws, if (rows == null) p.sdpa else p.sdpa_sparse, stream, args[0 .. 9 + used], strides[0 .. 9 + used], heads * 1024, 1024);
         return;
     }
     const partials = try ws.scratch(heads * blocks * head_dim * 2);
@@ -308,9 +312,10 @@ fn attend(ws: *metal.Workspace, p: Pipelines, blocks: u32, q: metal.Buffer, qg: 
     const maxs = try ws.scratch(heads * blocks * 4);
     const count = try ws.valueBuf(i32, @intCast(blocks));
     const args = [_]metal.Buffer{ q, cache.keys, cache.values, partials, sums, maxs, count } ++ common ++ [_]metal.Buffer{rows orelse q};
-    try ws.cmd.dispatch1DWithThreadgroup(if (rows == null) p.sdpa_blocks else p.sdpa_blocks_sparse, args[0 .. 10 + used], kv_heads * blocks * 256, 256);
+    const strides = [_]usize{ q_bytes, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try gpu.dispatchRow(ws, if (rows == null) p.sdpa_blocks else p.sdpa_blocks_sparse, stream, args[0 .. 10 + used], strides[0 .. 10 + used], kv_heads * blocks * 256, 256);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.sdpa_merge, &.{ partials, sums, maxs, gated, count, qg }, heads * 1024, 1024);
+    try gpu.dispatchRow(ws, p.sdpa_merge, stream, &.{ partials, sums, maxs, gated, count, qg }, &.{ 0, 0, 0, q_bytes, 0, q_bytes * 2 }, heads * 1024, 1024);
 }
 
 /// Row r of `rows`: x + in_offset + r * in_stride normalized into
@@ -328,57 +333,74 @@ fn ropeRows(ws: *metal.Workspace, p: Pipelines, x: metal.Buffer, pos: i32, strid
     try ws.cmd.dispatch1D(p.rope, &.{ x, try ws.valueBuf(i32, pos), try ws.u32buf(stride), try ws.u32buf(base), try ws.f32buf(log2_theta), try ws.u32buf(rows), try ws.u32buf(per_pos) }, rows * 32);
 }
 
-fn copyRows(ws: *metal.Workspace, p: Pipelines, src: metal.Buffer, dst: metal.Buffer, width: u32, rows: u32, src_offset: u32, src_stride: u32, dst_stride: u32, dst_offset: u32) !void {
+pub fn copyRows(ws: *metal.Workspace, p: Pipelines, src: metal.Buffer, dst: metal.Buffer, width: u32, rows: u32, src_offset: u32, src_stride: u32, dst_stride: u32, dst_offset: u32) !void {
     try ws.cmd.dispatch1D(p.copy, &.{ src, dst, try ws.u32buf(width), try ws.u32buf(src_offset), try ws.u32buf(src_stride), try ws.u32buf(dst_stride), try ws.u32buf(dst_offset), try ws.u32buf(rows * width) }, rows * width);
 }
 
 /// y[2048] = attention(x[2048]) for the token at position `pos`, which the
 /// caches hold `pos` tokens before. Writes row `pos` of every cache.
 pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, x: metal.Buffer, y: metal.Buffer) !void {
+    return encodeBatch(ws, p, sa, &.{.{ .cache = cache, .pos = pos }}, x, y);
+}
+
+pub const Stream = struct { cache: Cache, pos: u32 };
+
+/// Share the five dense projections. Every stream still gets the exact
+/// attention route (including sparse selection) for its own prefix.
+pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer) !void {
     if (sa.q_proj.out_dim != heads * head_dim * 2 or sa.k_proj.out_dim != kv_heads * head_dim or
         sa.index_qk_proj.out_dim != (index_heads + 1) * index_dim or sa.o_proj.in_dim != heads * head_dim)
         return error.InvalidAttention;
-    if (pos >= cache.capacity) return error.ContextFull;
-    const blocks = route(p, pos) orelse return error.AttentionRouteNotPorted;
-    const sparse = pos + 1 > index_budget;
-    if (cache.keys.length < kv_heads * cache.capacity * head_dim * 2 or cache.values.length < kv_heads * cache.capacity * head_dim * 2 or
-        cache.index_keys.length < cache.capacity * index_dim * 2 or cache.index_values.length < cache.capacity * index_dim * 2)
-        return error.InputBufferTooSmall;
+    for (streams) |s| {
+        const cache = s.cache;
+        if (s.pos >= cache.capacity) return error.ContextFull;
+        if (route(p, s.pos) == null) return error.AttentionRouteNotPorted;
+        if (cache.keys.length < cache.capacity * kv_bytes or cache.values.length < cache.capacity * kv_bytes or
+            cache.index_keys.length < cache.capacity * index_dim * 2 or cache.index_values.length < cache.capacity * index_dim * 2)
+            return error.InputBufferTooSmall;
+    }
+    const count: u32 = @intCast(streams.len);
+    const qg = try ws.scratch(count * q_bytes * 2);
+    const k = try ws.scratch(count * kv_bytes);
+    const v = try ws.scratch(count * kv_bytes);
+    const iqk = try ws.scratch(count * (index_heads + 1) * index_dim * 2);
+    const q = try ws.scratch(count * q_bytes);
+    const iq = try ws.scratch(count * index_heads * index_dim * 2);
+    const gated = try ws.scratch(count * q_bytes);
 
-    const kv_stride = cache.capacity * head_dim;
-    const qg = try ws.scratch(heads * head_dim * 2 * 2);
-    const k = try ws.scratch(kv_heads * head_dim * 2);
-    const v = try ws.scratch(kv_heads * head_dim * 2);
-    const iqk = try ws.scratch((index_heads + 1) * index_dim * 2);
-    const q = try ws.scratch(heads * head_dim * 2);
-    const iq = try ws.scratch(index_heads * index_dim * 2);
-    const gated = try ws.scratch(heads * head_dim * 2);
-
-    try linear.encode(ws, p.linear, sa.q_proj, x, qg);
-    try linear.encode(ws, p.linear, sa.k_proj, x, k);
-    try linear.encode(ws, p.linear, sa.v_proj, x, v);
-    try linear.encode(ws, p.linear, sa.index_qk_proj, x, iqk);
+    try linear.encodeBatch(ws, p.linear, sa.q_proj, x, count, qg);
+    try linear.encodeBatch(ws, p.linear, sa.k_proj, x, count, k);
+    try linear.encodeBatch(ws, p.linear, sa.v_proj, x, count, v);
+    try linear.encodeBatch(ws, p.linear, sa.index_qk_proj, x, count, iqk);
     ws.barrier();
     const Params = extern struct { pos: u32, kv_stride: u32, eps: f32, log2_base: f32 };
-    const params = try ws.valueBuf(Params, .{ .pos = pos, .kv_stride = kv_stride, .eps = eps, .log2_base = log2_theta });
-    // Q and KV heads, the pooled key and (only when needed) the index queries.
-    const groups: u32 = heads + kv_heads + 1 + @as(u32, if (sparse) index_heads else 0);
-    try ws.cmd.dispatch1DWithThreadgroup(p.prepare_decode, &.{
-        qg, k,          v,            iqk,              sa.q_norm,          sa.k_norm, sa.index_k_norm, sa.index_q_norm,
-        q,  cache.keys, cache.values, cache.index_keys, cache.index_values, iq,        params,
-    }, groups * 64, 64);
-    ws.barrier();
-    if (sparse) {
-        const n_blocks = (pos + 1) / 4;
-        const scores = try ws.scratch(n_blocks * 4);
-        const rows = try ws.scratch(sparse_stride * 4);
-        try pickBlocks(ws, p, iq, cache.index_values, scores, rows, n_blocks, pos, 1);
-        try attend(ws, p, blocks, q, qg, cache, sparse_keys, rows, gated);
-    } else {
-        try attend(ws, p, blocks, q, qg, cache, pos + 1, null, gated);
+    for (streams, 0..) |s, i| {
+        const c = s.cache;
+        const params = try ws.valueBuf(Params, .{ .pos = s.pos, .kv_stride = c.capacity * head_dim, .eps = eps, .log2_base = log2_theta });
+        const groups: u32 = heads + kv_heads + 1 + @as(u32, if (s.pos + 1 > index_budget) index_heads else 0);
+        try gpu.dispatchRow(ws, p.prepare_decode, i, &.{
+            qg, k,      v,        iqk,          sa.q_norm,      sa.k_norm, sa.index_k_norm, sa.index_q_norm,
+            q,  c.keys, c.values, c.index_keys, c.index_values, iq,        params,
+        }, &.{
+            2 * q_bytes, kv_bytes, kv_bytes, (index_heads + 1) * index_dim * 2, 0, 0,                           0, 0,
+            q_bytes,     0,        0,        0,                                 0, index_heads * index_dim * 2, 0,
+        }, groups * 64, 64);
     }
     ws.barrier();
-    try linear.encode(ws, p.linear, sa.o_proj, gated, y);
+    for (streams, 0..) |s, i| {
+        const blocks = route(p, s.pos).?;
+        if (s.pos + 1 > index_budget) {
+            const n_blocks = (s.pos + 1) / 4;
+            const scores = try ws.scratch(n_blocks * 4);
+            const rows = try ws.scratch(sparse_stride * 4);
+            try pickBlocks(ws, p, iq, s.cache.index_values, scores, rows, n_blocks, s.pos, 1, @intCast(i));
+            try attend(ws, p, blocks, q, qg, s.cache, sparse_keys, rows, gated, i);
+        } else {
+            try attend(ws, p, blocks, q, qg, s.cache, s.pos + 1, null, gated, i);
+        }
+    }
+    ws.barrier();
+    try linear.encodeBatch(ws, p.linear, sa.o_proj, gated, count, y);
 }
 
 /// MLX's causal multi-row routes (scaled_dot_product_attention.cpp). The
@@ -426,7 +448,7 @@ fn softmaxGroup(keys: u32) u32 {
 
 const GemmParams = gpu.GemmParams;
 
-fn pickBlocks(ws: *metal.Workspace, p: Pipelines, iq: metal.Buffer, keys: metal.Buffer, scores: metal.Buffer, picked: metal.Buffer, n: u32, pos: u32, rows: u32) !void {
+fn pickBlocks(ws: *metal.Workspace, p: Pipelines, iq: metal.Buffer, keys: metal.Buffer, scores: metal.Buffer, picked: metal.Buffer, n: u32, pos: u32, rows: u32, input_row: u32) !void {
     // Each query is independent. Reuse the score matrix after selection.
     const batch: u32 = @intCast(scores.length / (n * @sizeOf(f32)));
     if (batch == 0) return error.OutputBufferTooSmall;
@@ -435,7 +457,7 @@ fn pickBlocks(ws: *metal.Workspace, p: Pipelines, iq: metal.Buffer, keys: metal.
     while (first < rows) : (first += batch) {
         const count = @min(rows - first, batch);
         const score_args = [_]metal.IndexedBuffer{
-            .{ .index = 0, .buffer = iq, .offset = first * index_heads * index_dim * 2 },
+            .{ .index = 0, .buffer = iq, .offset = (input_row + first) * index_heads * index_dim * 2 },
             .{ .index = 1, .buffer = keys },
             .{ .index = 2, .buffer = scores },
             .{ .index = 3, .buffer = try ws.u32buf(n) },
@@ -613,7 +635,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
             try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
             try ropeRows(ws, p, iq, @intCast(pos), index_dim, 0, rows * index_heads, index_heads);
             ws.barrier();
-            try pickBlocks(ws, p, iq, cache.index_values, scores, picked, n_blocks, pos, rows);
+            try pickBlocks(ws, p, iq, cache.index_values, scores, picked, n_blocks, pos, rows, 0);
             const bindings = [_]metal.IndexedBuffer{
                 .{ .index = 0, .buffer = q },
                 .{ .index = 1, .buffer = cache.keys },
@@ -798,7 +820,7 @@ test "the indexer picks blocks as MLX sums and orders their scores" {
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
     var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-    try pickBlocks(&ws, p, iq, keys, scores, rows, n, pos, queries);
+    try pickBlocks(&ws, p, iq, keys, scores, rows, n, pos, queries, 0);
     try ws.commitAndWait();
 
     for (0..queries) |r| {

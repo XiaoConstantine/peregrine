@@ -130,10 +130,14 @@ kernel void qwen4_hc_down_gate(
     device const bfloat *x [[buffer(3)]],
     device bfloat *act [[buffer(4)]],
     device bfloat *inject [[buffer(5)]],
-    uint row [[threadgroup_position_in_grid]],
+    uint2 group [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
+    const uint row = group.x;
+    x += group.y * 8192;
+    act += group.y * QWEN4_HC_RANK;
+    inject += group.y * QWEN4_HC_STREAMS;
     threadgroup float partial[16][32];
     float xv[16];
     const uint k = sg * 512 + lane * 16;
@@ -160,11 +164,14 @@ kernel void qwen4_hc_up_mix(
     device const bfloat *act [[buffer(3)]],
     device const bfloat *normed [[buffer(4)]],
     device bfloat *mixed [[buffer(5)]],
-    uint tg [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    const uint d = tg * 2 + sg;
+    const uint d = tg.x * 2 + sg;
+    act += tg.y * QWEN4_HC_RANK;
+    normed += tg.y * 8192;
+    mixed += tg.y * QWEN4_HIDDEN;
     float xv[8];
     const float sum = qwen4_load_x<8>(act + lane * 8, xv);
     bfloat output = 0;

@@ -30,6 +30,7 @@ const K = enum { qmv_fast, qmv_fast_pr, qmv, mma_32_1, mma_16_1, mma_16_2, qmm, 
 
 const Native = struct {
     aligned: metal.Pipeline,
+    batch: [3]metal.Pipeline,
     wide: [7]metal.Pipeline, // 2..8 vectors per threadgroup
     qmv: metal.Pipeline,
     qmm: metal.Pipeline,
@@ -40,6 +41,12 @@ const Native = struct {
     fn init(device: *metal.Device, library: metal.Library) !Native {
         var aligned = try device.createPipeline(library, "qwen4_qmv_aligned");
         errdefer aligned.destroy();
+        var batch: [3]metal.Pipeline = undefined;
+        inline for ([_]u32{ 2, 4, 8 }, 0..) |b, i| {
+            errdefer for (batch[0..i]) |*done| done.destroy();
+            batch[i] = try device.createPipeline(library, std.fmt.comptimePrint("qwen4_qmv_batch_{d}", .{b}));
+        }
+        errdefer for (&batch) |*b| b.destroy();
         var wide: [7]metal.Pipeline = undefined;
         inline for (0..wide.len) |i| {
             errdefer for (wide[0..i]) |*w| w.destroy();
@@ -56,6 +63,7 @@ const Native = struct {
         errdefer tail32.destroy();
         return .{
             .aligned = aligned,
+            .batch = batch,
             .wide = wide,
             .qmv = qmv,
             .qmm = qmm,
@@ -67,6 +75,7 @@ const Native = struct {
 
     fn deinit(self: *Native) void {
         self.aligned.destroy();
+        for (&self.batch) |*b| b.destroy();
         for (&self.wide) |*w| w.destroy();
         self.qmv.destroy();
         self.qmm.destroy();
@@ -135,6 +144,20 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, y: met
         }
     }
     return dispatch(ws, if (fast) p.fast else p.slow, q, &.{}, x, y, 1);
+}
+
+/// One decode row from each independent stream. Unlike encodeRows, the
+/// summation order never depends on how many other streams are active.
+pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, count: u32, y: metal.Buffer) !void {
+    if (count == 1) return encode(ws, p, q, x, y);
+    if (count == 0 or count > 8 or q.experts != 1 or q.out_dim == 0 or q.in_dim % 512 != 0 or
+        @as(u64, q.in_dim) * q.out_dim > std.math.maxInt(u32)) return error.UnsupportedQuantization;
+    if (x.length < @as(usize, count) * q.in_dim * 2) return error.InputBufferTooSmall;
+    if (y.length < @as(usize, count) * q.out_dim * 2) return error.OutputBufferTooSmall;
+    const native = p.native orelse return error.UnsupportedDevice;
+    const bucket: usize = if (count <= 2) 0 else if (count <= 4) 1 else 2;
+    const args = [_]metal.Buffer{ q.weight, q.scales, q.biases, x, y, try ws.u32buf(q.in_dim), try ws.u32buf(q.out_dim), try ws.u32buf(count) };
+    try ws.cmd.dispatch1DWithThreadgroup(native.batch[bucket], &args, ((q.out_dim + 1) / 2) * 32, 32);
 }
 
 /// MLX's gather_qmv_fast: slot i projects x + (i / x_group) * x_stride (in
@@ -367,6 +390,35 @@ test "multi-row projections match mlx-lm bit for bit at every route boundary" {
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
 
+    // Independent streams use the single-token reduction for every
+    // batch width. Include the one-row shared expert gate and a partial
+    // output pair. Check all BF16 words against isolated dispatches.
+    if (f.m5Ultra()) {
+        var buffers: inputs.Buffers = .{ .device = &device };
+        defer buffers.deinit();
+        var batch_rng: inputs.Stream = .{ .s = 0xB47C };
+        for ([_]u32{ 1, 127, 2048 }, [_]u32{ 2048, 512, 4096 }) |n, k| {
+            const q = try buffers.q4(&batch_rng, 1, n, k);
+            const x = try buffers.bf16(&batch_rng, 8 * k, 125, 4, null);
+            const y = try buffers.alloc(8 * n * 2);
+            const one = try buffers.alloc(k * 2);
+            const out = try buffers.alloc(n * 2);
+            const expected = try buffers.alloc(8 * n * 2);
+            for (0..8) |row| {
+                @memcpy(one.slice(u16), x.slice(u16)[row * k ..][0..k]);
+                var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+                try encode(&ws, p, q, one, out);
+                try ws.commitAndWait();
+                @memcpy(expected.slice(u16)[row * n ..][0..n], out.slice(u16));
+            }
+            for (2..9) |count| {
+                var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+                try encodeBatch(&ws, p, q, x, @intCast(count), y);
+                try ws.commitAndWait();
+                try std.testing.expectEqualSlices(u16, expected.slice(u16)[0 .. count * n], y.slice(u16)[0 .. count * n]);
+            }
+        }
+    }
     // The draw order and digests match testdata/linear_rows_golden.py. Row
     // counts sit on both sides of each switch between qmv, qmv_mma (32- and
     // 16-wide tiles), split-K qmm (with a second row tile at 33) and the

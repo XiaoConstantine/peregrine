@@ -90,3 +90,28 @@ test "families parse and NAX as MLX reads them" {
         try std.testing.expectEqual(std.mem.eql(u8, c[0], "applegpu_g17d"), f.m5Ultra());
     }
 }
+
+/// Repeat an independent one-token grid along the y axis. The shader
+/// indexes packed activations by y and shares weights across all rows.
+pub fn dispatchRows(ws: *metal.Workspace, pipeline: metal.Pipeline, buffers: []const metal.Buffer, threads: usize, group: usize, count: u32) !void {
+    std.debug.assert(threads % group == 0);
+    if (count == 1) return ws.cmd.dispatch1DWithThreadgroup(pipeline, buffers, threads, group);
+    var args: [16]metal.IndexedBuffer = undefined;
+    if (buffers.len > args.len) return error.TooManyBuffers;
+    for (buffers, 0..) |b, i| args[i] = .{ .index = i, .buffer = b };
+    try ws.cmd.dispatchThreadgroups3D(pipeline, args[0..buffers.len], .{ .x = threads / group, .y = count }, .{ .x = group });
+}
+
+/// Bind one stream's row of a packed activation matrix. Parameters and
+/// private per-sequence caches have zero byte stride.
+pub fn dispatchRow(ws: *metal.Workspace, pipeline: metal.Pipeline, row: usize, buffers: []const metal.Buffer, strides: []const usize, threads: usize, group: usize) !void {
+    std.debug.assert(buffers.len == strides.len and threads % group == 0);
+    if (row == 0) return ws.cmd.dispatch1DWithThreadgroup(pipeline, buffers, threads, group);
+    var args: [16]metal.IndexedBuffer = undefined;
+    if (buffers.len > args.len) return error.TooManyBuffers;
+    for (buffers, strides, 0..) |b, stride, i| {
+        if (stride * (row + 1) > b.length) return error.InputBufferTooSmall;
+        args[i] = .{ .index = i, .buffer = b, .offset = row * stride };
+    }
+    try ws.cmd.dispatchThreadgroups3D(pipeline, args[0..buffers.len], .{ .x = threads / group, .y = 1, .z = 1 }, .{ .x = group, .y = 1, .z = 1 });
+}

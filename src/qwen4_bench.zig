@@ -18,12 +18,18 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 4) {
-        print("usage: zig build bench-qwen4 -Doptimize=ReleaseFast -- DIR RUNS (ROWS [ROWS ...] | --prompt-file FILE)\n", .{});
+        print("usage: zig build bench-qwen4 -Doptimize=ReleaseFast -- DIR RUNS ([--batch N] ROWS [ROWS ...] | --prompt-file FILE)\n", .{});
         return error.Usage;
     }
     const runs = try std.fmt.parseInt(u16, args[2], 10);
     if (runs == 0) return error.Usage;
     const times = try arena.alloc(f64, runs);
+    const batch: usize = if (std.mem.eql(u8, args[3], "--batch")) blk: {
+        if (args.len < 6) return error.Usage;
+        const n = try std.fmt.parseInt(usize, args[4], 10);
+        if (n == 0 or n > qwen4.max_batch) return error.InvalidBatch;
+        break :blk n;
+    } else 0;
     const gpa = init.gpa;
     const prompt = if (std.mem.eql(u8, args[3], "--prompt-file")) blk: {
         if (args.len != 5) return error.Usage;
@@ -66,9 +72,14 @@ pub fn main(init: std.process.Init) !void {
         if (ids.len > max_prompt) return error.InvalidRows;
         return measure(init.io, &device, &queue, pool, pools, &model, ids, times);
     }
-    for (args[3..]) |arg| {
+    if (batch != 0 and model.resident == null) return error.BatchRequiresGpuLookup;
+    for (args[if (batch == 0) @as(usize, 3) else 5..]) |arg| {
         const rows = try std.fmt.parseInt(u32, arg, 10);
         if (rows == 0 or rows >= max_prompt) return error.InvalidRows;
+        if (batch != 0) {
+            try measureBatch(gpa, init.io, &device, &queue, pool, pools, &model, rows, batch, times);
+            continue;
+        }
         const ids = try gpa.alloc(u32, rows + 1);
         defer gpa.free(ids);
         var stream: Stream = .{ .s = 42 };
@@ -144,5 +155,79 @@ fn measure(io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.
     if (!std.mem.eql(u32, &tokens[0], &tokens[1]) or !std.mem.eql(u8, &logits[0], &logits[1])) return error.InconsistentDecode;
     print("  decode {d} tokens: {d:.3} ms/token step by step, {d:.3} pipelined ({d:.1} tok/s), logits={x}\n", .{
         decode_tokens, ms_per_token[0], ms_per_token[1], 1e3 / ms_per_token[1], &logits[1],
+    });
+}
+
+/// Measure steady-state decode at a fixed concurrency. Distinct prompts
+/// use seeds 42.., and every run checks each stream against isolated steps.
+fn measureBatch(gpa: std.mem.Allocator, io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool, model: *const qwen4.Model, rows: u32, width: usize, times: []f64) !void {
+    const Case = struct {
+        ids: []u32,
+        tokens: [decode_tokens]u32,
+        logits: [32]u8,
+        state: qwen4.State,
+        stream: qwen4.DecodeStream,
+    };
+    const cases = try gpa.alloc(Case, width);
+    defer gpa.free(cases);
+    const prompts = try gpa.alloc(u32, width * (rows + 1));
+    defer gpa.free(prompts);
+    const capacity = rows + decode_tokens;
+    for (cases, 0..) |*c, i| {
+        c.ids = prompts[i * (rows + 1) ..][0 .. rows + 1];
+        var rng: Stream = .{ .s = 42 + i };
+        for (c.ids) |*id| id.* = @intCast(rng.next() % 32000);
+        var state = try model.initState(device, capacity);
+        defer state.deinit();
+        try model.prefill(device, queue, &state, c.ids);
+        var token = c.ids[rows];
+        for (&c.tokens) |*out| {
+            token = try model.step(device, queue, pool, &state, token);
+            out.* = token;
+        }
+        std.crypto.hash.sha2.Sha256.hash(state.logits.slice(u8), &c.logits, .{});
+    }
+    for (0..times.len + 1) |run| {
+        var streams: [qwen4.max_batch]*qwen4.DecodeStream = undefined;
+        var initialized: usize = 0;
+        defer for (cases[0..initialized]) |*c| {
+            c.stream.deinit();
+            c.state.deinit();
+        };
+        for (cases, 0..) |*c, i| {
+            c.state = try model.initState(device, capacity);
+            errdefer c.state.deinit();
+            try model.prefill(device, queue, &c.state, c.ids);
+            c.stream = try qwen4.DecodeStream.init(device, &c.state, c.ids[rows]);
+            streams[i] = &c.stream;
+            initialized += 1;
+        }
+        const start = Timestamp.now(io, .awake);
+        var pending = try model.submitBatch(device, queue, &pools[0], streams[0..width]);
+        for (0..decode_tokens) |t| {
+            var ahead: ?metal.PendingCommandBuffer = null;
+            if (t + 1 < decode_tokens) {
+                ahead = model.submitBatch(device, queue, &pools[(t + 1) % 2], streams[0..width]) catch |err| {
+                    pending.wait() catch {};
+                    return err;
+                };
+            }
+            errdefer if (ahead) |*cmd| cmd.wait() catch {};
+            try pending.wait();
+            for (cases) |*c| if (c.stream.accept() != c.tokens[t]) return error.InconsistentDecode;
+            if (ahead) |cmd| pending = cmd;
+        }
+        const ns = start.durationTo(Timestamp.now(io, .awake)).toNanoseconds();
+        if (run != 0) times[run - 1] = @as(f64, @floatFromInt(ns)) / 1e6 / decode_tokens;
+        for (cases) |c| {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(c.state.logits.slice(u8), &digest, .{});
+            if (!std.mem.eql(u8, &c.logits, &digest)) return error.InconsistentLogits;
+        }
+    }
+    std.mem.sort(f64, times, {}, std.sort.asc(f64));
+    const ms = (times[(times.len - 1) / 2] + times[times.len / 2]) / 2;
+    print("{d} rows, batch {d}, {d} tokens per stream: {d:.3} ms/round median [{d:.3}, {d:.3}], {d:.1} tok/s aggregate, {d:.1} per stream, tokens and final logits match\n", .{
+        rows, width, decode_tokens, ms, times[0], times[times.len - 1], 1e3 * @as(f64, @floatFromInt(width)) / ms, 1e3 / ms,
     });
 }

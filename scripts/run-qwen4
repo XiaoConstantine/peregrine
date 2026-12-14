@@ -11,7 +11,7 @@ usage() {
   cat >&2 <<EOF
 usage:
   scripts/run-qwen4 [serve] [--repo DIR] [--host HOST] [--port PORT] [--setup-only] [--dry-run] [SERVE_FLAGS...]
-  scripts/run-qwen4 bench [--repo DIR] [--dry-run] [RUNS ROWS ...]
+  scripts/run-qwen4 bench [--repo DIR] [--dry-run] [--batch N] [RUNS ROWS ...]
   scripts/run-qwen4 bench [--repo DIR] [--dry-run] --prompt-file FILE [RUNS]
 
 Sets up what is missing, builds ReleaseFast, and serves Qwen4-35B-A3B on an
@@ -40,6 +40,8 @@ one warmup per length, followed by RUNS timed samples (default 5 at 128,
 512, 2048 and 8192 rows). The final prompt token starts a separate
 128-token decode benchmark, run both step by step and pipelined.
 Use --prompt-file to tokenize a local UTF-8 file without a chat template.
+With --batch N, measure 1 to 8 independent GPU decode streams with distinct
+synthetic prompts and check their tokens and final logits against serial runs.
 EOF
 }
 
@@ -129,6 +131,7 @@ main() {
   local host="127.0.0.1"
   local port="8080"
   local prompt_file=""
+  local batch=""
   local setup_only="0"
   local dry_run="0"
   local extra=()
@@ -137,6 +140,12 @@ main() {
       --repo)
         [[ $# -ge 2 ]] || die "--repo requires a value"
         repo="$2"
+        shift 2
+        ;;
+      --batch)
+        [[ "$action" == bench ]] || die "--batch applies only to bench"
+        [[ $# -ge 2 && "$2" =~ ^[1-8]$ ]] || die "--batch expects a width from 1 to 8"
+        batch="$2"
         shift 2
         ;;
       --prompt-file)
@@ -194,7 +203,10 @@ main() {
       [[ "$number" =~ ^[1-9][0-9]*$ ]] || die "bench expects positive integer arguments"
     done
     if [[ -n "$prompt_file" ]]; then
+      [[ -z "$batch" ]] || die "--batch needs synthetic prompt lengths"
       extra+=(--prompt-file "$prompt_file")
+    elif [[ -n "$batch" ]]; then
+      extra=("${extra[0]}" --batch "$batch" "${extra[@]:1}")
     fi
   fi
   if [[ -n "$repo" ]]; then

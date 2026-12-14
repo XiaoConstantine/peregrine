@@ -84,9 +84,13 @@ kernel void qwen4_gdn_project_gates(
     device const bfloat *dt_bias [[buffer(8)]],
     device float *g [[buffer(9)]],
     device bfloat *beta [[buffer(10)]],
-    uint head [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
+    const uint head = tg.x;
+    x += tg.y * 2048;
+    g += tg.y * QWEN4_GDN_V_HEADS;
+    beta += tg.y * QWEN4_GDN_V_HEADS;
     const bfloat2 v = qwen4_qmv_pair(a, as, ab, b, bs, bb, x, head, lane);
     if (lane == 0) {
         g[head] = qwen4_decay(v.x, a_log[head], dt_bias[head]);

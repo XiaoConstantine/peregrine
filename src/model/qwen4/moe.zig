@@ -210,7 +210,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
         moe.shared_up_proj.out_dim == inter and moe.up_proj.in_dim == hidden and moe.up_proj.out_dim == inter and
         moe.down_proj.in_dim == inter and moe.down_proj.out_dim == hidden)
     {
-        if (p.native) |native| return encodeDecode(ws, p, native, moe, x, y);
+        if (p.native != null) return encodeBatch(ws, p, moe, x, 1, y);
     }
     const logits = try ws.scratch(rows * experts * 4);
     const ids = try ws.scratch(slots * 4);
@@ -291,32 +291,33 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
 
 // Only the routed expert depends on the router. Overlap shared SwiGLU
 // and its down projection with routing and top-k respectively.
-fn encodeDecode(ws: *metal.Workspace, p: Pipelines, native: Native, moe: *const weights.Moe, x: metal.Buffer, y: metal.Buffer) !void {
+pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, count: u32, y: metal.Buffer) !void {
+    const native = p.native orelse return error.UnsupportedDevice;
     const experts = 256;
     const inter = 512;
-    const logits = try ws.scratch(experts * 4);
-    const ids = try ws.scratch(top_k * 4);
-    const probs = try ws.scratch(top_k * 4);
-    const sh_act = try ws.scratch(inter * 2);
-    const sh_scale = try ws.scratch(2);
-    const shared = try ws.scratch(hidden * 2);
-    const act = try ws.scratch(top_k * inter * 2);
+    const logits = try ws.scratch(count * experts * 4);
+    const ids = try ws.scratch(count * top_k * 4);
+    const probs = try ws.scratch(count * top_k * 4);
+    const sh_act = try ws.scratch(count * inter * 2);
+    const sh_scale = try ws.scratch(count * 2);
+    const shared = try ws.scratch(count * hidden * 2);
+    const act = try ws.scratch(count * top_k * inter * 2);
 
     const sg = moe.shared_gate_proj;
     const su = moe.shared_up_proj;
     const g = moe.gate_proj;
     const u = moe.up_proj;
     const d = moe.down_proj;
-    try ws.cmd.dispatch1DWithThreadgroup(p.router, &.{ moe.router, x, logits }, experts * 32, 64);
-    try ws.cmd.dispatch1DWithThreadgroup(native.shared_pair, &.{ sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases, x, sh_act }, inter * 32, 64);
-    try linear.encode(ws, p.linear, moe.shared_expert_gate, x, sh_scale);
+    try gpu.dispatchRows(ws, p.router, &.{ moe.router, x, logits }, experts * 32, 64, count);
+    try gpu.dispatchRows(ws, native.shared_pair, &.{ sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases, x, sh_act }, inter * 32, 64, count);
+    try linear.encodeBatch(ws, p.linear, moe.shared_expert_gate, x, count, sh_scale);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.topk, &.{ logits, ids, probs, try ws.u32buf(experts) }, 32, 32);
-    try linear.encode(ws, p.linear, moe.shared_down_proj, sh_act, shared);
+    try ws.cmd.dispatch1DWithThreadgroup(p.topk, &.{ logits, ids, probs, try ws.u32buf(experts) }, count * 32, 32);
+    try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(native.routed_pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, x, act, ids }, top_k * inter * 32, 64);
+    try gpu.dispatchRows(ws, native.routed_pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, x, act, ids }, top_k * inter * 32, 64, count);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(native.down_combine, &.{ d.weight, d.scales, d.biases, ids, act, probs, shared, sh_scale, y }, hidden / 8 * top_k * 32, top_k * 32);
+    try gpu.dispatchRows(ws, native.down_combine, &.{ d.weight, d.scales, d.biases, ids, act, probs, shared, sh_scale, y }, hidden / 8 * top_k * 32, top_k * 32, count);
 }
 
 // Rounding each expert up can add at most one tile per boundary.

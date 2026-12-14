@@ -91,6 +91,56 @@ kernel void qwen4_qmv_aligned(
     }
 }
 
+// Independent decode streams share weights. Each stream keeps its own
+// qmv_fast accumulator, 16 values per lane and increasing 512-wide blocks.
+// In particular, never switch to the prefill QMM for a larger batch.
+template<uint B>
+kernel void qwen4_qmv_batch(
+    device const ushort4 *w [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device const bfloat *biases [[buffer(2)]],
+    device const bfloat *x [[buffer(3)]],
+    device bfloat *y [[buffer(4)]],
+    constant uint &k [[buffer(5)]],
+    constant uint &n [[buffer(6)]],
+    constant uint &count [[buffer(7)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint R = 2;
+    const uint col = tg * R;
+    float result[B][R] = {};
+    for (uint base = lane * 16; base < k; base += 512) {
+        ushort4 bits[R];
+        float scale[R], bias[R];
+        for (uint r = 0; r < R; ++r) {
+            const uint off = min(col + r, n - 1) * k + base;
+            bits[r] = w[off / 16];
+            scale[r] = float(scales[off / 64]);
+            bias[r] = float(biases[off / 64]);
+        }
+        #pragma clang loop unroll(full)
+        for (uint b = 0; b < B; ++b) {
+            if (b >= count) continue;
+            float xv[16];
+            const float sum = qwen4_load_x<16>(x + b * k + base, xv);
+            for (uint r = 0; r < R; ++r)
+                result[b][r] += qwen4_qdot_words<16>(bits[r], xv, scale[r], bias[r], sum);
+        }
+    }
+    for (uint b = 0; b < B; ++b) {
+        if (b >= count) continue;
+        for (uint r = 0; r < R; ++r) {
+            const float value = simd_sum(result[b][r]);
+            if (lane == 0 && col + r < n) y[b * n + col + r] = bfloat(value);
+        }
+    }
+}
+
+template [[host_name("qwen4_qmv_batch_2")]] kernel decltype(qwen4_qmv_batch<2>) qwen4_qmv_batch<2>;
+template [[host_name("qwen4_qmv_batch_4")]] kernel decltype(qwen4_qmv_batch<4>) qwen4_qmv_batch<4>;
+template [[host_name("qwen4_qmv_batch_8")]] kernel decltype(qwen4_qmv_batch<8>) qwen4_qmv_batch<8>;
+
 // True for the gather (expert) specialization; dense projections bind no
 // expert ids or input stride and skip the slot arithmetic.
 constant bool qwen4_gather [[function_constant(0)]];

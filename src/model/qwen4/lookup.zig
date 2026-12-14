@@ -5,6 +5,7 @@ const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
 const inv = @import("inventory.zig");
 const ple = @import("ple.zig");
+const gpu = @import("gpu.zig");
 
 const Params = extern struct {
     multipliers: [3]u64,
@@ -70,9 +71,13 @@ pub const Tables = struct {
 
     pub fn encode(self: *const Tables, ws: *metal.Workspace, input: metal.Buffer, next: metal.Buffer, hyper: metal.Buffer) !metal.Buffer {
         const staged = try ws.scratch(@sizeOf(ple.Staged));
-        const args = self.buffers ++ [_]metal.Buffer{ input, next, hyper, staged, try ws.valueBuf(Params, layout.params) };
-        try ws.cmd.dispatch1DWithThreadgroup(self.lookup, &args, inv.hidden / 2, 32);
+        try self.encodeRow(ws, input, next, hyper, staged, 0);
         ws.barrier();
         return staged;
+    }
+
+    pub fn encodeRow(self: *const Tables, ws: *metal.Workspace, input: metal.Buffer, next: metal.Buffer, hyper: metal.Buffer, staged: metal.Buffer, row: usize) !void {
+        const args = self.buffers ++ [_]metal.Buffer{ input, next, hyper, staged, try ws.valueBuf(Params, layout.params) };
+        try gpu.dispatchRow(ws, self.lookup, row, &args, &.{ 0, 0, 0, 0, 0, 0, 0, 0, inv.hc_dim * 2, @sizeOf(ple.Staged), 0 }, inv.hidden / 2, 32);
     }
 };

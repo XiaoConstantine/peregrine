@@ -273,6 +273,56 @@ pub const Snapshot = struct {
 /// snapshotted at one continues exactly as a cold prefill would.
 pub const snapshot_step = prefill_step;
 
+pub const max_batch = 8;
+
+const Lane = struct {
+    src: *State,
+    dst: *State,
+    first: ?u32 = null,
+
+    fn input(self: Lane, ws: *metal.Workspace) !metal.Buffer {
+        const id = self.first orelse return self.src.next;
+        return ws.valueBuf([3]u32, .{ id, self.src.ple.history[1], self.src.ple.history[0] });
+    }
+};
+
+/// One sequence may occupy a different row of each submitted batch.
+/// The owner waits for all submitted work before deinit, even on a stop.
+pub const DecodeStream = struct {
+    state: *State,
+    other: State,
+    first: ?u32,
+    pending: u8 = 0,
+
+    pub fn init(device: *metal.Device, state: *State, first: u32) !DecodeStream {
+        if (first >= inv.vocab) return error.InvalidToken;
+        if (state.pos >= state.capacity) return error.ContextFull;
+        return .{ .state = state, .other = try State.allocate(device, state.capacity, state), .first = first };
+    }
+
+    pub fn deinit(self: *DecodeStream) void {
+        self.other.destroyRolling();
+    }
+
+    fn lane(self: *DecodeStream) !Lane {
+        return switch (self.pending) {
+            0 => .{ .src = self.state, .dst = &self.other, .first = self.first },
+            1 => .{ .src = &self.other, .dst = self.state },
+            else => error.TooManyPendingSteps,
+        };
+    }
+
+    /// Accept only after the corresponding command has completed.
+    pub fn accept(self: *DecodeStream) u32 {
+        std.debug.assert(self.pending > 0);
+        self.pending -= 1;
+        std.mem.swap(State, self.state, &self.other);
+        const words = self.state.next.slice(u32);
+        self.state.ple.history = .{ words[2], words[1] };
+        return words[0];
+    }
+};
+
 /// The model's resident weights, its mmap'd input embedding and PLE tables,
 /// and its pipelines.
 pub const Model = struct {
@@ -416,7 +466,7 @@ pub const Model = struct {
             var first: usize = 0;
             while (true) : (first += group) {
                 const end = first + group;
-                try encodeLayers(&ws, self.pipelines, self.weights, s, s, .prefill, first, end, rows, staged, h, x, y, inject);
+                try encodeLayers(&ws, self.pipelines, self.weights, &.{.{ .src = s, .dst = s }}, .prefill, first, end, rows, staged, h, x, y, inject);
                 if (end == inv.num_layers) break;
                 const next = try queue.beginConcurrentCommandBuffer();
                 pending[submitted] = ws.cmd.commit();
@@ -458,33 +508,32 @@ pub const Model = struct {
         if (s.pos >= s.capacity) return error.ContextFull;
         if (first >= inv.vocab) return error.InvalidToken;
         if (self.resident != null and limit > 1) {
-            var other = State.allocate(device, s.capacity, s) catch |err| switch (err) {
+            var stream = DecodeStream.init(device, s, first) catch |err| switch (err) {
                 error.BufferCreateFailed => return self.decodeStaged(device, queue, pools, s, first, limit, context),
                 else => return err,
             };
-            defer other.destroyRolling();
-            return self.decodeQueued(device, queue, pools, s, &other, first, limit, context);
+            defer stream.deinit();
+            return self.decodeQueued(device, queue, pools, &stream, limit, context);
         }
         return self.decodeStaged(device, queue, pools, s, first, limit, context);
     }
 
-    fn decodeQueued(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, other: *State, first: u32, limit: usize, context: anytype) !void {
-        var pending = try self.submitQueued(device, queue, &pools[0], s, other, first);
+    fn decodeQueued(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, stream: *DecodeStream, limit: usize, context: anytype) !void {
+        var pending = try self.submitBatch(device, queue, &pools[0], &.{stream});
         var count: usize = 1;
         while (true) : (count += 1) {
             // Both commands use tracked buffers on the same queue. The
             // successor can read the token directly from the predecessor.
             var ahead: ?metal.PendingCommandBuffer = null;
-            if (other.pos < other.capacity and count < limit) {
-                ahead = self.submitQueued(device, queue, &pools[count % 2], other, s, null) catch |err| {
+            if (stream.other.pos < stream.other.capacity and count < limit) {
+                ahead = self.submitBatch(device, queue, &pools[count % 2], &.{stream}) catch |err| {
                     pending.wait() catch {};
                     return err;
                 };
             }
             errdefer if (ahead) |*cmd| cmd.wait() catch {};
             try pending.wait();
-            accept(s, other);
-            if (!try context.token(s.next.slice(u32)[0]) or count == limit) {
+            if (!try context.token(stream.accept()) or count == limit) {
                 if (ahead) |cmd| {
                     // The extra step may already be running. Drain it before
                     // releasing its state, without accepting its KV row.
@@ -498,26 +547,56 @@ pub const Model = struct {
         }
     }
 
-    fn accept(s: *State, other: *State) void {
-        std.mem.swap(State, s, other);
-        const words = s.next.slice(u32);
-        s.ple.history = .{ words[2], words[1] };
-    }
-
-    fn submitQueued(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, src: *State, dst: *State, first: ?u32) !metal.PendingCommandBuffer {
+    /// One token per independent stream. Streams can enter, leave or
+    /// change row between commands. Up to two commands can be in flight,
+    /// with separate scratch pools, on the same queue.
+    pub fn submitBatch(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, streams: []const *DecodeStream) !metal.PendingCommandBuffer {
+        if (streams.len == 0 or streams.len > max_batch) return error.InvalidBatch;
+        const tables = if (self.resident) |*t| t else return error.UnsupportedDevice;
+        var lanes: [max_batch]Lane = undefined;
+        for (streams, 0..) |stream, i| {
+            for (streams[0..i]) |prev| if (stream.state == prev.state) return error.DuplicateStream;
+            lanes[i] = try stream.lane();
+            if (lanes[i].src.pos >= lanes[i].src.capacity) return error.ContextFull;
+        }
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, pool);
         errdefer ws.abort();
         ws.reuse_scalars = true;
-        try self.encodeQueued(&ws, src, dst, first);
+        if (streams.len == 1) {
+            const one = lanes[0];
+            const staged = try tables.encode(&ws, try one.input(&ws), one.dst.next, one.src.hyper);
+            try encodeBody(&ws, self.pipelines, self.weights, one.src, one.dst, staged);
+        } else {
+            try self.encodeBatch(&ws, tables, lanes[0..streams.len]);
+        }
+        for (streams, lanes[0..streams.len]) |stream, lane| {
+            lane.dst.pos = lane.src.pos + 1;
+            stream.first = null;
+            stream.pending += 1;
+        }
         return ws.commitPooled();
     }
 
-    fn encodeQueued(self: *const Model, ws: *metal.Workspace, src: *State, dst: *State, first: ?u32) !void {
-        if (src.pos >= src.capacity) return error.ContextFull;
-        const input = if (first) |id| try ws.valueBuf([3]u32, .{ id, src.ple.history[1], src.ple.history[0] }) else src.next;
-        const staged = try self.resident.?.encode(ws, input, dst.next, src.hyper);
-        try encodeBody(ws, self.pipelines, self.weights, src, dst, staged);
-        dst.pos = src.pos + 1;
+    fn encodeBatch(self: *const Model, ws: *metal.Workspace, tables: *const lookup.Tables, lanes: []const Lane) !void {
+        const count: u32 = @intCast(lanes.len);
+        const p = self.pipelines;
+        const staged = try ws.scratch(count * @sizeOf(ple.Staged));
+        const h = try ws.scratch(count * inv.hc_dim * 2);
+        const x = try ws.scratch(count * inv.hidden * 2);
+        const y = try ws.scratch(count * inv.hidden * 2);
+        const inject = try ws.scratch(count * inv.hc_count * 2);
+        for (lanes, 0..) |lane, i| try tables.encodeRow(ws, try lane.input(ws), lane.dst.next, h, staged, i);
+        ws.barrier();
+        try encodeLayers(ws, p, self.weights, lanes, .batch, 0, inv.num_layers, count, staged, h, x, y, inject);
+        ws.barrier();
+        const logits = try ws.scratch(count * inv.vocab * 2);
+        try linear.encodeBatch(ws, p.linear, self.weights.lm_head, x, count, logits);
+        ws.barrier();
+        for (lanes, 0..) |lane, i| {
+            try attention.copyRows(ws, p.attention, logits, lane.dst.logits, inv.vocab, 1, @intCast(i * inv.vocab), 0, 0, 0);
+        }
+        ws.barrier();
+        for (lanes) |lane| try encodeHead(ws, p, lane.dst.logits, lane.dst.lse, lane.dst.next);
     }
 
     fn decodeStaged(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, context: anytype) !void {
@@ -578,7 +657,7 @@ fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *Sta
 }
 
 fn encodeBody(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, dst: *State, staged: metal.Buffer) !void {
-    try encodeLayers(ws, p, w, s, dst, .decode, 0, inv.num_layers, 1, staged, s.hyper, s.x, s.y, s.inject);
+    try encodeLayers(ws, p, w, &.{.{ .src = s, .dst = dst }}, .decode, 0, inv.num_layers, 1, staged, s.hyper, s.x, s.y, s.inject);
     ws.barrier();
     try linear.encode(ws, p.linear, w.lm_head, s.x, dst.logits);
     ws.barrier();
@@ -641,7 +720,11 @@ const prefill_reserve = 512 << 20;
 
 /// Keep a residual in (y, inject) until the next block reads the hyper
 /// state. Only PLE needs it applied separately, before the next mixer.
-fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, dst: *State, comptime mode: enum { prefill, decode }, first: usize, end: usize, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
+fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, lanes: []const Lane, comptime mode: enum { prefill, decode, batch }, first: usize, end: usize, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
+    const s = lanes[0].src;
+    const dst = lanes[0].dst;
+    const mix = if (mode == .batch) hyper.encodeBatch else hyper.encodeMix;
+    const experts = if (mode == .batch) moe.encodeBatch else moe.encodeRows;
     const residual: hyper.Residual = .{ .y = y, .inject = inject };
     const last = inv.num_layers - 1;
     comptime std.debug.assert(inv.ple_layer < 4 and inv.num_layers % 4 == 0 and !inv.isLinear(last));
@@ -652,11 +735,15 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s
                 try hyper.encodeInject(ws, p.hyper, rows, h, y, inject);
                 ws.barrier();
             }
-            try ple.encodeInto(ws, p.ple, pl, &s.ple, if (dst == s) null else dst.ple.conv, staged, rows, h);
+            if (mode == .batch) {
+                var streams: [max_batch]ple.Stream = undefined;
+                for (lanes, 0..) |l, j| streams[j] = .{ .src = l.src.ple.conv, .dst = l.dst.ple.conv };
+                try ple.encodeBatch(ws, p.ple, pl, streams[0..rows], staged, rows, h);
+            } else try ple.encodeInto(ws, p.ple, pl, &s.ple, if (dst == s) null else dst.ple.conv, staged, rows, h);
             ws.finishStage();
         }
         const previous = if (i == 0 or layer.ple != null) null else residual;
-        try hyper.encodeMix(ws, p.hyper, &layer.attn_hc, rows, h, x, inject, previous);
+        try mix(ws, p.hyper, &layer.attn_hc, rows, h, x, inject, previous);
         ws.finishStage();
         if (mode == .prefill and i == last) {
             // The next step consumes only the caches. The last attention
@@ -664,23 +751,31 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s
             return attention.encodeCacheRows(ws, p.attention, &layer.mixer.sparse, ls.sparse, s.pos, rows, x);
         }
         switch (layer.mixer) {
-            .linear => |*la| try gdn.encodeInto(ws, p.gdn, la, ls.linear, if (dst == s) null else dst.layers[i].linear, rows, x, y),
-            .sparse => |*sa| try attention.encodeRows(ws, p.attention, sa, ls.sparse, s.pos, rows, x, y),
+            .linear => |*la| if (mode == .batch) {
+                var streams: [max_batch]gdn.Stream = undefined;
+                for (lanes, 0..) |l, j| streams[j] = .{ .src = l.src.layers[i].linear, .dst = l.dst.layers[i].linear };
+                try gdn.encodeBatch(ws, p.gdn, la, streams[0..rows], x, y);
+            } else try gdn.encodeInto(ws, p.gdn, la, ls.linear, if (dst == s) null else dst.layers[i].linear, rows, x, y),
+            .sparse => |*sa| if (mode == .batch) {
+                var streams: [max_batch]attention.Stream = undefined;
+                for (lanes, 0..) |l, j| streams[j] = .{ .cache = l.src.layers[i].sparse, .pos = l.src.pos };
+                try attention.encodeBatch(ws, p.attention, sa, streams[0..rows], x, y);
+            } else try attention.encodeRows(ws, p.attention, sa, ls.sparse, s.pos, rows, x, y),
         }
         ws.finishStage();
-        try hyper.encodeMix(ws, p.hyper, &layer.mlp_hc, rows, h, x, inject, residual);
+        try mix(ws, p.hyper, &layer.mlp_hc, rows, h, x, inject, residual);
         ws.finishStage();
-        try moe.encodeRows(ws, p.moe, &layer.moe, x, rows, y);
+        try experts(ws, p.moe, &layer.moe, x, rows, y);
         ws.finishStage();
 
         // Decode retains the first group's PLE scratch and reuses the next
         // group's buffers every three GDN layers and one attention layer.
         // The final mixer has dedicated slots that persist across steps.
-        if (mode == .decode and !inv.isLinear(i) and i != last) {
+        if (mode != .prefill and !inv.isLinear(i) and i != last) {
             if (group_mark) |mark| ws.resetReusableScratchTo(mark) else group_mark = ws.scratchMark();
         }
     }
-    if (mode == .decode) try hyper.encodeMix(ws, p.hyper, &w.final_mixer, rows, h, x, null, residual);
+    if (mode != .prefill) try mix(ws, p.hyper, &w.final_mixer, rows, h, x, null, residual);
 }
 
 /// next = argmax(logits - logsumexp(logits)) over `vocab` BF16 logits.
@@ -800,6 +895,86 @@ fn checkDecodeStops(gpa: std.mem.Allocator, model: *const Model, device: *metal.
     try std.testing.expectError(error.ContextFull, model.decode(device, queue, pools, &queued, 0, &empty));
 }
 
+// Mix positions on both sides of the two-pass and sparse transitions.
+// Change rows, remove and readmit streams, and keep two commands in flight.
+fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool) !void {
+    if (model.resident == null) return;
+    const Case = struct {
+        state: State,
+        stream: DecodeStream,
+        serial: State,
+        token: u32,
+
+        fn deinit(c: *@This()) void {
+            c.stream.deinit();
+            c.state.deinit();
+            c.serial.deinit();
+        }
+    };
+    const cases = try gpa.alloc(Case, max_batch);
+    defer gpa.free(cases);
+    var initialized: usize = 0;
+    defer for (cases[0..initialized]) |*c| c.deinit();
+    for (cases, [_]u32{ 0, 1, 1022, 2047, 2048, 2050, 5, 17 }, 0..) |*c, pos, i| {
+        const prompt = try gpa.alloc(u32, pos + 1);
+        defer gpa.free(prompt);
+        for (prompt, 0..) |*t, j| t.* = @intCast((i * 4099 + j * 13 + 1) % inv.vocab);
+        c.state = try model.initState(device, pos + 16);
+        errdefer c.state.deinit();
+        try model.prefill(device, queue, &c.state, prompt);
+        var prefix = try c.state.snapshot(gpa);
+        defer prefix.deinit(gpa);
+        c.serial = try model.initState(device, pos + 16);
+        errdefer c.serial.deinit();
+        try c.serial.restore(&prefix);
+        c.token = prompt[pos];
+        c.stream = try DecodeStream.init(device, &c.state, c.token);
+        initialized += 1;
+    }
+    try std.testing.expectError(error.DuplicateStream, model.submitBatch(device, queue, &pools[0], &.{ &cases[0].stream, &cases[0].stream }));
+    const rounds = [_][]const usize{
+        &.{ 0, 3 },             &.{ 2, 0, 1, 3 }, &.{ 3, 2, 6, 4, 5, 0, 7, 1 },
+        &.{ 0, 3, 4, 2, 5 },    &.{ 6, 3, 1 },    &.{ 5, 1, 2, 3, 4, 7, 0 },
+        &.{ 0, 2, 4, 5, 6, 7 }, &.{5},            &.{ 5, 0 },
+    };
+    var pending: ?metal.PendingCommandBuffer = null;
+    defer if (pending) |*cmd| cmd.wait() catch {};
+    for (0..rounds.len + 1) |r| {
+        var prev = pending;
+        pending = null;
+        errdefer if (prev) |*cmd| cmd.wait() catch {};
+        if (r < rounds.len) {
+            const order = rounds[r];
+            var batch: [max_batch]*DecodeStream = undefined;
+            for (order, 0..) |j, k| batch[k] = &cases[j].stream;
+            pending = try model.submitBatch(device, queue, &pools[r % 2], batch[0..order.len]);
+        }
+        if (prev) |cmd| {
+            var done = cmd;
+            prev = null;
+            try done.wait();
+            for (rounds[r - 1]) |j| {
+                const c = &cases[j];
+                const token = c.stream.accept();
+                c.token = try model.step(device, queue, pool, &c.serial, c.token);
+                try std.testing.expectEqual(c.serial.pos, c.state.pos);
+                try std.testing.expectEqual(c.token, token);
+                try std.testing.expectEqual(c.serial.ple.history, c.state.ple.history);
+                try std.testing.expectEqualSlices(u8, c.serial.logits.slice(u8), c.state.logits.slice(u8));
+            }
+        }
+    }
+    for (cases) |*c| {
+        try std.testing.expectEqual(@as(u8, 0), c.stream.pending);
+        var a = try c.serial.snapshot(gpa);
+        defer a.deinit(gpa);
+        var b = try c.state.snapshot(gpa);
+        defer b.deinit(gpa);
+        try std.testing.expectEqualSlices(u8, a.bytes, b.bytes);
+    }
+    std.debug.print("Qwen4 mixed batches: 1..8 streams, logits and persistent state verified\n", .{});
+}
+
 // Needs the real checkpoint: PEREGRINE_QWEN4_DIR names it and
 // PEREGRINE_QWEN4_PARITY a JSON object of cases {prompt_ids, greedy,
 // logits_sha256} and its schedule pin. Under generate_step's schedule (the
@@ -843,6 +1018,7 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     // The three pools may have grown, but no spare rolling state may leak.
     try std.testing.expect(device.memory.current < before_stops + State.rolling_bytes);
 
+    try checkDecodeBatches(gpa, &model, &device, &queue, &pool, pools);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, parity_path, gpa, .limited(16 << 20));
     defer gpa.free(bytes);
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
