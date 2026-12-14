@@ -80,6 +80,14 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     var tok = try Tokenizer.load(gpa, io, model_dir);
     defer tok.deinit();
     api_response.served = api_response.qwen4_35b_a3b;
+    const family = model.pipelines.linear.family;
+    var arch: [64]u8 = undefined;
+    log.info("GPU {s}; Qwen4 kernels for generation {d} class {c}", .{ device.architecture(&arch), family.gen, family.class });
+    if (family.m5Ultra()) {
+        log.info("qwen4 prefill uses M5 Ultra native Metal kernels (NAX)", .{});
+    } else if (family.nax()) {
+        log.warn("qwen4 prefill of more than one token is not ported to this GPU; those prompts return 501", .{});
+    }
     log.info("qwen4 weights resident: {d:.2} GiB; sequences up to {d} tokens fit this GPU", .{
         @as(f64, @floatFromInt(device.memory.current)) / (1 << 30),
         model.maxCapacity(&device),

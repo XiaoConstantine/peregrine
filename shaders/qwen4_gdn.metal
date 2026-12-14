@@ -15,29 +15,35 @@ constant constexpr uint QWEN4_GDN_HEAD_DIM = 128;
 constant constexpr uint QWEN4_GDN_K_HEADS = 16;
 constant constexpr uint QWEN4_GDN_V_HEADS = 32;
 
-// One thread per channel, over the rows in order. conv_state holds the last
-// 3 inputs, oldest first; it ends holding the last 3 of [state; qkv].
-// depthwise_conv_1d accumulates in f32.
+// One thread per channel and 16 output rows. Only the first tile reads or
+// writes the rolling state. Later tiles read the three preceding inputs
+// directly from qkv, so no inter-tile synchronization is needed.
 kernel void qwen4_gdn_conv_bf16(
     device const bfloat *qkv [[buffer(0)]],
     device bfloat *conv_state [[buffer(1)]],
     device const bfloat *w [[buffer(2)]],
     device bfloat *out [[buffer(3)]],
     constant uint &rows [[buffer(4)]],
-    uint c [[thread_position_in_grid]])
+    uint gid [[thread_position_in_grid]])
 {
-    if (c >= QWEN4_GDN_CONV_DIM) return;
-    bfloat in[4] = {conv_state[c], conv_state[QWEN4_GDN_CONV_DIM + c], conv_state[2 * QWEN4_GDN_CONV_DIM + c], 0};
-    for (uint t = 0; t < rows; ++t) {
+    constexpr uint width = QWEN4_GDN_CONV_DIM;
+    const uint c = gid % width, start = (gid / width) * 16;
+    const device bfloat *prev = start == 0 ? conv_state : qkv + (start - 3) * width;
+    bfloat in[4] = {prev[c], prev[width + c], prev[2 * width + c], 0};
+    const bfloat4 taps = ((const device bfloat4 *)w)[c];
+    for (uint t = start; t < min(start + 16, rows); ++t) {
         in[3] = qkv[t * QWEN4_GDN_CONV_DIM + c];
         float acc = 0.0;
         for (int i = 0; i < 4; ++i) {
-            acc += static_cast<float>(in[i]) * w[c * 4 + i];
+            acc += static_cast<float>(in[i]) * taps[i];
         }
         out[t * QWEN4_GDN_CONV_DIM + c] = qwen4_silu(bfloat(acc));
         for (int i = 0; i < 3; ++i) in[i] = in[i + 1];
     }
-    for (int i = 0; i < 3; ++i) conv_state[i * QWEN4_GDN_CONV_DIM + c] = in[i];
+    if (start == 0) {
+        for (uint i = 0; i < 3; ++i)
+            conv_state[i * width + c] = rows <= 16 ? in[i] : qkv[(rows - 3 + i) * width + c];
+    }
 }
 
 // g (f32) and beta (BF16) per row and value head (`count` of them);

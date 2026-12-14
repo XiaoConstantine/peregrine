@@ -13,6 +13,30 @@ const inputs = @import("test_inputs.zig");
 pub const top_k = 8;
 const hidden = 2048;
 
+const Native = struct {
+    router: metal.Pipeline,
+    experts: [2]metal.Pipeline,
+
+    fn init(device: *metal.Device, library: metal.Library) !Native {
+        var router = try device.createPipeline(library, "qwen4_router_nax");
+        errdefer router.destroy();
+        var experts: [2]metal.Pipeline = undefined;
+        for (&experts, [_][:0]const u8{ "qwen4_experts_nax_32", "qwen4_experts_nax_64" }, 0..) |*e, name, i| {
+            errdefer for (experts[0..i]) |*done| done.destroy();
+            e.* = try device.createPipelineWithBoolConstants(library, name, &.{
+                .{ .index = 201, .value = true },
+                .{ .index = 202, .value = true },
+            });
+        }
+        return .{ .router = router, .experts = experts };
+    }
+
+    fn deinit(self: *Native) void {
+        self.router.destroy();
+        for (&self.experts) |*e| e.destroy();
+    }
+};
+
 pub const Pipelines = struct {
     router: metal.Pipeline,
     topk: metal.Pipeline,
@@ -32,6 +56,7 @@ pub const Pipelines = struct {
     /// MLX's regular steel GEMM for the router past split-K, M aligned to
     /// the 64-row tile or not.
     router_gemm: [2]metal.Pipeline,
+    native: ?Native,
     family: gpu.Family,
     linear: linear.Pipelines,
 
@@ -82,6 +107,9 @@ pub const Pipelines = struct {
             });
         }
         errdefer for (&router_gemm) |*g| g.destroy();
+        const family = gpu.Family.of(device);
+        var native = if (family.m5Ultra()) try Native.init(device, library) else null;
+        errdefer if (native) |*n| n.deinit();
         return .{
             .router = router,
             .topk = topk,
@@ -95,7 +123,8 @@ pub const Pipelines = struct {
             .router_rows = router_rows,
             .router_accum = router_accum,
             .router_gemm = router_gemm,
-            .family = gpu.Family.of(device),
+            .native = native,
+            .family = family,
             .linear = try linear.Pipelines.init(device, library),
         };
     }
@@ -113,6 +142,7 @@ pub const Pipelines = struct {
         for (&self.router_rows) |*r| r.destroy();
         self.router_accum.destroy();
         for (&self.router_gemm) |*g| g.destroy();
+        if (self.native) |*n| n.deinit();
         self.linear.deinit();
     }
 };
@@ -125,8 +155,14 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: me
 /// Refuses, as encodeRows does, `rows` rows whose routes are not ported.
 pub fn checkRows(p: Pipelines, moe: *const weights.Moe, rows: u32) !void {
     if (rows > 1 and routerRoute(p.family, rows, moe.gate_proj.experts) == .unported) return error.RouterRouteNotPorted;
-    if (rows * top_k / moe.gate_proj.experts >= 4 and (moe.gate_proj.out_dim % 32 != 0 or p.family.nax())) return error.ExpertRouteNotPorted;
+    if (rows * top_k / moe.gate_proj.experts >= 4) try checkExpertShape(p, moe.gate_proj.out_dim);
     for ([_]weights.Q4{ moe.shared_gate_proj, moe.shared_up_proj, moe.shared_expert_gate, moe.shared_down_proj }) |q| try linear.checkRows(p.linear, q, rows);
+}
+
+fn checkExpertShape(p: Pipelines, inter: u32) !void {
+    if (p.family.nax()) {
+        if (p.native == null or inter % 64 != 0) return error.ExpertRouteNotPorted;
+    } else if (inter % 32 != 0) return error.ExpertRouteNotPorted;
 }
 
 /// y[rows, 2048] = moe(x[rows, 2048]) as one mlx-lm call over `rows` tokens.
@@ -145,9 +181,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
     if (moe.gate_proj.in_dim != hidden or experts <= hidden / 16 or experts > 1024 or experts % 4 != 0 or rows == 0) return error.InvalidMoe;
     const slots = rows * top_k;
     const rhs = slots / experts >= 4;
-    // gather_qmm_rhs is instantiated for 32-aligned N and K; NAX GPUs take
-    // gather_qmm_rhs_nax.
-    if (rhs and (inter % 32 != 0 or p.family.nax())) return error.ExpertRouteNotPorted;
+    if (rhs) try checkExpertShape(p, inter);
     if (x.length < rows * hidden * 2) return error.InputBufferTooSmall;
     if (y.length < rows * hidden * 2) return error.OutputBufferTooSmall;
 
@@ -195,7 +229,8 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
     const xs = try ws.scratch(slots * hidden * 2);
     try ws.cmd.dispatch1DWithThreadgroup(p.sort, &.{ ids, order, inv, offsets, try ws.u32buf(slots) }, experts, experts);
     ws.barrier();
-    try ws.cmd.dispatch1D(p.gather_rows, &.{ x, order, xs, try ws.u32buf(hidden), try ws.u32buf(slots * hidden) }, slots * hidden);
+    const vectors = hidden / 4;
+    try ws.cmd.dispatch1DWithThreadgroup(p.gather_rows, &.{ x, order, xs, try ws.u32buf(vectors), try ws.u32buf(slots * vectors) }, slots * vectors, 256);
     ws.barrier();
     try encodeExpertsSorted(ws, p, moe.gate_proj, offsets, slots, xs, gate);
     try encodeExpertsSorted(ws, p, moe.up_proj, offsets, slots, xs, up);
@@ -224,8 +259,13 @@ fn encodeExpertsSorted(ws: *metal.Workspace, p: Pipelines, q: weights.Q4, offset
         .{ .index = 8, .buffer = try ws.valueBuf(i32, @intCast(q.in_dim)) },
         .{ .index = 9, .buffer = try ws.valueBuf(i32, @intCast(q.experts)) },
     };
-    // bm 16, bn 32, wm 1, wn 2: a tile row per 16 sorted slots, plus one per
-    // expert boundary at most.
+    if (p.native) |native| {
+        const large = slots / q.experts >= 64;
+        const bm: u32 = if (large) 64 else 32;
+        const tiles = @min(slots, (std.math.divCeil(u32, slots, bm) catch unreachable) + q.experts - 1);
+        return ws.cmd.dispatchThreadgroups3D(native.experts[@intFromBool(large)], &bindings, .{ .x = n / 64, .y = tiles, .z = 1 }, .{ .x = 32, .y = 2, .z = 2 });
+    }
+    // A tile row per 16 sorted slots, plus one per expert boundary at most.
     const tiles = @min(slots, (std.math.divCeil(u32, slots, 16) catch unreachable) + q.experts - 1);
     try ws.cmd.dispatchThreadgroups3D(p.experts_rhs, &bindings, .{ .x = std.math.divCeil(u32, n, 32) catch unreachable, .y = tiles, .z = 1 }, .{ .x = 32, .y = 2, .z = 1 });
 }
@@ -257,12 +297,14 @@ const RouterRoute = union(enum) {
     splitk: u32,
     /// The regular GEMM with medium-device tiles.
     gemm,
-    /// NAX, or the 'g', 'p' and 'd' tiles of GEMM_TPARAM_MACRO.
+    nax,
+    /// Other NAX families or the 'g', 'p' and 'd' tiles of GEMM_TPARAM_MACRO.
     unported,
 };
 
 /// MLX's steel_matmul_axpby for the router at `rows` rows (2 or more).
 fn routerRoute(f: gpu.Family, rows: u32, experts: u32) RouterRoute {
+    if (f.m5Ultra() and experts == 256) return .nax;
     if (f.nax()) return .unported;
     const threshold: u32 = if (f.class == 's' or f.class == 'd') 2048 else 1024;
     const tiles16 = (std.math.divCeil(u32, rows, 16) catch unreachable) * (std.math.divCeil(u32, experts, 16) catch unreachable);
@@ -284,6 +326,15 @@ pub fn encodeRouterRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.
     if (logits.length < @as(usize, rows) * experts * 4) return error.OutputBufferTooSmall;
     const route = routerRoute(p.family, rows, experts);
     if (route == .unported) return error.RouterRouteNotPorted;
+    if (route == .nax) {
+        const bindings = [_]metal.IndexedBuffer{
+            .{ .index = 0, .buffer = x },
+            .{ .index = 1, .buffer = moe.router },
+            .{ .index = 2, .buffer = logits },
+            .{ .index = 3, .buffer = try ws.u32buf(rows) },
+        };
+        return ws.cmd.dispatchThreadgroups3D(p.native.?.router, &bindings, .{ .x = experts / 32, .y = (rows + 31) / 32, .z = 1 }, .{ .x = 32, .y = 1, .z = 1 });
+    }
 
     const xf = try ws.scratch(@as(usize, rows) * hidden * 4);
     const wf = try ws.scratch(@as(usize, experts) * hidden * 4);
@@ -318,7 +369,7 @@ pub fn encodeRouterRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.
                 .z = 1,
             }, .{ .x = 32, .y = 2, .z = 2 });
         },
-        .unported => unreachable,
+        .nax, .unported => unreachable,
     };
     const bm: u32 = if (rows < 40) 16 else 32;
     const aligned = rows % bm == 0 and experts % 32 == 0;
@@ -368,6 +419,7 @@ test "router routes follow MLX" {
     try std.testing.expectEqual(RouterRoute.unported, routerRoute(gpu.Family.parse("applegpu_g15d"), 2049, 256));
     try std.testing.expectEqual(RouterRoute.unported, routerRoute(gpu.Family.parse("applegpu_g16g"), 1025, 256));
     try std.testing.expectEqual(RouterRoute.unported, routerRoute(gpu.Family.parse("applegpu_g17s"), 2, 256));
+    try std.testing.expectEqual(RouterRoute.nax, routerRoute(gpu.Family.parse("applegpu_g17d"), 2048, 256));
 }
 
 test "sparse MoE matches mlx-lm bit for bit" {
@@ -453,9 +505,9 @@ test "multi-row router matches mlx-lm bit for bit" {
         else => return err,
     };
     defer device.destroy();
-    // The digests come from mlx 0.32.5 on a generation-2 GPU (air64_v27).
+    // Native digests from MLX 0.32.5 on applegpu_g17d and air64_v27.
     const f = gpu.Family.of(&device);
-    if (f.gen != 2 or f.class != '7') return error.SkipZigTest;
+    if (!f.m5Ultra() and (f.gen != 2 or f.class != '7')) return error.SkipZigTest;
     var queue = try device.createQueue();
     defer queue.destroy();
     var library = try device.loadDefaultLibrary();
@@ -470,7 +522,21 @@ test "multi-row router matches mlx-lm bit for bit" {
     // count halving past 32, 96 and 160 rows; then the regular GEMM past 1024
     // rows, its 64-row tiles aligned or not.
     const experts = 256;
-    const cases = [_]struct { u32, *const [64]u8 }{
+    const cases = if (f.m5Ultra()) [_]struct { u32, *const [64]u8 }{
+        .{ 2, "3ff31bd67f2f6dc2a57cb5bfc67af87f0b810f9bbcd4b619d22811e40d37ae40" },
+        .{ 16, "9886a2c0b1c011289b5d580531c2d91ded9a650b9e1c15d72b90a303e5dafd7d" },
+        .{ 17, "afe2dfe84efdf8ca07224281ad65bcccc399749c6ccb2af34aeef81f12f60477" },
+        .{ 32, "5023c587eca1ffecadbb8aae8fe685dce0633fbd8b6c7901769070b166668841" },
+        .{ 33, "1251afd8e2fedfdc94af53979d641aef06aed35159bed88dc10cc86b4eaac264" },
+        .{ 40, "8aec018a4fa7dec398f1702e8cba673557b24e143ab83ed5bdbc263aabf5d731" },
+        .{ 64, "0488b8afedde3d864eac2225b0ff2a863cd73da070f2e6d4852d3407fab7c143" },
+        .{ 97, "4476d5c724d8fdbe6bcdf221fe497661cdaf396c494c5e5d6de34c1f3298bb73" },
+        .{ 161, "9be7678d9a30d415b613033539f1207fc09d57ddabb6a618aef712610ab14a68" },
+        .{ 1024, "345ab08cf36df743d8bbaa08b146d755aaf173a0da22cd9bbf2d41b5d2629eb2" },
+        .{ 1025, "9b4f5a2c639e28b711a831429d1c63b01da2abba61c0e7774bce4cdcdd337e84" },
+        .{ 1088, "42d005bd2b5794a418b9d1223eeac5a6ff23708fdfce4ed7030a091cafc0fb0a" },
+        .{ 2048, "d26f3e8a37cd5029edea31f9bfd4ffe87a60684a035dce0368a76962a9081f55" },
+    } else [_]struct { u32, *const [64]u8 }{
         .{ 2, "9d28af9ac976fb463b75cdfd4c6cf00bed090c2af41520201610037d0f86009b" },
         .{ 16, "a7d4ebed60883616e981d290882f822f73df3766193e3cfa4a699d2bf37b0a4d" },
         .{ 17, "6cabe04d31e97eab4e0b19b12f40e79a5835dbca6a4f536be0f273ad503c1892" },
@@ -512,9 +578,9 @@ test "sparse MoE over several rows matches mlx-lm bit for bit" {
         else => return err,
     };
     defer device.destroy();
-    // The digests come from mlx 0.32.5 on a generation-2 GPU (air64_v27).
+    // Native digests from MLX 0.32.5 on applegpu_g17d and air64_v27.
     const f = gpu.Family.of(&device);
-    if (f.gen != 2 or f.class != '7') return error.SkipZigTest;
+    if (!f.m5Ultra() and (f.gen != 2 or f.class != '7')) return error.SkipZigTest;
     var queue = try device.createQueue();
     defer queue.destroy();
     var library = try device.loadDefaultLibrary();
@@ -525,7 +591,18 @@ test "sparse MoE over several rows matches mlx-lm bit for bit" {
     defer pool.deinit();
 
     // The draw order and digests match testdata/moe_rows_golden.py.
-    const cases = [_]struct { u32, *const [64]u8 }{
+    const cases = if (f.m5Ultra()) [_]struct { u32, *const [64]u8 }{
+        .{ 2, "c905471f2ed61a1ed0aab93588cbb4cb3fe40c1d9508a9ab474a8ecbb44948d5" },
+        .{ 3, "1f5c53207523a2c006ae5037dbceb474bd3729465a2e203702385b483ff561c2" },
+        .{ 8, "b4d0dc54c60bd0a79eb2bbdf45dbd636bf3952611cb65fdea9dad2788537245a" },
+        .{ 13, "7070cf05d725f71568c83806a213c2db2bf2cc6778be384d4b7c1951ad52c2d1" },
+        .{ 19, "e03e4789f03fb8b890dddcf40671ed6e8e9347d872632fae53605f3b6321375d" },
+        .{ 40, "c9de3e7ab9a7ddd892a7c32f3cc416d7afcc92b3ea87b140d799a831ad647a4b" },
+        .{ 127, "65208119347576fad7b3a6e329d0de6cdd09baac6bc7e49f3653fe5a4bb9aae6" },
+        .{ 128, "9d32cd193c43812cc803dcc60eb22ce330d76f04522b13076d7606524d7516ee" },
+        .{ 129, "678908b42d0c073d5fac093908e04a04975837803497c5f9f0cf7decee8cb2cf" },
+        .{ 520, "9ea8eed672243aef8437dc29ff5af2c05b9f80c4bbb85b74e90656303c63aee8" },
+    } else [_]struct { u32, *const [64]u8 }{
         .{ 2, "4ab382214ed942d8e3f14c8d595dacf65c25180d0d3628577577bb0a575079e1" },
         .{ 3, "32f1c99f11ccd81e2af2e8bd3f0f2ff7c7b022b85f84fb91180e1b13f3a7b505" },
         .{ 8, "961c3d65217fdcd6b761d7c48b85bf9b8c7b23f1be1c777c33db69a7b6fd9d70" },

@@ -36,11 +36,15 @@ pub const Family = struct {
         return if (override) |o| if (o.len > 0) o else hardware else hardware;
     }
 
-    /// MLX's is_nax_available: generation 17 and up, 18 for 'p'. MLX also
-    /// needs macOS 26.2 and a NAX build; refusing without checking those only
-    /// costs reach.
+    /// MLX's hardware threshold for Neural Accelerators.
     pub fn nax(self: Family) bool {
         return self.gen >= @as(u32, if (self.class == 'p') 18 else 17);
+    }
+
+    /// The Ultra-specific dispatch rules and golden tests target this GPU.
+    /// Other NAX families have different tile and split-K thresholds.
+    pub fn m5Ultra(self: Family) bool {
+        return self.gen == 17 and self.class == 'd';
     }
 };
 

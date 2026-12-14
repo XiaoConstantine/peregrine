@@ -95,8 +95,8 @@ kernel void qwen4_ple_gate_bf16(
 // the state, as MLX runs nn.Conv1d(dilation 3, groups 8192): its implicit
 // GEMM conv with one input channel, taps as k 0..3 of a 16-wide k tile, two
 // 8x8 f32 simdgroup MMAs per output, cast to BF16. One SIMD group per
-// channel, over the tokens in order; the state ends holding the last 9
-// rows of [state; normed].
+// channel computes eight tokens per matrix product. State is untouched
+// until every SIMD lane has finished reading the original nine rows.
 kernel void qwen4_ple_conv_bf16(
     device const bfloat *normed [[buffer(0)]],
     device bfloat *state [[buffer(1)]],
@@ -114,40 +114,46 @@ kernel void qwen4_ple_conv_bf16(
     const uint ch = tg * 4 + simd_gid;
     if (ch >= QWEN4_PLE_WIDTH) return;
 
-    // Rows of the window: the 9 before the token, then its input.
-    bfloat rows[QWEN4_PLE_STATE + 1];
-    for (uint r = 0; r < QWEN4_PLE_STATE; r++) rows[r] = state[r * QWEN4_PLE_WIDTH + ch];
-
-    for (uint t = 0; t < tokens; t++) {
-        const uint at = t * QWEN4_PLE_WIDTH + ch;
-        rows[QWEN4_PLE_STATE] = normed[at];
-
-        // A: row 0 holds the taps' inputs at k 0..3; B^T: row 0 the weights.
-        for (uint i = simd_lid; i < 64; i += 32) {
-            a[simd_gid][i] = i < 4 ? static_cast<float>(rows[3 * i]) : 0.0f;
-            b[simd_gid][i] = i < 4 ? static_cast<float>(w[ch * 4 + i]) : 0.0f;
+    // B^T: the first row holds this channel's weights.
+    for (uint i = simd_lid; i < 64; i += 32)
+        b[simd_gid][i] = i < 4 ? float(w[ch * 4 + i]) : 0.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_matrix<float, 8, 8> bm;
+    simdgroup_load(bm, b[simd_gid], 8, ulong2(0, 0), true);
+    const auto zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint t = 0; t < tokens; t += 8) {
+        // A: eight tokens by four taps, with zero padding in columns 4..7.
+        const uint r = simd_lid / 4, tap = simd_lid % 4;
+        const uint src = t + r + 3 * tap;
+        float val = 0.0f;
+        if (t + r < tokens) {
+            val = src < QWEN4_PLE_STATE ? float(state[src * QWEN4_PLE_WIDTH + ch])
+                : float(normed[(src - QWEN4_PLE_STATE) * QWEN4_PLE_WIDTH + ch]);
         }
+        a[simd_gid][r * 8 + tap] = val;
+        a[simd_gid][r * 8 + tap + 4] = 0.0f;
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_matrix<float, 8, 8> acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        simdgroup_matrix<float, 8, 8> am, bm;
+        simdgroup_matrix<float, 8, 8> am, acc = zero;
         simdgroup_load(am, a[simd_gid], 8);
-        simdgroup_load(bm, b[simd_gid], 8, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(acc, am, bm, acc);
-        // k 8..15: the loaders' zero padding.
-        const simdgroup_matrix<float, 8, 8> zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         simdgroup_multiply_accumulate(acc, zero, zero, acc);
         simdgroup_store(acc, c[simd_gid], 8);
         simdgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (simd_lid == 0) {
-            const bfloat conv = static_cast<bfloat>(c[simd_gid][0]);
+        if (simd_lid < 8 && t + simd_lid < tokens) {
+            const uint at = (t + simd_lid) * QWEN4_PLE_WIDTH + ch;
+            const bfloat conv = bfloat(c[simd_gid][simd_lid * 8]);
             const bfloat ple = gated[at] + qwen4_silu(conv);
             hyper[at] = hyper[at] + ple;
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint r = 0; r < QWEN4_PLE_STATE; r++) rows[r] = rows[r + 1];
     }
+    simdgroup_barrier(mem_flags::mem_device);
     if (simd_lid == 0) {
-        for (uint r = 0; r < QWEN4_PLE_STATE; r++) state[r * QWEN4_PLE_WIDTH + ch] = rows[r];
+        for (uint r = 0; r < QWEN4_PLE_STATE; ++r) {
+            const uint src = tokens + r;
+            state[r * QWEN4_PLE_WIDTH + ch] = src < QWEN4_PLE_STATE
+                ? state[src * QWEN4_PLE_WIDTH + ch]
+                : normed[(src - QWEN4_PLE_STATE) * QWEN4_PLE_WIDTH + ch];
+        }
     }
 }

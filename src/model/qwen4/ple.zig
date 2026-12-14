@@ -295,9 +295,9 @@ test "PLE over several tokens matches mlx-lm bit for bit" {
         else => return err,
     };
     defer device.destroy();
-    // The digests come from mlx 0.32.5 on a generation-2 GPU (air64_v27).
+    // Native digests from MLX 0.32.5 on applegpu_g17d and air64_v27.
     const f = gpu.Family.of(&device);
-    if (f.gen != 2 or f.class != '7') return error.SkipZigTest;
+    if (!f.m5Ultra() and (f.gen != 2 or f.class != '7')) return error.SkipZigTest;
     var queue = try device.createQueue();
     defer queue.destroy();
     var library = try device.loadDefaultLibrary();
@@ -308,7 +308,14 @@ test "PLE over several tokens matches mlx-lm bit for bit" {
     defer pool.deinit();
 
     // The draw order, tokens and digests match testdata/ple_rows_golden.py.
-    const cases = [_]struct { u32, bool, *const [64]u8 }{
+    const cases = if (f.m5Ultra()) [_]struct { u32, bool, *const [64]u8 }{
+        .{ 2, false, "a098a864959b07ec4dea30f2fbf6f3eadfd99785c32272a28280a8929b132e87" },
+        .{ 7, false, "ef8f0d0ec17d8616b7bfcacf7042d04ec4917ec57ba87bc8de6ec66cba931f50" },
+        .{ 8, false, "917f40e0753890eeb885bf231421100ac23a1ff535648473156ee98355399756" },
+        .{ 13, false, "6bf14602818cfc0112372753bc9324a173daa1ed178012cba91dcc6be51a08bb" },
+        .{ 19, true, "129d8e03a84167b945aeef6e754e451ab23c1e6b4d3c2ba9d2d270d81854fa7e" },
+        .{ 64, true, "7f86cd0abc391afdf1cebcc464717675d7fde835c2824118e36258ffa748d910" },
+    } else [_]struct { u32, bool, *const [64]u8 }{
         .{ 2, false, "a098a864959b07ec4dea30f2fbf6f3eadfd99785c32272a28280a8929b132e87" },
         .{ 7, false, "751af35e9d7699d91bcba81a7eae1a5d996835dfdf9429b774c9354c11a28b8d" },
         .{ 8, false, "db4b9876d9e0a9f2b86520ad71169ffdf1b29a755b83c78d51663ab7e97232a9" },

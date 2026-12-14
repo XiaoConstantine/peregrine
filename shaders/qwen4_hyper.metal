@@ -97,14 +97,15 @@ kernel void qwen4_hc_mix_bf16(
 
 // hyper[r, s, d] += inject[r, s] * y[r, d].
 kernel void qwen4_hc_inject_bf16(
-    device bfloat *hyper [[buffer(0)]],
-    device const bfloat *y [[buffer(1)]],
+    device bfloat4 *hyper [[buffer(0)]],
+    device const bfloat4 *y [[buffer(1)]],
     device const bfloat *inject [[buffer(2)]],
     constant uint &count [[buffer(3)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= count) return;
-    const uint r = i / (QWEN4_HC_STREAMS * QWEN4_HIDDEN);
-    const bfloat scaled = y[r * QWEN4_HIDDEN + i % QWEN4_HIDDEN] * inject[i / QWEN4_HIDDEN];
+    constexpr uint cols = QWEN4_HIDDEN / 4;
+    const uint r = i / (QWEN4_HC_STREAMS * cols);
+    const bfloat4 scaled = y[r * cols + i % cols] * inject[i / cols];
     hyper[i] += scaled;
 }

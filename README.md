@@ -32,6 +32,22 @@ many tokens fit the GPU. Thinking is off unless a request sets
 field. `--setup-only` stops after building, `--repo DIR` uses a checkpoint
 you already have, and other flags go to `peregrine serve`.
 
+On M5 Ultra (`applegpu_g17d`), Qwen4 uses native Metal Neural Accelerator
+kernels for prefill by default. The startup log confirms the selected path.
+If you previously set `MLX_METAL_GPU_ARCH=air64_v27`, run
+`unset MLX_METAL_GPU_ARCH` before starting the server. The override remains
+available for comparison. Its floating-point reductions can differ from
+native MLX.
+
+To check Qwen4 against mlx-lm on your GPU, generate cases there with mlx
+0.32.5 and mlx-lm 9e1accb, then run the parity test. Native kernels round
+differently on each GPU, so cases made on another Mac do not apply.
+
+```sh
+python src/model/qwen4/testdata/qwen4_golden.py "$CKPT" 20 2048 4097 > cases.json
+PEREGRINE_QWEN4_DIR="$CKPT" PEREGRINE_QWEN4_PARITY=$PWD/cases.json zig build test --summary line
+```
+
 ## Model Download
 
 Peregrine does not download model files itself. Use the Hugging Face CLI once,

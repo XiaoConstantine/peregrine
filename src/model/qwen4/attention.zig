@@ -53,6 +53,44 @@ pub const Cache = struct {
     capacity: u32,
 };
 
+const Native = struct {
+    qk: metal.Pipeline,
+    wide: metal.Pipeline,
+    pv: metal.Pipeline,
+    scores: metal.Pipeline,
+    /// Indexed by query and key alignment to 64 and 32, respectively.
+    fused: [4]metal.Pipeline,
+
+    fn init(device: *metal.Device, library: metal.Library) !Native {
+        var qk = try device.createPipeline(library, "qwen4_qk_nax");
+        errdefer qk.destroy();
+        var wide = try device.createPipeline(library, "qwen4_qk_wide");
+        errdefer wide.destroy();
+        var pv = try device.createPipeline(library, "qwen4_pv_nax");
+        errdefer pv.destroy();
+        var scores = try device.createPipeline(library, "qwen4_index_scores_nax");
+        errdefer scores.destroy();
+        var fused: [4]metal.Pipeline = undefined;
+        for (&fused, 0..) |*f, i| {
+            errdefer for (fused[0..i]) |*done| done.destroy();
+            f.* = try device.createPipelineWithConstants(library, "qwen4_attention_nax", &.{
+                .{ .index = 200, .value = i & 2 != 0 }, .{ .index = 201, .value = i & 1 != 0 },
+                .{ .index = 300, .value = false },      .{ .index = 301, .value = true },
+                .{ .index = 302, .value = false },      .{ .index = 303, .value = false },
+            }, &.{.{ .index = 304, .value = 0 }});
+        }
+        return .{ .qk = qk, .wide = wide, .pv = pv, .scores = scores, .fused = fused };
+    }
+
+    fn deinit(self: *Native) void {
+        self.qk.destroy();
+        self.wide.destroy();
+        self.pv.destroy();
+        self.scores.destroy();
+        for (&self.fused) |*f| f.destroy();
+    }
+};
+
 pub const Pipelines = struct {
     /// The last character of the GPU architecture name, which picks MLX's
     /// attention route.
@@ -63,8 +101,7 @@ pub const Pipelines = struct {
     sparse_limits: Limits,
     /// Whether the indexer's score and select pipelines launch.
     index_ok: bool,
-    /// Whether MLX would score the blocks with its NAX GEMM.
-    nax: bool,
+    native: ?Native,
     rms: metal.Pipeline,
     rope: metal.Pipeline,
     copy: metal.Pipeline,
@@ -159,15 +196,22 @@ pub const Pipelines = struct {
             .{ .index = 301, .value = true }, .{ .index = 302, .value = false }, .{ .index = 303, .value = false },
         }, &.{.{ .index = 304, .value = 0 }});
         errdefer fused.destroy();
-        var sparse = try device.createPipeline(library, "qwen4_sparse_attn_bf16");
-        errdefer sparse.destroy();
         const family = gpu.Family.of(device);
+        var sparse = try device.createPipeline(library, if (family.m5Ultra()) "qwen4_sparse_attn_nax_bf16" else "qwen4_sparse_attn_bf16");
+        errdefer sparse.destroy();
+        var native = if (family.m5Ultra()) try Native.init(device, library) else null;
+        errdefer if (native) |*n| n.deinit();
+        var fused_ok = fused.maxThreads() >= 256;
+        if (native) |n| {
+            fused_ok = true;
+            for (n.fused) |f| fused_ok = fused_ok and f.maxThreads() >= 256;
+        }
         return .{
             .class = family.class,
             .limits = .{ .single = sdpa.maxThreads(), .first = sdpa_blocks.maxThreads(), .merge = sdpa_merge.maxThreads() },
             .sparse_limits = .{ .single = sdpa_sparse.maxThreads(), .first = sdpa_blocks_sparse.maxThreads(), .merge = sdpa_merge.maxThreads() },
-            .index_ok = scores.maxThreads() >= 128 and select.maxThreads() >= 1024,
-            .nax = family.nax(),
+            .index_ok = select.maxThreads() >= 1024 and if (native) |n| n.scores.maxThreads() >= 32 else scores.maxThreads() >= 128,
+            .native = native,
             .rms = rms,
             .rope = rope,
             .copy = copy,
@@ -187,7 +231,7 @@ pub const Pipelines = struct {
             .scale = scale,
             .mask = mask,
             .fused = fused,
-            .fused_ok = fused.maxThreads() >= 256,
+            .fused_ok = fused_ok,
             .sparse = sparse,
             .sparse_ok = sparse.maxThreads() >= 256,
             .family = family,
@@ -214,6 +258,7 @@ pub const Pipelines = struct {
         self.scale.destroy();
         self.mask.destroy();
         self.fused.destroy();
+        if (self.native) |*n| n.deinit();
         self.sparse.destroy();
         self.linear.deinit();
     }
@@ -240,7 +285,7 @@ fn sdpaBlocks(class: u8, limits: Limits, keys: u32) ?u32 {
 /// sparse selection.
 fn route(p: Pipelines, pos: u32) ?u32 {
     if (pos + 1 <= index_budget) return sdpaBlocks(p.class, p.limits, pos + 1);
-    if (!p.index_ok or p.nax) return null;
+    if (!p.index_ok or (p.family.nax() and !p.family.m5Ultra())) return null;
     return sdpaBlocks(p.class, p.sparse_limits, sparse_keys);
 }
 
@@ -332,7 +377,7 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
         const n_blocks = (pos + 1) / 4;
         const scores = try ws.scratch(n_blocks * 4);
         const rows = try ws.scratch(sparse_stride * 4);
-        try ws.cmd.dispatch1DWithThreadgroup(p.scores, &.{ iq, cache.index_values, scores, try ws.u32buf(n_blocks) }, (n_blocks + 31) / 32 * 128, 128);
+        try indexScores(ws, p, iq, cache.index_values, scores, n_blocks, 1);
         ws.barrier();
         try ws.cmd.dispatch1DWithThreadgroup(p.select, &.{ scores, rows, try ws.u32buf(n_blocks), try ws.u32buf(pos) }, 1024, 1024);
         ws.barrier();
@@ -357,37 +402,40 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
 /// MLX's attention route for `rows` query rows (2 or more) after `pos`
 /// cached tokens, with mask "causal" (scaled_dot_product_attention.cpp
 /// use_fallback, fast.cpp): sdpa_vector while rows * 8 <= 32, else the
-/// unfused q kᵀ, softmax, probs v, and from 2048 rows over as many keys the
-/// fused full kernel. Past the indexer budget, mlx-lm's fused sparse kernel
-/// on every GPU class; its simdgroup_matrix variant, as off NAX GPUs the
-/// indexer's scores. Null where MLX's route is not ported: sdpa_vector_2pass,
-/// sdpa_split (5-8 rows over 128 or more keys), the fused kernel's 'd'
-/// tiles, NAX kernels (and the sparse kernel's tensor_ops variant), other
-/// GPU classes' GEMM tiles ('g', 'p', 'd'), and gemv_wide, which takes
-/// q kᵀ from generation 15 below 16 rows; and where a pipeline cannot
+/// unfused q kᵀ, softmax, probs v, or the fused full kernel. Past the indexer
+/// budget, mlx-lm's fused sparse kernel. On the M5 Ultra these are its NAX
+/// kernels, and the fused kernel takes 512 or more rows. Elsewhere the
+/// fused kernel takes 2048 rows over as many keys, and the sparse kernel and
+/// indexer scores use simdgroup_matrix. Null where MLX's route is not
+/// ported: NAX GPUs other than the M5 Ultra, sdpa_vector_2pass, sdpa_split
+/// (5-8 rows over 128 or more keys), the fused kernel's 'd' tiles off NAX,
+/// other GPU classes' GEMM tiles ('g', 'p', 'd'), and gemv_wide, which
+/// takes q kᵀ from generation 15 below 16 rows; and where a pipeline cannot
 /// launch MLX's threadgroup. Past the budget, calls of more than 16 rows
-/// score 4096-block chunks; the last chunk's q kᵀ (M = 4 rows, N its t
-/// blocks, K 128) takes gemv when t is 1, and split-K when M and N are at
-/// most K (matmul.cpp), which round differently from the steel GEMM ported
-/// and pick other blocks, so those are refused too. So on the test Mac's
-/// medium class the ported routes reach every prompt but those; on 'g', 'p'
-/// and 'd' only up to 4 rows within the budget.
+/// score 4096-block chunks; the last chunk's q kᵀ takes gemv when it has
+/// one block, and off the M5 Ultra split-K for 2-128 blocks within 32 rows
+/// (matmul.cpp), which round differently from the GEMM ported, so those are
+/// refused too.
 pub const RowsRoute = enum { vector, unfused, fused, sparse };
 
 fn rowsRoute(p: Pipelines, pos: u32, rows: u32) ?RowsRoute {
     const keys = pos + rows;
     if (rows < 2) return null;
     if (keys > index_budget) {
-        if (!p.index_ok or p.family.nax() or !p.sparse_ok) return null;
+        if (!p.index_ok or (p.family.nax() and !p.family.m5Ultra()) or !p.sparse_ok) return null;
         const n = keys / 4;
         const tail = n % 4096;
-        if (rows > 16 and n > 4096 and (tail == 1 or (rows <= 32 and tail >= 2 and tail <= 128))) return null;
+        if (rows > 16 and n > 4096 and (tail == 1 or (!p.family.m5Ultra() and rows <= 32 and tail >= 2 and tail <= 128))) return null;
         return .sparse;
     }
     if (rows * (heads / kv_heads) <= 32) {
         return if ((sdpaBlocks(p.class, p.limits, keys) orelse 1) == 0) .vector else null;
     }
     if (rows <= 8 and keys >= 128) return null;
+    if (p.family.m5Ultra()) {
+        if (rows >= 512) return if (p.fused_ok) .fused else null;
+        return if (softmaxGroup(keys) <= p.softmax_limit) .unfused else null;
+    }
     if (p.family.nax()) return null;
     // use_fallback: a causal bf16 query of 2048 or more rows with head dim
     // 256 and as many keys; 'd' takes 32-key blocks.
@@ -406,6 +454,40 @@ fn softmaxGroup(keys: u32) u32 {
 }
 
 const GemmParams = gpu.GemmParams;
+
+fn indexScores(ws: *metal.Workspace, p: Pipelines, iq: metal.Buffer, keys: metal.Buffer, scores: metal.Buffer, n: u32, rows: u32) !void {
+    const tiles = (n + 31) / 32;
+    if (p.native) |native| {
+        const bindings = [_]metal.IndexedBuffer{
+            .{ .index = 0, .buffer = iq },
+            .{ .index = 1, .buffer = keys },
+            .{ .index = 2, .buffer = scores },
+            .{ .index = 3, .buffer = try ws.u32buf(n) },
+            .{ .index = 4, .buffer = try ws.u32buf(rows) },
+        };
+        return ws.cmd.dispatchThreadgroups3D(native.scores, &bindings, .{ .x = tiles, .y = (rows + 3) / 4, .z = 1 }, .{ .x = 32, .y = 1, .z = 1 });
+    }
+    try ws.cmd.dispatch1DWithThreadgroup(p.scores, &.{ iq, keys, scores, try ws.u32buf(n) }, rows * tiles * 128, 128);
+}
+
+fn nativeGemm(ws: *metal.Workspace, native: Native, comptime qk: bool, a: metal.Buffer, b: metal.Buffer, d: metal.Buffer, rows: u32, keys: u32, kv_stride: u32) !void {
+    const bindings = [_]metal.IndexedBuffer{
+        .{ .index = 0, .buffer = a },
+        .{ .index = 1, .buffer = b },
+        .{ .index = 2, .buffer = d },
+        .{ .index = 3, .buffer = try ws.u32buf(rows) },
+        .{ .index = 4, .buffer = try ws.u32buf(keys) },
+        .{ .index = 5, .buffer = try ws.u32buf(kv_stride) },
+    };
+    const wide = qk and rows < 16;
+    const pipeline = if (wide) native.wide else if (qk) native.qk else native.pv;
+    const cols = if (qk) keys else head_dim;
+    try ws.cmd.dispatchThreadgroups3D(pipeline, &bindings, .{
+        .x = if (wide) cols else (cols + 31) / 32,
+        .y = if (wide) rows else (rows + 31) / 32,
+        .z = heads,
+    }, .{ .x = 32, .y = 1, .z = 1 });
+}
 
 /// MLX's steel AttnParams (steel/attn/params.h).
 const AttnParams = extern struct {
@@ -524,7 +606,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
             try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
             try ropeRows(ws, p, iq, @intCast(pos), index_dim, 0, rows * index_heads, index_heads);
             ws.barrier();
-            try ws.cmd.dispatch1DWithThreadgroup(p.scores, &.{ iq, cache.index_values, scores, try ws.u32buf(n_blocks) }, rows * ((n_blocks + 31) / 32) * 128, 128);
+            try indexScores(ws, p, iq, cache.index_values, scores, n_blocks, rows);
             ws.barrier();
             try ws.cmd.dispatch1DWithThreadgroup(p.select, &.{ scores, picked, try ws.u32buf(n_blocks), try ws.u32buf(pos) }, rows * 1024, 1024);
             ws.barrier();
@@ -540,17 +622,20 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
             try ws.cmd.dispatchThreadgroups3D(p.sparse, &bindings, .{ .x = 1, .y = rows * (heads / 8), .z = 1 }, .{ .x = 256, .y = 1, .z = 1 });
         },
         .fused => {
-            // 32-query blocks over 16-key blocks, both aligned at 2048 rows.
+            const bq: u32 = if (p.native != null) 64 else 32;
+            const bk: u32 = if (p.native != null) 32 else 16;
+            const aligned: usize = 2 * @as(usize, @intFromBool(rows % bq == 0)) + @intFromBool(keys % bk == 0);
+            const pipeline = if (p.native) |n| n.fused[aligned] else p.fused;
             const kv: [3]i64 = .{ kv_heads * kv_stride, kv_stride, head_dim };
             const params: AttnParams = .{
                 .ql = @intCast(rows),
                 .kl = @intCast(keys),
-                .nq = @intCast(rows / 32),
-                .nk = @intCast(keys / 16),
-                .nq_aligned = @intCast(rows / 32),
-                .nk_aligned = @intCast(keys / 16),
-                .ql_rem = 0,
-                .kl_rem = 0,
+                .nq = @intCast((rows + bq - 1) / bq),
+                .nk = @intCast((keys + bk - 1) / bk),
+                .nq_aligned = @intCast(rows / bq),
+                .nk_aligned = @intCast(keys / bk),
+                .ql_rem = @intCast(rows % bq),
+                .kl_rem = @intCast(keys % bk),
                 .ql_off = @intCast(keys - rows),
                 .q_strides = .{ rows * width, head_dim, width },
                 .k_strides = kv,
@@ -564,7 +649,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
                 .{ .index = 3, .buffer = attn },
                 .{ .index = 4, .buffer = try ws.valueBuf(AttnParams, params) },
             };
-            try ws.cmd.dispatchThreadgroups3D(p.fused, &bindings, .{ .x = rows / 32, .y = heads, .z = 1 }, .{ .x = 32, .y = 4, .z = 2 });
+            try ws.cmd.dispatchThreadgroups3D(pipeline, &bindings, .{ .x = @intCast(params.nq), .y = heads, .z = 1 }, .{ .x = 32, .y = 4, .z = 2 });
         },
         .vector => try ws.cmd.dispatch1DWithThreadgroup(p.sdpa, &.{
             q,                                      cache.keys,                           cache.values,             attn,
@@ -580,7 +665,9 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
             ws.barrier();
             const tiles_m: i32 = @intCast((rows + 63) / 64);
             const m_aligned: usize = @intFromBool(rows % 64 == 0);
-            try gemm(ws, p.gemm_nt[m_aligned * 2 + @intFromBool(keys % 64 == 0)], qs, cache.keys, scores, .{
+            if (p.native) |n| {
+                try nativeGemm(ws, n, true, qs, cache.keys, scores, rows, keys, kv_stride);
+            } else try gemm(ws, p.gemm_nt[m_aligned * 2 + @intFromBool(keys % 64 == 0)], qs, cache.keys, scores, .{
                 .m = @intCast(rows),
                 .n = @intCast(keys),
                 .k = head_dim,
@@ -598,7 +685,9 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
             const group = softmaxGroup(keys);
             try ws.cmd.dispatch1DWithThreadgroup(p.softmax, &.{ scores, scores, try ws.valueBuf(i32, @intCast(keys)) }, heads * rows * group, group);
             ws.barrier();
-            try gemm(ws, p.gemm_nn[m_aligned * 2 + @intFromBool(keys % 16 == 0)], scores, cache.values, attn, .{
+            if (p.native) |n| {
+                try nativeGemm(ws, n, false, scores, cache.values, attn, rows, keys, kv_stride);
+            } else try gemm(ws, p.gemm_nn[m_aligned * 2 + @intFromBool(keys % 16 == 0)], scores, cache.values, attn, .{
                 .m = @intCast(rows),
                 .n = head_dim,
                 .k = @intCast(keys),
@@ -653,10 +742,10 @@ test "the indexer picks blocks as MLX sums and orders their scores" {
     var p = try Pipelines.init(&device, library);
     defer p.deinit();
     if (!p.index_ok) return error.SkipZigTest;
-    // Past the budget, a NAX GPU's route is refused; the dense one is not.
+    // Other NAX families still refuse the indexer's unverified route.
     // Launchable limits, so only the NAX check can refuse.
     var nax = p;
-    nax.nax = true;
+    nax.family = gpu.Family.parse("applegpu_g17s");
     nax.limits = .{ .single = 1024, .first = 256, .merge = 1024 };
     nax.sparse_limits = nax.limits;
     try std.testing.expectEqual(@as(?u32, null), route(nax, index_budget));
@@ -691,7 +780,7 @@ test "the indexer picks blocks as MLX sums and orders their scores" {
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
     var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-    try ws.cmd.dispatch1DWithThreadgroup(p.scores, &.{ iq, keys, scores, try ws.u32buf(n) }, (n + 31) / 32 * 128, 128);
+    try indexScores(&ws, p, iq, keys, scores, n, 1);
     ws.barrier();
     try ws.cmd.dispatch1DWithThreadgroup(p.select, &.{ scores, rows, try ws.u32buf(n), try ws.u32buf(pos) }, 1024, 1024);
     try ws.commitAndWait();
@@ -796,9 +885,9 @@ test "attention over several rows matches mlx-lm bit for bit" {
         else => return err,
     };
     defer device.destroy();
-    // The digests come from mlx 0.32.5 on a generation-2 GPU (air64_v27).
+    // Native digests from MLX 0.32.5 on applegpu_g17d and air64_v27.
     const f = gpu.Family.of(&device);
-    if (f.gen != 2 or f.class != '7') return error.SkipZigTest;
+    if (!f.m5Ultra() and (f.gen != 2 or f.class != '7')) return error.SkipZigTest;
     var queue = try device.createQueue();
     defer queue.destroy();
     var library = try device.loadDefaultLibrary();
@@ -809,7 +898,25 @@ test "attention over several rows matches mlx-lm bit for bit" {
     defer pool.deinit();
 
     // The draw order and digests match testdata/attention_rows_golden.py.
-    const cases = [_]struct { u32, u32, u32, *const [64]u8 }{
+    const cases = if (f.m5Ultra()) [_]struct { u32, u32, u32, *const [64]u8 }{
+        .{ 0, 2, 256, "15028d739f77bcaac07e369f14d6418c900f34e82f151adf712d8eefe7a770cb" },
+        .{ 0, 4, 256, "7c97a939334a4d65db5fa0e3fe0f0cd94f473b76b1756116e89a78f3899b326a" },
+        .{ 0, 5, 256, "6d09b5bfa36a49f5821630f7f9a1de011003ada12c4fa3e45a7743d9879e7985" },
+        .{ 0, 14, 256, "b74bc525be94b379c0f5c9920828156004e534c0f407c87847ebda664e9754b7" },
+        .{ 0, 20, 256, "c873c78ca44127ecc2b70c5228543524012d2c9423e3b1647a532984f6f3aace" },
+        .{ 0, 64, 256, "b927b79453cb7b94b00e678d848be89502fe93a5db2c724d09ee1664d8fa7f8a" },
+        .{ 0, 65, 256, "a6e6b2b46a0c8ceac1638924f93d07a60606e9d10a39fbee99aff16f44376434" },
+        .{ 0, 128, 256, "378afd7c59fc6c6e0964a3a5282016c546be87659e4c1d390783e9c319977cca" },
+        .{ 50, 3, 256, "59ba7beee4a335045065c36f4a246f54c6e44ae0753dc75c2b78df13ee3009ba" },
+        .{ 100, 20, 256, "52358e69a959bb2f28cbe7afa986fb41e2cfdd7012a89685676d9af80a85812e" },
+        .{ 120, 9, 256, "a1966155e6bacd3bcddf5a278d617340fca02279262cb240ebbaea5829aa98e4" },
+        .{ 0, 2047, 256, "c2c2cf6853938c122f48f95f45a716a619f39eedca88056208de1214ec910a5c" },
+        .{ 0, 2048, 256, "f4e1bbf5f0a96cc42ced0dca1f5a531131884a805adb4b4d8d00832f50ff2b1e" },
+        .{ 2047, 2, 2304, "57449f4074250752b4633f4a381e29fa871b5c8494eec3bdce8b54e643195d40" },
+        .{ 2040, 20, 2304, "57e02820c58c6e5f3685a226f8da99713bda6121927956efff1eed5b17a61411" },
+        .{ 3000, 64, 3328, "ccd97d251bc29fea7a7067148a1d4db2f67a65518ce5d75993cd2a030db0970e" },
+        .{ 2048, 2048, 4096, "da842f91dab49525bf5d50d0da564ad9c2cd05ba8efe978eb3ba1b83ef2f744e" },
+    } else [_]struct { u32, u32, u32, *const [64]u8 }{
         .{ 0, 2, 256, "341b5e243dbefb4e9b4971530a7ae2fdd21450c74e531d8e862c28594531cabe" },
         .{ 0, 4, 256, "75e7b20583a7fc29f02a0c163541461273268d4760d82ce8c1b486ddb7f117f5" },
         .{ 0, 5, 256, "a4615dfb3c29c614c248dbb6d622dba2d3a3db644cf75357454e8093a93685cb" },

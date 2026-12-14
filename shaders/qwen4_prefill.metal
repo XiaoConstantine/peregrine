@@ -16,6 +16,17 @@ qwen4_qmv(qmv_fast, 0, 1)
 qwen4_qmv(qmv_fast, 1, 1)
 qwen4_qmv(qmv, 0, 0)
 
+// Affine wide vector tiles on recent GPUs, with eight lanes per output.
+#define qwen4_wide(nv) \
+  instantiate_kernel("qwen4_qmv_wide_" #nv, affine_qmv_wide, bfloat16_t, 64, 4, nv, 8, false)
+qwen4_wide(2)
+qwen4_wide(3)
+qwen4_wide(4)
+qwen4_wide(5)
+qwen4_wide(6)
+qwen4_wide(7)
+qwen4_wide(8)
+
 #define qwen4_qmv_mma(bn, tm) \
   instantiate_kernel("affine_qmv_mma_bfloat16_t_gs_64_b_4_wk_4_bn_" #bn "_tm_" #tm, affine_qmv_mma, bfloat16_t, 64, 4, 4, bn, tm)
 qwen4_qmv_mma(32, 1)

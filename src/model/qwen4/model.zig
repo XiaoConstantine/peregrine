@@ -5,7 +5,7 @@
 //! 40 layers of hyper mix, GDN or sparse attention, inject, hyper mix, MoE,
 //! inject (PLE first on its layer); a step then adds the final mixer,
 //! lm_head, and argmax of logits - logsumexp(logits). A step is one command
-//! buffer; a prefill call is one per layer.
+//! buffer; a prefill call is two, of 20 layers each.
 
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
@@ -332,8 +332,7 @@ pub const Model = struct {
         defer for (&embed_rows) |*b| b.destroy();
         try self.embed.stage(ids, embed_rows);
         for (ids, staged.slice(ple.Staged)[0..rows]) |id, *st| st.* = try ple.gather(&self.tables, ple.nextRows(&s.ple, id));
-        // One command buffer per layer, as the 9B prefill: scratch then
-        // lives for one layer instead of all 40.
+        // These live across all layers, separately from reusable layer scratch.
         var rows_bufs: [4]metal.Buffer = undefined;
         for (&rows_bufs, [_]usize{ inv.hc_dim, inv.hidden, inv.hidden, inv.hc_count }, 0..) |*b, width, i| {
             errdefer for (rows_bufs[0..i]) |*done| done.destroy();
@@ -341,16 +340,28 @@ pub const Model = struct {
         }
         defer for (&rows_bufs) |*b| b.destroy();
         const h, const x, const y, const inject = rows_bufs;
-        for (&self.weights.layers, &s.layers, 0..) |*layer, *ls, i| {
-            var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, &pools[@intFromBool(ls.* == .sparse)]);
-            if (i == 0) encodeEmbed(&ws, self.pipelines, embed_rows, rows, h) catch |err| {
-                ws.abort();
-                return err;
-            };
-            encodeLayer(&ws, self.pipelines, layer, ls, s, rows, staged, h, x, y, inject) catch |err| {
-                ws.abort();
-                return err;
-            };
+        // Submit each half of the layers as one command. One command for
+        // all 40 layers keeps every layer's buffers resident at once and
+        // overflows the GPU working set on smaller Macs. The barrier at the
+        // end of encodeLayer makes the previous layer's private buffers
+        // reusable. Constant slots keep advancing because the CPU writes them
+        // before the GPU starts. Put PLE after the first layer's buffers so
+        // its different shapes do not evict them.
+        const per_command = inv.num_layers / 2;
+        var first: usize = 0;
+        while (first < inv.num_layers) : (first += per_command) {
+            const last = first + per_command;
+            var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, &pools[0]);
+            ws.reuse_scalars = true;
+            {
+                errdefer ws.abort();
+                if (first == 0) try encodeEmbed(&ws, self.pipelines, embed_rows, rows, h);
+                for (self.weights.layers[first..last], s.layers[first..last]) |*layer, *ls| {
+                    if (layer.ple == null) ws.resetReusableScratchTo(0);
+                    ws.scratch_pool = &pools[@intFromBool(ls.* == .sparse)];
+                    try encodeLayer(&ws, self.pipelines, layer, ls, s, rows, staged, h, x, y, inject);
+                }
+            }
             try ws.commitAndWait();
         }
         s.pos += rows;

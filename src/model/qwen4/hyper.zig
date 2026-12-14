@@ -88,7 +88,8 @@ pub fn encodeMix(
 /// hyper[r, s, :] += inject[r, s] * y[r, :].
 pub fn encodeInject(ws: *metal.Workspace, p: Pipelines, rows: u32, hyper: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
     if (hyper.length < rows * width * 2 or y.length < rows * hidden * 2 or inject.length < rows * streams * 2) return error.InputBufferTooSmall;
-    try ws.cmd.dispatch1D(p.inject, &.{ hyper, y, inject, try ws.u32buf(rows * width) }, rows * width);
+    const vectors = rows * (width / 4);
+    try ws.cmd.dispatch1DWithThreadgroup(p.inject, &.{ hyper, y, inject, try ws.u32buf(vectors) }, vectors, 256);
 }
 
 test "hyper-connection mix and inject match mlx-lm bit for bit" {
@@ -142,9 +143,9 @@ test "hyper-connection mix and inject over several rows match mlx-lm bit for bit
         else => return err,
     };
     defer device.destroy();
-    // The digests come from mlx 0.32.5 on a generation-2 GPU (air64_v27).
+    // Native digests from MLX 0.32.5 on applegpu_g17d and air64_v27.
     const f = gpu.Family.of(&device);
-    if (f.gen != 2 or f.class != '7') return error.SkipZigTest;
+    if (!f.m5Ultra() and (f.gen != 2 or f.class != '7')) return error.SkipZigTest;
     var queue = try device.createQueue();
     defer queue.destroy();
     var library = try device.loadDefaultLibrary();
@@ -155,7 +156,15 @@ test "hyper-connection mix and inject over several rows match mlx-lm bit for bit
     defer pool.deinit();
 
     // The draw order and digests match testdata/hyper_rows_golden.py.
-    const cases = [_]struct { u32, *const [64]u8 }{
+    const cases = if (f.m5Ultra()) [_]struct { u32, *const [64]u8 }{
+        .{ 2, "db7722b5f70d0a0c6fc5d2b83488e3ea9babb348ca1e006da6a52451fed7800b" },
+        .{ 9, "00d30a509368bfb1ec11926be4cb9735f3ea43cb3cb16a6d3ddad83ebf91c972" },
+        .{ 10, "a005d3514018003288796d347bf0fcf4c4ea5818af862fd79913d02a8398df39" },
+        .{ 13, "21e3bda842b6a064fbcd818f3d224c00470e5d98d26ab56b4caa2e5a490867b4" },
+        .{ 19, "9c9485d05021b6c3255568af42d7f6018c4ed2647e928e5f259ebb174aa61349" },
+        .{ 64, "018874a305498543d2183647661dd203c1066a617b2f46b5be5bcb1981ae6d52" },
+        .{ 128, "8c8480605937cab08e063db85bc7d0373109a3e69c8c199e65dea950be372df1" },
+    } else [_]struct { u32, *const [64]u8 }{
         .{ 2, "db7722b5f70d0a0c6fc5d2b83488e3ea9babb348ca1e006da6a52451fed7800b" },
         .{ 9, "48959679019e2ac25cb7abb4af78465395a151ca3a78c878660e375950b19228" },
         .{ 10, "9b2e3aa4bf88409436dbf63d08d18349dad1cb82e1c3c2f507af9faec2c958f6" },

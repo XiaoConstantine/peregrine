@@ -28,12 +28,56 @@ const row_kernels = [_][:0]const u8{
 };
 const K = enum { qmv_fast, qmv_fast_pr, qmv, mma_32_1, mma_16_1, mma_16_2, qmm, qmm_aligned, splitk, splitk_aligned, splitk_accum };
 
+const Native = struct {
+    wide: [7]metal.Pipeline, // 2..8 vectors per threadgroup
+    qmv: metal.Pipeline,
+    qmm: metal.Pipeline,
+    split: metal.Pipeline,
+    tail32: metal.Pipeline,
+    tail64: metal.Pipeline,
+
+    fn init(device: *metal.Device, library: metal.Library) !Native {
+        var wide: [7]metal.Pipeline = undefined;
+        inline for (0..wide.len) |i| {
+            errdefer for (wide[0..i]) |*w| w.destroy();
+            wide[i] = try device.createPipeline(library, std.fmt.comptimePrint("qwen4_qmv_wide_{d}", .{i + 2}));
+        }
+        errdefer for (&wide) |*w| w.destroy();
+        var qmv = try device.createPipeline(library, "qwen4_qmv_nax");
+        errdefer qmv.destroy();
+        var qmm = try device.createPipeline(library, "qwen4_qmm_nax");
+        errdefer qmm.destroy();
+        var split = try device.createPipeline(library, "qwen4_qmm_nax_splitk");
+        errdefer split.destroy();
+        var tail32 = try device.createPipeline(library, "qwen4_qmm_nax_tail32");
+        errdefer tail32.destroy();
+        return .{
+            .wide = wide,
+            .qmv = qmv,
+            .qmm = qmm,
+            .split = split,
+            .tail32 = tail32,
+            .tail64 = try device.createPipeline(library, "qwen4_qmm_nax_tail64"),
+        };
+    }
+
+    fn deinit(self: *Native) void {
+        for (&self.wide) |*w| w.destroy();
+        self.qmv.destroy();
+        self.qmm.destroy();
+        self.split.destroy();
+        self.tail32.destroy();
+        self.tail64.destroy();
+    }
+};
+
 pub const Pipelines = struct {
     fast: metal.Pipeline,
     gather: metal.Pipeline,
     slow: metal.Pipeline,
     rows: [row_kernels.len]metal.Pipeline,
     family: gpu.Family,
+    native: ?Native,
 
     pub fn init(device: *metal.Device, library: metal.Library) !Pipelines {
         var fast = try device.createPipelineWithBoolConstants(library, "qwen4_qmv_fast_bf16", &.{.{ .index = 0, .value = false }});
@@ -47,7 +91,16 @@ pub const Pipelines = struct {
             errdefer for (rows[0..i]) |*done| done.destroy();
             r.* = try device.createPipeline(library, name);
         }
-        return .{ .fast = fast, .gather = gather, .slow = slow, .rows = rows, .family = gpu.Family.of(device) };
+        errdefer for (&rows) |*r| r.destroy();
+        const family = gpu.Family.of(device);
+        return .{
+            .fast = fast,
+            .gather = gather,
+            .slow = slow,
+            .rows = rows,
+            .family = family,
+            .native = if (family.m5Ultra()) try Native.init(device, library) else null,
+        };
     }
 
     pub fn deinit(self: *Pipelines) void {
@@ -55,6 +108,7 @@ pub const Pipelines = struct {
         self.gather.destroy();
         self.slow.destroy();
         for (&self.rows) |*r| r.destroy();
+        if (self.native) |*native| native.deinit();
     }
 };
 
@@ -124,25 +178,55 @@ fn useQmvMma(f: gpu.Family, m: u32, n: u32, k: u32) bool {
 const Route = union(enum) {
     qmv,
     mma: struct { bn: u32, tm: u32 },
+    wide: u32,
+    qmv_nax,
+    qmm_nax: u32,
     /// The K split; 1 is the plain qmm.
     qmm: u32,
-    /// MLX takes a kernel not ported here (NAX, qmv_wide, qmv_quad).
+    /// MLX takes a kernel not ported on this family.
     unported,
 };
 
+/// MLX v0.32.5 use_qmm_nax_splitk and qmm_nax_k_partitions. On the
+/// 64-core Ultra the threadgroup budget always reaches its cap of 256.
+fn naxSplit(m: u32, n: u32, k: u32) ?u32 {
+    if (n % 64 != 0 or k % 128 != 0) return null;
+    const tiles = (n / 64) * ((m + 63) / 64);
+    if (tiles > 128) return null;
+    var split: u32 = 1;
+    while (split < 4 and tiles * split * 2 <= 256 and
+        k % (split * 128) == 0 and k / (split * 2) >= 256) split *= 2;
+    return split;
+}
+
 /// MLX's dispatch_qmm_t for a non-batched product of `m` rows.
 fn route(f: gpu.Family, m: u32, n: u32, k: u32) Route {
-    if (f.nax()) return .unported;
-    if (m <= 16 and useQmvMma(f, m, n, k)) {
+    const limit = vectorLimit(f, k, n);
+    if (f.m5Ultra()) {
+        if (m >= 4 and m <= 16 and k >= 1024 and k % 128 == 0 and n >= 512 and n % 32 == 0) return .qmv_nax;
+        if (m >= limit or (m >= 8 and m * n >= 16384)) {
+            if (naxSplit(m, n, k)) |split| return .{ .qmm_nax = split };
+        }
+        if (m < limit) {
+            if (k == 64 or k == 128) return .unported;
+            const tiles = (m + 7) / 8;
+            return .{ .wide = (m + tiles - 1) / tiles };
+        }
+    } else if (f.nax()) {
+        return .unported;
+    } else if (m <= 16 and useQmvMma(f, m, n, k)) {
         const tm: u32 = if (m > 8) 2 else 1;
         return .{ .mma = .{ .bn = if (f.gen < 15 and tm == 1 and n % 32 == 0) 32 else 16, .tm = tm } };
     }
-    if (m >= vectorLimit(f, k, n)) {
+    if (m >= limit) {
         // qmm_splitk: about 512 threadgroups, whole 64-wide groups per part.
         const tiles = std.math.divCeil(u32, n, 32) catch unreachable;
         var split = @max(1, 512 / (tiles * (std.math.divCeil(u32, m, 32) catch unreachable)));
         split = @min(split, k / 64);
         while (split > 1 and k % (split * 64) != 0) split -= 1;
+        // A small unaligned output can still take the SIMD split-K kernel.
+        // Without a split MLX returns to its regular NAX matrix product.
+        if (split <= 1 and f.m5Ultra()) return .{ .qmm_nax = 1 };
         return .{ .qmm = @max(split, 1) };
     }
     if (k == 64 or k == 128 or (m >= 2 and f.gen >= 15)) return .unported;
@@ -182,20 +266,28 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, ro
             const kernel: K = if (c.bn == 32) .mma_32_1 else if (c.tm == 1) .mma_16_1 else .mma_16_2;
             try dispatch3(ws, p.rows[@intFromEnum(kernel)], &.{ q.weight, q.scales, q.biases, x, y, dims[0], dims[1], dims[2] }, .{ n / c.bn, 1, 1 }, .{ 32, 4, 1 });
         },
-        .qmm => |split| {
-            const aligned = n % 32 == 0;
-            const grid = [3]usize{ div(n, 32), div(rows, 32), split };
-            if (split == 1) {
-                const kernel: K = if (aligned) .qmm_aligned else .qmm;
-                return dispatch3(ws, p.rows[@intFromEnum(kernel)], &.{ q.weight, q.scales, q.biases, x, y, dims[0], dims[1], dims[2] }, grid, .{ 32, 2, 2 });
-            }
+        .wide => |nv| try dispatch3(ws, p.native.?.wide[nv - 2], &.{ q.weight, q.scales, q.biases, x, y, dims[0], dims[1], dims[2] }, .{ div(rows, nv), div(n, 8), 1 }, .{ 32, 2, 1 }),
+        .qmv_nax => try dispatch3(ws, p.native.?.qmv, &.{ q.weight, q.scales, q.biases, x, y, dims[0], dims[1], dims[2] }, .{ n / 32, 1, 1 }, .{ 32, 8, 1 }),
+        inline .qmm, .qmm_nax => |split, tag| {
+            const native = tag == .qmm_nax;
+            const bn: u32 = if (native) 64 else 32;
+            const aligned = n % bn == 0;
+            const bm: u32 = if (native and (aligned or rows > 32)) 64 else 32;
+            const grid = [3]usize{ div(n, bn), div(rows, bm), split };
+            const group: [3]usize = if (native and aligned) .{ 128, 1, 1 } else .{ 32, 2, 2 };
+            const kernel: K = if (split == 1) (if (aligned) .qmm_aligned else .qmm) else (if (aligned) .splitk_aligned else .splitk);
+            const pipeline = if (native) blk: {
+                const np = p.native.?;
+                if (!aligned) break :blk if (rows <= 32) np.tail32 else np.tail64;
+                break :blk if (split > 1) np.split else np.qmm;
+            } else p.rows[@intFromEnum(kernel)];
+            if (split == 1) return dispatch3(ws, pipeline, &.{ q.weight, q.scales, q.biases, x, y, dims[0], dims[1], dims[2] }, grid, group);
             // f32 partial sums, summed in part order and rounded once.
             const stride = rows * n;
             const parts = try ws.scratch(@as(usize, split) * stride * 4);
-            const kernel: K = if (aligned) .splitk_aligned else .splitk;
-            try dispatch3(ws, p.rows[@intFromEnum(kernel)], &.{
+            try dispatch3(ws, pipeline, &.{
                 q.weight, q.scales, q.biases, x, parts, dims[0], dims[1], dims[2], try ws.valueBuf(i32, @intCast(k / split)), try ws.valueBuf(i32, @intCast(stride)),
-            }, grid, .{ 32, 2, 2 });
+            }, grid, group);
             ws.barrier();
             // A 1-D grid over the rows x n outputs: gid.x is the flat index.
             try ws.cmd.dispatch1D(p.rows[@intFromEnum(K.splitk_accum)], &.{ parts, y, try ws.valueBuf(i32, @intCast(split)), try ws.valueBuf(i32, @intCast(stride)), dims[1] }, stride);
@@ -237,10 +329,9 @@ test "multi-row projections match mlx-lm bit for bit at every route boundary" {
         else => return err,
     };
     defer device.destroy();
-    // The digests come from mlx 0.32.5 on a generation-2 GPU (air64_v27):
-    // other families take other routes.
+    // MLX 0.32.5 on applegpu_g17d and air64_v27 uses different kernels.
     const f = gpu.Family.of(&device);
-    if (f.gen != 2 or f.class != '7') return error.SkipZigTest;
+    if (!f.m5Ultra() and (f.gen != 2 or f.class != '7')) return error.SkipZigTest;
     var queue = try device.createQueue();
     defer queue.destroy();
     var library = try device.loadDefaultLibrary();
@@ -255,7 +346,22 @@ test "multi-row projections match mlx-lm bit for bit at every route boundary" {
     // 16-wide tiles), split-K qmm (with a second row tile at 33) and the
     // short-K qmv.
     const Case = struct { u32, u32, u32, *const [64]u8 };
-    const cases = [_]Case{
+    const cases = if (f.m5Ultra()) [_]Case{
+        .{ 8192, 2048, 2, "5ce1cf644d40ebfe6a9cd55491393e976cb2e8c4ba0f9198eae669f9d106448e" },
+        .{ 8192, 2048, 3, "922a6838ee356937e3752a0256b55db3dd4bf23107dcf7670cf026b54dd942e1" },
+        .{ 8192, 2048, 8, "220efd7cb1e62e5d534381b3007e4f24a2ba7dd3f418123ffe7af948bad49740" },
+        .{ 8192, 2048, 9, "128f7de5f19213165a368fbdf465ac7303bed90270a9b7bed6bbb96461961f48" },
+        .{ 8192, 2048, 16, "b68f1c5772bf1beeacc67606fce2b55bbd3d6a35e02e58a51a0cf1faea950dd6" },
+        .{ 8192, 2048, 17, "f38fd771497debafe0fc15b16a9e199ddc13e84743a65b95266df40e6ec3af02" },
+        .{ 8192, 2048, 40, "d4bf1e7c3f3a61a217c879ac5a902dd940f96e4e3e78ae822f47ccab0e83354f" },
+        .{ 32, 2048, 17, "4df92b8a31cfa528fe0679dd07b5d2bc22791abdd14954005d85216c9b95c70e" },
+        .{ 32, 2048, 18, "89c4490975bf1e5877595d39e460867d3584e8ca403cbccc53b04e6db29ede6f" },
+        .{ 260, 8192, 9, "065185c90dfc9fc97b1fddc9d2bb90a2e95fe847f61c7a46f9d0ce0d1af0270a" },
+        .{ 260, 8192, 10, "10d41029cd3033fd2b78f0bd00daec16768b3ace6b578fece3c320b1b3919bfa" },
+        .{ 260, 8192, 33, "8b612d04aaf6ddf41ce8c2e2e7b9de0c08bcc20e760c2128d97c4109895eb4d0" },
+        .{ 8192, 256, 9, "39387b225ec2d6b50e88890bfeb61d30da526a6ea057f60edc38b029bd7dbe37" },
+        .{ 8192, 256, 10, "ce5aa885da4ef01d2793a7979d644dcbb8866d50e0924ae64b08ad08bda22e66" },
+    } else [_]Case{
         .{ 8192, 2048, 2, "362dc5c272fee7df22b3dd8fd4d140ab4b3766a0d06e0c8edc76857e79531c71" },
         .{ 8192, 2048, 3, "64e907eb53ca48def8899443aaf9ddac5995ba0f0660e1c6d0327e29572bf56d" },
         .{ 8192, 2048, 8, "f09cbd52459781f904c560107218bdacfa3189ee3164a20d8d0155ba44420a07" },

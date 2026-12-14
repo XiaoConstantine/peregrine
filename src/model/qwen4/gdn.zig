@@ -100,7 +100,7 @@ pub fn encodeRows(
     try linear.encodeRows(ws, p.linear, la.in_a, x, rows, a);
     try linear.encodeRows(ws, p.linear, la.in_b, x, rows, b);
     ws.barrier();
-    try ws.cmd.dispatch1D(p.conv, &.{ qkv, conv_state, la.conv_weight, conv, try ws.u32buf(rows) }, conv_dim);
+    try ws.cmd.dispatch1DWithThreadgroup(p.conv, &.{ qkv, conv_state, la.conv_weight, conv, try ws.u32buf(rows) }, conv_dim * ((rows + 15) / 16), 128);
     try ws.cmd.dispatch1D(p.gates, &.{ a, b, la.a_log_f32, la.dt_bias, g, beta, try ws.u32buf(rows * v_heads) }, rows * v_heads);
     ws.barrier();
     try ws.cmd.dispatch1DWithThreadgroup(p.qk_norm, &.{ conv, try ws.f32buf(qk_eps) }, rows * 2 * k_heads * 32, 32);
@@ -172,9 +172,9 @@ test "gated deltanet over several rows matches mlx-lm bit for bit" {
         else => return err,
     };
     defer device.destroy();
-    // The digests come from mlx 0.32.5 on a generation-2 GPU (air64_v27).
+    // Native digests from MLX 0.32.5 on applegpu_g17d and air64_v27.
     const f = gpu.Family.of(&device);
-    if (f.gen != 2 or f.class != '7') return error.SkipZigTest;
+    if (!f.m5Ultra() and (f.gen != 2 or f.class != '7')) return error.SkipZigTest;
     var queue = try device.createQueue();
     defer queue.destroy();
     var library = try device.loadDefaultLibrary();
@@ -185,7 +185,17 @@ test "gated deltanet over several rows matches mlx-lm bit for bit" {
     defer pool.deinit();
 
     // The draw order and digests match testdata/gdn_rows_golden.py.
-    const cases = [_]struct { u32, *const [64]u8 }{
+    const cases = if (f.m5Ultra()) [_]struct { u32, *const [64]u8 }{
+        .{ 2, "a304155a7b654a8889c45e576c5f9744cf72750fc86690d711ffa70342f3eab4" },
+        .{ 3, "52da75b66eac305c68b75d1f0e58cdcb6555dc78610f51b7637b36c1a7171e5e" },
+        .{ 9, "4ec3b702bee3cbddcc77cfbbbd262e08a515071642abba777883e8c7540296dd" },
+        .{ 13, "a32d6b8be7fb9cdd9eab4c89480898c8445749837260744317b8d450da1aaeea" },
+        .{ 17, "ef044e02ad5d47080df0135f2b91469b8ba915ca2cd8bbb5e2ddb393361a2655" },
+        .{ 18, "8f0e3749b15cd06426ed545279b971e97f628938131c59ef826e4298d88399d4" },
+        .{ 19, "1bfc972eeca029aeb7c3cf0b2544a2f68ccae3376e39a6118bdc0e151540a1dd" },
+        .{ 64, "ce3861dc5c9260365246781631c0197b3605036d7bf7b5c3d80b05f0d85cd479" },
+        .{ 128, "6cd8cefbaa4a091fc1eab09253e9a0abfed9bc210e3f9afc7e0f36cc20d80f18" },
+    } else [_]struct { u32, *const [64]u8 }{
         .{ 2, "c470965bf388a81eadf83b511ee79aacc2b72952d4e342b9278c778fa2e1bc71" },
         .{ 3, "bda98117e7ac4b8b0502bb6d2593bc1c7c072d54edf70d26cb11494766f5d525" },
         .{ 9, "3bdbeb7a4d7de41e32aad35b5a3cb06ed5a0527a72468438b93ed00f947c5268" },

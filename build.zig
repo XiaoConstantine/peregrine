@@ -45,6 +45,20 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the peregrine CLI");
     run_step.dependOn(&run_cmd.step);
 
+    // Measure just Qwen4 prefill, with no HTTP, decode, or prefix-cache hits.
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/qwen4_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addMetalRuntime(b, bench_mod, options);
+    const bench = b.addExecutable(.{ .name = "qwen4-bench", .root_module = bench_mod });
+    const run_bench = b.addRunArtifact(bench);
+    run_bench.step.dependOn(&install_metallib.step);
+    if (b.args) |args| run_bench.addArgs(args);
+    b.step("bench-qwen4", "Benchmark uncached Qwen4 prompt processing").dependOn(&run_bench.step);
+
     // `zig build fmt-check`
     const fmt = b.addFmt(.{ .paths = &.{ "src", "build.zig" }, .check = true });
     const fmt_step = b.step("fmt-check", "Check Zig formatting");
@@ -139,6 +153,9 @@ fn addMetallib(b: *std.Build) *std.Build.Step.InstallFile {
         "qwen4_ple",
         "qwen4_head",
         "qwen4_prefill",
+        "qwen4_prefill_nax",
+        "qwen4_nax_gemm",
+        "qwen4_prefill_nax_attn",
         "qwen4_prefill_attn",
         "qwen4_prefill_fused_attn",
         "qwen4_sparse_attn",
