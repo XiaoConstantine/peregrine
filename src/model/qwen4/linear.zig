@@ -272,13 +272,13 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, ro
             const native = tag == .qmm_nax;
             const bn: u32 = if (native) 64 else 32;
             const aligned = n % bn == 0;
-            const bm: u32 = if (native and (aligned or rows > 32)) 64 else 32;
+            const bm: u32 = if (native and n >= 64) 64 else 32;
             const grid = [3]usize{ div(n, bn), div(rows, bm), split };
-            const group: [3]usize = if (native and aligned) .{ 128, 1, 1 } else .{ 32, 2, 2 };
+            const group: [3]usize = if (bm == 64) .{ 128, 1, 1 } else .{ 32, 2, 2 };
             const kernel: K = if (split == 1) (if (aligned) .qmm_aligned else .qmm) else (if (aligned) .splitk_aligned else .splitk);
             const pipeline = if (native) blk: {
                 const np = p.native.?;
-                if (!aligned) break :blk if (rows <= 32) np.tail32 else np.tail64;
+                if (!aligned) break :blk if (bm == 32) np.tail32 else np.tail64;
                 break :blk if (split > 1) np.split else np.qmm;
             } else p.rows[@intFromEnum(kernel)];
             if (split == 1) return dispatch3(ws, pipeline, &.{ q.weight, q.scales, q.biases, x, y, dims[0], dims[1], dims[2] }, grid, group);
@@ -321,6 +321,20 @@ test "projection routes follow MLX's dispatch on each GPU family" {
     // Gen 15+ takes qmv_wide below the limit, and NAX GPUs their own kernels.
     try std.testing.expectEqual(Route.unported, route(gpu.Family.parse("applegpu_g16s"), 2, 512, 2048));
     try std.testing.expectEqual(Route.unported, route(gpu.Family.parse("applegpu_g17s"), 40, 8192, 2048));
+    const ultra = gpu.Family.parse("applegpu_g17d");
+    const native_cases = [_]Case{
+        .{ .m = 2, .n = 8192, .k = 2048, .want = .{ .wide = 2 } },
+        .{ .m = 4, .n = 512, .k = 2048, .want = .qmv_nax },
+        .{ .m = 16, .n = 8192, .k = 2048, .want = .qmv_nax },
+        .{ .m = 17, .n = 8192, .k = 2048, .want = .{ .qmm_nax = 2 } },
+        .{ .m = 17, .n = 2048, .k = 2048, .want = .{ .qmm_nax = 4 } },
+        .{ .m = 31, .n = 32, .k = 2048, .want = .{ .wide = 8 } },
+        .{ .m = 32, .n = 32, .k = 2048, .want = .{ .qmm = 32 } },
+        .{ .m = 512, .n = 260, .k = 8192, .want = .{ .qmm = 2 } },
+        .{ .m = 2048, .n = 260, .k = 8192, .want = .{ .qmm_nax = 1 } },
+        .{ .m = 2048, .n = 8192, .k = 256, .want = .{ .qmm_nax = 1 } },
+    };
+    for (native_cases) |c| try std.testing.expectEqual(c.want, route(ultra, c.m, c.n, c.k));
 }
 
 test "multi-row projections match mlx-lm bit for bit at every route boundary" {

@@ -23,10 +23,9 @@ METAL_FUNC float qwen4_load_x(device const bfloat *x, thread float *x_thread) {
     return sum;
 }
 
-// qdot<bits=4>.
-template <uint N>
-METAL_FUNC float qwen4_qdot(device const uchar *w, const thread float *x_thread, float scale, float bias, float sum) {
-    device const ushort *ws = (device const ushort *)w;
+// qdot<bits=4>, from a buffer or a packed row already held in registers.
+template <uint N, typename Words>
+METAL_FUNC float qwen4_qdot_words(Words ws, const thread float *x_thread, float scale, float bias, float sum) {
     float accum = 0;
     for (uint i = 0; i < N / 4; i++) {
         accum +=
@@ -36,6 +35,65 @@ METAL_FUNC float qwen4_qdot(device const uchar *w, const thread float *x_thread,
              x_thread[4 * i + 3] * (ws[i] & 0xf000));
     }
     return scale * accum + sum * bias;
+}
+
+template <uint N>
+METAL_FUNC float qwen4_qdot(device const uchar *w, const thread float *x_thread, float scale, float bias, float sum) {
+    return qwen4_qdot_words<N>((device const ushort *)w, x_thread, scale, bias, sum);
+}
+
+// For short prefills MLX uses gather_qmv_fast. Reuse eight packed output
+// rows across up to three slots of one expert, keeping the reduction order.
+kernel void qwen4_grouped_qmv(
+    const device bfloat *x [[buffer(0)]],
+    const device uchar *w [[buffer(1)]],
+    const device bfloat *scales [[buffer(2)]],
+    const device bfloat *biases [[buffer(3)]],
+    const device uint4 *tiles [[buffer(4)]],
+    device bfloat *y [[buffer(5)]],
+    constant uint &n [[buffer(7)]],
+    constant uint &k [[buffer(8)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    if (tile.y >= tiles[0].x) return;
+    const uint4 desc = tiles[tile.y + 1];
+    const uint expert = desc.x, start = desc.y, count = desc.z;
+    const uint col = (tile.x * 2 + sg) * 8;
+    const uint row = expert * n + col;
+    w += row * (k / 2) + lane * 8;
+    scales += row * (k / 64) + lane / 4;
+    biases += row * (k / 64) + lane / 4;
+    x += start * k + lane * 16;
+    y += start * n + col;
+    float result[3][8] = {};
+    for (uint curr = 0; curr < k; curr += 512) {
+        ushort4 bits[8];
+        float scale[8], bias[8];
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 8; ++r) {
+            bits[r] = *((const device ushort4 *)(w + r * (k / 2) + curr / 2));
+            scale[r] = float(scales[r * (k / 64) + curr / 64]);
+            bias[r] = float(biases[r * (k / 64) + curr / 64]);
+        }
+        #pragma clang loop unroll(full)
+        for (uint s = 0; s < 3; ++s) {
+            if (s >= count) continue;
+            float xv[16];
+            const float sum = qwen4_load_x<16>(x + s * k + curr, xv);
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < 8; ++r) {
+                result[s][r] += qwen4_qdot_words<16>(bits[r], xv, scale[r], bias[r], sum);
+            }
+        }
+    }
+    for (uint s = 0; s < 3; ++s) {
+        if (s >= count) continue;
+        for (uint r = 0; r < 8; ++r) {
+            const float v = simd_sum(result[s][r]);
+            if (lane == 0) y[s * n + r] = bfloat(v);
+        }
+    }
 }
 
 // True for the gather (expert) specialization; dense projections bind no

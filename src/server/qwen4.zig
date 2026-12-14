@@ -87,6 +87,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         log.info("qwen4 prefill uses M5 Ultra native Metal kernels (NAX)", .{});
     } else if (family.nax()) {
         log.warn("qwen4 prefill of more than one token is not ported to this GPU; those prompts return 501", .{});
+    } else if (std.mem.eql(u8, device.architecture(&arch), "applegpu_g17d")) {
+        log.info("MLX_METAL_GPU_ARCH overrides M5 Ultra detection. Unset it to use native prefill.", .{});
     }
     log.info("qwen4 weights resident: {d:.2} GiB; sequences up to {d} tokens fit this GPU", .{
         @as(f64, @floatFromInt(device.memory.current)) / (1 << 30),

@@ -11,6 +11,8 @@ usage() {
   cat >&2 <<EOF
 usage:
   scripts/run-qwen4 [serve] [--repo DIR] [--host HOST] [--port PORT] [--setup-only] [--dry-run] [SERVE_FLAGS...]
+  scripts/run-qwen4 bench [--repo DIR] [--dry-run] [RUNS ROWS ...]
+  scripts/run-qwen4 bench [--repo DIR] [--dry-run] --prompt-file FILE [RUNS]
 
 Sets up what is missing, builds ReleaseFast, and serves Qwen4-35B-A3B on an
 OpenAI-compatible API at http://HOST:PORT/v1 (model qwen4-35b-a3b-4bit).
@@ -32,6 +34,11 @@ Defaults:
 
 Other flags, such as --max-total-tokens N or --prefix-cache-tokens N, are
 passed to 'peregrine serve' and override the defaults.
+
+The bench command measures uncached prefill with resident weights. It runs
+one warmup per length, followed by RUNS timed samples (default 5 at 128,
+512, 2048 and 8192 rows). The final prompt token is outside the timer.
+Use --prompt-file to tokenize a local UTF-8 file without a chat template.
 EOF
 }
 
@@ -112,12 +119,15 @@ find_checkpoint() {
 main() {
   local root
   root="$(repo_root)"
-  if [[ $# -gt 0 && "$1" == "serve" ]]; then
+  local action=serve
+  if [[ $# -gt 0 && ( "$1" == "serve" || "$1" == "bench" ) ]]; then
+    action="$1"
     shift
   fi
   local repo="${PEREGRINE_QWEN4_REPO:-}"
   local host="127.0.0.1"
   local port="8080"
+  local prompt_file=""
   local setup_only="0"
   local dry_run="0"
   local extra=()
@@ -128,17 +138,27 @@ main() {
         repo="$2"
         shift 2
         ;;
+      --prompt-file)
+        [[ "$action" == bench ]] || die "--prompt-file applies only to bench"
+        [[ $# -ge 2 && -f "$2" ]] || die "--prompt-file requires a local file"
+        prompt_file="$2"
+        [[ "$prompt_file" == /* ]] || prompt_file="$PWD/$prompt_file"
+        shift 2
+        ;;
       --host)
+        [[ "$action" == serve ]] || die "--host applies only to serve"
         [[ $# -ge 2 ]] || die "--host requires a value"
         host="$2"
         shift 2
         ;;
       --port)
+        [[ "$action" == serve ]] || die "--port applies only to serve"
         [[ $# -ge 2 ]] || die "--port requires a value"
         port="$2"
         shift 2
         ;;
       --setup-only)
+        [[ "$action" == serve ]] || die "use --setup-only without bench"
         setup_only="1"
         shift
         ;;
@@ -158,6 +178,24 @@ main() {
   done
 
   [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || die "Peregrine runs on Apple Silicon Macs"
+  if [[ "$action" == bench ]]; then
+    if [[ -n "$prompt_file" ]]; then
+      [[ ${#extra[@]} -le 1 ]] || die "--prompt-file accepts only an optional run count"
+      extra=("${extra[0]:-5}")
+    else
+      if [[ ${#extra[@]} == 0 ]]; then
+        extra=(5 128 512 2048 8192)
+      fi
+      [[ ${#extra[@]} -ge 2 ]] || die "bench expects RUNS and at least one row count"
+    fi
+    local number
+    for number in "${extra[@]}"; do
+      [[ "$number" =~ ^[1-9][0-9]*$ ]] || die "bench expects positive integer arguments"
+    done
+    if [[ -n "$prompt_file" ]]; then
+      extra+=(--prompt-file "$prompt_file")
+    fi
+  fi
   if [[ -n "$repo" ]]; then
     [[ -f "$repo/config.json" ]] || die "no Qwen4 checkpoint at $repo"
   fi
@@ -171,13 +209,21 @@ main() {
     fi
   fi
 
-  local cmd=(
-    "$root/zig-out/bin/peregrine" serve "$repo"
-    --host "$host" --port "$port"
-    --max-total-tokens 32768 --default-new-tokens 512 --max-new-tokens 4096
-    --prefix-cache-tokens 24576
-    ${extra[@]+"${extra[@]}"}
-  )
+  local cmd
+  if [[ "$action" == bench ]]; then
+    if [[ "$repo" != /* && "$repo" != "<checkpoint>" ]]; then
+      repo="$PWD/$repo"
+    fi
+    cmd=(zig build bench-qwen4 -Doptimize=ReleaseFast -- "$repo" "${extra[@]}")
+  else
+    cmd=(
+      "$root/zig-out/bin/peregrine" serve "$repo"
+      --host "$host" --port "$port"
+      --max-total-tokens 32768 --default-new-tokens 512 --max-new-tokens 4096
+      --prefix-cache-tokens 24576
+      ${extra[@]+"${extra[@]}"}
+    )
+  fi
   if [[ "$dry_run" == "1" ]]; then
     printf 'peregrine: dry-run command:'
     printf ' %q' "${cmd[@]}"
@@ -185,6 +231,10 @@ main() {
     return
   fi
 
+  if [[ "$action" == bench ]]; then
+    cd -- "$root"
+    exec "${cmd[@]}"
+  fi
   say "building ReleaseFast..."
   (cd -- "$root" && zig build -Doptimize=ReleaseFast)
   if [[ "$setup_only" == "1" ]]; then

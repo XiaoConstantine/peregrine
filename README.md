@@ -48,6 +48,18 @@ python src/model/qwen4/testdata/qwen4_golden.py "$CKPT" 20 2048 4097 > cases.jso
 PEREGRINE_QWEN4_DIR="$CKPT" PEREGRINE_QWEN4_PARITY=$PWD/cases.json zig build test --summary line
 ```
 
+Measure uncached prefill with the model resident in memory. Use the default
+lengths, supply a run count and token counts, or tokenize your own file.
+
+```sh
+./scripts/run-qwen4 bench
+./scripts/run-qwen4 bench 5 128 512 2048 8192
+./scripts/run-qwen4 bench --prompt-file src/model/qwen4/inventory.zig
+```
+
+See [Qwen4 on M5 Ultra](docs/qwen4-m5-ultra.md) for measured speedups,
+benchmark methodology, and instructions for checking the logits against MLX.
+
 ## Model Download
 
 Peregrine does not download model files itself. Use the Hugging Face CLI once,

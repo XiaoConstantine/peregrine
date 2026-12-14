@@ -410,82 +410,116 @@ static ulong qwen4_index_key(device const float *scores, uint i, uint complete)
     return (ulong(bits) << 32) | ulong(~i);
 }
 
-// The keys sparse attention reads for each query row, as MLX's indexer picks
-// them: the k = min(512, n) blocks of highest score (a stable sort: ties go
-// to the lower block), best first, then the query's own partial block, 4
-// rows each. Row r is the query at pos + r, its n scores at scores + n r and
-// its keys at rows + 2304 r. Blocks not complete before the query score -inf
-// and are picked last, as ~0u; so are rows past the query, and the padding
-// up to 2304, which the fused sparse kernel reads. One 1024-thread
-// threadgroup per row: radix-select the k-th largest (score, -block) key,
-// then rank the k picked. Past the selection, a chunked top k (MLX's
-// argpartition over 4096-block chunks) keeps the same blocks in the same
-// order, so this selects over all n at once.
+// A 1024-thread group sorts one row by descending (score, ~block).
+// Comparisons within a SIMD group need no threadgroup memory or barriers.
+// Both halves sort independently when count is 512.
+static inline ulong qwen4_sort_blocks(
+    ulong v, uint tid, uint count, threadgroup ulong *scratch)
+{
+    for (uint span = 2; span <= count; span *= 2) {
+        for (uint step = span / 2; step > 0; step /= 2) {
+            ulong other;
+            if (step >= 32) {
+                scratch[tid] = v;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                other = scratch[tid ^ step];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                other = as_type<ulong>(simd_shuffle_xor(as_type<uint2>(v), ushort(step)));
+            }
+            const bool high = ((tid & span) == 0) == ((tid & step) == 0);
+            v = high ? max(v, other) : min(v, other);
+        }
+    }
+    return v;
+}
+
+// Up to 1024 blocks, sort the entire row directly. For longer contexts
+// select the best 512 with a byte-wise radix search, then sort them. Block
+// numbers break score ties, including ties on the last selected score.
+// Each 2304-entry result ends with the query's own partial block and padding.
 kernel void qwen4_index_select(
     device const float *scores [[buffer(0)]],
     device uint *rows [[buffer(1)]],
     constant uint &n [[buffer(2)]],
     constant uint &pos [[buffer(3)]],
     uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
 {
     constexpr uint threads = 1024;
     constexpr uint stride = 2304;
+    const uint tid = sg * 32 + lane;
     const uint k = min(n, 512u);
     const uint q_pos = pos + row;
     const uint complete = (q_pos + 1) / 4;
     scores += row * n;
     rows += row * stride;
+    threadgroup ulong picked[threads];
     threadgroup atomic_uint hist[256];
-    threadgroup uint bins[256];
-    threadgroup ulong picked[512];
-    threadgroup ulong found_prefix;
-    threadgroup uint found_want;
+    threadgroup uint totals[8];
+    threadgroup uint found_digit, found_want, found_count;
     threadgroup atomic_uint count;
 
-    ulong prefix = 0, mask = 0;
-    uint want = k;
-    for (int shift = 56; shift >= 0; shift -= 8) {
-        for (uint d = tid; d < 256; d += threads) atomic_store_explicit(&hist[d], 0, memory_order_relaxed);
+    ulong v = 0;
+    if (n <= threads) {
+        if (tid < n) v = qwen4_index_key(scores, tid, complete);
+    } else {
+        ulong prefix = 0, mask = 0;
+        uint want = k;
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            // All block numbers have the same leading zero bytes.
+            if (shift < 32 && n <= (1u << min(shift, 24))) {
+                prefix |= ulong(255) << shift;
+                mask |= ulong(255) << shift;
+                continue;
+            }
+            if (tid < 256) atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < n; i += threads) {
+                const ulong key = qwen4_index_key(scores, i, complete);
+                if ((key & mask) == prefix)
+                    atomic_fetch_add_explicit(&hist[(key >> shift) & 255], 1, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Count larger keys first, using a two-level prefix sum.
+            uint bin = 0, before = 0;
+            if (tid < 256) {
+                bin = atomic_load_explicit(&hist[255 - tid], memory_order_relaxed);
+                before = simd_prefix_exclusive_sum(bin);
+                const uint total = simd_sum(bin);
+                if (lane == 0) totals[sg] = total;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < 256) {
+                for (uint i = 0; i < sg; ++i) before += totals[i];
+                if (before < want && want <= before + bin) {
+                    found_digit = 255 - tid;
+                    found_want = want - before;
+                    found_count = bin;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            prefix |= ulong(found_digit) << shift;
+            mask |= ulong(255) << shift;
+            want = found_want;
+            if (found_count == 1) break;
+        }
+
+        // Unique keys guarantee exactly k entries at or above the cutoff.
+        if (tid == 0) atomic_store_explicit(&count, 0, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = tid; i < n; i += threads) {
-            const ulong v = qwen4_index_key(scores, i, complete);
-            if ((v & mask) == prefix) atomic_fetch_add_explicit(&hist[(v >> shift) & 255], 1, memory_order_relaxed);
+            const ulong key = qwen4_index_key(scores, i, complete);
+            if (key >= prefix) picked[atomic_fetch_add_explicit(&count, 1, memory_order_relaxed)] = key;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // One lane scans; atomic loads would make that scan slow.
-        if (tid < 256) bins[tid] = atomic_load_explicit(&hist[tid], memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            uint d = 255;
-            for (;; d--) {
-                const uint c = bins[d];
-                if (c >= want) break;
-                want -= c;
-            }
-            found_prefix = prefix | (ulong(d) << shift);
-            found_want = want;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        prefix = found_prefix;
-        want = found_want;
-        mask |= ulong(255) << shift;
+        if (tid < k) v = picked[tid];
     }
-
-    // `prefix` is now the k-th largest key: pick every key from it up.
-    if (tid == 0) atomic_store_explicit(&count, 0, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < n; i += threads) {
-        const ulong v = qwen4_index_key(scores, i, complete);
-        if (v >= prefix) picked[atomic_fetch_add_explicit(&count, 1, memory_order_relaxed)] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    v = qwen4_sort_blocks(v, tid, n <= threads ? threads : 512, picked);
     if (tid < k) {
-        const ulong v = picked[tid];
-        uint rank = 0;
-        for (uint j = 0; j < k; j++) rank += picked[j] > v;
         const uint block = ~uint(v);
-        for (uint c = 0; c < 4; c++) rows[rank * 4 + c] = v >> 32 == 0 ? ~0u : block * 4 + c;
+        for (uint c = 0; c < 4; c++) rows[tid * 4 + c] = v >> 32 == 0 ? ~0u : block * 4 + c;
     } else if (tid < k + 4) {
         const uint t = complete * 4 + (tid - k);
         rows[k * 4 + (tid - k)] = t <= q_pos ? t : ~0u;

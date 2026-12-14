@@ -1,10 +1,10 @@
 // mlx-lm's fused sparse prefill attention (mlx_lm/kernels/sparse_attention.py
 // at 9e1accb, MIT, Copyright © 2026 Apple Inc.; see LICENSE-MLX), the
 // simdgroup_matrix and tensor_ops variants as mx.fast.metal_kernel builds it for Qwen4:
-// T bfloat16, R 256, RP 0, TOPK 2304, WN 8, G 8, KVH 2, SEPV, QK unroll 2,
-// PV unroll 1, math mode safe. Unchanged but for the q and out layout,
-// [rows, 16 heads, 256] here, [16 heads, rows, 256] in MLX, and without the
-// rope part, which RP 0 leaves empty.
+// T bfloat16, R 256, RP 0, TOPK 2304, WN 8, G 8, KVH 2, SEPV, math mode
+// safe. q and out use [rows, 16 heads, 256] here and [16 heads, rows, 256]
+// in MLX. RP 0 leaves the rope part empty. The NAX variant unrolls four
+// QK and two PV iterations per step.
 
 // clang-format off
 #include "mlx/backend/metal/kernels/utils.h"
@@ -70,6 +70,8 @@ METAL_FUNC void smla_score_step(
 }
 
 struct SmlaFrag {
+  SMLA_CONST short kQKUnroll = 2;
+  SMLA_CONST short kPVUnroll = 1;
   // 8x8 fragments: a lane holds row fm and columns fn, fn + 1, 2 values.
   SMLA_CONST short kSize = 8;
   SMLA_CONST short kRows = 1;
@@ -140,6 +142,8 @@ struct SmlaFrag {
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
 struct SmlaNaxFrag {
+  SMLA_CONST short kQKUnroll = 4;
+  SMLA_CONST short kPVUnroll = 2;
   // 16x16 fragments: a lane holds rows fm, fm + 8 and columns fn .. fn + 3, 8 values.
   SMLA_CONST short kSize = 16;
   SMLA_CONST short kRows = 2;
@@ -303,7 +307,7 @@ template <typename F, typename T, int R, int RP, int TOPK, int WN, int G, int KV
     SMLA_UNROLL for (short i = 0; i < TM; i++) {
       SMLA_UNROLL for (short n = 0; n < ScoreTile::kN; n++) s.f[i][n] = 0;
     }
-    _Pragma("clang loop unroll_count(2)") for (int c = 0; c < R; c += F::kStep) {
+    _Pragma("clang loop unroll_count(F::kQKUnroll)") for (int c = 0; c < R; c += F::kStep) {
       smla_score_step<F, T>(s, qrow, kr, c);
     }
 
@@ -351,7 +355,7 @@ template <typename F, typename T, int R, int RP, int TOPK, int WN, int G, int KV
       SMLA_UNROLL for (short c = 0; c < OutTile::kCols; c++) o.at(r, c) *= fac[r];
     }
 
-    _Pragma("clang loop unroll_count(1)") for (short t = 0; t < BLK / F::kSize; t++) {
+    _Pragma("clang loop unroll_count(F::kPVUnroll)") for (short t = 0; t < BLK / F::kSize; t++) {
       typename F::template frag<float> p[TM];
       SMLA_UNROLL for (short i = 0; i < TM; i++) {
         const threadgroup float* pr = pbuf + (t * TM + i) * FE + lane * FV;
@@ -388,10 +392,9 @@ template <typename F, typename T, int R, int RP, int TOPK, int WN, int G, int KV
 
 template [[host_name("qwen4_sparse_attn_bf16")]] [[kernel]] decltype(qwen4_sparse_attn<SmlaFrag, bfloat16_t, 256, 0, 2304, 8, 8, 2, true>)
     qwen4_sparse_attn<SmlaFrag, bfloat16_t, 256, 0, 2304, 8, 8, 2, true>;
-// clang-format on
 
 #if __METAL_VERSION__ >= 400
 template [[host_name("qwen4_sparse_attn_nax_bf16")]] [[kernel]] decltype(qwen4_sparse_attn<SmlaNaxFrag, bfloat16_t, 256, 0, 2304, 8, 8, 2, true>)
     qwen4_sparse_attn<SmlaNaxFrag, bfloat16_t, 256, 0, 2304, 8, 8, 2, true>;
-// clang-format on
 #endif
+// clang-format on

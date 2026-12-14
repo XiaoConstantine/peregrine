@@ -67,6 +67,7 @@ pub fn build(b: *std.Build) void {
     // `zig build check` (compile only, no install)
     const check_step = b.step("check", "Compile-check without installing");
     check_step.dependOn(&exe.step);
+    check_step.dependOn(&bench.step);
 
     // `zig build test`
     const unit_tests = b.addTest(.{

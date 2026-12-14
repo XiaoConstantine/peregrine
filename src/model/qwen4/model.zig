@@ -5,8 +5,8 @@
 //! one before runs. Both run the embedding tiled to 4 hyper streams,
 //! 40 layers of hyper mix, GDN or sparse attention, inject, hyper mix, MoE,
 //! inject (PLE first on its layer); a step then adds the final mixer,
-//! lm_head, and argmax of logits - logsumexp(logits). A step is one command
-//! buffer; a prefill call is two, of 20 layers each.
+//! lm_head, and argmax of logits - logsumexp(logits). Each decode step or
+//! prefill chunk is one command buffer.
 
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
@@ -275,15 +275,14 @@ pub const Model = struct {
     /// Its scratch is freed on return, so the decode pool keeps only
     /// one-token buffers.
     pub fn prefill(self: *const Model, device: *metal.Device, queue: *metal.Queue, s: *State, ids: []const u32) !void {
-        // GDN and attention layers keep their own pools, so neither resizes
-        // the other's buffers on every layer.
-        var pools: [2]metal.ScratchPool = .{ .{}, .{} };
-        defer for (&pools) |*pl| pl.deinit();
         try self.checkPrefill(s, ids);
+        if (ids.len <= 1) return;
+        var pool: metal.ScratchPool = .{};
+        defer pool.deinit();
         var rest = ids;
         while (rest.len > 1) {
             const n: u32 = @intCast(@min(prefill_step, rest.len - 1));
-            try self.prefillChunk(device, queue, &pools, s, rest[0..n]);
+            try self.prefillChunk(device, queue, &pool, s, rest[0..n]);
             rest = rest[n..];
         }
     }
@@ -321,7 +320,7 @@ pub const Model = struct {
         }
     }
 
-    fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, ids: []const u32) !void {
+    fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32) !void {
         const rows: u32 = @intCast(ids.len);
         var staged = try device.createSharedBuffer(rows * @sizeOf(ple.Staged));
         defer staged.destroy();
@@ -341,30 +340,18 @@ pub const Model = struct {
         }
         defer for (&rows_bufs) |*b| b.destroy();
         const h, const x, const y, const inject = rows_bufs;
-        // Submit each half of the layers as one command. One command for
-        // all 40 layers keeps every layer's buffers resident at once and
-        // overflows the GPU working set on smaller Macs. The barrier at the
-        // end of encodeLayer makes the previous layer's private buffers
-        // reusable. Constant slots keep advancing because the CPU writes them
-        // before the GPU starts. Put PLE after the first layer's buffers so
-        // its different shapes do not evict them.
-        const per_command = inv.num_layers / 2;
-        var first: usize = 0;
-        while (first < inv.num_layers) : (first += per_command) {
-            const last = first + per_command;
-            var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, &pools[0]);
-            ws.reuse_scalars = true;
-            {
-                errdefer ws.abort();
-                if (first == 0) try encodeEmbed(&ws, self.pipelines, embed_rows, rows, h);
-                for (self.weights.layers[first..last], s.layers[first..last]) |*layer, *ls| {
-                    if (layer.ple == null) ws.resetReusableScratchTo(0);
-                    ws.scratch_pool = &pools[@intFromBool(ls.* == .sparse)];
-                    try encodeLayer(&ws, self.pipelines, layer, ls, s, rows, staged, h, x, y, inject);
-                }
-            }
-            try ws.commitAndWait();
+        // Submit a whole chunk at once. Only the explicit row buffers and
+        // model state cross stage boundaries, so PLE, hyper, GDN, attention
+        // and MoE can reuse the same private buffers.
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, pool);
+        ws.reuse_scalars = true;
+        ws.recycle_intermediates = true;
+        {
+            errdefer ws.abort();
+            try encodeEmbed(&ws, self.pipelines, embed_rows, rows, h);
+            try encodeLayers(&ws, self.pipelines, self.weights, s, .prefill, rows, staged, h, x, y, inject);
         }
+        try ws.commitAndWait();
         s.pos += rows;
     }
 
@@ -437,21 +424,7 @@ pub const Model = struct {
 /// before commit.
 fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, rows: [3]metal.Buffer, staged_buf: metal.Buffer) !void {
     try encodeEmbed(ws, p, rows, 1, s.hyper);
-    // Layers come in groups of three GDN and one attention layer; only the
-    // first group has PLE, so every later group allocates the same scratch.
-    // Each group reuses the second group's buffers after the barrier that
-    // ends a layer: 40 layers of private scratch in one command buffer
-    // fail with Insufficient Memory from 2048 cached tokens on a 28 GB Mac.
-    comptime std.debug.assert(inv.ple_layer < 4 and inv.num_layers % 4 == 0);
-    var group_mark: ?usize = null;
-    for (&w.layers, &s.layers, 0..) |*layer, *ls, i| {
-        try encodeLayer(ws, p, layer, ls, s, 1, staged_buf, s.hyper, s.x, s.y, s.inject);
-        // The final mixer keeps the last group's slots, so its buffers and the
-        // layers' do not evict each other from step to step.
-        if (inv.isLinear(i) or i + 1 == inv.num_layers) continue;
-        if (group_mark) |mark| ws.resetReusableScratchTo(mark) else group_mark = ws.scratchMark();
-    }
-    try hyper.encodeMix(ws, p.hyper, &w.final_mixer, 1, s.hyper, s.x, null);
+    try encodeLayers(ws, p, w, s, .decode, 1, staged_buf, s.hyper, s.x, s.y, s.inject);
     ws.barrier();
     try linear.encode(ws, p.linear, w.lm_head, s.x, s.logits);
     ws.barrier();
@@ -511,28 +484,48 @@ pub const Embed = struct {
 /// failed with 19.99 GB tracked and ran at 19.91 GB.
 const decode_reserve = 256 << 20;
 
-/// One layer over `rows` tokens at the state's position, on hyper states
-/// `h` [rows, 8192].
-fn encodeLayer(ws: *metal.Workspace, p: Pipelines, layer: *const weights.Layer, ls: *LayerState, s: *State, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
-    if (layer.ple) |*pl| {
-        try ple.encodeRows(ws, p.ple, pl, &s.ple, staged, rows, h);
-        ws.barrier();
+/// Keep a residual in (y, inject) until the next block reads the hyper
+/// state. Only PLE needs it applied separately, before the next mixer.
+fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, comptime mode: enum { prefill, decode }, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
+    const residual: hyper.Residual = .{ .y = y, .inject = inject };
+    const last = inv.num_layers - 1;
+    comptime std.debug.assert(inv.ple_layer < 4 and inv.num_layers % 4 == 0 and !inv.isLinear(last));
+    var group_mark: ?usize = null;
+    for (&w.layers, &s.layers, 0..) |*layer, *ls, i| {
+        if (layer.ple) |*pl| {
+            if (i != 0) {
+                try hyper.encodeInject(ws, p.hyper, rows, h, y, inject);
+                ws.barrier();
+            }
+            try ple.encodeRows(ws, p.ple, pl, &s.ple, staged, rows, h);
+            ws.finishStage();
+        }
+        const previous = if (i == 0 or layer.ple != null) null else residual;
+        try hyper.encodeMix(ws, p.hyper, &layer.attn_hc, rows, h, x, inject, previous);
+        ws.finishStage();
+        if (mode == .prefill and i == last) {
+            // The next step consumes only the caches. The last attention
+            // output and final MoE feed no further prefill layers.
+            return attention.encodeCacheRows(ws, p.attention, &layer.mixer.sparse, ls.sparse, s.pos, rows, x);
+        }
+        switch (layer.mixer) {
+            .linear => |*la| try gdn.encodeRows(ws, p.gdn, la, ls.linear.conv, ls.linear.recurrent, rows, x, y),
+            .sparse => |*sa| try attention.encodeRows(ws, p.attention, sa, ls.sparse, s.pos, rows, x, y),
+        }
+        ws.finishStage();
+        try hyper.encodeMix(ws, p.hyper, &layer.mlp_hc, rows, h, x, inject, residual);
+        ws.finishStage();
+        try moe.encodeRows(ws, p.moe, &layer.moe, x, rows, y);
+        ws.finishStage();
+
+        // Decode retains the first group's PLE scratch and reuses the next
+        // group's buffers every three GDN layers and one attention layer.
+        // The final mixer has dedicated slots that persist across steps.
+        if (mode == .decode and !inv.isLinear(i) and i != last) {
+            if (group_mark) |mark| ws.resetReusableScratchTo(mark) else group_mark = ws.scratchMark();
+        }
     }
-    try hyper.encodeMix(ws, p.hyper, &layer.attn_hc, rows, h, x, inject);
-    ws.barrier();
-    switch (layer.mixer) {
-        .linear => |*la| try gdn.encodeRows(ws, p.gdn, la, ls.linear.conv, ls.linear.recurrent, rows, x, y),
-        .sparse => |*sa| try attention.encodeRows(ws, p.attention, sa, ls.sparse, s.pos, rows, x, y),
-    }
-    ws.barrier();
-    try hyper.encodeInject(ws, p.hyper, rows, h, y, inject);
-    ws.barrier();
-    try hyper.encodeMix(ws, p.hyper, &layer.mlp_hc, rows, h, x, inject);
-    ws.barrier();
-    try moe.encodeRows(ws, p.moe, &layer.moe, x, rows, y);
-    ws.barrier();
-    try hyper.encodeInject(ws, p.hyper, rows, h, y, inject);
-    ws.barrier();
+    if (mode == .decode) try hyper.encodeMix(ws, p.hyper, &w.final_mixer, rows, h, x, null, residual);
 }
 
 /// next = argmax(logits - logsumexp(logits)) over `vocab` BF16 logits.
@@ -631,7 +624,7 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
         gpa.destroy(pools);
     }
 
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, parity_path, gpa, .limited(1 << 20));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, parity_path, gpa, .limited(16 << 20));
     defer gpa.free(bytes);
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
     defer parsed.deinit();

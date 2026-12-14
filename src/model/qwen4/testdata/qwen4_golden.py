@@ -2,12 +2,13 @@
 
 Use mlx 0.32.5 and mlx-lm 9e1accb on the target GPU. Each row count matches
 bench-qwen4, with one extra prompt token to produce the first logits. See
-README.md for the matching Zig test command.
+docs/qwen4-m5-ultra.md for the matching Zig test command.
 """
 
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -26,8 +27,8 @@ def prompt(rows):
     return ((z ^ (z >> np.uint64(31))) % np.uint64(32000)).tolist()
 
 
-def case(model, rows, steps):
-    ids = prompt(rows)
+def case(model, ids, steps):
+    rows = len(ids) - 1
     x = mx.array(ids)
     cache = make_prompt_cache(model)
     for start in range(0, rows, 2048):
@@ -55,24 +56,36 @@ def case(model, rows, steps):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model_dir", type=Path)
-    parser.add_argument("rows", nargs="+", type=int)
+    parser.add_argument("rows", nargs="*", type=int)
     parser.add_argument("--steps", type=int, default=3)
+    parser.add_argument("--prompt-file", type=Path)
     args = parser.parse_args()
-    if min(args.rows) < 0 or args.steps < 1:
+    if not args.rows and not args.prompt_file:
+        parser.error("supply at least one row count or --prompt-file")
+    if any(n < 0 for n in args.rows) or args.steps < 1:
         parser.error("row counts must be nonnegative and steps positive")
     assert mx.__version__ == "0.32.5", mx.__version__
     model, _ = load_model(args.model_dir)
     cases = {
         "_pins": {
             "schedule": "generate_step(prefill_step_size=2048, greedy)",
-            "architecture": mx.device_info()["architecture"],
+            "architecture": os.getenv("MLX_METAL_GPU_ARCH") or mx.device_info()["architecture"],
             "mlx": mx.__version__,
         }
     }
     for rows in args.rows:
-        cases[f"prefill-{rows}"] = case(model, rows, args.steps)
+        cases[f"prefill-{rows}"] = case(model, prompt(rows), args.steps)
         mx.clear_cache()
-    json.dump(cases, sys.stdout)
+    if args.prompt_file:
+        from tokenizers import Tokenizer
+
+        tokenizer = Tokenizer.from_file(str(args.model_dir / "tokenizer.json"))
+        text = args.prompt_file.read_bytes().decode("utf-8")
+        ids = tokenizer.encode(text, add_special_tokens=False).ids
+        if len(ids) < 2:
+            parser.error("the prompt file needs at least two tokens")
+        cases["prompt-file"] = case(model, ids, args.steps)
+    json.dump(cases, sys.stdout, separators=(",", ":"))
     print()
 
 

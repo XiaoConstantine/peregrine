@@ -40,7 +40,7 @@ pub const Pipelines = struct {
         errdefer gates.destroy();
         var qk_norm = try device.createPipeline(library, "qwen4_gdn_qk_norm_bf16");
         errdefer qk_norm.destroy();
-        var recurrence = try device.createPipeline(library, "qwen4_gdn_recurrence_bf16");
+        var recurrence = try device.createPipeline(library, if (gpu.Family.of(device).m5Ultra()) "qwen4_gdn_recurrence_8_bf16" else "qwen4_gdn_recurrence_bf16");
         errdefer recurrence.destroy();
         var norm = try device.createPipeline(library, "qwen4_gdn_norm_bf16");
         errdefer norm.destroy();
@@ -95,8 +95,11 @@ pub fn encodeRows(
     const core = try ws.scratch(rows * value_dim * 2);
     const normed = try ws.scratch(rows * value_dim * 2);
 
+    // The output gate is first consumed by the final RMSNorm. On the Ultra
+    // a large NAX product can run alongside the scalar FP32 recurrence.
+    const overlap_z = p.linear.family.m5Ultra() and rows >= 128;
     try linear.encodeRows(ws, p.linear, la.in_qkv, x, rows, qkv);
-    try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
+    if (!overlap_z) try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
     try linear.encodeRows(ws, p.linear, la.in_a, x, rows, a);
     try linear.encodeRows(ws, p.linear, la.in_b, x, rows, b);
     ws.barrier();
@@ -105,8 +108,10 @@ pub fn encodeRows(
     ws.barrier();
     try ws.cmd.dispatch1DWithThreadgroup(p.qk_norm, &.{ conv, try ws.f32buf(qk_eps) }, rows * 2 * k_heads * 32, 32);
     ws.barrier();
-    // One SIMD group per 8 value rows; the kernel assumes 64-thread groups.
-    try ws.cmd.dispatch1DWithThreadgroup(p.recurrence, &.{ conv, g, beta, recurrent_state, core, try ws.u32buf(rows) }, v_heads * head_dim / 8 * 32, 64);
+    const ultra = p.linear.family.m5Ultra();
+    const lanes: u32 = if (ultra) 8 else 4;
+    try ws.cmd.dispatch1DWithThreadgroup(p.recurrence, &.{ conv, g, beta, recurrent_state, core, try ws.u32buf(rows) }, v_heads * head_dim * lanes, if (ultra) 256 else 64);
+    if (overlap_z) try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
     ws.barrier();
     try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(eps) }, rows * v_heads * 32, 32);
     ws.barrier();

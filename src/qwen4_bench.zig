@@ -8,6 +8,7 @@ const inventory = @import("model/qwen4/inventory.zig");
 const weights = @import("model/qwen4/weights.zig");
 const qwen4 = @import("model/qwen4/model.zig");
 const ple = @import("model/qwen4/ple.zig");
+const Tokenizer = @import("model/tokenizer.zig").Tokenizer;
 const Stream = @import("model/qwen4/test_inputs.zig").Stream;
 const Timestamp = std.Io.Timestamp;
 const print = std.debug.print;
@@ -18,13 +19,24 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 4) {
-        print("usage: zig build bench-qwen4 -Doptimize=ReleaseFast -- DIR RUNS ROWS [ROWS ...]\n", .{});
+        print("usage: zig build bench-qwen4 -Doptimize=ReleaseFast -- DIR RUNS (ROWS [ROWS ...] | --prompt-file FILE)\n", .{});
         return error.Usage;
     }
     const runs = try std.fmt.parseInt(u16, args[2], 10);
     if (runs == 0) return error.Usage;
     const times = try arena.alloc(f64, runs);
     const gpa = init.gpa;
+    const prompt = if (std.mem.eql(u8, args[3], "--prompt-file")) blk: {
+        if (args.len != 5) return error.Usage;
+        const text = try std.Io.Dir.cwd().readFileAlloc(init.io, args[4], gpa, .unlimited);
+        defer gpa.free(text);
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+        var tokenizer = try Tokenizer.load(gpa, init.io, args[1]);
+        defer tokenizer.deinit();
+        const ids = try tokenizer.encode(arena, text);
+        if (ids.len < 2) return error.PromptTooShort;
+        break :blk ids;
+    } else null;
     var repo = try safetensors.Repository.open(gpa, init.io, args[1]);
     defer repo.deinit();
     try inventory.validate(&repo);
@@ -52,70 +64,85 @@ pub fn main(init: std.process.Init) !void {
     var arch: [64]u8 = undefined;
     const f = model.pipelines.linear.family;
     print("GPU {s}, dispatch generation {d} class {c}, {d} runs after warmup\n", .{ device.architecture(&arch), f.gen, f.class, runs });
+    if (prompt) |ids| {
+        return measure(init.io, &device, &queue, pool, pools, &model, ids, times);
+    }
     for (args[3..]) |arg| {
         const rows = try std.fmt.parseInt(u32, arg, 10);
-        // The server's limit too; past it, attention sizes overflow u32.
-        if (rows == 0 or rows + decode_tokens >= @min(model.maxCapacity(&device), max_tokens)) return error.InvalidRows;
+        if (rows == 0) return error.InvalidRows;
         const ids = try gpa.alloc(u32, rows + 1);
         defer gpa.free(ids);
         var stream: Stream = .{ .s = 42 };
         for (ids) |*id| id.* = @intCast(stream.next() % 32000);
-        var reference: [32]u8 = undefined;
-        var next: u32 = undefined;
-        for (0..times.len + 1) |i| {
-            var state = try model.initState(&device, rows + 1);
-            defer state.deinit();
-            const start = Timestamp.now(init.io, .awake);
-            try model.prefill(&device, &queue, &state, ids);
-            const ns = start.durationTo(Timestamp.now(init.io, .awake)).toNanoseconds();
-            if (state.pos != rows) return error.IncompletePrefill;
-            next = try model.step(&device, &queue, pool, &state, ids[rows]);
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(state.logits.slice(u8), &digest, .{});
-            if (i == 0) {
-                reference = digest;
-            } else {
-                if (!std.mem.eql(u8, &reference, &digest)) return error.InconsistentLogits;
-                times[i - 1] = @as(f64, @floatFromInt(ns)) / 1e6;
-            }
-        }
-        std.mem.sort(f64, times, {}, std.sort.asc(f64));
-        const ms = (times[(runs - 1) / 2] + times[runs / 2]) / 2;
-        print("{d} rows: {d:.3} ms median [{d:.3}, {d:.3}], {d:.1} tok/s, next={d} logits={x}\n", .{
-            rows, ms, times[0], times[runs - 1], 1e3 * @as(f64, @floatFromInt(rows)) / ms, next, &reference,
-        });
-
-        // Decode one step at a time, then pipelined as serve does; both
-        // must give the same tokens and last logits. Each mode's second
-        // run is timed.
-        var tokens: [2][decode_tokens]u32 = undefined;
-        var logits: [2][32]u8 = undefined;
-        var ms_per_token: [2]f64 = undefined;
-        for (0..2) |mode| for (0..2) |_| {
-            var state = try model.initState(&device, rows + 1 + decode_tokens);
-            defer state.deinit();
-            try model.prefill(&device, &queue, &state, ids[0..rows]);
-            var gen: struct {
-                out: *[decode_tokens]u32,
-                n: usize = 0,
-                pub fn token(g: *@This(), t: u32) !bool {
-                    g.out[g.n] = t;
-                    g.n += 1;
-                    return g.n < decode_tokens;
-                }
-            } = .{ .out = &tokens[mode] };
-            const start = Timestamp.now(init.io, .awake);
-            if (mode == 0) {
-                var t = ids[rows];
-                while (try gen.token(try model.step(&device, &queue, pool, &state, t))) t = gen.out[gen.n - 1];
-            } else try model.decode(&device, &queue, pools, &state, ids[rows], &gen);
-            const ns = start.durationTo(Timestamp.now(init.io, .awake)).toNanoseconds();
-            ms_per_token[mode] = @as(f64, @floatFromInt(ns)) / 1e6 / decode_tokens;
-            std.crypto.hash.sha2.Sha256.hash(state.logits.slice(u8), &logits[mode], .{});
-        };
-        if (!std.mem.eql(u32, &tokens[0], &tokens[1]) or !std.mem.eql(u8, &logits[0], &logits[1])) return error.InconsistentDecode;
-        print("  decode {d} tokens: {d:.3} ms/token step by step, {d:.3} pipelined ({d:.1} tok/s), logits={x}\n", .{
-            decode_tokens, ms_per_token[0], ms_per_token[1], 1e3 / ms_per_token[1], &logits[1],
-        });
+        try measure(init.io, &device, &queue, pool, pools, &model, ids, times);
     }
+}
+
+fn measure(io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool, model: *const qwen4.Model, ids: []const u32, times: []f64) !void {
+    // The server's limit too; past it, attention sizes overflow u32.
+    if (ids.len + decode_tokens > @min(model.maxCapacity(device), max_tokens)) return error.InvalidRows;
+    const rows: u32 = @intCast(ids.len - 1);
+    const runs = times.len;
+    var reference: [32]u8 = undefined;
+    var next: u32 = undefined;
+    var peak: usize = 0;
+    for (0..times.len + 1) |i| {
+        var state = try model.initState(device, rows + 1);
+        defer state.deinit();
+        const resident = device.memory.current;
+        device.memory.peak = resident;
+        const start = Timestamp.now(io, .awake);
+        try model.prefill(device, queue, &state, ids);
+        const ns = start.durationTo(Timestamp.now(io, .awake)).toNanoseconds();
+        peak = @max(peak, device.memory.peak - resident);
+        if (device.memory.current != resident) return error.PrefillBufferLeak;
+        if (state.pos != rows) return error.IncompletePrefill;
+        const token = try model.step(device, queue, pool, &state, ids[rows]);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(state.logits.slice(u8), &digest, .{});
+        if (i == 0) {
+            reference = digest;
+            next = token;
+        } else {
+            if (token != next or !std.mem.eql(u8, &reference, &digest)) return error.InconsistentLogits;
+            times[i - 1] = @as(f64, @floatFromInt(ns)) / 1e6;
+        }
+    }
+    std.mem.sort(f64, times, {}, std.sort.asc(f64));
+    const ms = (times[(runs - 1) / 2] + times[runs / 2]) / 2;
+    print("{d} rows: {d:.3} ms median [{d:.3}, {d:.3}], {d:.1} tok/s, {d:.1} MiB temporary, next={d} logits={x}\n", .{
+        rows, ms, times[0], times[runs - 1], 1e3 * @as(f64, @floatFromInt(rows)) / ms, @as(f64, @floatFromInt(peak)) / (1 << 20), next, &reference,
+    });
+    // Decode one step at a time, then pipelined as serve does; both
+    // must give the same tokens and last logits. Each mode's second
+    // run is timed.
+    var tokens: [2][decode_tokens]u32 = undefined;
+    var logits: [2][32]u8 = undefined;
+    var ms_per_token: [2]f64 = undefined;
+    for (0..2) |mode| for (0..2) |_| {
+        var state = try model.initState(device, rows + 1 + decode_tokens);
+        defer state.deinit();
+        try model.prefill(device, queue, &state, ids[0..rows]);
+        var gen: struct {
+            out: *[decode_tokens]u32,
+            n: usize = 0,
+            pub fn token(g: *@This(), t: u32) !bool {
+                g.out[g.n] = t;
+                g.n += 1;
+                return g.n < decode_tokens;
+            }
+        } = .{ .out = &tokens[mode] };
+        const start = Timestamp.now(io, .awake);
+        if (mode == 0) {
+            var t = ids[rows];
+            while (try gen.token(try model.step(device, queue, pool, &state, t))) t = gen.out[gen.n - 1];
+        } else try model.decode(device, queue, pools, &state, ids[rows], &gen);
+        const ns = start.durationTo(Timestamp.now(io, .awake)).toNanoseconds();
+        ms_per_token[mode] = @as(f64, @floatFromInt(ns)) / 1e6 / decode_tokens;
+        std.crypto.hash.sha2.Sha256.hash(state.logits.slice(u8), &logits[mode], .{});
+    };
+    if (!std.mem.eql(u32, &tokens[0], &tokens[1]) or !std.mem.eql(u8, &logits[0], &logits[1])) return error.InconsistentDecode;
+    print("  decode {d} tokens: {d:.3} ms/token step by step, {d:.3} pipelined ({d:.1} tok/s), logits={x}\n", .{
+        decode_tokens, ms_per_token[0], ms_per_token[1], 1e3 / ms_per_token[1], &logits[1],
+    });
 }

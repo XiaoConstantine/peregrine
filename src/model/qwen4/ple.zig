@@ -114,7 +114,7 @@ pub const Pipelines = struct {
     pub fn init(device: *metal.Device, library: metal.Library) !Pipelines {
         var embed = try device.createPipeline(library, "qwen4_ple_embed_bf16");
         errdefer embed.destroy();
-        var norm = try device.createPipeline(library, "qwen4_hc_norm_bf16");
+        var norm = try device.createPipelineWithBoolConstants(library, "qwen4_hc_norm_bf16", &.{.{ .index = 4, .value = false }});
         errdefer norm.destroy();
         var gate = try device.createPipeline(library, "qwen4_ple_gate_bf16");
         errdefer gate.destroy();

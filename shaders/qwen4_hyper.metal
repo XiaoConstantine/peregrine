@@ -18,33 +18,43 @@ constant constexpr uint QWEN4_HC_NORM_READS = 4;
 // One 512-thread threadgroup per row and stream, as mx.fast.rms_norm(x, None) over the
 // 2048-wide groups (rms_single_row: 4 reads per thread, FP32 sums), then
 // * weight.
+// Between blocks, apply the previous residual before normalizing. Keep
+// each BF16 rounding point and write back the updated state for later blocks.
+constant bool inject_first [[function_constant(4)]];
 kernel void qwen4_hc_norm_bf16(
-    device const bfloat *hyper [[buffer(0)]],
+    device bfloat *hyper [[buffer(0)]],
     device const bfloat *weight [[buffer(1)]],
     device bfloat *normed [[buffer(2)]],
     constant float &eps [[buffer(3)]],
+    device const bfloat *y [[buffer(4), function_constant(inject_first)]],
+    device const bfloat *inject [[buffer(5), function_constant(inject_first)]],
     uint stream [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]])
 {
     threadgroup float local_inv[1];
-    threadgroup float local_sums[32];
+    threadgroup float local_sums[16];
 
     const uint base = stream * QWEN4_HIDDEN + lid * QWEN4_HC_NORM_READS;
     float x[QWEN4_HC_NORM_READS];
     float acc = 0;
     for (uint i = 0; i < QWEN4_HC_NORM_READS; i++) {
-        x[i] = hyper[base + i];
+        bfloat value = hyper[base + i];
+        if (inject_first) {
+            const uint row = stream / QWEN4_HC_STREAMS;
+            const bfloat scaled = y[row * QWEN4_HIDDEN + lid * QWEN4_HC_NORM_READS + i] * inject[stream];
+            value += scaled;
+            hyper[base + i] = value;
+        }
+        x[i] = value;
         acc += x[i] * x[i];
     }
     acc = simd_sum(acc);
-    if (simd_gid == 0) local_sums[lane] = 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0) local_sums[simd_gid] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_gid == 0) {
-        acc = simd_sum(local_sums[lane]);
+        acc = simd_sum(lane < 16 ? local_sums[lane] : 0.0f);
         if (lane == 0) local_inv[0] = metal::precise::rsqrt(acc / QWEN4_HIDDEN + eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

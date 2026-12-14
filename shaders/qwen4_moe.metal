@@ -133,24 +133,24 @@ kernel void qwen4_swiglu_bf16(
     out[i] = act * up[i];
 }
 
-// mlx-lm's _gather_sort for gather_qmm_rhs: the slots ordered by expert
-// (order[p] is the slot at sorted position p, inv its inverse) and MLX's
-// gather_mm_offsets (offsets[e], the first position of expert e). Any order
-// within an expert gives the same outputs: each output row of
-// gather_qmm_rhs depends only on its own input row. Count and scatter the
-// slots in parallel in one threadgroup with one thread per expert.
+// Sort slots by expert. order[p] is the token at sorted position p and
+// inv[s] is the position of slot s. Native kernels also get a tile list
+// (expert, start, count) so they never have to scan all expert offsets.
+// With tile_rows == 0 the MLX gather kernel needs only the offsets.
+// Order within each expert has no effect on the dot products.
 kernel void qwen4_moe_sort(
     device const uint *ids [[buffer(0)]],
     device uint *order [[buffer(1)]],
     device uint *inv [[buffer(2)]],
-    device int *offsets [[buffer(3)]],
+    device uint *groups [[buffer(3)]],
     constant uint &slots [[buffer(4)]],
+    constant uint &tile_rows [[buffer(5)]],
     uint experts [[threads_per_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort simd [[simdgroup_index_in_threadgroup]])
 {
     threadgroup atomic_uint counts[1024];
-    threadgroup uint totals[32];
+    threadgroup uint2 totals[32];
     const uint e = simd * 32 + lane;
     atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -158,22 +158,30 @@ kernel void qwen4_moe_sort(
         atomic_fetch_add_explicit(&counts[ids[s]], 1, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint n = atomic_load_explicit(&counts[e], memory_order_relaxed);
-    uint p = simd_prefix_exclusive_sum(n);
-    const uint total = simd_sum(n);
+    const uint2 sizes = uint2(n, tile_rows ? (n + tile_rows - 1) / tile_rows : 0);
+    uint2 p = simd_prefix_exclusive_sum(sizes);
+    const uint2 total = simd_sum(sizes);
     if (lane == 0) totals[simd] = total;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0; i < simd; ++i) p += totals[i];
-    offsets[e] = int(p);
-    atomic_store_explicit(&counts[e], p, memory_order_relaxed);
+    if (tile_rows == 0) {
+        groups[e] = p.x;
+    } else {
+        device uint4 *tiles = (device uint4 *)groups;
+        for (uint i = 0; i < sizes.y; ++i)
+            tiles[1 + p.y + i] = uint4(e, p.x + tile_rows * i, min(n - tile_rows * i, tile_rows), 0);
+        if (e + 1 == experts) tiles[0] = uint4(p.y + sizes.y, 0, 0, 0);
+    }
+    atomic_store_explicit(&counts[e], p.x, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = e; s < slots; s += experts) {
         const uint dst = atomic_fetch_add_explicit(&counts[ids[s]], 1, memory_order_relaxed);
-        order[dst] = s;
+        order[dst] = s / QWEN4_TOP_K;
         inv[s] = dst;
     }
 }
 
-// xs[p, d] = x[order[p] / 8, d]: each sorted slot's token row.
+// xs[p, d] = x[order[p], d]: each sorted slot's token row.
 kernel void qwen4_moe_gather_rows_bf16(
     device const bfloat4 *x [[buffer(0)]],
     device const uint *order [[buffer(1)]],
@@ -183,7 +191,7 @@ kernel void qwen4_moe_gather_rows_bf16(
     uint i [[thread_position_in_grid]])
 {
     if (i >= count) return;
-    xs[i] = x[(order[i / hidden] / QWEN4_TOP_K) * hidden + i % hidden];
+    xs[i] = x[order[i / hidden] * hidden + i % hidden];
 }
 
 // Whether `routed` is in sorted slot order (gather_qmm_rhs), read back

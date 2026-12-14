@@ -69,8 +69,13 @@ pub const GemmParams = extern struct {
 
 test "families parse and NAX as MLX reads them" {
     const cases = .{
-        .{ "applegpu_g17s", 17, 's', true },  .{ "applegpu_g17p", 17, 'p', false }, .{ "applegpu_g18p", 18, 'p', true },
-        .{ "applegpu_g16s", 16, 's', false }, .{ "applegpu_g15d", 15, 'd', false }, .{ "air64_v27", 2, '7', false },
+        .{ "applegpu_g17d", 17, 'd', true },
+        .{ "applegpu_g17s", 17, 's', true },
+        .{ "applegpu_g17p", 17, 'p', false },
+        .{ "applegpu_g18p", 18, 'p', true },
+        .{ "applegpu_g16s", 16, 's', false },
+        .{ "applegpu_g15d", 15, 'd', false },
+        .{ "air64_v27", 2, '7', false },
         .{ "", 0, 0, false },
     };
     // An empty override falls back to the hardware name, as unset does.
@@ -82,5 +87,6 @@ test "families parse and NAX as MLX reads them" {
         try std.testing.expectEqual(@as(u32, c[1]), f.gen);
         try std.testing.expectEqual(@as(u8, c[2]), f.class);
         try std.testing.expectEqual(c[3], f.nax());
+        try std.testing.expectEqual(std.mem.eql(u8, c[0], "applegpu_g17d"), f.m5Ultra());
     }
 }

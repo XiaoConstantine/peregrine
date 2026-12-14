@@ -3,9 +3,8 @@
 //! fits the 2048-token indexer budget every key is read. Past it, the indexer
 //! scores each complete block of 4 keys, and attention reads the 512 best
 //! blocks, then the query's own partial block, as MLX's decode does. MLX
-//! scores the blocks with a NAX (TF32) GEMM on NAX GPUs (generation 17 and
-//! up, 18 for 'p'), which rounds differently and picks other blocks; that
-//! route is not ported, so sparse decode refuses there.
+//! scores the blocks with a NAX GEMM on M5 Ultra. A different summation
+//! order can change which blocks are read, even during single-token decode.
 //!
 //! Like MLX, attention runs single-pass sdpa_vector or, from 1024 keys on
 //! GPUs whose architecture name ends in 's' or 'd' (Max, Ultra) and from
@@ -15,9 +14,8 @@
 //! cannot launch MLX's threadgroups.
 //!
 //! `encodeRows` runs one mlx-lm call over several prompt tokens (mask
-//! "causal"), as prefill does: sdpa_vector over up to 4 rows, else MLX's
-//! unfused q kᵀ, softmax, probs v with its own GEMM and softmax kernels
-//! (qwen4_prefill_attn.metal). Past the budget the indexer picks keys for
+//! "causal"). Dense prefill uses sdpa_vector, unfused q kᵀ, softmax, probs v,
+//! or fused causal attention. Past the budget the indexer picks keys for
 //! every row, and mlx-lm's fused sparse kernel (qwen4_sparse_attn.metal)
 //! reads only those. It refuses the routes that are not ported.
 
@@ -393,29 +391,18 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
         try ws.cmd.dispatch1DWithThreadgroup(p.sdpa_merge, &.{ partials[0], partials[1], partials[2], attn, try ws.valueBuf(i32, @intCast(blocks)) }, heads * 1024, 1024);
         ws.barrier();
     }
-    try ws.cmd.dispatch1D(p.gate, &.{ attn, qg, gated, try ws.u32buf(heads * head_dim) }, heads * head_dim);
+    try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ attn, qg, gated, try ws.u32buf(heads * head_dim) }, heads * head_dim, 256);
     if (!sparse) try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, 0, pos * index_dim, 1, 1);
     ws.barrier();
     try linear.encode(ws, p.linear, sa.o_proj, gated, y);
 }
 
-/// MLX's attention route for `rows` query rows (2 or more) after `pos`
-/// cached tokens, with mask "causal" (scaled_dot_product_attention.cpp
-/// use_fallback, fast.cpp): sdpa_vector while rows * 8 <= 32, else the
-/// unfused q kᵀ, softmax, probs v, or the fused full kernel. Past the indexer
-/// budget, mlx-lm's fused sparse kernel. On the M5 Ultra these are its NAX
-/// kernels, and the fused kernel takes 512 or more rows. Elsewhere the
-/// fused kernel takes 2048 rows over as many keys, and the sparse kernel and
-/// indexer scores use simdgroup_matrix. Null where MLX's route is not
-/// ported: NAX GPUs other than the M5 Ultra, sdpa_vector_2pass, sdpa_split
-/// (5-8 rows over 128 or more keys), the fused kernel's 'd' tiles off NAX,
-/// other GPU classes' GEMM tiles ('g', 'p', 'd'), and gemv_wide, which
-/// takes q kᵀ from generation 15 below 16 rows; and where a pipeline cannot
-/// launch MLX's threadgroup. Past the budget, calls of more than 16 rows
-/// score 4096-block chunks; the last chunk's q kᵀ takes gemv when it has
-/// one block, and off the M5 Ultra split-K for 2-128 blocks within 32 rows
-/// (matmul.cpp), which round differently from the GEMM ported, so those are
-/// refused too.
+/// MLX's causal multi-row routes (scaled_dot_product_attention.cpp). The
+/// Ultra splits 256-wide heads across two SIMD groups from 512 queries.
+/// Past the budget, mlx-lm scores complete blocks in chunks of 4096 when
+/// there are more than 16 queries. A last chunk of one block takes GEMV.
+/// Short tails can also take split-K off NAX. Reject any route that would
+/// round differently, or whose threadgroup would not fit.
 pub const RowsRoute = enum { vector, unfused, fused, sparse };
 
 fn rowsRoute(p: Pipelines, pos: u32, rows: u32) ?RowsRoute {
@@ -544,36 +531,37 @@ pub fn checkRows(p: Pipelines, sa: *const weights.SparseAttention, pos: u32, row
     for ([_]weights.Q4{ sa.q_proj, sa.k_proj, sa.v_proj, sa.index_qk_proj, sa.o_proj }) |q| try linear.checkRows(p.linear, q, rows);
 }
 
-pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, rows: u32, x: metal.Buffer, y: metal.Buffer) !void {
-    if (rows == 1) return encode(ws, p, sa, cache, pos, x, y);
+/// The last layer of a prefill needs only the attention caches. Include
+/// all four buffers so decode and prefix restore see identical block keys.
+pub fn encodeCacheRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, rows: u32, x: metal.Buffer) !void {
+    _ = try prepareRows(ws, p, sa, cache, pos, rows, x, null);
+    ws.barrier();
+    try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
+}
+
+/// The cache writes are identical with or without the parallel queries.
+/// The caller finishes RoPE on the pooled keys after a barrier.
+fn prepareRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, rows: u32, x: metal.Buffer, queries: ?struct { qg: metal.Buffer, q: metal.Buffer }) !metal.Buffer {
     if (sa.q_proj.out_dim != heads * head_dim * 2 or sa.k_proj.out_dim != kv_heads * head_dim or
         sa.index_qk_proj.out_dim != (index_heads + 1) * index_dim or sa.o_proj.in_dim != heads * head_dim)
         return error.InvalidAttention;
     if (pos + rows > cache.capacity) return error.ContextFull;
-    const kind = rowsRoute(p, pos, rows) orelse return error.AttentionRouteNotPorted;
     if (cache.keys.length < kv_heads * cache.capacity * head_dim * 2 or cache.values.length < kv_heads * cache.capacity * head_dim * 2 or
         cache.index_keys.length < cache.capacity * index_dim * 2 or cache.index_values.length < cache.capacity * index_dim * 2)
         return error.InputBufferTooSmall;
 
-    const keys = pos + rows;
     const kv_stride = cache.capacity * head_dim;
-    const width = heads * head_dim;
-    const qg = try ws.scratch(rows * width * 2 * 2);
     const k = try ws.scratch(rows * kv_heads * head_dim * 2);
     const v = try ws.scratch(rows * kv_heads * head_dim * 2);
     const iqk = try ws.scratch(rows * (index_heads + 1) * index_dim * 2);
-    const q = try ws.scratch(rows * width * 2);
     const pooled = try ws.scratch(rows * index_dim * 2);
-    const attn = try ws.scratch(rows * width * 2);
-    // q is dead after attention: the gate writes into it.
-    const gated = q;
 
-    try linear.encodeRows(ws, p.linear, sa.q_proj, x, rows, qg);
+    if (queries) |b| try linear.encodeRows(ws, p.linear, sa.q_proj, x, rows, b.qg);
     try linear.encodeRows(ws, p.linear, sa.k_proj, x, rows, k);
     try linear.encodeRows(ws, p.linear, sa.v_proj, x, rows, v);
     try linear.encodeRows(ws, p.linear, sa.index_qk_proj, x, rows, iqk);
     ws.barrier();
-    try rmsRows(ws, p, qg, sa.q_norm, q, head_dim, rows * heads, 2 * head_dim, head_dim, 0, 0);
+    if (queries) |b| try rmsRows(ws, p, b.qg, sa.q_norm, b.q, head_dim, rows * heads, 2 * head_dim, head_dim, 0, 0);
     for (0..kv_heads) |h| {
         // KV head h of each row into the cache rows pos.. of head h.
         const g: u32 = @intCast(h);
@@ -582,12 +570,27 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
     }
     try copyRows(ws, p, iqk, cache.index_keys, index_dim, rows, index_heads * index_dim, (index_heads + 1) * index_dim, index_dim, pos * index_dim);
     ws.barrier();
-    try ropeRows(ws, p, q, @intCast(pos), head_dim, 0, rows * heads, heads);
+    if (queries) |b| try ropeRows(ws, p, b.q, @intCast(pos), head_dim, 0, rows * heads, heads);
     for (0..kv_heads) |g| try ropeRows(ws, p, cache.keys, @intCast(pos), head_dim, @as(u32, @intCast(g)) * kv_stride + pos * head_dim, rows, 1);
     try ws.cmd.dispatch1D(p.pool, &.{ cache.index_keys, pooled, try ws.valueBuf(i32, @intCast(pos)), try ws.u32buf(rows) }, rows * index_dim);
     ws.barrier();
     // Block keys: the window ending at each row, roped at its first token.
     try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, rows, index_dim, index_dim, pos * index_dim, 0);
+    return iqk;
+}
+
+pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, rows: u32, x: metal.Buffer, y: metal.Buffer) !void {
+    if (rows == 1) return encode(ws, p, sa, cache, pos, x, y);
+    const kind = rowsRoute(p, pos, rows) orelse return error.AttentionRouteNotPorted;
+    const keys = pos + rows;
+    const kv_stride = cache.capacity * head_dim;
+    const width = heads * head_dim;
+    const qg = try ws.scratch(rows * width * 2 * 2);
+    const q = try ws.scratch(rows * width * 2);
+    const iqk = try prepareRows(ws, p, sa, cache, pos, rows, x, .{ .qg = qg, .q = q });
+    const attn = try ws.scratch(rows * width * 2);
+    // q is dead after attention: the gate writes into it.
+    const gated = q;
     switch (kind) {
         .sparse => {
             // MLX's indexer for every row, as decode's: the query normed
@@ -661,7 +664,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
             // `attn` holds q / 16 until probs v overwrites it.
             const qs = attn;
             const scores = try ws.scratch(heads * rows * keys * 2);
-            try ws.cmd.dispatch1D(p.scale, &.{ q, qs, try ws.f32buf(1.0 / 16.0), try ws.u32buf(rows * width) }, rows * width);
+            try ws.cmd.dispatch1DWithThreadgroup(p.scale, &.{ q, qs, try ws.f32buf(1.0 / 16.0), try ws.u32buf(rows * width) }, rows * width, 256);
             ws.barrier();
             const tiles_m: i32 = @intCast((rows + 63) / 64);
             const m_aligned: usize = @intFromBool(rows % 64 == 0);
@@ -680,7 +683,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
                 .k_iterations = head_dim / 16,
             }, .{ (heads / kv_heads) * head_dim, head_dim }, kv_stride);
             ws.barrier();
-            try ws.cmd.dispatch1D(p.mask, &.{ scores, try ws.u32buf(keys), try ws.u32buf(rows), try ws.u32buf(heads * rows * keys) }, heads * rows * keys);
+            try ws.cmd.dispatch1DWithThreadgroup(p.mask, &.{ scores, try ws.u32buf(keys), try ws.u32buf(rows), try ws.u32buf(heads * rows * keys) }, heads * rows * keys, 256);
             ws.barrier();
             const group = softmaxGroup(keys);
             try ws.cmd.dispatch1DWithThreadgroup(p.softmax, &.{ scores, scores, try ws.valueBuf(i32, @intCast(keys)) }, heads * rows * group, group);
@@ -702,7 +705,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
         },
     }
     ws.barrier();
-    try ws.cmd.dispatch1D(p.gate, &.{ attn, qg, gated, try ws.u32buf(rows * width) }, rows * width);
+    try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ attn, qg, gated, try ws.u32buf(rows * width) }, rows * width, 256);
     if (kind != .sparse) try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
     ws.barrier();
     try linear.encodeRows(ws, p.linear, sa.o_proj, gated, rows, y);
@@ -792,6 +795,62 @@ test "the indexer picks blocks as MLX sums and orders their scores" {
     try std.testing.expectEqualSlices(u32, &expected, rows.slice(u32)[0..sparse_keys]);
 }
 
+test "sparse top-k preserves increasing block order across radix and tie boundaries" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var select = try device.createPipeline(library, "qwen4_index_select");
+    defer select.destroy();
+    if (select.maxThreads() < 1024) return error.SkipZigTest;
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+    const order = struct {
+        fn better(scores: []const f32, a: u32, b: u32) bool {
+            return scores[a] > scores[b] or (scores[a] == scores[b] and a < b);
+        }
+    }.better;
+    for ([_]u32{ 1023, 1024, 1025, 4097, 8192 }) |n| {
+        // An all-zero cutoff, ties across SIMD groups, and a unique cutoff.
+        const queries = 3;
+        const pos = n * 4 - queries;
+        var scores = try device.createSharedBuffer(queries * n * 4);
+        defer scores.destroy();
+        var picked = try device.createSharedBuffer(queries * sparse_stride * 4);
+        defer picked.destroy();
+        for (0..n) |i| {
+            scores.slice(f32)[i] = 0;
+            scores.slice(f32)[n + i] = @floatFromInt((i * 71) % 13);
+            scores.slice(f32)[2 * n + i] = @floatFromInt((i * 53) % n);
+        }
+        // The last block is still incomplete for the second query.
+        scores.slice(f32)[2 * n - 1] = 9999;
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try ws.cmd.dispatch1DWithThreadgroup(select, &.{ scores, picked, try ws.u32buf(n), try ws.u32buf(pos) }, queries * 1024, 1024);
+        try ws.commitAndWait();
+        for (0..queries) |r| {
+            const complete = (pos + r + 1) / 4;
+            var indices: [8192]u32 = undefined;
+            for (indices[0..complete], 0..) |*idx, i| idx.* = @intCast(i);
+            std.mem.sort(u32, indices[0..complete], scores.slice(f32)[r * n ..][0..n], order);
+            const result = picked.slice(u32)[r * sparse_stride ..][0..sparse_stride];
+            for (0..index_budget) |j| {
+                try std.testing.expectEqual(indices[j / 4] * 4 + j % 4, result[j]);
+            }
+            for (index_budget..sparse_stride) |j| {
+                const token = complete * 4 + j - index_budget;
+                const expected: u32 = if (token <= pos + r) @intCast(token) else ~@as(u32, 0);
+                try std.testing.expectEqual(expected, result[j]);
+            }
+        }
+    }
+}
+
 test "full attention decode matches mlx-lm bit for bit over three tokens" {
     // Natively on air64_v27: sdpa_vector at 2046-2048 keys. Row 2047
     // completes the last block key at 2048 keys.
@@ -870,6 +929,30 @@ test "attention over several rows takes MLX's route" {
     p.family = gpu.Family.parse("applegpu_g17s");
     try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 16));
     try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 2047, 2));
+    p.class = 'd';
+    p.family = gpu.Family.parse("applegpu_g17d");
+    try std.testing.expectEqual(@as(?RowsRoute, .vector), rowsRoute(p, 0, 4));
+    try std.testing.expectEqual(@as(?RowsRoute, .unfused), rowsRoute(p, 0, 5));
+    try std.testing.expectEqual(@as(?RowsRoute, .unfused), rowsRoute(p, 0, 511));
+    try std.testing.expectEqual(@as(?RowsRoute, .fused), rowsRoute(p, 0, 512));
+    try std.testing.expectEqual(@as(?RowsRoute, .fused), rowsRoute(p, 0, 2048));
+    try std.testing.expectEqual(@as(?RowsRoute, .sparse), rowsRoute(p, 2048, 2048));
+    try std.testing.expectEqual(@as(?RowsRoute, .sparse), rowsRoute(p, 16384, 17));
+    // Any final chunk at a server prefill boundary must be supported. A
+    // one-token tail goes through decode, as does the last prompt token.
+    p.sparse_limits = full;
+    var pos: u32 = 0;
+    while (pos < 32768) : (pos += 2048) {
+        try std.testing.expect(route(p, pos) != null);
+        var rows: u32 = 2;
+        while (rows <= 2048) : (rows += 1) {
+            try std.testing.expect(rowsRoute(p, pos, rows) != null);
+            try std.testing.expect(route(p, pos + rows - 1) != null);
+        }
+    }
+    p.fused_ok = false;
+    try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 512));
+    p.class = 's';
     p.family = gpu.Family.parse("air64_v27");
     p.limits.single = 1023;
     try std.testing.expectEqual(@as(?RowsRoute, null), rowsRoute(p, 0, 4));
@@ -959,9 +1042,22 @@ test "attention over several rows matches mlx-lm bit for bit" {
             .index_values = try case_bufs.alloc(fresh * index_dim * 2),
             .capacity = fresh,
         };
+        // Start both routes from the same prefix and independent buffers.
+        var last = cache;
+        inline for (.{ "keys", "values", "index_keys", "index_values" }) |field| {
+            const src = @field(cache, field);
+            @field(last, field) = try case_bufs.alloc(src.length);
+            @memcpy(@field(last, field).slice(u8), src.slice(u8));
+        }
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
         try encodeRows(&ws, p, &sa, cache, prefix, rows, x, y);
         try ws.commitAndWait();
+        var cache_ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encodeCacheRows(&cache_ws, p, &sa, last, prefix, rows, x);
+        try cache_ws.commitAndWait();
+        inline for (.{ "keys", "values", "index_keys", "index_values" }) |field| {
+            try std.testing.expectEqualSlices(u8, @field(cache, field).slice(u8), @field(last, field).slice(u8));
+        }
 
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         h.update(y.slice(u8)[0 .. rows * hidden * 2]);

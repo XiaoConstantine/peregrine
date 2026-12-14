@@ -15,25 +15,25 @@ const hidden = 2048;
 
 const Native = struct {
     router: metal.Pipeline,
-    experts: [2]metal.Pipeline,
+    experts: metal.Pipeline,
+    gather: metal.Pipeline,
+    grouped_qmv: metal.Pipeline,
 
     fn init(device: *metal.Device, library: metal.Library) !Native {
         var router = try device.createPipeline(library, "qwen4_router_nax");
         errdefer router.destroy();
-        var experts: [2]metal.Pipeline = undefined;
-        for (&experts, [_][:0]const u8{ "qwen4_experts_nax_32", "qwen4_experts_nax_64" }, 0..) |*e, name, i| {
-            errdefer for (experts[0..i]) |*done| done.destroy();
-            e.* = try device.createPipelineWithBoolConstants(library, name, &.{
-                .{ .index = 201, .value = true },
-                .{ .index = 202, .value = true },
-            });
-        }
-        return .{ .router = router, .experts = experts };
+        var experts = try device.createPipelineWithBoolConstants(library, "qwen4_experts_nax", &.{.{ .index = 203, .value = false }});
+        errdefer experts.destroy();
+        var gather = try device.createPipelineWithBoolConstants(library, "qwen4_experts_nax", &.{.{ .index = 203, .value = true }});
+        errdefer gather.destroy();
+        return .{ .router = router, .experts = experts, .gather = gather, .grouped_qmv = try device.createPipeline(library, "qwen4_grouped_qmv") };
     }
 
     fn deinit(self: *Native) void {
         self.router.destroy();
-        for (&self.experts) |*e| e.destroy();
+        self.experts.destroy();
+        self.gather.destroy();
+        self.grouped_qmv.destroy();
     }
 };
 
@@ -43,8 +43,8 @@ pub const Pipelines = struct {
     swiglu: metal.Pipeline,
     combine: metal.Pipeline,
     widen: metal.Pipeline,
-    /// From 128 rows: the slot sort, the sorted input rows, MLX's
-    /// gather_qmm_rhs, and the combine reading sorted slots.
+    /// The slot sort, sorted input rows, MLX's gather_qmm_rhs, and the
+    /// combine reading sorted slots.
     sort: metal.Pipeline,
     gather_rows: metal.Pipeline,
     experts_rhs: metal.Pipeline,
@@ -188,8 +188,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
     const logits = try ws.scratch(rows * experts * 4);
     const ids = try ws.scratch(slots * 4);
     const probs = try ws.scratch(slots * 4);
-    const gate = try ws.scratch(slots * inter * 2);
-    const up = try ws.scratch(slots * inter * 2);
+
     const act = try ws.scratch(slots * inter * 2);
     const routed = try ws.scratch(slots * hidden * 2);
     const sh_gate = try ws.scratch(rows * shared_inter * 2);
@@ -209,65 +208,102 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
     try linear.encodeRows(ws, p.linear, moe.shared_expert_gate, x, rows, sh_scale);
     ws.barrier();
     try ws.cmd.dispatch1DWithThreadgroup(p.topk, &.{ logits, ids, probs, try ws.u32buf(experts) }, rows * 32, 32);
-    try ws.cmd.dispatch1D(p.swiglu, &.{ sh_gate, sh_up, sh_act, try ws.u32buf(rows * shared_inter) }, rows * shared_inter);
+    try ws.cmd.dispatch1DWithThreadgroup(p.swiglu, &.{ sh_gate, sh_up, sh_act, try ws.u32buf(rows * shared_inter) }, rows * shared_inter, 256);
     ws.barrier();
     try linear.encodeRows(ws, p.linear, moe.shared_down_proj, sh_act, rows, shared);
-    if (!rhs) {
-        try linear.encodeExperts(ws, p.linear, moe.gate_proj, ids, slots, x, hidden, top_k, gate);
-        try linear.encodeExperts(ws, p.linear, moe.up_proj, ids, slots, x, hidden, top_k, up);
+    // Grouping QMV slots keeps a repeated expert's weights hot. For QMM
+    // the sorted groups are required, including on the fallback route.
+    const sorted = rhs or (p.native != null and rows >= 8 and inter % 512 == 0);
+    var xs = x;
+    var groups = ids;
+    var inv: ?metal.Buffer = null;
+    var tokens: ?metal.Buffer = null;
+    if (sorted) {
+        const order = try ws.scratch(slots * 4);
+        inv = try ws.scratch(slots * 4);
+        const tile_rows: u32 = if (p.native == null) 0 else if (rhs) 64 else 3;
+        groups = try ws.scratch(if (tile_rows == 0) experts * 4 else (1 + expertTiles(slots, experts, tile_rows)) * 16);
+        try ws.cmd.dispatch1DWithThreadgroup(p.sort, &.{ ids, order, inv.?, groups, try ws.u32buf(slots), try ws.u32buf(tile_rows) }, experts, experts);
         ws.barrier();
-        try ws.cmd.dispatch1D(p.swiglu, &.{ gate, up, act, try ws.u32buf(slots * inter) }, slots * inter);
-        ws.barrier();
-        try linear.encodeExperts(ws, p.linear, moe.down_proj, ids, slots, act, inter, 1, routed);
-        ws.barrier();
-        return ws.cmd.dispatch1D(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(rows * hidden) }, rows * hidden);
+        if (rhs and p.native != null) {
+            // Native QMM reads the token row directly, avoiding eight copies.
+            tokens = order;
+        } else {
+            xs = try ws.scratch(slots * hidden * 2);
+            const vectors = hidden / 4;
+            try ws.cmd.dispatch1DWithThreadgroup(p.gather_rows, &.{ x, order, xs, try ws.u32buf(vectors), try ws.u32buf(slots * vectors) }, slots * vectors, 256);
+            ws.barrier();
+        }
     }
-
-    const order = try ws.scratch(slots * 4);
-    const inv = try ws.scratch(slots * 4);
-    const offsets = try ws.scratch(experts * 4);
-    const xs = try ws.scratch(slots * hidden * 2);
-    try ws.cmd.dispatch1DWithThreadgroup(p.sort, &.{ ids, order, inv, offsets, try ws.u32buf(slots) }, experts, experts);
+    if (tokens) |order| {
+        try encodeExpertsSorted(ws, p, moe.gate_proj, groups, slots, xs, act, .{ .order = order, .up = moe.up_proj });
+    } else {
+        const gate = try ws.scratch(slots * inter * 2);
+        const up = try ws.scratch(slots * inter * 2);
+        if (sorted) {
+            try encodeExpertsSorted(ws, p, moe.gate_proj, groups, slots, xs, gate, null);
+            try encodeExpertsSorted(ws, p, moe.up_proj, groups, slots, xs, up, null);
+        } else {
+            try linear.encodeExperts(ws, p.linear, moe.gate_proj, groups, slots, xs, hidden, top_k, gate);
+            try linear.encodeExperts(ws, p.linear, moe.up_proj, groups, slots, xs, hidden, top_k, up);
+        }
+        ws.barrier();
+        try ws.cmd.dispatch1DWithThreadgroup(p.swiglu, &.{ gate, up, act, try ws.u32buf(slots * inter) }, slots * inter, 256);
+    }
     ws.barrier();
-    const vectors = hidden / 4;
-    try ws.cmd.dispatch1DWithThreadgroup(p.gather_rows, &.{ x, order, xs, try ws.u32buf(vectors), try ws.u32buf(slots * vectors) }, slots * vectors, 256);
+    if (sorted) {
+        try encodeExpertsSorted(ws, p, moe.down_proj, groups, slots, act, routed, null);
+    } else {
+        try linear.encodeExperts(ws, p.linear, moe.down_proj, groups, slots, act, inter, 1, routed);
+    }
     ws.barrier();
-    try encodeExpertsSorted(ws, p, moe.gate_proj, offsets, slots, xs, gate);
-    try encodeExpertsSorted(ws, p, moe.up_proj, offsets, slots, xs, up);
-    ws.barrier();
-    try ws.cmd.dispatch1D(p.swiglu, &.{ gate, up, act, try ws.u32buf(slots * inter) }, slots * inter);
-    ws.barrier();
-    try encodeExpertsSorted(ws, p, moe.down_proj, offsets, slots, act, routed);
-    ws.barrier();
-    const bindings = [_]metal.Buffer{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(rows * hidden), inv };
-    try ws.cmd.dispatch1D(p.combine_sorted, &bindings, rows * hidden);
+    const bindings = [_]metal.Buffer{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(rows * hidden) };
+    if (inv) |indices| {
+        try ws.cmd.dispatch1DWithThreadgroup(p.combine_sorted, &(bindings ++ [_]metal.Buffer{indices}), rows * hidden, 256);
+    } else try ws.cmd.dispatch1DWithThreadgroup(p.combine, &bindings, rows * hidden, 256);
 }
 
-/// MLX's gather_qmm_rhs: y[s] = q[expert of s] · x[s] for `slots` rows of x
-/// sorted by expert, where expert e owns rows offsets[e] up to offsets[e+1].
-fn encodeExpertsSorted(ws: *metal.Workspace, p: Pipelines, q: weights.Q4, offsets: metal.Buffer, slots: u32, x: metal.Buffer, y: metal.Buffer) !void {
+// Rounding each expert up can add at most one tile per boundary.
+fn expertTiles(slots: u32, experts: u32, tile_rows: u32) u32 {
+    return @min(slots, (slots + tile_rows - 1) / tile_rows + experts - 1);
+}
+
+/// Native expert kernels take tile descriptors. The MLX gather kernel
+/// takes the starting offset of each expert.
+fn encodeExpertsSorted(ws: *metal.Workspace, p: Pipelines, q: weights.Q4, groups: metal.Buffer, slots: u32, x: metal.Buffer, y: metal.Buffer, pair: ?struct { order: metal.Buffer, up: weights.Q4 }) !void {
     const n = q.out_dim;
     const bindings = [_]metal.IndexedBuffer{
         .{ .index = 0, .buffer = x },
         .{ .index = 1, .buffer = q.weight },
         .{ .index = 2, .buffer = q.scales },
         .{ .index = 3, .buffer = q.biases },
-        .{ .index = 4, .buffer = offsets },
+        .{ .index = 4, .buffer = groups },
         .{ .index = 5, .buffer = y },
-        .{ .index = 6, .buffer = try ws.valueBuf(i32, @intCast(slots)) },
         .{ .index = 7, .buffer = try ws.valueBuf(i32, @intCast(n)) },
         .{ .index = 8, .buffer = try ws.valueBuf(i32, @intCast(q.in_dim)) },
-        .{ .index = 9, .buffer = try ws.valueBuf(i32, @intCast(q.experts)) },
     };
     if (p.native) |native| {
-        const large = slots / q.experts >= 64;
-        const bm: u32 = if (large) 64 else 32;
-        const tiles = @min(slots, (std.math.divCeil(u32, slots, bm) catch unreachable) + q.experts - 1);
-        return ws.cmd.dispatchThreadgroups3D(native.experts[@intFromBool(large)], &bindings, .{ .x = n / 64, .y = tiles, .z = 1 }, .{ .x = 32, .y = 2, .z = 2 });
+        if (slots / q.experts < 4) {
+            return ws.cmd.dispatchThreadgroups3D(native.grouped_qmv, &bindings, .{ .x = n / 16, .y = expertTiles(slots, q.experts, 3), .z = 1 }, .{ .x = 64, .y = 1, .z = 1 });
+        }
+        const tiles = expertTiles(slots, q.experts, 64);
+        if (pair) |v| {
+            const gathered = bindings ++ [_]metal.IndexedBuffer{
+                .{ .index = 10, .buffer = v.order },
+                .{ .index = 11, .buffer = v.up.weight },
+                .{ .index = 12, .buffer = v.up.scales },
+                .{ .index = 13, .buffer = v.up.biases },
+            };
+            return ws.cmd.dispatchThreadgroups3D(native.gather, &gathered, .{ .x = n / 32, .y = tiles, .z = 1 }, .{ .x = 128, .y = 1, .z = 1 });
+        }
+        return ws.cmd.dispatchThreadgroups3D(native.experts, &bindings, .{ .x = n / 64, .y = tiles, .z = 1 }, .{ .x = 128, .y = 1, .z = 1 });
     }
     // A tile row per 16 sorted slots, plus one per expert boundary at most.
-    const tiles = @min(slots, (std.math.divCeil(u32, slots, 16) catch unreachable) + q.experts - 1);
-    try ws.cmd.dispatchThreadgroups3D(p.experts_rhs, &bindings, .{ .x = std.math.divCeil(u32, n, 32) catch unreachable, .y = tiles, .z = 1 }, .{ .x = 32, .y = 2, .z = 1 });
+    const rhs = bindings ++ [_]metal.IndexedBuffer{
+        .{ .index = 6, .buffer = try ws.valueBuf(i32, @intCast(slots)) },
+        .{ .index = 9, .buffer = try ws.valueBuf(i32, @intCast(q.experts)) },
+    };
+    try ws.cmd.dispatchThreadgroups3D(p.experts_rhs, &rhs, .{ .x = std.math.divCeil(u32, n, 32) catch unreachable, .y = expertTiles(slots, q.experts, 16), .z = 1 }, .{ .x = 32, .y = 2, .z = 1 });
 }
 
 /// MLX's GEMMSpiltKParams.
@@ -494,7 +530,7 @@ test "sparse MoE matches mlx-lm bit for bit" {
     const shared_gate = try bufs.alloc(2);
     shared_gate.slice(u16)[0] = 0;
     ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-    try ws.cmd.dispatch1D(p.combine, &.{ routed, probs, shared, shared_gate, y, try ws.u32buf(hidden), try ws.u32buf(hidden) }, hidden);
+    try ws.cmd.dispatch1DWithThreadgroup(p.combine, &.{ routed, probs, shared, shared_gate, y, try ws.u32buf(hidden), try ws.u32buf(hidden) }, hidden, 256);
     try ws.commitAndWait();
     try std.testing.expectEqual(@as(u16, 0x3100), y.slice(u16)[0]);
 }

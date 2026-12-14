@@ -20,25 +20,29 @@ const norm_threads = 512;
 
 pub const Pipelines = struct {
     norm: metal.Pipeline,
+    inject_norm: metal.Pipeline,
     gate: metal.Pipeline,
     mix: metal.Pipeline,
     inject: metal.Pipeline,
     linear: linear.Pipelines,
 
     pub fn init(device: *metal.Device, library: metal.Library) !Pipelines {
-        var norm = try device.createPipeline(library, "qwen4_hc_norm_bf16");
+        var norm = try device.createPipelineWithBoolConstants(library, "qwen4_hc_norm_bf16", &.{.{ .index = 4, .value = false }});
         errdefer norm.destroy();
+        var inject_norm = try device.createPipelineWithBoolConstants(library, "qwen4_hc_norm_bf16", &.{.{ .index = 4, .value = true }});
+        errdefer inject_norm.destroy();
         var gate = try device.createPipeline(library, "qwen4_hc_gate_bf16");
         errdefer gate.destroy();
         var mix = try device.createPipeline(library, "qwen4_hc_mix_bf16");
         errdefer mix.destroy();
         var inject = try device.createPipeline(library, "qwen4_hc_inject_bf16");
         errdefer inject.destroy();
-        return .{ .norm = norm, .gate = gate, .mix = mix, .inject = inject, .linear = try linear.Pipelines.init(device, library) };
+        return .{ .norm = norm, .inject_norm = inject_norm, .gate = gate, .mix = mix, .inject = inject, .linear = try linear.Pipelines.init(device, library) };
     }
 
     pub fn deinit(self: *Pipelines) void {
         self.norm.destroy();
+        self.inject_norm.destroy();
         self.gate.destroy();
         self.mix.destroy();
         self.inject.destroy();
@@ -54,6 +58,10 @@ pub fn checkRows(p: Pipelines, hc: *const weights.HyperConnection, rows: u32) !v
     try linear.checkRows(p.linear, hc.up, rows);
 }
 
+pub const Residual = struct { y: metal.Buffer, inject: metal.Buffer };
+
+/// If the previous block produced a residual, apply it in the first read
+/// of each hyper stream. The gate may reuse its scales after the barrier.
 pub fn encodeMix(
     ws: *metal.Workspace,
     p: Pipelines,
@@ -62,6 +70,7 @@ pub fn encodeMix(
     hyper: metal.Buffer,
     mixed: metal.Buffer,
     inject: ?metal.Buffer,
+    previous: ?Residual,
 ) !void {
     const inject_rows: u32 = if (inject != null) streams else 0;
     if (hc.down.out_dim != rank + inject_rows or rows == 0) return error.InvalidHyperConnection;
@@ -73,16 +82,20 @@ pub fn encodeMix(
     const down = try ws.scratch(rows * hc.down.out_dim * 2);
     const act = try ws.scratch(rows * rank * 2);
     const up = try ws.scratch(rows * width * 2);
-    try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ hyper, hc.norm, normed, try ws.f32buf(eps) }, rows * streams * norm_threads, norm_threads);
+    const bindings = [_]metal.Buffer{ hyper, hc.norm, normed, try ws.f32buf(eps) };
+    if (previous) |r| {
+        if (r.y.length < rows * hidden * 2 or r.inject.length < rows * streams * 2) return error.InputBufferTooSmall;
+        try ws.cmd.dispatch1DWithThreadgroup(p.inject_norm, &(bindings ++ [_]metal.Buffer{ r.y, r.inject }), rows * streams * norm_threads, norm_threads);
+    } else try ws.cmd.dispatch1DWithThreadgroup(p.norm, &bindings, rows * streams * norm_threads, norm_threads);
     ws.barrier();
     try linear.encodeRows(ws, p.linear, hc.down, normed, rows, down);
     ws.barrier();
     // Without inject rows no gate thread writes buffer 2; `act` fills the slot.
-    try ws.cmd.dispatch1D(p.gate, &.{ down, act, inject orelse act, try ws.u32buf(hc.down.out_dim), try ws.u32buf(rows * hc.down.out_dim) }, rows * hc.down.out_dim);
+    try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ down, act, inject orelse act, try ws.u32buf(hc.down.out_dim), try ws.u32buf(rows * hc.down.out_dim) }, rows * hc.down.out_dim, 256);
     ws.barrier();
     try linear.encodeRows(ws, p.linear, hc.up, act, rows, up);
     ws.barrier();
-    try ws.cmd.dispatch1D(p.mix, &.{ up, normed, mixed, try ws.u32buf(rows * hidden) }, rows * hidden);
+    try ws.cmd.dispatch1DWithThreadgroup(p.mix, &.{ up, normed, mixed, try ws.u32buf(rows * hidden) }, rows * hidden, 256);
 }
 
 /// hyper[r, s, :] += inject[r, s] * y[r, :].
@@ -124,7 +137,7 @@ test "hyper-connection mix and inject match mlx-lm bit for bit" {
     defer pool.deinit();
     // The decode path's concurrent encoder, so a missing barrier shows up.
     var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-    try encodeMix(&ws, p, &hc, 1, hyper, mixed, inject);
+    try encodeMix(&ws, p, &hc, 1, hyper, mixed, inject, null);
     ws.barrier();
     try encodeInject(&ws, p, 1, hyper, y, inject);
     try ws.commitAndWait();
@@ -188,8 +201,10 @@ test "hyper-connection mix and inject over several rows match mlx-lm bit for bit
         const y = try case_bufs.bf16(&rng, rows * hidden, 125, 4, null);
         const mixed = try case_bufs.alloc(rows * hidden * 2);
         const inject = try case_bufs.alloc(rows * streams * 2);
+        const original = try case_bufs.alloc(rows * width * 2);
+        @memcpy(original.slice(u8), hyper.slice(u8));
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-        try encodeMix(&ws, p, &hc, rows, hyper, mixed, inject);
+        try encodeMix(&ws, p, &hc, rows, hyper, mixed, inject, null);
         ws.barrier();
         try encodeInject(&ws, p, rows, hyper, y, inject);
         try ws.commitAndWait();
@@ -203,5 +218,18 @@ test "hyper-connection mix and inject over several rows match mlx-lm bit for bit
             std.debug.print("{d} rows differ from mlx-lm\n", .{rows});
             return err;
         };
+
+        // The next mix can apply the residual while reading the original
+        // streams. Check both the new state and the next gate's scales.
+        const fused_mixed = try case_bufs.alloc(rows * hidden * 2);
+        const fused_inject = try case_bufs.alloc(rows * streams * 2);
+        @memcpy(fused_inject.slice(u8), inject.slice(u8));
+        var next = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encodeMix(&next, p, &hc, rows, hyper, mixed, inject, null);
+        try encodeMix(&next, p, &hc, rows, original, fused_mixed, fused_inject, .{ .y = y, .inject = fused_inject });
+        try next.commitAndWait();
+        try std.testing.expectEqualSlices(u8, hyper.slice(u8), original.slice(u8));
+        try std.testing.expectEqualSlices(u8, mixed.slice(u8), fused_mixed.slice(u8));
+        try std.testing.expectEqualSlices(u8, inject.slice(u8), fused_inject.slice(u8));
     }
 }

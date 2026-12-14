@@ -26,6 +26,7 @@ qwen4_wide(5)
 qwen4_wide(6)
 qwen4_wide(7)
 qwen4_wide(8)
+#undef qwen4_wide
 
 #define qwen4_qmv_mma(bn, tm) \
   instantiate_kernel("affine_qmv_mma_bfloat16_t_gs_64_b_4_wk_4_bn_" #bn "_tm_" #tm, affine_qmv_mma, bfloat16_t, 64, 4, 4, bn, tm)

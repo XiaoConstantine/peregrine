@@ -459,6 +459,31 @@ pub const ScratchPool = struct {
         return getFromSlots(&self.buffers, device, index, length, .private);
     }
 
+    /// Reuse the smallest free buffer large enough for this temporary.
+    /// Live slots before index are never moved. Keep allocation capacity in
+    /// the pool and report only the requested length to the caller.
+    fn getBySize(self: *ScratchPool, device: *Device, index: usize, length: usize) Error!Buffer {
+        if (index >= self.buffers.len) return error.TooManyBuffers;
+        var best: ?usize = null;
+        for (self.buffers[index..], index..) |slot, i| {
+            const buf = slot orelse {
+                if (best == null) {
+                    self.buffers[i] = try device.createPrivateBuffer(length);
+                    best = i;
+                }
+                break;
+            };
+            if (buf.length < length) continue;
+            if (best == null or buf.length < self.buffers[best.?].?.length) best = i;
+            if (buf.length == length) break;
+        }
+        const chosen = best orelse return error.TooManyBuffers;
+        if (chosen != index) std.mem.swap(?Buffer, &self.buffers[index], &self.buffers[chosen]);
+        var view = self.buffers[index].?;
+        view.length = length;
+        return view;
+    }
+
     fn getConstant(self: *ScratchPool, device: *Device, index: usize, length: usize) Error!Buffer {
         return getFromSlots(&self.constants, device, index, length, .shared);
     }
@@ -498,6 +523,8 @@ pub const Workspace = struct {
     /// buffers. Constants are immutable once encoded, so sharing them is
     /// safe; off by default.
     reuse_scalars: bool = false,
+    /// Use best-fit private buffers for stages with different scratch shapes.
+    recycle_intermediates: bool = false,
     scalar_count: usize = 0,
     scalar_bits: [256]u32 = undefined,
     scalar_bufs: [256]Buffer = undefined,
@@ -518,9 +545,20 @@ pub const Workspace = struct {
         self.cmd.barrier();
     }
 
+    /// End a stage whose private temporaries are all dead. The next stage may
+    /// overwrite them after the GPU barrier. CPU-written constants stay live
+    /// for the entire command buffer, including when recycling is enabled.
+    pub fn finishStage(self: *Workspace) void {
+        self.barrier();
+        if (self.recycle_intermediates) self.n = 0;
+    }
+
     /// A tracked scratch buffer, freed by commitAndWait/abort (not the caller).
     pub fn scratch(self: *Workspace, length: usize) Error!Buffer {
-        const b = try self.scratch_pool.getScratch(self.device, self.n, length);
+        const b = if (self.recycle_intermediates)
+            try self.scratch_pool.getBySize(self.device, self.n, length)
+        else
+            try self.scratch_pool.getScratch(self.device, self.n, length);
         self.n += 1;
         return b;
     }
@@ -648,6 +686,43 @@ pub const Pipeline = struct {
         return ffi.prg_pipeline_max_threads(self.handle);
     }
 };
+
+test "a stage recycles private buffers by capacity and keeps CPU constants alive" {
+    var device = Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    const before = device.memory.current;
+    {
+        var pool: ScratchPool = .{};
+        defer pool.deinit();
+        var ws = try Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        defer ws.abort();
+        ws.recycle_intermediates = true;
+        const big = try ws.scratch(8192);
+        const small = try ws.scratch(4096);
+        const c1 = try ws.u32buf(1);
+        ws.finishStage();
+        const first = try ws.scratch(2048);
+        const second = try ws.scratch(8192);
+        const c2 = try ws.u32buf(2);
+        try std.testing.expectEqual(small.handle, first.handle);
+        try std.testing.expectEqual(@as(usize, 2048), first.length);
+        try std.testing.expectEqual(big.handle, second.handle);
+        try std.testing.expect(c1.handle != c2.handle);
+        try std.testing.expectEqual(@as(u32, 1), c1.slice(u32)[0]);
+        ws.finishStage();
+        const exact = try ws.scratch(4096);
+        try std.testing.expectEqual(small.handle, exact.handle);
+        const larger = try ws.scratch(16384);
+        try std.testing.expect(larger.handle != exact.handle);
+        try std.testing.expectEqual(big.handle, (try ws.scratch(8192)).handle);
+    }
+    try std.testing.expectEqual(before, device.memory.current);
+}
 
 test "heap-backed buffers and fences are usable runtime primitives" {
     var device = Device.create() catch |err| switch (err) {

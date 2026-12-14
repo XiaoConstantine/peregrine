@@ -1067,14 +1067,16 @@ struct QuantizedBlockLoaderStaged {
       const device T* biases_,
       const int src_ld,
       ushort simd_group_id,
-      ushort simd_lane_id) thread
+      ushort simd_lane_id,
+      // Peregrine: two separate projections may share one staging tile.
+      short src_rows = BROWS) thread
       : thread_idx(simd_group_id * 32 + simd_lane_id),
         bi(n_reads* thread_idx / BCOLS_PACKED),
         bj((n_reads * thread_idx) % BCOLS_PACKED),
-        src(src_ + bi * src_ld * bytes_per_pack / pack_factor +
+        src(src_ + (bi % src_rows) * src_ld * bytes_per_pack / pack_factor +
             bj * bytes_per_pack),
-        scales(scales_ + bi * src_ld / group_size),
-        biases(biases_ + bi * src_ld / group_size) {}
+        scales(scales_ + (bi % src_rows) * src_ld / group_size),
+        biases(biases_ + (bi % src_rows) * src_ld / group_size) {}
 
   // k: first column of the step
   void fetch(const int k) thread {
@@ -1122,7 +1124,8 @@ template <
     int BM = 64,
     int BK = 64,
     int BN = 64,
-    int SM = 16>
+    int SM = 16,
+    typename Epilogue = void>
 METAL_FUNC void qmm_t_nax_staged_impl(
     const device uint32_t* w,
     const device T* scales,
@@ -1132,11 +1135,15 @@ METAL_FUNC void qmm_t_nax_staged_impl(
     threadgroup T* Ws,
     const constant int& K,
     const constant int& N,
-    const constant int& M,
+    // Peregrine: each sorted expert tile supplies its own row count.
+    const int M,
     const int k_end,
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+    uint simd_lid [[thread_index_in_simdgroup]],
+    // Peregrine: token-indexed activation rows and a bounded tail store.
+    const device uint* row_ids = nullptr,
+    const int output_cols = BN) {
   static_assert(BK == 64 && BN == 64, "64-column tiles");
   static_assert(SM > 0 && SM % 16 == 0 && BM % SM == 0, "Whole row fragments");
   static_assert(
@@ -1160,7 +1167,11 @@ METAL_FUNC void qmm_t_nax_staged_impl(
   const int K_w = K * bytes_per_pack / pack_factor;
   const int K_g = K / group_size;
   const int y_row = tid.y * BM;
-  const int y_col = tid.x * BN;
+  // Peregrine: paired projections supply a separate weight base for each
+  // half tile and reduce the halves to one output in the epilogue.
+  constexpr bool paired = !metal::is_same<Epilogue, void>::value;
+  constexpr int weight_rows = paired ? BN / 2 : BN;
+  const int y_col = tid.x * weight_rows;
 
   loader_w_t loader_w(
       (const device uint8_t*)w + y_col * K_w,
@@ -1168,7 +1179,8 @@ METAL_FUNC void qmm_t_nax_staged_impl(
       biases + y_col * K_g,
       K,
       simd_gid,
-      simd_lid);
+      simd_lid,
+      weight_rows);
 
   // This simdgroup's rows and the two rows each thread holds in a fragment
   const int tile_rows = min(BM, M - y_row);
@@ -1182,8 +1194,10 @@ METAL_FUNC void qmm_t_nax_staged_impl(
   for (short m = 0; m < TM; m++) {
     const int r0 = min(sm + m * 16 + int(sc.y), tile_rows - 1);
     const int r1 = min(sm + m * 16 + int(sc.y) + 8, tile_rows - 1);
-    x0[m] = x + (y_row + r0) * static_cast<int64_t>(K) + sc.x;
-    x1[m] = x + (y_row + r1) * static_cast<int64_t>(K) + sc.x;
+    const int i0 = row_ids ? int(row_ids[y_row + r0]) : y_row + r0;
+    const int i1 = row_ids ? int(row_ids[y_row + r1]) : y_row + r1;
+    x0[m] = x + i0 * static_cast<int64_t>(K) + sc.x;
+    x1[m] = x + i1 * static_cast<int64_t>(K) + sc.x;
   }
 
   NAXTile<float, TM, BN / 16> Dtile;
@@ -1280,10 +1294,12 @@ METAL_FUNC void qmm_t_nax_staged_impl(
     return;
   }
   y += (y_row + sm) * static_cast<int64_t>(N) + y_col;
-  if (rows == SM) {
+  if constexpr (paired) {
+    Epilogue::store(Dtile, y, N, rows);
+  } else if (rows == SM && output_cols == BN) {
     Dtile.store(y, N);
   } else {
-    Dtile.store_safe(y, N, short2(BN, rows));
+    Dtile.store_safe(y, N, short2(output_cols, rows));
   }
 }
 

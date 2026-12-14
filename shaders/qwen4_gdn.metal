@@ -100,12 +100,12 @@ kernel void qwen4_gdn_qk_norm_bf16(
 }
 
 // The packed gated-delta kernel (gated_delta_step_packed_btree; MIT, see
-// LICENSE-MLX), looping over the rows as it loops over T: four lanes own a
-// value row, each lane 32
-// contiguous state elements, and the sums follow its explicit tree. One SIMD
-// group per 8 value rows: 16 per head, 32 heads, two per 64-thread
-// threadgroup. The state updates in place.
-kernel void qwen4_gdn_recurrence_bf16(
+// LICENSE-MLX). On Ultra, eight lanes share a value row to reduce register
+// pressure. The last level of the local reduction moves to a shuffle, keeping
+// exactly the same FP32 addition tree. Each thread owns consecutive groups
+// of four state elements through the entire chunk.
+template <int lanes_per_row>
+kernel void qwen4_gdn_recurrence(
     device const bfloat *conv [[buffer(0)]],
     device const float *g [[buffer(1)]],
     device const bfloat *beta [[buffer(2)]],
@@ -114,9 +114,10 @@ kernel void qwen4_gdn_recurrence_bf16(
     constant uint &rows [[buffer(5)]],
     uint tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simds [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    constexpr int lanes_per_row = 4;
+    static_assert(lanes_per_row == 4 || lanes_per_row == 8);
     constexpr int rows_per_simdgroup = 32 / lanes_per_row;
     constexpr int values_per_lane = QWEN4_GDN_HEAD_DIM / lanes_per_row;
     constexpr int partials_per_lane = values_per_lane / 4;
@@ -124,7 +125,7 @@ kernel void qwen4_gdn_recurrence_bf16(
 
     // From the SIMD-group index, not tid / 32: which threads form a SIMD group
     // is implementation-defined, and the lane must belong to this row group.
-    const uint simd = 2 * tg + simd_gid;
+    const uint simd = simds * tg + simd_gid;
     const uint hv_idx = simd / row_groups;
     if (hv_idx >= QWEN4_GDN_V_HEADS) return;
     const uint hk_idx = hv_idx / (QWEN4_GDN_V_HEADS / QWEN4_GDN_K_HEADS);
@@ -151,11 +152,11 @@ kernel void qwen4_gdn_recurrence_bf16(
             }
             part[pb] = acc;
         }
-        float kv_mem =
-            ((part[0] + part[1]) + (part[2] + part[3])) +
-            ((part[4] + part[5]) + (part[6] + part[7]));
+        float kv_mem = (part[0] + part[1]) + (part[2] + part[3]);
+        if constexpr (lanes_per_row == 4) kv_mem += (part[4] + part[5]) + (part[6] + part[7]);
         kv_mem += simd_shuffle_xor(kv_mem, 1);
         kv_mem += simd_shuffle_xor(kv_mem, 2);
+        if constexpr (lanes_per_row == 8) kv_mem += simd_shuffle_xor(kv_mem, 4);
 
         auto delta = (static_cast<float>(v_[t * QWEN4_GDN_CONV_DIM + dv_idx]) - kv_mem) * static_cast<float>(beta[t * QWEN4_GDN_V_HEADS + hv_idx]);
 
@@ -168,16 +169,19 @@ kernel void qwen4_gdn_recurrence_bf16(
             }
             part[pb] = acc;
         }
-        float out =
-            ((part[0] + part[1]) + (part[2] + part[3])) +
-            ((part[4] + part[5]) + (part[6] + part[7]));
+        float out = (part[0] + part[1]) + (part[2] + part[3]);
+        if constexpr (lanes_per_row == 4) out += (part[4] + part[5]) + (part[6] + part[7]);
         out += simd_shuffle_xor(out, 1);
         out += simd_shuffle_xor(out, 2);
+        if constexpr (lanes_per_row == 8) out += simd_shuffle_xor(out, 4);
         if (lane_in_row == 0) y[(t * QWEN4_GDN_V_HEADS + hv_idx) * QWEN4_GDN_HEAD_DIM + dv_idx] = bfloat(out);
     }
 
     for (int i = 0; i < values_per_lane; ++i) s_[i] = st[i];
 }
+
+template [[host_name("qwen4_gdn_recurrence_bf16")]] kernel decltype(qwen4_gdn_recurrence<4>) qwen4_gdn_recurrence<4>;
+template [[host_name("qwen4_gdn_recurrence_8_bf16")]] kernel decltype(qwen4_gdn_recurrence<8>) qwen4_gdn_recurrence<8>;
 
 // RMSNormGated with a sigmoid gate, one 32-thread threadgroup per row and
 // value head (y and z are [rows, 32, 128]):
