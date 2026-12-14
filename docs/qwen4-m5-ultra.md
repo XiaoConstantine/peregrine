@@ -134,6 +134,11 @@ would require 8.45 ms. These runs reached 187.8 ms.
   immutable scalar bindings. Each chunk waits for all groups before the
   next chunk or a snapshot. The next block applies its incoming residual
   while normalizing the hidden state.
+- Sparse attention selects blocks in batches of queries. Each batch uses
+  at most 64 MiB of score storage, which fits the largest temporary buffer
+  already used by the experts. At 65,407 benchmark rows this reduced peak
+  temporary storage from 1,723 to 283 MiB. The default server context
+  remains 32,768 tokens.
 - The last prefill layer writes the key, value and two index caches and
   stops there. Its attention output and expert output have no later
   consumer. The final prompt token still takes the full decode path.

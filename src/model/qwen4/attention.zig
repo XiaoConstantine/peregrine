@@ -375,10 +375,7 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
         const n_blocks = (pos + 1) / 4;
         const scores = try ws.scratch(n_blocks * 4);
         const rows = try ws.scratch(sparse_stride * 4);
-        try indexScores(ws, p, iq, cache.index_values, scores, n_blocks, 1);
-        ws.barrier();
-        try ws.cmd.dispatch1DWithThreadgroup(p.select, &.{ scores, rows, try ws.u32buf(n_blocks), try ws.u32buf(pos) }, 1024, 1024);
-        ws.barrier();
+        try pickBlocks(ws, p, iq, cache.index_values, scores, rows, n_blocks, pos, 1);
         partials = try attend(ws, p, blocks, q, cache, sparse_keys, rows, attn);
         ws.barrier();
     } else {
@@ -442,19 +439,35 @@ fn softmaxGroup(keys: u32) u32 {
 
 const GemmParams = gpu.GemmParams;
 
-fn indexScores(ws: *metal.Workspace, p: Pipelines, iq: metal.Buffer, keys: metal.Buffer, scores: metal.Buffer, n: u32, rows: u32) !void {
+fn pickBlocks(ws: *metal.Workspace, p: Pipelines, iq: metal.Buffer, keys: metal.Buffer, scores: metal.Buffer, picked: metal.Buffer, n: u32, pos: u32, rows: u32) !void {
+    // Each query is independent. Reuse the score matrix after selection.
+    const batch: u32 = @intCast(scores.length / (n * @sizeOf(f32)));
+    if (batch == 0) return error.OutputBufferTooSmall;
     const tiles = (n + 31) / 32;
-    if (p.native) |native| {
-        const bindings = [_]metal.IndexedBuffer{
-            .{ .index = 0, .buffer = iq },
+    var first: u32 = 0;
+    while (first < rows) : (first += batch) {
+        const count = @min(rows - first, batch);
+        const score_args = [_]metal.IndexedBuffer{
+            .{ .index = 0, .buffer = iq, .offset = first * index_heads * index_dim * 2 },
             .{ .index = 1, .buffer = keys },
             .{ .index = 2, .buffer = scores },
             .{ .index = 3, .buffer = try ws.u32buf(n) },
-            .{ .index = 4, .buffer = try ws.u32buf(rows) },
         };
-        return ws.cmd.dispatchThreadgroups3D(native.scores, &bindings, .{ .x = tiles, .y = (rows + 3) / 4, .z = 1 }, .{ .x = 32, .y = 1, .z = 1 });
+        if (p.native) |native| {
+            const bindings = score_args ++ [_]metal.IndexedBuffer{.{ .index = 4, .buffer = try ws.u32buf(count) }};
+            try ws.cmd.dispatchThreadgroups3D(native.scores, &bindings, .{ .x = tiles, .y = (count + 3) / 4 }, .{ .x = 32 });
+        } else {
+            try ws.cmd.dispatchThreadgroups3D(p.scores, &score_args, .{ .x = count * tiles }, .{ .x = 128 });
+        }
+        ws.barrier();
+        try ws.cmd.dispatchThreadgroups3D(p.select, &.{
+            .{ .index = 0, .buffer = scores },
+            .{ .index = 1, .buffer = picked, .offset = first * sparse_stride * 4 },
+            .{ .index = 2, .buffer = try ws.u32buf(n) },
+            .{ .index = 3, .buffer = try ws.u32buf(pos + first) },
+        }, .{ .x = count }, .{ .x = 1024 });
+        ws.barrier();
     }
-    try ws.cmd.dispatch1DWithThreadgroup(p.scores, &.{ iq, keys, scores, try ws.u32buf(n) }, rows * tiles * 128, 128);
 }
 
 fn nativeGemm(ws: *metal.Workspace, native: Native, comptime qk: bool, a: metal.Buffer, b: metal.Buffer, d: metal.Buffer, rows: u32, keys: u32, kv_stride: u32) !void {
@@ -599,7 +612,10 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
             // the picked keys alone.
             const n_blocks = keys / 4;
             const iq = try ws.scratch(rows * index_heads * index_dim * 2);
-            const scores = try ws.scratch(rows * n_blocks * 4);
+            // The largest reusable MoE buffer holds 64 MiB for a full chunk.
+            // Cap scores there so later chunks do not each retain a larger
+            // matrix as the number of cached key blocks grows.
+            const scores = try ws.scratch(@min(rows * n_blocks * @sizeOf(f32), 64 << 20));
             const picked = try ws.scratch(rows * sparse_stride * 4);
             for (0..index_heads) |h| {
                 const off: u32 = @intCast(h * index_dim);
@@ -609,10 +625,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
             try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
             try ropeRows(ws, p, iq, @intCast(pos), index_dim, 0, rows * index_heads, index_heads);
             ws.barrier();
-            try indexScores(ws, p, iq, cache.index_values, scores, n_blocks, rows);
-            ws.barrier();
-            try ws.cmd.dispatch1DWithThreadgroup(p.select, &.{ scores, picked, try ws.u32buf(n_blocks), try ws.u32buf(pos) }, rows * 1024, 1024);
-            ws.barrier();
+            try pickBlocks(ws, p, iq, cache.index_values, scores, picked, n_blocks, pos, rows);
             const bindings = [_]metal.IndexedBuffer{
                 .{ .index = 0, .buffer = q },
                 .{ .index = 1, .buffer = cache.keys },
@@ -754,18 +767,27 @@ test "the indexer picks blocks as MLX sums and orders their scores" {
     try std.testing.expectEqual(@as(?u32, null), route(nax, index_budget));
     try std.testing.expect(route(nax, index_budget - 1) != null);
 
-    // Head h's query is e_h, so its dot with a block key is the key's dim h.
+    // In the first batch head h's query is e_h, so its dot with a block key
+    // is the key's dim h.
     // Blocks 0..510 score 2; 511 scores 1; 512 has dims 1, 2^-24, 2^-24,
     // which MLX's head sum (1 + 2^-24) + 2^-24 rounds to 1, a tie that 511
     // wins; any other order gives 512 the higher score. The rest score 0.
     // Other rows of the cache are NaN, which the scores must not read.
     const n = 520;
-    const pos = 2081; // the own block holds rows 2080 and 2081
+    // Three queries fit the score buffer. The two remaining queries start
+    // at a new key block and ignore head 0, making block 512 rank first.
+    const queries = 5;
+    const batch = 3;
+    const pos = 2077;
     var bufs: inputs.Buffers = .{ .device = &device };
     defer bufs.deinit();
-    const iq = try bufs.alloc(index_heads * index_dim * 2);
-    @memset(iq.slice(u16)[0 .. index_heads * index_dim], 0);
-    for (0..index_heads) |h| iq.slice(u16)[h * index_dim + h] = 0x3f80;
+    const iq = try bufs.alloc(queries * index_heads * index_dim * 2);
+    @memset(iq.slice(u16), 0);
+    for (0..queries) |r| {
+        const query = iq.slice(u16)[r * index_heads * index_dim ..];
+        for (0..index_heads) |h| query[h * index_dim + h] = 0x3f80;
+        if (r >= batch) query[0] = 0;
+    }
     const keys = try bufs.alloc(n * 4 * index_dim * 2);
     @memset(keys.slice(u16)[0 .. n * 4 * index_dim], 0x7fc0);
     for (0..n) |b| {
@@ -777,22 +799,27 @@ test "the indexer picks blocks as MLX sums and orders their scores" {
             row[2] = 0x3380;
         }
     }
-    const scores = try bufs.alloc(n * 4);
-    const rows = try bufs.alloc(sparse_stride * 4);
+    const scores = try bufs.alloc(batch * n * 4);
+    const rows = try bufs.alloc(queries * sparse_stride * 4);
 
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
     var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-    try indexScores(&ws, p, iq, keys, scores, n, 1);
-    ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.select, &.{ scores, rows, try ws.u32buf(n), try ws.u32buf(pos) }, 1024, 1024);
+    try pickBlocks(&ws, p, iq, keys, scores, rows, n, pos, queries);
     try ws.commitAndWait();
 
-    // Blocks 0..511 best first, ties in block order, then the own block.
-    var expected: [sparse_keys]u32 = undefined;
-    for (expected[0 .. sparse_keys - 4], 0..) |*r, i| r.* = @intCast(i);
-    expected[sparse_keys - 4 ..].* = .{ 2080, 2081, ~@as(u32, 0), ~@as(u32, 0) };
-    try std.testing.expectEqualSlices(u32, &expected, rows.slice(u32)[0..sparse_keys]);
+    for (0..queries) |r| {
+        var expected: [sparse_keys]u32 = undefined;
+        for (expected[0..index_budget], 0..) |*id, i| {
+            // The first batch picks blocks 0..511. The second picks block
+            // 512 followed by blocks 0..510 in increasing order.
+            id.* = @intCast(if (r < batch) i else if (i < 4) index_budget + i else i - 4);
+        }
+        const last = pos + r;
+        const own = (last + 1) / 4 * 4;
+        for (expected[index_budget..], 0..) |*id, j| id.* = if (own + j <= last) @intCast(own + j) else ~@as(u32, 0);
+        try std.testing.expectEqualSlices(u32, &expected, rows.slice(u32)[r * sparse_stride ..][0..sparse_keys]);
+    }
 }
 
 test "sparse top-k preserves increasing block order across radix and tie boundaries" {
