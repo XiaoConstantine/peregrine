@@ -77,20 +77,22 @@ pub fn initChatSseMetadata(gpa: std.mem.Allocator) !ChatSseMetadata {
     };
 }
 
-pub fn buildModelListResponse(gpa: std.mem.Allocator) ![]u8 {
+/// `max_model_len` is the prompt-plus-completion ceiling (max_total_tokens),
+/// reported under vLLM's field name so clients can size their context.
+pub fn buildModelListResponse(gpa: std.mem.Allocator, max_model_len: usize) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, "{\"object\":\"list\",\"data\":[");
-    try appendModelObject(gpa, &out);
+    try appendModelObject(gpa, &out, max_model_len);
     try out.appendSlice(gpa, "]}");
     return out.toOwnedSlice(gpa);
 }
 
-pub fn buildModelResponse(gpa: std.mem.Allocator, id: []const u8) ![]u8 {
+pub fn buildModelResponse(gpa: std.mem.Allocator, id: []const u8, max_model_len: usize) ![]u8 {
     if (!isServedModelId(id)) return error.ModelNotFound;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try appendModelObject(gpa, &out);
+    try appendModelObject(gpa, &out, max_model_len);
     return out.toOwnedSlice(gpa);
 }
 
@@ -496,10 +498,10 @@ pub fn finishReason(c: Completion) []const u8 {
     return if (c.tool_calls > 0) "tool_calls" else "stop";
 }
 
-fn appendModelObject(gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+fn appendModelObject(gpa: std.mem.Allocator, out: *std.ArrayList(u8), max_model_len: usize) !void {
     try out.appendSlice(gpa, "{\"id\":\"");
     try out.appendSlice(gpa, served.id);
-    try out.appendSlice(gpa, "\",\"object\":\"model\",\"created\":0,\"owned_by\":\"peregrine\"}");
+    try out.print(gpa, "\",\"object\":\"model\",\"created\":0,\"owned_by\":\"peregrine\",\"max_model_len\":{d}}}", .{max_model_len});
 }
 
 /// `,"model":"<id>","service_tier":"default"`.
@@ -814,6 +816,16 @@ fn trimLeadingAscii(value: []const u8) []const u8 {
         start += 1;
     }
     return value[start..];
+}
+
+test "model responses report max_model_len" {
+    const gpa = std.testing.allocator;
+    const list = try buildModelListResponse(gpa, 32768);
+    defer gpa.free(list);
+    try std.testing.expectEqualStrings("{\"object\":\"list\",\"data\":[{\"id\":\"qwen3.5-9b-4bit\",\"object\":\"model\",\"created\":0,\"owned_by\":\"peregrine\",\"max_model_len\":32768}]}", list);
+    const one = try buildModelResponse(gpa, "qwen3.5-9b-q4", 8192);
+    defer gpa.free(one);
+    try std.testing.expectEqualStrings("{\"id\":\"qwen3.5-9b-4bit\",\"object\":\"model\",\"created\":0,\"owned_by\":\"peregrine\",\"max_model_len\":8192}", one);
 }
 
 test "buildChatJson emits valid tool call response JSON" {

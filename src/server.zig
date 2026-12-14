@@ -331,11 +331,11 @@ fn serveGet(req: *http.Server.Request, ctx: *Context, path: []const u8) !void {
         defer ctx.request_gpa.free(body);
         try req.respond(body, .{ .keep_alive = true, .extra_headers = &api_response.json_ct });
     } else if (std.mem.eql(u8, path, "/v1/models")) {
-        const body = try api_response.buildModelListResponse(ctx.request_gpa);
+        const body = try api_response.buildModelListResponse(ctx.request_gpa, ctx.max_total);
         defer ctx.request_gpa.free(body);
         try req.respond(body, .{ .keep_alive = true, .extra_headers = &api_response.json_ct });
     } else if (modelIdFromPath(path)) |id| {
-        const body = api_response.buildModelResponse(ctx.request_gpa, id) catch |e| switch (e) {
+        const body = api_response.buildModelResponse(ctx.request_gpa, id, ctx.max_total) catch |e| switch (e) {
             error.ModelNotFound => return errors.respondModelNotFound(ctx.request_gpa, req),
             else => return e,
         };

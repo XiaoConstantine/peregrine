@@ -165,9 +165,9 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context) !void {
             return req.respond(health_body, .{ .keep_alive = true, .extra_headers = &health_headers });
         }
         const body = if (std.mem.eql(u8, path, "/v1/models"))
-            try api_response.buildModelListResponse(gpa)
+            try api_response.buildModelListResponse(gpa, ctx.options.max_total_tokens)
         else if (std.mem.startsWith(u8, path, model_prefix))
-            api_response.buildModelResponse(gpa, path[model_prefix.len..]) catch |e| switch (e) {
+            api_response.buildModelResponse(gpa, path[model_prefix.len..], ctx.options.max_total_tokens) catch |e| switch (e) {
                 error.ModelNotFound => return errors.respondModelNotFound(gpa, req),
                 else => return e,
             }
