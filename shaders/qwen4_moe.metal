@@ -70,17 +70,10 @@ METAL_FUNC void qwen4_pick_experts(device const float *logits, device uint *expe
 // One SIMD group per row: the top 8 experts in MLX's order, then MLX's softmax over
 // their logits (softmax_single_row<float> for axis 8: lanes 0 and 1 hold 4
 // values each, the rest -inf).
-kernel void qwen4_moe_topk_f32(
-    device const float *logits [[buffer(0)]],
-    device uint *experts [[buffer(1)]],
-    device float *weights [[buffer(2)]],
-    constant uint &count [[buffer(3)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]])
+METAL_FUNC void qwen4_topk(
+    device const float *logits, device uint *experts, device float *weights,
+    uint count, uint lane)
 {
-    logits += row * count;
-    experts += row * QWEN4_TOP_K;
-    weights += row * QWEN4_TOP_K;
     float picked[QWEN4_TOP_K];
     if (count == 256) qwen4_pick_experts<8>(logits, experts, picked, 256, lane);
     else qwen4_pick_experts<32>(logits, experts, picked, count, lane);
@@ -100,6 +93,51 @@ kernel void qwen4_moe_topk_f32(
     if (lane < 2) {
         for (uint i = 0; i < 4; i++) weights[lane * 4 + i] = ld[i] * normalizer;
     }
+}
+
+kernel void qwen4_moe_topk_f32(
+    device const float *logits [[buffer(0)]],
+    device uint *experts [[buffer(1)]],
+    device float *weights [[buffer(2)]],
+    constant uint &count [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    logits += row * count;
+    experts += row * QWEN4_TOP_K;
+    weights += row * QWEN4_TOP_K;
+    qwen4_topk(logits, experts, weights, count, lane);
+}
+
+// One SIMD group selects the experts. The other computes the shared
+// expert's single gate with the same four 512-wide blocks as qmv_fast.
+// Both can run alongside the shared expert's down projection.
+kernel void qwen4_moe_route_gate(
+    device const float *logits [[buffer(0)]],
+    device uint *experts [[buffer(1)]],
+    device float *weights [[buffer(2)]],
+    device const uchar *w [[buffer(3)]],
+    device const bfloat *scales [[buffer(4)]],
+    device const bfloat *biases [[buffer(5)]],
+    device const bfloat *x [[buffer(6)]],
+    device bfloat *gate [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (sg == 0) {
+        qwen4_topk(logits + row * 256, experts + row * QWEN4_TOP_K,
+                   weights + row * QWEN4_TOP_K, 256, lane);
+        return;
+    }
+    float result = 0;
+    for (uint k = lane * 16; k < 2048; k += 512) {
+        float xv[16];
+        const float sum = qwen4_load_x<16>(x + row * 2048 + k, xv);
+        result += qwen4_qdot<16>(w + k / 2, xv, scales[k / 64], biases[k / 64], sum);
+    }
+    result = simd_sum(result);
+    if (lane == 0) gate[row] = bfloat(result);
 }
 
 // out = silu(gate) * up, all BF16 (mlx-lm swiglu).

@@ -18,6 +18,7 @@ const Native = struct {
     experts: metal.Pipeline,
     gather: metal.Pipeline,
     grouped_qmv: metal.Pipeline,
+    route_gate: metal.Pipeline,
     shared_pair: metal.Pipeline,
     routed_pair: metal.Pipeline,
     down_combine: metal.Pipeline,
@@ -31,6 +32,8 @@ const Native = struct {
         errdefer gather.destroy();
         var grouped_qmv = try device.createPipeline(library, "qwen4_grouped_qmv");
         errdefer grouped_qmv.destroy();
+        var route_gate = try device.createPipeline(library, "qwen4_moe_route_gate");
+        errdefer route_gate.destroy();
         var shared_pair = try device.createPipelineWithBoolConstants(library, "qwen4_moe_pair", &.{.{ .index = 3, .value = false }});
         errdefer shared_pair.destroy();
         var routed_pair = try device.createPipelineWithBoolConstants(library, "qwen4_moe_pair", &.{.{ .index = 3, .value = true }});
@@ -40,6 +43,7 @@ const Native = struct {
             .experts = experts,
             .gather = gather,
             .grouped_qmv = grouped_qmv,
+            .route_gate = route_gate,
             .shared_pair = shared_pair,
             .routed_pair = routed_pair,
             .down_combine = try device.createPipeline(library, "qwen4_moe_down_combine"),
@@ -51,6 +55,7 @@ const Native = struct {
         self.experts.destroy();
         self.gather.destroy();
         self.grouped_qmv.destroy();
+        self.route_gate.destroy();
         self.shared_pair.destroy();
         self.routed_pair.destroy();
         self.down_combine.destroy();
@@ -290,11 +295,13 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
 }
 
 // Only the routed expert depends on the router. Overlap shared SwiGLU
-// and its down projection with routing and top-k respectively.
+// with routing, then its down projection with top-k and gate projection.
 pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, count: u32, y: metal.Buffer) !void {
     const native = p.native orelse return error.UnsupportedDevice;
     const experts = 256;
     const inter = 512;
+    const gate = moe.shared_expert_gate;
+    if (gate.in_dim != hidden or gate.out_dim != 1 or gate.experts != 1) return error.InvalidMoe;
     const logits = try ws.scratch(count * experts * 4);
     const ids = try ws.scratch(count * top_k * 4);
     const probs = try ws.scratch(count * top_k * 4);
@@ -310,9 +317,10 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, 
     const d = moe.down_proj;
     try gpu.dispatchRows(ws, p.router, &.{ moe.router, x, logits }, experts * 32, 64, count);
     try gpu.dispatchRows(ws, native.shared_pair, &.{ sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases, x, sh_act }, inter * 32, 64, count);
-    try linear.encodeBatch(ws, p.linear, moe.shared_expert_gate, x, count, sh_scale);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.topk, &.{ logits, ids, probs, try ws.u32buf(experts) }, count * 32, 32);
+    try ws.cmd.dispatch1DWithThreadgroup(native.route_gate, &.{
+        logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale,
+    }, count * 64, 64);
     try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
     ws.barrier();
     try gpu.dispatchRows(ws, native.routed_pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, x, act, ids }, top_k * inter * 32, 64, count);
@@ -574,6 +582,25 @@ test "sparse MoE matches mlx-lm bit for bit" {
     try std.testing.expectEqualSlices(u8, golden[0 .. top_k * 4], std.mem.sliceAsBytes(ids.slice(u32)[0..top_k]));
     try std.testing.expectEqualSlices(u8, golden[top_k * 4 ..][0 .. top_k * 4], std.mem.sliceAsBytes(probs.slice(f32)[0..top_k]));
     try std.testing.expectEqualSlices(u8, golden[top_k * 8 ..], std.mem.sliceAsBytes(y.slice(u16)[0..hidden]));
+
+    if (p.native) |native| {
+        // Both SIMD groups must agree with their independent dispatches
+        // before any BF16 rounding in the final mixture can hide an error.
+        const gate = moe.shared_expert_gate;
+        const single = try bufs.alloc(2);
+        const scale = try bufs.alloc(2);
+        @memset(ids.slice(u32), 0);
+        @memset(probs.slice(f32), 0);
+        ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try linear.encode(&ws, p.linear, gate, x, single);
+        try ws.cmd.dispatch1DWithThreadgroup(native.route_gate, &.{
+            logits, ids, probs, gate.weight, gate.scales, gate.biases, x, scale,
+        }, 64, 64);
+        try ws.commitAndWait();
+        try std.testing.expectEqualSlices(u16, single.slice(u16), scale.slice(u16));
+        try std.testing.expectEqualSlices(u8, golden[0 .. top_k * 4], ids.slice(u8));
+        try std.testing.expectEqualSlices(u8, golden[top_k * 4 ..][0 .. top_k * 4], probs.slice(u8));
+    }
 
     // Ordered keys must preserve signed-zero ties and place every NaN
     // (regardless of its sign bit) behind even -inf.
