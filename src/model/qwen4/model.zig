@@ -527,6 +527,14 @@ pub const Model = struct {
         return self.decodeStaged(device, queue, pools, s, first, limit, context);
     }
 
+    // Benchmark consumers can observe Metal times for accepted commands.
+    // Other consumers keep the regular wait, with no timestamp queries.
+    fn waitDecode(pending: *metal.PendingCommandBuffer, context: anytype) !void {
+        if (comptime std.meta.hasMethod(@TypeOf(context), "recordDecodeInterval")) {
+            context.recordDecodeInterval(try pending.waitTimed());
+        } else try pending.wait();
+    }
+
     fn decodeQueued(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, stream: *DecodeStream, limit: usize, context: anytype) !void {
         var pending = try self.submitBatch(device, queue, &pools[0], &.{stream});
         var count: usize = 1;
@@ -541,7 +549,7 @@ pub const Model = struct {
                 };
             }
             errdefer if (ahead) |*cmd| cmd.wait() catch {};
-            try pending.wait();
+            try waitDecode(&pending, context);
             if (!try context.token(stream.accept()) or count == limit) {
                 if (ahead) |cmd| {
                     // The extra step may already be running. Drain it before
@@ -617,7 +625,7 @@ pub const Model = struct {
                 return err;
             };
             errdefer if (ahead) |*a| a.ws.abort();
-            try pending.wait();
+            try waitDecode(&pending, context);
             if (!try context.token(s.next.slice(u32)[0]) or i == limit) {
                 if (ahead) |*a| a.ws.abort();
                 return;

@@ -420,6 +420,18 @@ pub const PendingCommandBuffer = struct {
         if (rc != 0) return error.DispatchFailed;
     }
 
+    pub const Interval = struct { start_ns: u64, duration_ns: u64 };
+
+    /// Start time and duration from Metal after the command completes.
+    pub fn waitTimed(self: *PendingCommandBuffer) Error!?Interval {
+        var interval: Interval = undefined;
+        const rc = ffi.prg_cmdbuf_wait_destroy_timed(self.handle, &interval.duration_ns, &interval.start_ns);
+        self.* = undefined;
+        if (rc != 0) return error.DispatchFailed;
+        if (interval.start_ns == 0 or interval.duration_ns == 0) return null;
+        return interval;
+    }
+
     pub fn waitProfile(self: *PendingCommandBuffer) Error!?u64 {
         var gpu_time_ns: u64 = 0;
         const rc = ffi.prg_cmdbuf_wait_destroy_profile(self.handle, &gpu_time_ns);

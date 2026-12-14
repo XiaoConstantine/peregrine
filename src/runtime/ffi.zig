@@ -84,5 +84,6 @@ pub extern fn prg_cmdbuf_wait_fence(cb: *CmdBuf, fence: *Fence) void;
 pub extern fn prg_cmdbuf_commit(cb: *CmdBuf) void;
 pub extern fn prg_cmdbuf_wait_destroy(cb: *CmdBuf) c_int;
 pub extern fn prg_cmdbuf_wait_destroy_profile(cb: *CmdBuf, gpu_time_ns: *u64) c_int;
+pub extern fn prg_cmdbuf_wait_destroy_timed(cb: *CmdBuf, duration_ns: *u64, start_ns: *u64) c_int;
 pub extern fn prg_cmdbuf_commit_wait(cb: *CmdBuf) c_int;
 pub extern fn prg_cmdbuf_destroy(cb: *CmdBuf) void;

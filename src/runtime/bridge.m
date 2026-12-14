@@ -402,11 +402,16 @@ int prg_cmdbuf_wait_destroy(PrgCmdBuf *cb) {
 }
 
 int prg_cmdbuf_wait_destroy_profile(PrgCmdBuf *cb, uint64_t *gpu_time_ns) {
+    return prg_cmdbuf_wait_destroy_timed(cb, gpu_time_ns, NULL);
+}
+
+int prg_cmdbuf_wait_destroy_timed(PrgCmdBuf *cb, uint64_t *duration_ns, uint64_t *start_ns) {
     [cb->command waitUntilCompleted];
-    if (gpu_time_ns != NULL) {
+    if (duration_ns != NULL || start_ns != NULL) {
         CFTimeInterval start = [cb->command GPUStartTime];
         CFTimeInterval end = [cb->command GPUEndTime];
-        *gpu_time_ns = (end > start) ? prg_metal_time_interval_to_ns(end - start) : 0;
+        if (duration_ns != NULL) *duration_ns = (end > start) ? prg_metal_time_interval_to_ns(end - start) : 0;
+        if (start_ns != NULL) *start_ns = (start > 0) ? prg_metal_time_interval_to_ns(start) : 0;
     }
     int rc = ([cb->command status] == MTLCommandBufferStatusError) ? 1 : 0;
     [cb->command release];

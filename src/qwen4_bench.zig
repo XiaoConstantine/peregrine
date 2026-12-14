@@ -14,6 +14,33 @@ const print = std.debug.print;
 const max_tokens = @import("model/state.zig").MAX_CONTEXT_TOKENS;
 const decode_tokens = 128;
 
+// Use GPU timestamps for both intervals. Host time also includes submission
+// of the first command and draining the last command in each timed run.
+const Timing = struct {
+    commands: usize = 0,
+    busy: u64 = 0,
+    gap: u64 = 0,
+    last_end: u64 = 0,
+
+    fn record(self: *Timing, interval: ?metal.PendingCommandBuffer.Interval) void {
+        const t = interval orelse return;
+        if (self.last_end != 0) self.gap += t.start_ns -| self.last_end;
+        self.last_end = t.start_ns + t.duration_ns;
+        self.busy += t.duration_ns;
+        self.commands += 1;
+    }
+
+    fn report(self: Timing, runs: usize) void {
+        if (self.commands != runs * decode_tokens) return;
+        const rounds: f64 = @floatFromInt(self.commands);
+        const gaps: f64 = @floatFromInt(self.commands - runs);
+        print("  Metal mean per round {d:.4} ms GPU, {d:.4} ms gap between commands\n", .{
+            @as(f64, @floatFromInt(self.busy)) / 1e6 / rounds,
+            @as(f64, @floatFromInt(self.gap)) / 1e6 / gaps,
+        });
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -127,6 +154,7 @@ fn measure(io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.
     var tokens: [2][decode_tokens]u32 = undefined;
     var logits: [2][32]u8 = undefined;
     var ms_per_token: [2]f64 = undefined;
+    var timing: Timing = .{};
     for (0..2) |mode| for (0..2) |_| {
         var state = try model.initState(device, rows + 1 + decode_tokens);
         defer state.deinit();
@@ -136,6 +164,12 @@ fn measure(io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.
         var gen: struct {
             out: *[decode_tokens]u32,
             n: usize = 0,
+            timing: Timing = .{},
+
+            pub fn recordDecodeInterval(g: *@This(), interval: ?metal.PendingCommandBuffer.Interval) void {
+                g.timing.record(interval);
+            }
+
             pub fn token(g: *@This(), t: u32) !bool {
                 g.out[g.n] = t;
                 g.n += 1;
@@ -148,6 +182,7 @@ fn measure(io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.
             while (try gen.token(try model.step(device, queue, pool, &state, t))) t = gen.out[gen.n - 1];
         } else try model.decodeBounded(device, queue, pools, &state, ids[rows], decode_tokens, &gen);
         const ns = start.durationTo(Timestamp.now(io, .awake)).toNanoseconds();
+        if (mode == 1) timing = gen.timing;
         if (gen.n != decode_tokens or gen.out[0] != next) return error.InconsistentDecode;
         ms_per_token[mode] = @as(f64, @floatFromInt(ns)) / 1e6 / decode_tokens;
         std.crypto.hash.sha2.Sha256.hash(state.logits.slice(u8), &logits[mode], .{});
@@ -156,6 +191,7 @@ fn measure(io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.
     print("  decode {d} tokens: {d:.3} ms/token step by step, {d:.3} pipelined ({d:.1} tok/s), logits={x}\n", .{
         decode_tokens, ms_per_token[0], ms_per_token[1], 1e3 / ms_per_token[1], &logits[1],
     });
+    timing.report(1);
 }
 
 /// Measure steady-state decode at a fixed concurrency. Distinct prompts
@@ -187,7 +223,9 @@ fn measureBatch(gpa: std.mem.Allocator, io: std.Io, device: *metal.Device, queue
         }
         std.crypto.hash.sha2.Sha256.hash(state.logits.slice(u8), &c.logits, .{});
     }
+    var timing: Timing = .{};
     for (0..times.len + 1) |run| {
+        timing.last_end = 0; // Exclude the prefill between runs.
         var streams: [qwen4.max_batch]*qwen4.DecodeStream = undefined;
         var initialized: usize = 0;
         defer for (cases[0..initialized]) |*c| {
@@ -213,7 +251,7 @@ fn measureBatch(gpa: std.mem.Allocator, io: std.Io, device: *metal.Device, queue
                 };
             }
             errdefer if (ahead) |*cmd| cmd.wait() catch {};
-            try pending.wait();
+            if (run == 0) try pending.wait() else timing.record(try pending.waitTimed());
             for (cases) |*c| if (c.stream.accept() != c.tokens[t]) return error.InconsistentDecode;
             if (ahead) |cmd| pending = cmd;
         }
@@ -230,4 +268,5 @@ fn measureBatch(gpa: std.mem.Allocator, io: std.Io, device: *metal.Device, queue
     print("{d} rows, batch {d}, {d} tokens per stream: {d:.3} ms/round median [{d:.3}, {d:.3}], {d:.1} tok/s aggregate, {d:.1} per stream, tokens and final logits match\n", .{
         rows, width, decode_tokens, ms, times[0], times[times.len - 1], 1e3 * @as(f64, @floatFromInt(width)) / ms, 1e3 / ms,
     });
+    timing.report(times.len);
 }

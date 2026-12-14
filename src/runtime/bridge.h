@@ -102,6 +102,8 @@ void prg_cmdbuf_commit(PrgCmdBuf *cb);
 // Wait for a committed command buffer, then free `cb`.
 int prg_cmdbuf_wait_destroy(PrgCmdBuf *cb);
 int prg_cmdbuf_wait_destroy_profile(PrgCmdBuf *cb, uint64_t *gpu_time_ns);
+// Also expose GPUStartTime to measure the gap between successive commands.
+int prg_cmdbuf_wait_destroy_timed(PrgCmdBuf *cb, uint64_t *duration_ns, uint64_t *start_ns);
 // End encoding, commit, wait, and free `cb`. Returns 0 on success, non-zero on GPU error.
 int prg_cmdbuf_commit_wait(PrgCmdBuf *cb);
 // Abort: end encoding and free `cb` WITHOUT committing (error-cleanup path).
