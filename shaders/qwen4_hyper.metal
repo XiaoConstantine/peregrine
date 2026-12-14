@@ -33,7 +33,6 @@ kernel void qwen4_hc_norm_bf16(
     uint lane [[thread_index_in_simdgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float local_inv[1];
     threadgroup float local_sums[16];
 
     const uint base = stream * QWEN4_HIDDEN + lid * QWEN4_HC_NORM_READS;
@@ -53,14 +52,13 @@ kernel void qwen4_hc_norm_bf16(
     acc = simd_sum(acc);
     if (lane == 0) local_sums[simd_gid] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_gid == 0) {
-        acc = simd_sum(lane < 16 ? local_sums[lane] : 0.0f);
-        if (lane == 0) local_inv[0] = metal::precise::rsqrt(acc / QWEN4_HIDDEN + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Every SIMD group reduces the same 16 partials in the same order.
+    // Replicate the inverse so no group waits for a broadcast.
+    acc = simd_sum(lane < 16 ? local_sums[lane] : 0.0f);
+    const float inv = metal::precise::rsqrt(acc / QWEN4_HIDDEN + eps);
 
     for (uint i = 0; i < QWEN4_HC_NORM_READS; i++) {
-        normed[base + i] = bfloat(x[i] * local_inv[0]) * weight[(base + i) % (QWEN4_HC_STREAMS * QWEN4_HIDDEN)];
+        normed[base + i] = bfloat(x[i] * inv) * weight[(base + i) % (QWEN4_HC_STREAMS * QWEN4_HIDDEN)];
     }
 }
 

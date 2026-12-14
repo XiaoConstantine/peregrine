@@ -29,8 +29,7 @@ kernel void qwen4_rms_rows_bf16(
     uint lane [[thread_index_in_simdgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float local_inv[1];
-    threadgroup float local_sums[32];
+    threadgroup float local_sums[2];
 
     x += in_offset + row * in_stride + lid * 4;
     float v[4];
@@ -40,19 +39,16 @@ kernel void qwen4_rms_rows_bf16(
         acc += v[i] * v[i];
     }
     acc = simd_sum(acc);
-    if (simd_gid == 0) local_sums[lane] = 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Head width is 128 or 256. Only the first one or two lanes
+    // contribute to the second reduction, just as in rms_single_row.
     if (lane == 0) local_sums[simd_gid] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_gid == 0) {
-        acc = simd_sum(local_sums[lane]);
-        if (lane == 0) local_inv[0] = metal::precise::rsqrt(acc / width + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    acc = simd_sum(lane < width / 128 ? local_sums[lane] : 0.0f);
+    const float inv = metal::precise::rsqrt(acc / width + eps);
 
     out += out_offset + row * out_stride + lid * 4;
     for (uint i = 0; i < 4; i++) {
-        out[i] = w[lid * 4 + i] * bfloat(v[i] * local_inv[0]);
+        out[i] = w[lid * 4 + i] * bfloat(v[i] * inv);
     }
 }
 
