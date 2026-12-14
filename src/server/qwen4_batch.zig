@@ -266,17 +266,23 @@ const Slot = struct {
     closed: bool = false,
     failure: ?anyerror = null,
 
-    fn activate(self: *Slot, e: *Engine, busy: bool) !void {
+    fn activate(self: *Slot, rounds: *Rounds) !void {
+        const e = rounds.engine;
         // An idle worker can answer a one-token request in place. There
         // is no successor to queue, so it needs no second rolling state.
         // A request joining other streams still shares their next round.
-        if (e.model.resident == null or (!busy and self.gen.out.len == 1)) return self.runAlone(e);
-        self.stream = qwen4.DecodeStream.init(e.device, &self.seq.state, self.seq.last) catch |err| switch (err) {
-            // If even the second rolling state is unavailable, use the
-            // model's staging fallback with the already prefilled sequence.
-            error.BufferCreateFailed => return self.runAlone(e),
+        if (e.model.resident == null or (self.gen.out.len == 1 and !rounds.hasStreams())) return self.runAlone(e);
+        const stream = qwen4.DecodeStream.init(e.device, &self.seq.state, self.seq.last) catch |err| switch (err) {
+            error.BufferCreateFailed => {
+                // A serial fallback owns the worker until it finishes. Keep
+                // this prompt prefilled and out of the batch while older
+                // streams finish and release their rolling state first.
+                while (rounds.hasStreams()) rounds.step();
+                return self.runAlone(e);
+            },
             else => return err,
         };
+        self.stream = stream;
         self.job.admit(self.seq.cached);
     }
 
@@ -336,6 +342,13 @@ const Rounds = struct {
     engine: *Engine,
     active: []?Slot,
     pending: ?Flight = null,
+
+    fn hasStreams(self: *const Rounds) bool {
+        for (self.active) |*entry| {
+            if (entry.*) |*slot| if (slot.stream != null) return true;
+        }
+        return false;
+    }
 
     fn drain(self: *Rounds) void {
         if (self.pending) |*prior| prior.complete();
@@ -471,7 +484,7 @@ pub const Engine = struct {
                         .gen = .{ .out = job.out, .stop_tokens = job.stop_tokens, .sink = job.sinkForWorker() },
                     };
                     const slot = &entry.*.?;
-                    slot.activate(self, busy) catch |err| slot.fail(err);
+                    slot.activate(&rounds) catch |err| slot.fail(err);
                 } else if (!busy) return;
             }
             rounds.step();
