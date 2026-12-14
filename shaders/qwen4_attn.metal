@@ -56,6 +56,17 @@ kernel void qwen4_rms_rows_bf16(
     }
 }
 
+static inline bfloat2 qwen4_rotate(float x1, float x2, uint i, float pos, float log2_base) {
+    const float d = static_cast<float>(i) / static_cast<float>(32);
+    const float inv_freq = metal::exp2(-d * log2_base);
+    const float theta = pos * inv_freq;
+    const float costheta = metal::fast::cos(theta);
+    const float sintheta = metal::fast::sin(theta);
+    const float rx1 = x1 * costheta - x2 * sintheta;
+    const float rx2 = x1 * sintheta + x2 * costheta;
+    return bfloat2(bfloat(rx1), bfloat(rx2));
+}
+
 // mx.fast.rope (rope_single, non-traditional, forward, scale 1) in place on
 // the first 64 dims of each row: thread (i, r) rotates dims i and i + 32 of
 // row x + base + r * stride at position pos + r / per_pos, as MLX's rope
@@ -73,22 +84,14 @@ kernel void qwen4_rope_bf16(
     const uint i = tid % 32;
     const uint r = tid / 32;
     if (r >= rows) return;
-    const float d = static_cast<float>(i) / static_cast<float>(32);
-    const float inv_freq = metal::exp2(-d * log2_base);
     // Over several positions MLX's rope adds the row to the offset as uint
     // (rope.metal: pos.y + offset), so a negative position wraps to near
     // 2^32; rope_single, for one position, keeps it signed.
     const float L = 1.0f * (rows > per_pos ? static_cast<float>(uint(pos) + r / per_pos) : static_cast<float>(pos));
-    const float theta = L * inv_freq;
-    const float costheta = metal::fast::cos(theta);
-    const float sintheta = metal::fast::sin(theta);
     device bfloat *row = x + base + r * stride;
-    const float x1 = static_cast<float>(row[i]);
-    const float x2 = static_cast<float>(row[i + 32]);
-    const float rx1 = x1 * costheta - x2 * sintheta;
-    const float rx2 = x1 * sintheta + x2 * costheta;
-    row[i] = static_cast<bfloat>(rx1);
-    row[i + 32] = static_cast<bfloat>(rx2);
+    const bfloat2 pair = qwen4_rotate(row[i], row[i + 32], i, L, log2_base);
+    row[i] = pair.x;
+    row[i + 32] = pair.y;
 }
 
 // dst[dst_offset + r * dst_stride + c] = src[src_offset + r * src_stride + c].
@@ -109,9 +112,23 @@ kernel void qwen4_copy_rows_bf16(
     dst[dst_offset + r * dst_stride + c] = src[src_offset + r * src_stride + c];
 }
 
-// The indexer's block key for each window of 4 raw keys ending at pos + r,
-// r < rows, into pooled row r (rows before 0 are zeros): f32 mean as MLX's col_reduce_small sums it (each
-// row added to 0, then rows 1..3 added in order), times 1/4, to BF16.
+// Decode has the newest raw key in registers. Prefill has it in cache.
+// MLX col_reduce_small adds each row to zero, then sums in order.
+static inline bfloat qwen4_pool_key(device const bfloat *keys, int pos, uint d, bfloat last) {
+    float rows[4];
+    for (int j = 0; j < 3; j++) {
+        const int t = pos - 3 + j;
+        const float v = t >= 0 ? static_cast<float>(keys[t * 128 + d]) : 0.0f;
+        rows[j] = v + 0.0f;
+    }
+    rows[3] = float(last) + 0.0f;
+    float total = rows[0];
+    for (int j = 1; j < 4; j++) total = rows[j] + total;
+    const float mean = total * 0.25f;
+    return bfloat(mean);
+}
+
+// The indexer's block key for each window of 4 raw keys ending at pos + r.
 kernel void qwen4_index_pool_bf16(
     device const bfloat *keys [[buffer(0)]],
     device bfloat *pooled [[buffer(1)]],
@@ -123,16 +140,121 @@ kernel void qwen4_index_pool_bf16(
     const uint r = tid / 128;
     if (r >= n_rows) return;
     const int pos = first + int(r);
-    float rows[4];
-    for (int j = 0; j < 4; j++) {
-        const int t = pos - 3 + j;
-        const float v = t >= 0 ? static_cast<float>(keys[t * 128 + d]) : 0.0f;
-        rows[j] = v + 0.0f;
+    pooled[r * 128 + d] = qwen4_pool_key(keys, pos, d, keys[pos * 128 + d]);
+}
+
+struct Qwen4DecodeParams {
+    uint pos;
+    uint kv_stride;
+    float eps;
+    float log2_base;
+};
+
+// One threadgroup per decode head: 16 Q, 2 KV, one pooled index key,
+// then (past the index budget) four index queries. The pool reads its
+// newest row from the projection so no head depends on another's stores.
+kernel void qwen4_prepare_decode(
+    device const bfloat *qg [[buffer(0)]],
+    device const bfloat *k [[buffer(1)]],
+    device const bfloat *v [[buffer(2)]],
+    device const bfloat *iqk [[buffer(3)]],
+    device const bfloat *q_norm [[buffer(4)]],
+    device const bfloat *k_norm [[buffer(5)]],
+    device const bfloat *ik_norm [[buffer(6)]],
+    device const bfloat *iq_norm [[buffer(7)]],
+    device bfloat *q [[buffer(8)]],
+    device bfloat *keys [[buffer(9)]],
+    device bfloat *values [[buffer(10)]],
+    device bfloat *index_keys [[buffer(11)]],
+    device bfloat *index_values [[buffer(12)]],
+    device bfloat *iq [[buffer(13)]],
+    constant Qwen4DecodeParams &p [[buffer(14)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint d = tid * 4;
+    const uint width = head < 18 ? 256 : 128;
+    int pos = int(p.pos);
+    device const bfloat *w;
+    device bfloat *dst;
+    float x[4] = {};
+    if (head < 16) {
+        w = q_norm;
+        dst = q + head * 256;
+        for (uint i = 0; i < 4; ++i) x[i] = qg[head * 512 + d + i];
+    } else if (head < 18) {
+        const uint h = head - 16;
+        const uint off = h * p.kv_stride + p.pos * 256;
+        w = k_norm;
+        dst = keys + off;
+        for (uint i = 0; i < 4; ++i) {
+            x[i] = k[h * 256 + d + i];
+            values[off + d + i] = v[h * 256 + d + i];
+        }
+    } else if (head == 18) {
+        w = ik_norm;
+        dst = index_values + p.pos * 128;
+        pos -= 3; // single-position RoPE keeps the window start signed
+        if (d < width) {
+            for (uint i = 0; i < 4; ++i) {
+                const bfloat last = iqk[4 * 128 + d + i];
+                index_keys[p.pos * 128 + d + i] = last;
+                x[i] = float(qwen4_pool_key(index_keys, int(p.pos), d + i, last));
+            }
+        }
+    } else {
+        w = iq_norm;
+        dst = iq + (head - 19) * 128;
+        if (d < width) {
+            for (uint i = 0; i < 4; ++i) x[i] = iqk[(head - 19) * 128 + d + i];
+        }
     }
-    float total = rows[0];
-    for (int j = 1; j < 4; j++) total = rows[j] + total;
-    const float mean = total * 0.25f;
-    pooled[r * 128 + d] = bfloat(mean);
+
+    // Match rms_single_row's two reductions including the zero padding.
+    threadgroup float sums[2];
+    float acc = 0;
+    for (uint i = 0; i < 4; ++i) acc += x[i] * x[i];
+    acc = simd_sum(acc);
+    if (lane == 0) sums[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = metal::precise::rsqrt(simd_sum(lane < 2 ? sums[lane] : 0.0f) / width + p.eps);
+
+    threadgroup bfloat rotated[64];
+    if (d < width) {
+        for (uint i = 0; i < 4; ++i) {
+            const bfloat normed = w[d + i] * bfloat(x[i] * inv);
+            if (d < 64) rotated[d + i] = normed;
+            else dst[d + i] = normed;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        const bfloat2 pair = qwen4_rotate(rotated[tid], rotated[tid + 32], tid, float(pos), p.log2_base);
+        dst[tid] = pair.x;
+        dst[tid + 32] = pair.y;
+    }
+}
+
+// Transpose four components at a time. Both SDPA routes use the same
+// final SIMD reduction. The single pass also applies its per-lane factor.
+// Round the attention result before the BF16 sigmoid gate.
+template<bool weighted>
+METAL_FUNC void qwen4_finish_sdpa(
+    thread float *o, threadgroup float4 *tile, float factor, float sum,
+    device const bfloat *gate, device bfloat *out, uint sg, uint lane)
+{
+    for (uint i = 0; i < 8; i += 4) {
+        tile[lane * 32 + sg] = float4(o[i], o[i + 1], o[i + 2], o[i + 3]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 v = tile[sg * 32 + lane];
+        if constexpr (weighted) v *= factor;
+        v = simd_sum(v);
+        if (sum != 0) v /= sum;
+        if (lane < 4) out[i + lane] = bfloat(v[lane]) * qwen4_sigmoid(gate[i + lane]);
+        if (i == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 }
 
 // sdpa_vector (kernels/sdpa_vector.h; MIT, see LICENSE-MLX) for D = V = 256,
@@ -150,7 +272,8 @@ kernel void qwen4_sdpa_vector_bf16(
     constant int &N [[buffer(5)]],
     constant uint &head_stride [[buffer(6)]],
     constant float &scale [[buffer(7)]],
-    device const uint *rows [[buffer(8), function_constant(qwen4_sparse)]],
+    device const bfloat *qg [[buffer(8)]],
+    device const uint *rows [[buffer(9), function_constant(qwen4_sparse)]],
     uint group [[threadgroup_position_in_grid]],
     uint groups [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
@@ -166,7 +289,7 @@ kernel void qwen4_sdpa_vector_bf16(
     thread U q[qk_per_thread];
     thread U k[qk_per_thread];
     thread U o[v_per_thread];
-    threadgroup U outputs[BN * BD];
+    threadgroup float4 outputs[BN * BD];
     threadgroup U max_scores[BN];
     threadgroup U sum_exp_scores[BN];
 
@@ -208,16 +331,8 @@ kernel void qwen4_sdpa_vector_bf16(
     U factor = fast::exp(max_score - new_max);
     sum_exp_score = simd_sum(sum_exp_scores[simd_lid] * factor);
 
-    for (int i = 0; i < v_per_thread; i++) {
-        outputs[simd_lid * BD + simd_gid] = o[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor);
-        o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (simd_lid == 0) {
-        for (int i = 0; i < v_per_thread; i++) out[i] = static_cast<bfloat>(o[i]);
-    }
+    qwen4_finish_sdpa<true>(o, outputs, factor, sum_exp_score,
+        qg + group * 512 + 256 + simd_gid * v_per_thread, out, simd_gid, simd_lid);
 }
 
 // sdpa_vector_2pass_1 (kernels/sdpa_vector.h; MIT, see LICENSE-MLX) for
@@ -296,6 +411,7 @@ kernel void qwen4_sdpa_2pass_2_bf16(
     device const float *maxs [[buffer(2)]],
     device bfloat *out [[buffer(3)]],
     constant int &blocks [[buffer(4)]],
+    device const bfloat *qg [[buffer(5)]],
     uint head [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]])
@@ -307,7 +423,7 @@ kernel void qwen4_sdpa_2pass_2_bf16(
 
     typedef float U;
     thread U o[elem_per_thread];
-    threadgroup U outputs[BN * BD];
+    threadgroup float4 outputs[BN * BD];
 
     partials += head * blocks * D + simd_gid * D + simd_lid * elem_per_thread;
     sums += head * blocks;
@@ -334,16 +450,8 @@ kernel void qwen4_sdpa_2pass_2_bf16(
         partials += BN * D;
     }
 
-    for (int i = 0; i < elem_per_thread; i++) {
-        outputs[simd_lid * BD + simd_gid] = o[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
-        o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (simd_lid == 0) {
-        for (int i = 0; i < elem_per_thread; i++) out[i] = static_cast<bfloat>(o[i]);
-    }
+    qwen4_finish_sdpa<false>(o, outputs, 1.0f, sum_exp_score,
+        qg + head * 512 + 256 + simd_gid * elem_per_thread, out, simd_gid, simd_lid);
 }
 
 // The indexer's score of each complete key block for each query row: the sum

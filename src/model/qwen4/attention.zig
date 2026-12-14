@@ -104,6 +104,7 @@ pub const Pipelines = struct {
     rope: metal.Pipeline,
     copy: metal.Pipeline,
     pool: metal.Pipeline,
+    prepare_decode: metal.Pipeline,
     sdpa: metal.Pipeline,
     sdpa_blocks: metal.Pipeline,
     sdpa_merge: metal.Pipeline,
@@ -142,6 +143,8 @@ pub const Pipelines = struct {
         errdefer copy.destroy();
         var pool = try device.createPipeline(library, "qwen4_index_pool_bf16");
         errdefer pool.destroy();
+        var prepare_decode = try device.createPipeline(library, "qwen4_prepare_decode");
+        errdefer prepare_decode.destroy();
         const dense: []const metal.BoolFunctionConstant = &.{.{ .index = 1, .value = false }};
         const indexed: []const metal.BoolFunctionConstant = &.{.{ .index = 1, .value = true }};
         var sdpa = try device.createPipelineWithBoolConstants(library, "qwen4_sdpa_vector_bf16", dense);
@@ -214,6 +217,7 @@ pub const Pipelines = struct {
             .rope = rope,
             .copy = copy,
             .pool = pool,
+            .prepare_decode = prepare_decode,
             .sdpa = sdpa,
             .sdpa_blocks = sdpa_blocks,
             .sdpa_merge = sdpa_merge,
@@ -242,6 +246,7 @@ pub const Pipelines = struct {
         self.rope.destroy();
         self.copy.destroy();
         self.pool.destroy();
+        self.prepare_decode.destroy();
         self.sdpa.destroy();
         self.sdpa_blocks.destroy();
         self.sdpa_merge.destroy();
@@ -287,22 +292,25 @@ fn route(p: Pipelines, pos: u32) ?u32 {
     return sdpaBlocks(p.class, p.sparse_limits, sparse_keys);
 }
 
-/// Encodes sdpa_vector, or sdpa_vector_2pass's first pass, over `n` keys of
+/// Runs SDPA (including the two-pass merge if needed) over `n` keys of
 /// the caches: key i is row `rows[i]` (~0u: skipped) when `rows` is set,
-/// else row i. Returns the first pass's partials, for the merge.
-fn attend(ws: *metal.Workspace, p: Pipelines, blocks: u32, q: metal.Buffer, cache: Cache, n: u32, rows: ?metal.Buffer, attn: metal.Buffer) ![3]metal.Buffer {
-    const common = [_]metal.Buffer{ try ws.valueBuf(i32, @intCast(n)), try ws.u32buf(cache.capacity * head_dim), try ws.f32buf(1.0 / 16.0), rows orelse q };
-    const used = if (rows == null) common.len - 1 else common.len;
-    var partials: [3]metal.Buffer = undefined; // BF16 outputs, f32 sums and maxes per head and block
+/// else row i. Both routes apply the output gate after BF16 rounding.
+fn attend(ws: *metal.Workspace, p: Pipelines, blocks: u32, q: metal.Buffer, qg: metal.Buffer, cache: Cache, n: u32, rows: ?metal.Buffer, gated: metal.Buffer) !void {
+    const common = [_]metal.Buffer{ try ws.valueBuf(i32, @intCast(n)), try ws.u32buf(cache.capacity * head_dim), try ws.f32buf(1.0 / 16.0) };
+    const used: usize = @intFromBool(rows != null);
     if (blocks == 0) {
-        const args = [_]metal.Buffer{ q, cache.keys, cache.values, attn, try ws.valueBuf(i32, heads / kv_heads) } ++ common;
-        try ws.cmd.dispatch1DWithThreadgroup(if (rows == null) p.sdpa else p.sdpa_sparse, args[0 .. 5 + used], heads * 1024, 1024);
-    } else {
-        partials = .{ try ws.scratch(heads * blocks * head_dim * 2), try ws.scratch(heads * blocks * 4), try ws.scratch(heads * blocks * 4) };
-        const args = [_]metal.Buffer{ q, cache.keys, cache.values, partials[0], partials[1], partials[2], try ws.valueBuf(i32, @intCast(blocks)) } ++ common;
-        try ws.cmd.dispatch1DWithThreadgroup(if (rows == null) p.sdpa_blocks else p.sdpa_blocks_sparse, args[0 .. 7 + used], kv_heads * blocks * 256, 256);
+        const args = [_]metal.Buffer{ q, cache.keys, cache.values, gated, try ws.valueBuf(i32, heads / kv_heads) } ++ common ++ [_]metal.Buffer{ qg, rows orelse q };
+        try ws.cmd.dispatch1DWithThreadgroup(if (rows == null) p.sdpa else p.sdpa_sparse, args[0 .. 9 + used], heads * 1024, 1024);
+        return;
     }
-    return partials;
+    const partials = try ws.scratch(heads * blocks * head_dim * 2);
+    const sums = try ws.scratch(heads * blocks * 4);
+    const maxs = try ws.scratch(heads * blocks * 4);
+    const count = try ws.valueBuf(i32, @intCast(blocks));
+    const args = [_]metal.Buffer{ q, cache.keys, cache.values, partials, sums, maxs, count } ++ common ++ [_]metal.Buffer{rows orelse q};
+    try ws.cmd.dispatch1DWithThreadgroup(if (rows == null) p.sdpa_blocks else p.sdpa_blocks_sparse, args[0 .. 10 + used], kv_heads * blocks * 256, 256);
+    ws.barrier();
+    try ws.cmd.dispatch1DWithThreadgroup(p.sdpa_merge, &.{ partials, sums, maxs, gated, count, qg }, heads * 1024, 1024);
 }
 
 /// Row r of `rows`: x + in_offset + r * in_stride normalized into
@@ -343,8 +351,7 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
     const v = try ws.scratch(kv_heads * head_dim * 2);
     const iqk = try ws.scratch((index_heads + 1) * index_dim * 2);
     const q = try ws.scratch(heads * head_dim * 2);
-    const pooled = try ws.scratch(index_dim * 2);
-    const attn = try ws.scratch(heads * head_dim * 2);
+    const iq = try ws.scratch(index_heads * index_dim * 2);
     const gated = try ws.scratch(heads * head_dim * 2);
 
     try linear.encode(ws, p.linear, sa.q_proj, x, qg);
@@ -352,44 +359,24 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtten
     try linear.encode(ws, p.linear, sa.v_proj, x, v);
     try linear.encode(ws, p.linear, sa.index_qk_proj, x, iqk);
     ws.barrier();
-    try rmsRows(ws, p, qg, sa.q_norm, q, head_dim, heads, 2 * head_dim, head_dim, 0, 0);
-    try rmsRows(ws, p, k, sa.k_norm, cache.keys, head_dim, kv_heads, head_dim, kv_stride, pos * head_dim, 0);
-    try copyRows(ws, p, v, cache.values, head_dim, kv_heads, 0, head_dim, kv_stride, pos * head_dim);
-    try copyRows(ws, p, iqk, cache.index_keys, index_dim, 1, index_heads * index_dim, 0, 0, pos * index_dim);
+    const Params = extern struct { pos: u32, kv_stride: u32, eps: f32, log2_base: f32 };
+    const params = try ws.valueBuf(Params, .{ .pos = pos, .kv_stride = kv_stride, .eps = eps, .log2_base = log2_theta });
+    // Q and KV heads, the pooled key and (only when needed) the index queries.
+    const groups: u32 = heads + kv_heads + 1 + @as(u32, if (sparse) index_heads else 0);
+    try ws.cmd.dispatch1DWithThreadgroup(p.prepare_decode, &.{
+        qg, k,          v,            iqk,              sa.q_norm,          sa.k_norm, sa.index_k_norm, sa.index_q_norm,
+        q,  cache.keys, cache.values, cache.index_keys, cache.index_values, iq,        params,
+    }, groups * 64, 64);
     ws.barrier();
-    try ropeRows(ws, p, q, @intCast(pos), head_dim, 0, heads, heads);
-    try ropeRows(ws, p, cache.keys, @intCast(pos), kv_stride, pos * head_dim, kv_heads, kv_heads);
-    try ws.cmd.dispatch1D(p.pool, &.{ cache.index_keys, pooled, try ws.valueBuf(i32, @intCast(pos)), try ws.u32buf(1) }, index_dim);
-    ws.barrier();
-    var partials: [3]metal.Buffer = undefined;
     if (sparse) {
-        // The block key of the window ending at `pos`, roped at its first
-        // token, and the indexer query: the scores read both.
-        const iq = try ws.scratch(index_heads * index_dim * 2);
-        try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, 1, index_dim, 0, pos * index_dim, 0);
-        try rmsRows(ws, p, iqk, sa.index_q_norm, iq, index_dim, index_heads, index_dim, index_dim, 0, 0);
-        ws.barrier();
-        try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, 0, pos * index_dim, 1, 1);
-        try ropeRows(ws, p, iq, @intCast(pos), index_dim, 0, index_heads, index_heads);
-        ws.barrier();
         const n_blocks = (pos + 1) / 4;
         const scores = try ws.scratch(n_blocks * 4);
         const rows = try ws.scratch(sparse_stride * 4);
         try pickBlocks(ws, p, iq, cache.index_values, scores, rows, n_blocks, pos, 1);
-        partials = try attend(ws, p, blocks, q, cache, sparse_keys, rows, attn);
-        ws.barrier();
+        try attend(ws, p, blocks, q, qg, cache, sparse_keys, rows, gated);
     } else {
-        partials = try attend(ws, p, blocks, q, cache, pos + 1, null, attn);
-        // The block key of the window ending at `pos`, roped at its first token.
-        try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, 1, index_dim, 0, pos * index_dim, 0);
-        ws.barrier();
+        try attend(ws, p, blocks, q, qg, cache, pos + 1, null, gated);
     }
-    if (blocks != 0) {
-        try ws.cmd.dispatch1DWithThreadgroup(p.sdpa_merge, &.{ partials[0], partials[1], partials[2], attn, try ws.valueBuf(i32, @intCast(blocks)) }, heads * 1024, 1024);
-        ws.barrier();
-    }
-    try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ attn, qg, gated, try ws.u32buf(heads * head_dim) }, heads * head_dim, 256);
-    if (!sparse) try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, 0, pos * index_dim, 1, 1);
     ws.barrier();
     try linear.encode(ws, p.linear, sa.o_proj, gated, y);
 }
@@ -602,8 +589,9 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
     const q = try ws.scratch(rows * width * 2);
     const iqk = try prepareRows(ws, p, sa, cache, pos, rows, x, .{ .qg = qg, .q = q });
     const attn = try ws.scratch(rows * width * 2);
-    // q is dead after attention: the gate writes into it.
-    const gated = q;
+    // SDPA vector includes the gate. Elsewhere q is dead after attention
+    // and its storage holds the gated result.
+    const gated = if (kind == .vector) attn else q;
     switch (kind) {
         .sparse => {
             // MLX's indexer for every row, as decode's: the query normed
@@ -670,6 +658,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
         .vector => try ws.cmd.dispatch1DWithThreadgroup(p.sdpa, &.{
             q,                                      cache.keys,                           cache.values,             attn,
             try ws.valueBuf(i32, heads / kv_heads), try ws.valueBuf(i32, @intCast(keys)), try ws.u32buf(kv_stride), try ws.f32buf(1.0 / 16.0),
+            qg,
         }, rows * heads * 1024, 1024),
         .unfused => {
             // scores [16, rows, keys] = (q / 16) kᵀ; causal mask; softmax
@@ -717,8 +706,12 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
             }, .{ (heads / kv_heads) * rows * keys, rows * keys }, kv_stride);
         },
     }
+    // Vector SDPA includes its gate, but the index-key rotation still
+    // depends on the normalization at the end of prepareRows.
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ attn, qg, gated, try ws.u32buf(rows * width) }, rows * width, 256);
+    if (kind != .vector) {
+        try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ attn, qg, gated, try ws.u32buf(rows * width) }, rows * width, 256);
+    }
     if (kind != .sparse) try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
     ws.barrier();
     try linear.encodeRows(ws, p.linear, sa.o_proj, gated, rows, y);
