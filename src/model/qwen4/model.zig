@@ -944,7 +944,7 @@ test "the greedy head picks as mlx-lm's sampler does" {
 // Exercise odd and even stops, a failing consumer, and continuation after
 // all three. In particular, the step after EOS must ignore the older id.
 // Compare the entire persistent prefix with a sequence advanced serially.
-fn checkDecodeStops(gpa: std.mem.Allocator, model: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool) !void {
+fn checkDecodeStops(gpa: std.mem.Allocator, model: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool, pos: u32) !void {
     const Sink = struct {
         expected: []const u32,
         fail: bool,
@@ -957,11 +957,21 @@ fn checkDecodeStops(gpa: std.mem.Allocator, model: *const Model, device: *metal.
             return self.n < self.expected.len;
         }
     };
-    const capacity = 7;
+    const capacity = pos + 7;
     var serial = try model.initState(device, capacity);
     defer serial.deinit();
     var queued = try model.initState(device, capacity);
     defer queued.deinit();
+    if (pos != 0) {
+        const prompt = try gpa.alloc(u32, pos + 1);
+        defer gpa.free(prompt);
+        var rng = @import("test_inputs.zig").Stream{ .s = 42 };
+        for (prompt) |*id| id.* = @intCast(rng.next() % 32000);
+        try model.prefill(device, queue, &serial, prompt);
+        var snap = try serial.snapshot(gpa);
+        defer snap.deinit(gpa);
+        try queued.restore(&snap);
+    }
     const inputs = [_]u32{ inv.vocab - 1, ple.eos, 0, 1 };
     for (inputs, [_]usize{ 1, 2, 3, 1 }, 0..) |first, count, i| {
         var expected: [3]u32 = undefined;
@@ -1090,6 +1100,69 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
     std.debug.print("Qwen4 mixed batches: 1..8 streams, logits and persistent state verified\n", .{});
 }
 
+// Anchor mixed batches directly to MLX in addition to comparing with
+// isolated steps. The digest includes one last logit row after the IDs.
+fn checkGoldenBatches(gpa: std.mem.Allocator, model: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, root: std.json.ObjectMap) !void {
+    const Case = struct {
+        state: State,
+        stream: DecodeStream,
+        expected: []const std.json.Value,
+        digest: []const u8,
+        sha: std.crypto.hash.sha2.Sha256,
+    };
+    const cases = try gpa.alloc(Case, max_batch);
+    defer gpa.free(cases);
+    var it = root.iterator();
+    while (true) {
+        var n: usize = 0;
+        defer for (cases[0..n]) |*c| {
+            c.stream.deinit();
+            c.state.deinit();
+        };
+        while (n < cases.len) {
+            const entry = it.next() orelse break;
+            if (entry.key_ptr.*[0] == '_') continue;
+            const obj = entry.value_ptr.object;
+            const prompt = obj.get("prompt_ids").?.array.items;
+            const ids = try gpa.alloc(u32, prompt.len);
+            defer gpa.free(ids);
+            for (ids, prompt) |*id, tok| id.* = @intCast(tok.integer);
+            const c = &cases[n];
+            c.expected = obj.get("greedy").?.array.items;
+            c.digest = obj.get("logits_sha256").?.string;
+            c.sha = .init(.{});
+            c.state = try model.initState(device, @intCast(ids.len + c.expected.len));
+            errdefer c.state.deinit();
+            try model.prefill(device, queue, &c.state, ids);
+            c.stream = try DecodeStream.init(device, &c.state, ids[ids.len - 1]);
+            n += 1;
+        }
+        if (n < 2) break;
+        var step: usize = 0;
+        while (true) : (step += 1) {
+            var batch: [max_batch]*DecodeStream = undefined;
+            var count: usize = 0;
+            for (cases[0..n]) |*c| {
+                if (step > c.expected.len) continue;
+                batch[count] = &c.stream;
+                count += 1;
+            }
+            if (count == 0) break;
+            var cmd = try model.submitBatch(device, queue, pool, batch[0..count]);
+            try cmd.wait();
+            for (cases[0..n]) |*c| {
+                if (step > c.expected.len) continue;
+                const token = c.stream.accept();
+                if (step < c.expected.len) try std.testing.expectEqual(c.expected[step].integer, token);
+                c.sha.update(c.state.logits.slice(u8)[0 .. inv.vocab * 2]);
+            }
+        }
+        for (cases[0..n]) |*c| try std.testing.expectEqualStrings(c.digest, &std.fmt.bytesToHex(c.sha.finalResult(), .lower));
+        std.debug.print("Qwen4 batch of {d}: all IDs and logits match MLX\n", .{n});
+        if (n < cases.len) break;
+    }
+}
+
 // Needs the real checkpoint: PEREGRINE_QWEN4_DIR names it and
 // PEREGRINE_QWEN4_PARITY a JSON object of cases {prompt_ids, greedy,
 // logits_sha256} and its schedule pin. Under generate_step's schedule (the
@@ -1129,7 +1202,14 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     }
 
     const before_stops = device.memory.current;
-    try checkDecodeStops(gpa, &model, &device, &queue, &pool, pools);
+    try checkDecodeStops(gpa, &model, &device, &queue, &pool, pools, 0);
+    if (model.resident != null) {
+        // Stop and continue around the two-pass, sparse and rank/sort
+        // transitions, including an in-flight successor on the other route.
+        for ([_]u32{ 1023, 2049, 8194 }) |pos|
+            try checkDecodeStops(gpa, &model, &device, &queue, &pool, pools, pos);
+        std.debug.print("Qwen4 stop and resume: persistent state verified at 1023, 2049, 8194\n", .{});
+    }
     // The three pools may have grown, but no spare rolling state may leak.
     try std.testing.expect(device.memory.current < before_stops + State.rolling_bytes);
 
@@ -1226,6 +1306,8 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     }
     try std.testing.expect(cases > 0);
     if (failed) return error.TestUnexpectedResult;
+    if (batched and cases > 1 and model.resident != null)
+        try checkGoldenBatches(gpa, &model, &device, &queue, &pool, root);
 
     // At the largest admitted capacity a sequence prefills one row (a route
     // every GPU class takes) and decodes, with

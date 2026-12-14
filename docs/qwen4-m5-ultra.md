@@ -405,8 +405,26 @@ python3 -I src/model/qwen4/testdata/qwen4_golden.py \
 
 The model test checks greedy token IDs and the digest of all logits at
 each tested step, including continuation from snapshots at 2,048-token
-boundaries. Generate the reference and run the tests with the same GPU
+boundaries. With GPU lookup it also checks mixed batches against the
+MLX digests and compares the full persistent state after a queued stop,
+a consumer error and resumption at several attention transitions.
+Generate the reference and run the tests with the same GPU
 override. The native and compatibility paths can round reductions
 differently. The example uses ASCII source, where Peregrine's tokenizer
 and the checkpoint tokenizer agree. Non-ASCII pre-tokenization can
 differ. The JSON contains the prompt's token IDs, so keep it local.
+
+For a supplementary long-context check, use a separate temporary file.
+At position 8,195 the single-stream selector sees 2,049 complete blocks
+and switches from ranking to sorting. Starting at 8,192 crosses this
+transition during decode. The 8,200-row case starts on the sort path.
+The last two cases also exercise scoring beyond 4,096 complete blocks.
+
+```sh
+unset MLX_METAL_GPU_ARCH PEREGRINE_QWEN4_CPU_LOOKUP
+long_cases="$(mktemp)"
+python3 -I src/model/qwen4/testdata/qwen4_golden.py \
+  "$PEREGRINE_QWEN4_DIR" 1023 2049 8192 8200 16400 32000 \
+  --steps 32 > "$long_cases" &&
+  PEREGRINE_QWEN4_PARITY="$long_cases" zig build test -Doptimize=ReleaseFast
+```
