@@ -21,7 +21,8 @@ const Native = struct {
     route_gate: metal.Pipeline,
     shared_pair: metal.Pipeline,
     routed_pair: metal.Pipeline,
-    down_combine: metal.Pipeline,
+    down_2: metal.Pipeline,
+    down_4: metal.Pipeline,
 
     fn init(device: *metal.Device, library: metal.Library) !Native {
         var router = try device.createPipeline(library, "qwen4_router_nax");
@@ -38,6 +39,8 @@ const Native = struct {
         errdefer shared_pair.destroy();
         var routed_pair = try device.createPipelineWithBoolConstants(library, "qwen4_moe_pair", &.{.{ .index = 3, .value = true }});
         errdefer routed_pair.destroy();
+        var down_2 = try device.createPipeline(library, "qwen4_moe_down_2");
+        errdefer down_2.destroy();
         return .{
             .router = router,
             .experts = experts,
@@ -46,7 +49,8 @@ const Native = struct {
             .route_gate = route_gate,
             .shared_pair = shared_pair,
             .routed_pair = routed_pair,
-            .down_combine = try device.createPipeline(library, "qwen4_moe_down_combine"),
+            .down_2 = down_2,
+            .down_4 = try device.createPipeline(library, "qwen4_moe_down_4"),
         };
     }
 
@@ -58,7 +62,8 @@ const Native = struct {
         self.route_gate.destroy();
         self.shared_pair.destroy();
         self.routed_pair.destroy();
-        self.down_combine.destroy();
+        self.down_4.destroy();
+        self.down_2.destroy();
     }
 };
 
@@ -325,7 +330,12 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, 
     ws.barrier();
     try gpu.dispatchRows(ws, native.routed_pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, x, act, ids }, top_k * inter * 32, 64, count);
     ws.barrier();
-    try gpu.dispatchRows(ws, native.down_combine, &.{ d.weight, d.scales, d.biases, ids, act, probs, shared, sh_scale, y }, hidden / 8 * top_k * 32, top_k * 32, count);
+    // Two output features per SIMD group give small batches more parallelism.
+    const small = count <= 2;
+    const features: u32 = if (small) 2 else 4;
+    try gpu.dispatchRows(ws, if (small) native.down_2 else native.down_4, &.{
+        d.weight, d.scales, d.biases, ids, act, probs, shared, sh_scale, y,
+    }, hidden / features * 32, 64, count);
 }
 
 // Rounding each expert up can add at most one tile per boundary.

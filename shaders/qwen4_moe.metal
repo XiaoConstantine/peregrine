@@ -276,8 +276,10 @@ kernel void qwen4_moe_pair(
     if (lane == 0) act[out] = qwen4_silu(v.x) * v.y;
 }
 
-// Each SIMD group projects one expert. Share the rounded down projection
-// within the threadgroup, then reduce in the same order as moe_combine.
+// One SIMD group owns R output features through all eight experts.
+// Keep the rounded projections in registers and accumulate in the
+// original slot order, including the separately rounded products.
+template<uint R>
 kernel void qwen4_moe_down_combine(
     device const uchar *w [[buffer(0)]],
     device const bfloat *scales [[buffer(1)]],
@@ -289,36 +291,40 @@ kernel void qwen4_moe_down_combine(
     device const bfloat *shared_gate [[buffer(7)]],
     device bfloat *y [[buffer(8)]],
     uint2 tg [[threadgroup_position_in_grid]],
-    uint slot [[simdgroup_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint simds [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    constexpr uint rows = 8;
-    threadgroup bfloat routed[QWEN4_TOP_K][rows];
-    const uint out = tg.x * rows;
+    const uint out = (tg.x * simds + sg) * R;
     ids += tg.y * QWEN4_TOP_K;
     act += tg.y * QWEN4_TOP_K * 512;
     weights += tg.y * QWEN4_TOP_K;
     shared += tg.y * 2048;
     shared_gate += tg.y;
     y += tg.y * 2048;
-    const uint row = ids[slot] * 2048 + out;
-    float xv[16];
-    const float sum = qwen4_load_x<16>(act + slot * 512 + lane * 16, xv);
-    for (uint r = 0; r < rows; ++r) {
-        const uint i = (row + r) * 8 + lane / 4;
-        const float v = qwen4_qdot<16>(w + (row + r) * 256 + lane * 8, xv, scales[i], biases[i], sum);
-        const bfloat result = bfloat(simd_sum(v));
-        if (lane == 0) routed[slot][r] = result;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (slot == 0 && lane < rows) {
-        float total = 0;
-        for (uint i = 0; i < QWEN4_TOP_K; i++) {
-            const float product = float(routed[i][lane]) * weights[i];
+    float total[R] = {};
+    #pragma clang loop unroll(disable)
+    for (uint slot = 0; slot < QWEN4_TOP_K; ++slot) {
+        const uint row = ids[slot] * 2048 + out;
+        float xv[16];
+        const float sum = qwen4_load_x<16>(act + slot * 512 + lane * 16, xv);
+        for (uint r = 0; r < R; ++r) {
+            const uint i = (row + r) * 8 + lane / 4;
+            const float v = qwen4_qdot<16>(w + (row + r) * 256 + lane * 8, xv, scales[i], biases[i], sum);
+            const bfloat result = bfloat(simd_sum(v));
+            const float product = float(result) * weights[slot];
             const float term = product + 0.0f;
-            total = term + total;
+            total[r] = term + total[r];
         }
-        const bfloat scaled = qwen4_sigmoid(shared_gate[0]) * shared[out + lane];
-        y[out + lane] = bfloat(total) + scaled;
+    }
+    if (lane == 0) {
+        const bfloat gate = qwen4_sigmoid(shared_gate[0]);
+        for (uint r = 0; r < R; ++r) {
+            const bfloat scaled = gate * shared[out + r];
+            y[out + r] = bfloat(total[r]) + scaled;
+        }
     }
 }
+
+template [[host_name("qwen4_moe_down_2")]] kernel decltype(qwen4_moe_down_combine<2>) qwen4_moe_down_combine<2>;
+template [[host_name("qwen4_moe_down_4")]] kernel decltype(qwen4_moe_down_combine<4>) qwen4_moe_down_combine<4>;

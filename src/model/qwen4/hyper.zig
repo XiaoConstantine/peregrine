@@ -135,13 +135,9 @@ fn encodeMixImpl(
         u.in_dim == rank and u.out_dim == width and d.experts == 1 and u.experts == 1)
     {
         const act = try ws.scratch(rows * rank * 2);
-        // Two tiles keep the Ultra occupied while reusing weights. For
-        // small batches the extra work of an overlapping row costs more
-        // than it saves, so keep those rows independent.
-        const tile = switch (rows) {
-            4, 6, 7, 8 => (rows + 1) / 2,
-            else => 1,
-        };
+        // From four streams, two tiles reuse weights while keeping the
+        // Ultra occupied. Keep smaller batches independent.
+        const tile = if (rows >= 4) (rows + 1) / 2 else 1;
         const pair = p.decode[tile - 1];
         const groups = (rows + tile - 1) / tile;
         const count = try ws.u32buf(rows);
