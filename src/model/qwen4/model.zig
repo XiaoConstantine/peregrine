@@ -113,6 +113,12 @@ pub const State = struct {
     pos: u32 = 0,
     capacity: u32,
 
+    // The lookup kernel expects the current token and two predecessors,
+    // most recent first. PLE history itself is in chronological order.
+    fn lookupInput(self: *const State, id: u32) [3]u32 {
+        return .{ id, self.ple.history[1], self.ple.history[0] };
+    }
+
     /// Bytes each token of capacity takes: keys and values of the 10
     /// attention layers, and their indexer raw and block keys.
     const per_token = inv.num_layers / 4 * (2 * inv.num_kv_heads * inv.head_dim * 2 + 2 * attention.index_dim * 2);
@@ -297,7 +303,7 @@ const Lane = struct {
 
     fn input(self: Lane, ws: *metal.Workspace) !metal.Buffer {
         const id = self.first orelse return self.src.next;
-        return ws.valueBuf([3]u32, .{ id, self.src.ple.history[1], self.src.ple.history[0] });
+        return ws.valueBuf([3]u32, self.src.lookupInput(id));
     }
 };
 
@@ -667,7 +673,15 @@ pub const Model = struct {
     }
 
     /// The step at the state's position, encoded before its token is known.
-    const Encoded = struct { ws: metal.Workspace, rows: [3]metal.Buffer, staged: metal.Buffer };
+    const Encoded = struct {
+        ws: metal.Workspace,
+        input: Input,
+
+        const Input = union(enum) {
+            tokens: metal.Buffer,
+            rows: struct { embed: [3]metal.Buffer, ple: metal.Buffer },
+        };
+    };
 
     fn encodeStep(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State) !Encoded {
         if (s.pos >= s.capacity) return error.ContextFull;
@@ -676,30 +690,44 @@ pub const Model = struct {
         // shared buffer.
         ws.reuse_scalars = true;
         errdefer ws.abort();
-        const rows: [3]metal.Buffer = .{ try ws.valueBuf([embed_row]u8, undefined), try ws.valueBuf([embed_group_row]u8, undefined), try ws.valueBuf([embed_group_row]u8, undefined) };
-        const staged = try ws.valueBuf(ple.Staged, undefined);
-        try encode(&ws, self.pipelines, self.weights, s, rows, staged);
-        return .{ .ws = ws, .rows = rows, .staged = staged };
+        // The single-state path also uses resident tables. The token is
+        // supplied at commit time so the CPU can still encode a step ahead.
+        var input: Encoded.Input = undefined;
+        const staged = if (self.resident) |*tables| gpu_rows: {
+            const tokens = try ws.constant(@sizeOf([3]u32));
+            input = .{ .tokens = tokens };
+            break :gpu_rows try tables.encode(&ws, tokens, s.next, s.hyper);
+        } else cpu_rows: {
+            var rows: [3]metal.Buffer = undefined;
+            for (&rows, [_]usize{ embed_row, embed_group_row, embed_group_row }) |*buf, len| buf.* = try ws.constant(len);
+            const ple_rows = try ws.constant(@sizeOf(ple.Staged));
+            input = .{ .rows = .{ .embed = rows, .ple = ple_rows } };
+            try encodeEmbed(&ws, self.pipelines, rows, 1, s.hyper);
+            break :cpu_rows ple_rows;
+        };
+        try encodeBody(&ws, self.pipelines, self.weights, s, s, staged);
+        return .{ .ws = ws, .input = input };
     }
 
-    /// Writes token `id`'s rows into `e` and commits it. The position
+    /// Bind the token or its CPU-staged rows, then commit. The position
     /// advances now, so the next step can be encoded while this one runs.
     fn submit(self: *const Model, e: *Encoded, s: *State, id: u32) !metal.PendingCommandBuffer {
         errdefer e.ws.abort();
         if (id >= inv.vocab) return error.InvalidToken;
-        try self.embed.stage(&.{id}, e.rows);
-        e.staged.slice(ple.Staged)[0] = try ple.gather(&self.tables, ple.nextRows(&s.ple, id));
+        switch (e.input) {
+            .tokens => |buf| {
+                buf.slice(u32)[0..3].* = s.lookupInput(id);
+                s.ple.history = .{ s.ple.history[1], id };
+            },
+            .rows => |rows| {
+                try self.embed.stage(&.{id}, rows.embed);
+                rows.ple.slice(ple.Staged)[0] = try ple.gather(&self.tables, ple.nextRows(&s.ple, id));
+            },
+        }
         s.pos += 1;
         return e.ws.commitPooled();
     }
 };
-
-/// One token's step; `rows` and `staged` take its embedding and PLE rows
-/// before commit.
-fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, rows: [3]metal.Buffer, staged_buf: metal.Buffer) !void {
-    try encodeEmbed(ws, p, rows, 1, s.hyper);
-    try encodeBody(ws, p, w, s, s, staged_buf);
-}
 
 fn encodeBody(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, dst: *State, staged: metal.Buffer) !void {
     try encodeLayers(ws, p, w, &.{.{ .src = s, .dst = dst }}, .decode, 0, inv.num_layers, 1, staged, s.hyper, s.x, s.y, s.inject);
@@ -1037,6 +1065,15 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
         var b = try c.state.snapshot(gpa);
         defer b.deinit(gpa);
         try std.testing.expectEqualSlices(u8, a.bytes, b.bytes);
+
+        // Continue in place after retiring the last batched command.
+        // Compare both sides of an EOS against the CPU gather path.
+        for ([_]u32{ ple.eos, c.token }) |id| {
+            const want = try cpu.step(device, queue, pool, &c.serial, id);
+            try std.testing.expectEqual(want, try model.step(device, queue, pool, &c.state, id));
+            try std.testing.expectEqual(c.serial.ple.history, c.state.ple.history);
+            try std.testing.expectEqualSlices(u8, c.serial.logits.slice(u8), c.state.logits.slice(u8));
+        }
     }
     std.debug.print("Qwen4 mixed batches: 1..8 streams, logits and persistent state verified\n", .{});
 }
