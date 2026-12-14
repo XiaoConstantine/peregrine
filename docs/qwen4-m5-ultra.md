@@ -1,4 +1,4 @@
-# Qwen4 prefill on M5 Ultra
+# Qwen4 on M5 Ultra
 
 Start the server with `./scripts/run-qwen4`. The startup log should show
 `GPU applegpu_g17d` and `qwen4 prefill uses M5 Ultra native Metal kernels (NAX)`.
@@ -36,19 +36,204 @@ the warmup. It also checks that temporary Metal buffers have been released.
 
 For each length, a separate decode benchmark starts from the same N
 prefilled rows. It feeds the last prompt token to `Model.step` or
-`Model.decode` and generates 128 tokens. Each mode runs once to warm up
+`Model.decodeBounded` and generates 128 tokens. Each mode runs once to warm up
 and once for timing, regardless of the prefill sample count. The benchmark
 checks the starting position and first generated token against the prefill
 run, then compares all 128 token IDs and the final logits across modes.
 
+## Measure decode and concurrent requests
+
+Use the same row counts to compare builds. The first benchmark
+measures prefill and single-stream decode. The loop tests each batch width.
+The last command forces CPU lookup.
+
+```sh
+unset MLX_METAL_GPU_ARCH PEREGRINE_QWEN4_CPU_LOOKUP
+./scripts/run-qwen4 bench 5 1 128 2048 8000
+for streams in 1 2 3 4 5 6 7 8; do
+  ./scripts/run-qwen4 bench --batch "$streams" 3 128 2048 8000
+done
+PEREGRINE_QWEN4_CPU_LOOKUP=1 ./scripts/run-qwen4 bench 3 1 2048
+```
+
+A round generates one token per active stream. The batch benchmark uses
+distinct prompts with seeds starting at 42. It checks each stream's 128
+tokens and final logits against independent calls to `Model.step`. After
+one warmup it reports the median time per round over the requested runs.
+The timer includes submitting the first command and waiting for the last,
+and excludes prefill, HTTP and model loading.
+
+The Metal line reports mean time per command and mean gap from each
+command's GPU end time to the next one's GPU start time. Each timed run
+contributes 128 durations and 127 gaps. The gap excludes the delay before
+the first command starts. This is why GPU time plus gap can be lower than
+the wall time per round.
+
+To exercise changing membership, start the server and run
+`./scripts/check-qwen4-batching`. A short request joins a longer stream.
+The check compares JSON, streaming chunks and token usage with isolated
+requests and covers prefix reuse, cancellation and text stops. Add
+`--serial` for a server using CPU lookup.
+
 ## Measurements
 
-Measured on one 64-core Apple M5 Ultra with 96 GiB of unified memory,
+Measured on an Apple M5 Ultra with a 64-core GPU, 96 GiB of unified memory,
 macOS 27.2, Xcode 27.2 and Zig 0.16.0 in `ReleaseFast`. The checkpoint was
 `mlx-community/Qwen4-35B-A3B-4bit-text` at
-`a273992c21ffb7ce7fdfd67c360a6497d5bb364f`. Each comparison used the same
-benchmark on both builds, five timed samples per row count, and no
-concurrent inference.
+`a273992c21ffb7ce7fdfd67c360a6497d5bb364f`. The single-stream and fixed-batch
+benchmarks ran without other inference on the GPU.
+
+### Decode on M5 Ultra
+
+Compared `69afc21` and `61a69fe` in five paired benchmark runs,
+alternating which build ran first. Each run measured five prefills
+and one 128-token decode after warmup. The table gives the median
+across runs for each length. The first token and both logits digests
+matched across builds at every length.
+
+| Prompt rows | Prefill before (ms) | Prefill after (ms) | Decode before (tok/s) | Decode after (tok/s) | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 6.60 | 7.24 | 146.3 | 270.0 | 1.85× |
+| 128 | 30.94 | 30.38 | 145.2 | 268.0 | 1.85× |
+| 2,048 | 184.71 | 184.59 | 138.0 | 253.8 | 1.84× |
+| 8,000 | 761.97 | 757.74 | 136.9 | 250.5 | 1.83× |
+
+One-row prefill was sensitive to measurement order. In the five pairs,
+the one-row medians ranged from 6.35 to 11.96 ms before and 4.27 to
+7.41 ms after. Three additional pairs ran `bench 5 1 128 1 1` in each
+process. The first one-row median changed from 10.91 to 4.35 ms, and
+the one just after 128 rows changed from 6.47 to 4.17 ms. The table
+retains the original five pairs. All runs used fresh prefill scratch.
+
+A separate run recorded GPU timestamps and counted dispatches and
+buffer barriers on submitted decode commands. GPU time and the gap
+between commands are means over the timed pipeline. The counts exclude
+barriers inside individual kernels.
+
+| Prompt rows | GPU before (ms) | GPU after (ms) | Gap before (µs) | Gap after (µs) | Dispatches before → after | Barriers before → after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 6.129 | 3.669 | 728.4 | 0.7 | 1,358 → 717 | 895 → 544 |
+| 128 | 6.139 | 3.693 | 711.2 | 0.8 | 1,358 → 717 | 895 → 544 |
+| 2,048 | 6.508 | 3.889 | 733.6 | 0.8 | 1,408 → 747 | 945 → 574 |
+| 8,000 | 6.572 | 3.937 | 703.2 | 0.8 | 1,408 → 747 | 945 → 574 |
+
+With CPU lookup forced on the same M5 Ultra, a separate run of
+`61a69fe` delivered 227.5 tok/s at one row and 216.3 tok/s at 2,048.
+It still used the fused decode kernels. The mean gaps were 703 and
+723 µs, respectively. Both native parity suites passed with this
+override. Actual fallback performance depends on the GPU.
+
+### Fixed batch throughput
+
+Each cell gives aggregate tokens per second, followed by the rate
+per stream in parentheses. Measurements use three timed runs after
+one warmup at each width. This timer starts after allocating the
+second rolling state for each stream. The single-stream decode timer
+above includes that allocation. All streams matched serial generation.
+
+| Streams | 128 rows | 2,048 rows | 8,000 rows |
+| ---: | ---: | ---: | ---: |
+| 1 | 268.5 (268.5) | 253.2 (253.2) | 251.2 (251.2) |
+| 2 | 438.7 (219.3) | 408.5 (204.2) | 393.3 (196.7) |
+| 3 | 535.2 (178.4) | 484.1 (161.4) | 465.5 (155.2) |
+| 4 | 610.1 (152.5) | 541.2 (135.3) | 523.8 (131.0) |
+| 5 | 646.8 (129.4) | 585.4 (117.1) | 561.8 (112.4) |
+| 6 | 699.7 (116.6) | 629.2 (104.9) | 596.9 (99.5) |
+| 7 | 709.5 (101.4) | 639.8 (91.4) | 623.0 (89.0) |
+| 8 | 748.1 (93.5) | 681.0 (85.1) | 661.5 (82.7) |
+
+### End-to-end HTTP throughput
+
+The `fefeaf8` server used the same model and kernels as `61a69fe`.
+Eight programming prompts of 44 to 46 tokens each asked for 256 output
+tokens. Half used streaming responses. Each group of clients started
+together on localhost. Timing includes prefill and ends once all
+responses have arrived. All 45 timed responses matched the isolated
+responses, including all streaming chunks, and none hit the prompt
+cache.
+
+| Concurrent requests | Median total tok/s | Tok/s per request |
+| ---: | ---: | ---: |
+| 1 | 260.8 | 260.8 |
+| 2 | 418.7 | 209.3 |
+| 4 | 563.2 | 140.8 |
+| 8 | 682.7 | 85.3 |
+
+Each width ran three times. More simultaneous requests increase total
+throughput while reducing the rate each client sees.
+
+### Reusing temporary buffers on the server
+
+The single-stream benchmark above allocates fresh prefill scratch for
+each sample. The server keeps up to 256 MiB on the GPU lookup path and
+releases it if admission needs the space. Scratch is separate from the
+prompt cache. Reusing it saves allocations even for unrelated prompts.
+
+In a separate run on `6c6ebdd`, an instrumented server alternated cold
+and reused buffers in the same process. Each reused call followed one
+untimed request to fill the pool. Both timed paths released the buffers
+at the end of the request. At each length we discarded one warmup set
+and took the median of 16 calls per path. Each request generated one
+token and had zero cached prompt tokens. All 360 calls, including
+warmups and setup calls, matched their repeats.
+
+| Prompt tokens | Cold HTTP time (ms) | Reused HTTP time (ms) |
+| ---: | ---: | ---: |
+| 41 | 33.21 | 32.64 |
+| 137 | 40.28 | 39.58 |
+| 521 | 77.30 | 75.77 |
+| 2,041 | 192.89 | 187.57 |
+| 2,089 | 220.30 | 214.95 |
+| 4,141 | 412.28 | 406.67 |
+
+### Requests for one token
+
+If a request arrives at an idle worker with a one-token limit, it can
+decode in place. There is no next command to submit ahead, so it saves
+one rolling state. A one-token request joining an active stream can
+still decode in the next batch.
+
+An instrumented build based on `61a69fe` alternated the two paths with
+a one-token cache budget, too small to hold a snapshot. At each length
+the test used five prompts and eight requests per prompt, including
+JSON and SSE responses. The first prompt warmed up both paths.
+All 280 responses matched their repeats, including usage and streamed
+chunks. These are median HTTP times for 16 timed completions per path
+at each length.
+
+| Prompt tokens | With a second state (ms) | In place (ms) |
+| ---: | ---: | ---: |
+| 41 | 32.46 | 30.74 |
+| 73 | 41.91 | 40.03 |
+| 137 | 39.71 | 38.00 |
+| 521 | 76.11 | 73.81 |
+| 2,041 | 186.69 | 184.62 |
+| 2,089 | 211.44 | 209.30 |
+| 4,141 | 402.25 | 400.43 |
+
+### A new prompt joining a stream
+
+One or four active streams generated 96 tokens each from short
+programming prompts. After ten events on each connection, a new request
+sent a cold prompt and asked for one token. The table shows the longest
+SSE gap across the active streams during that request and the full HTTP
+time of the joining request. Values are medians of three trials.
+
+| Active streams | New prompt tokens | Longest gap before (ms) | Longest gap after (ms) | Joining request before (ms) | Joining request after (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,095 | 212 | 40 | 256 | 273 |
+| 4 | 2,095 | 210 | 43 | 265 | 303 |
+| 1 | 8,239 | 240 | 44 | 903 | 970 |
+| 4 | 8,239 | 252 | 54 | 926 | 1,054 |
+
+The control admitted prompts a full chunk at a time on `e1dc499`. The
+candidate used the schedule in `fdeca90`. Interleaving preserves the
+prefill chunk size and gives existing streams GPU time during admission.
+This increases first-token latency for the joining request. All 24
+pairs of joining responses matched, and every active stream reproduced
+its isolated response.
+
+## Earlier prefill measurements
 
 ### Native builds
 
@@ -112,13 +297,34 @@ the current build with the compatibility override.
 MLX_METAL_GPU_ARCH=air64_v27 ./scripts/run-qwen4 bench 5 128 512 2048 4096 8192
 ```
 
-With this override the current build took 642.9 ms at 2,048 tokens and
+In this earlier comparison the override took 642.9 ms at 2,048 tokens and
 2,671.6 ms at 8,192 tokens. Native dispatch was 3.42× and 3.40× faster,
 respectively. A 100× improvement over the original 2,048-token measurement
 would require 8.45 ms. These runs reached 187.8 ms.
 
 ## Implementation
 
+- Decode uses the one-token reduction order for every batch width. Paired
+  four-bit projections share input loads. Hyper-connection gates, expert
+  activations, Gated DeltaNet and attention keep the intermediate BF16
+  rounding points, including the multiply before adding a residual.
+- When the working set permits, the M5 Ultra keeps 29.11 GiB of weights
+  on the GPU. Prompt chunks upload their token IDs and two predecessors.
+  During decode, one command writes the token and its history for the
+  next command to read. If there is insufficient room for the tables,
+  context and scratch, CPU lookup uses 18.12 GiB of GPU weights.
+- Two scratch pools and separate rolling states allow one command to run
+  ahead. On a stop or disconnect the worker drains any queued successor
+  without accepting its token or recurrent state. KV rows are append-only.
+  With GPU lookup, the worker admits one prompt at a time and decodes
+  up to eight streams together. It can change the active set every
+  round. During long prompts the worker schedules decode between
+  groups of four prefill layers and while copying the prefix cache. Each
+  request has its own rolling state, KV cache, stop conditions and response.
+- Existing barriers also let Gated DeltaNet reuse its projection and
+  convolution buffers, and PLE reuse its key and query buffers. Across
+  the paired builds, temporary Metal storage fell from 283.0 to 224.7 MiB
+  at 2,048 rows and from 283.0 to 250.7 MiB at 8,000 rows.
 - The `applegpu_g17d` route uses Neural Accelerators (NAX) for four-bit
   projections, the MoE router, expert products, dense attention and sparse
   attention. Short inputs use shape-specific matrix-vector kernels.
@@ -160,16 +366,27 @@ front of `PATH`. If the standalone Command Line Tools are selected, run
 
 For the M5 Ultra release check, use the existing `release-m5u.json` and
 `long2-m5u.json` generated on the target GPU. Point `GOLDENS` at their
-directory and `PEREGRINE_QWEN4_DIR` at the pinned checkpoint. Both runs
-should print a match for every case, including the long prompt restores.
+directory and `PEREGRINE_QWEN4_DIR` at the pinned checkpoint. The first
+build runs regular CI checks. The two native builds should pass 107/107 on
+this revision and print a match for every case, including the long prompt
+restores. Check that the log reports GPU lookup. With resident tables,
+the test also changes batch membership and compares every accepted logit,
+the PLE history and a snapshot of each stream against independent steps
+using CPU lookup. It continues through an EOS after the last batch.
 
 ```sh
-unset MLX_METAL_GPU_ARCH
+unset MLX_METAL_GPU_ARCH PEREGRINE_QWEN4_CPU_LOOKUP
+unset PEREGRINE_QWEN4_DIR PEREGRINE_QWEN4_PARITY
+zig build ci --summary all
 export PEREGRINE_QWEN4_DIR=/path/to/Qwen4-35B-A3B-4bit-text
 GOLDENS=/path/to/native-goldens
 PEREGRINE_QWEN4_PARITY="$GOLDENS/release-m5u.json" zig build ci -Doptimize=ReleaseFast --summary all &&
   PEREGRINE_QWEN4_PARITY="$GOLDENS/long2-m5u.json" zig build test -Doptimize=ReleaseFast --summary all
 ```
+
+Repeat the two native checks with `PEREGRINE_QWEN4_CPU_LOOKUP=1` to
+verify the fallback on the same GPU. This keeps native prefill and uses
+one stream at a time.
 
 ### Generate additional cases
 
