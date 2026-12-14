@@ -42,7 +42,7 @@ const Native = struct {
         var aligned = try device.createPipeline(library, "qwen4_qmv_aligned");
         errdefer aligned.destroy();
         var batch: [3]metal.Pipeline = undefined;
-        inline for ([_]u32{ 2, 4, 8 }, 0..) |b, i| {
+        inline for ([_]u32{ 2, 3, 4 }, 0..) |b, i| {
             errdefer for (batch[0..i]) |*done| done.destroy();
             batch[i] = try device.createPipeline(library, std.fmt.comptimePrint("qwen4_qmv_batch_{d}", .{b}));
         }
@@ -150,14 +150,16 @@ pub fn encode(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, y: met
 /// summation order never depends on how many other streams are active.
 pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, count: u32, y: metal.Buffer) !void {
     if (count == 1) return encode(ws, p, q, x, y);
-    if (count == 0 or count > 8 or q.experts != 1 or q.out_dim == 0 or q.in_dim % 512 != 0 or
+    if (count == 0 or count > gpu.max_batch or q.experts != 1 or q.out_dim == 0 or q.in_dim % 512 != 0 or
         @as(u64, q.in_dim) * q.out_dim > std.math.maxInt(u32)) return error.UnsupportedQuantization;
     if (x.length < @as(usize, count) * q.in_dim * 2) return error.InputBufferTooSmall;
     if (y.length < @as(usize, count) * q.out_dim * 2) return error.OutputBufferTooSmall;
     const native = p.native orelse return error.UnsupportedDevice;
-    const bucket: usize = if (count <= 2) 0 else if (count <= 4) 1 else 2;
+    // Limit live accumulators to four rows, even at the widest batch.
+    const groups: u32 = if (count <= 4) 1 else 2;
+    const width = (count + groups - 1) / groups;
     const args = [_]metal.Buffer{ q.weight, q.scales, q.biases, x, y, try ws.u32buf(q.in_dim), try ws.u32buf(q.out_dim), try ws.u32buf(count) };
-    try ws.cmd.dispatch1DWithThreadgroup(native.batch[bucket], &args, ((q.out_dim + 1) / 2) * 32, 32);
+    try gpu.dispatchRows(ws, native.batch[width - 2], &args, ((q.out_dim + 1) / 2) * 32, 32, groups);
 }
 
 /// MLX's gather_qmv_fast: slot i projects x + (i / x_group) * x_stride (in
@@ -412,10 +414,14 @@ test "multi-row projections match mlx-lm bit for bit at every route boundary" {
                 @memcpy(expected.slice(u16)[row * n ..][0..n], out.slice(u16));
             }
             for (2..9) |count| {
+                // Catch omitted stores on a partially overlapping tile and
+                // accidental writes into a stream outside this batch.
+                for (y.slice(u16), expected.slice(u16)) |*dst, v| dst.* = ~v;
                 var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
                 try encodeBatch(&ws, p, q, x, @intCast(count), y);
                 try ws.commitAndWait();
                 try std.testing.expectEqualSlices(u16, expected.slice(u16)[0 .. count * n], y.slice(u16)[0 .. count * n]);
+                for (y.slice(u16)[count * n ..], expected.slice(u16)[count * n ..]) |got, v| try std.testing.expectEqual(~v, got);
             }
         }
     }

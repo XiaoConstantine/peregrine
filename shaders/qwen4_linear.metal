@@ -104,11 +104,18 @@ kernel void qwen4_qmv_batch(
     constant uint &k [[buffer(5)]],
     constant uint &n [[buffer(6)]],
     constant uint &count [[buffer(7)]],
-    uint tg [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
     constexpr uint R = 2;
-    const uint col = tg * R;
+    const uint col = tg.x * R;
+    // Two groups of three or four streams cover batches of 5..8. On an
+    // odd count, overlap one input row so every dot has a valid operand.
+    // Only the first group stores the overlapping output.
+    const uint first = min(tg.y * B, count - B);
+    const uint skip = tg.y * B - first;
+    x += first * k;
+    y += first * n;
     float result[B][R] = {};
     for (uint base = lane * 16; base < k; base += 512) {
         ushort4 bits[R];
@@ -121,7 +128,6 @@ kernel void qwen4_qmv_batch(
         }
         #pragma clang loop unroll(full)
         for (uint b = 0; b < B; ++b) {
-            if (b >= count) continue;
             float xv[16];
             const float sum = qwen4_load_x<16>(x + b * k + base, xv);
             for (uint r = 0; r < R; ++r)
@@ -129,17 +135,16 @@ kernel void qwen4_qmv_batch(
         }
     }
     for (uint b = 0; b < B; ++b) {
-        if (b >= count) continue;
         for (uint r = 0; r < R; ++r) {
             const float value = simd_sum(result[b][r]);
-            if (lane == 0 && col + r < n) y[b * n + col + r] = bfloat(value);
+            if (lane == 0 && b >= skip && col + r < n) y[b * n + col + r] = bfloat(value);
         }
     }
 }
 
 template [[host_name("qwen4_qmv_batch_2")]] kernel decltype(qwen4_qmv_batch<2>) qwen4_qmv_batch<2>;
+template [[host_name("qwen4_qmv_batch_3")]] kernel decltype(qwen4_qmv_batch<3>) qwen4_qmv_batch<3>;
 template [[host_name("qwen4_qmv_batch_4")]] kernel decltype(qwen4_qmv_batch<4>) qwen4_qmv_batch<4>;
-template [[host_name("qwen4_qmv_batch_8")]] kernel decltype(qwen4_qmv_batch<8>) qwen4_qmv_batch<8>;
 
 // True for the gather (expert) specialization; dense projections bind no
 // expert ids or input stride and skip the slot arithmetic.

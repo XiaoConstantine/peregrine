@@ -185,15 +185,17 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, la: *const weights.Linear
     const beta = try ws.scratch(rows * v_heads * 2);
     const normed = try ws.scratch(rows * value_dim * 2);
 
-    try linear.encodeBatch(ws, p.linear, la.in_qkv, x, rows, qkv);
-    try linear.encodeBatch(ws, p.linear, la.in_z, x, rows, z);
+    // Only QKV feeds the convolution. Start the small gate projections
+    // alongside QKV, then overlap Z with convolution and Q/K normalization.
     const a = la.in_a;
     const b = la.in_b;
     try gpu.dispatchRows(ws, p.project_gates, &.{
         a.weight, a.scales,     a.biases,   b.weight, b.scales, b.biases,
         x,        la.a_log_f32, la.dt_bias, g,        beta,
     }, v_heads * 32, 32, rows);
+    try linear.encodeBatch(ws, p.linear, la.in_qkv, x, rows, qkv);
     ws.barrier();
+    try linear.encodeBatch(ws, p.linear, la.in_z, x, rows, z);
     for (streams, 0..) |stream, i| {
         const args = [_]metal.Buffer{ qkv, stream.src.conv, la.conv_weight, conv, try ws.f32buf(qk_eps) };
         if (stream.dst) |dst| {
