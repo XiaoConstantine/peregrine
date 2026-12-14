@@ -122,6 +122,7 @@ pub fn build(b: *std.Build) void {
 fn addMetalRuntime(b: *std.Build, mod: *std.Build.Module, options: *std.Build.Step.Options) void {
     mod.addIncludePath(b.path("src/runtime"));
     mod.addCSourceFile(.{ .file = b.path("src/runtime/bridge.m"), .flags = &.{} });
+    mod.addCSourceFile(.{ .file = b.path("src/model/tokenizer.m"), .flags = &.{} });
     mod.linkFramework("Foundation", .{});
     mod.linkFramework("Metal", .{});
     mod.addOptions("build_options", options);

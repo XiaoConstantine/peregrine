@@ -1,8 +1,8 @@
 //! Byte-level BPE tokenizer for Qwen3.5 (GPT-2/cl100k family). Loads the vocab +
 //! merges from tokenizer.json, translating byte-level strings to raw bytes
 //! and resolving merge rules to token ids once at load time.
-//! No BOS; the eos is <|im_end|>. Validated token-exact against the HF tokenizer
-//! on ASCII prompts — full-unicode pre-tokenization is a documented limitation.
+//! No BOS; the eos is <|im_end|>. ASCII text uses a hand-written split;
+//! other text uses tokenizer.m's NFC and Unicode-class regex.
 
 const std = @import("std");
 
@@ -98,6 +98,8 @@ pub const Tokenizer = struct {
     byte_ids: [256]u32,
     special_tokens: []SpecialToken,
     special_start: [256]bool,
+    /// tokenizer.json's normalizer is NFC (Qwen3.5) rather than none (Qwen4).
+    nfc: bool,
     merges: std.AutoHashMapUnmanaged([2]u32, Merge),
     eos_id: u32,
 
@@ -124,6 +126,15 @@ pub const Tokenizer = struct {
         defer parsed.deinit();
         const root = try jsonObject(parsed.value);
         const model = try jsonFieldObject(&root, "model");
+        // Qwen3.5 normalizes to NFC; Qwen4 has no normalizer.
+        const nfc = if (root.get("normalizer")) |v| switch (v) {
+            .null => false,
+            else => blk: {
+                const normalizer = try jsonObject(v);
+                if (!std.mem.eql(u8, try jsonFieldString(&normalizer, "type"), "NFC")) return error.UnsupportedTokenizer;
+                break :blk true;
+            },
+        } else false;
 
         // vocab: { token: id }
         const vocab_obj = try jsonFieldObject(&model, "vocab");
@@ -237,6 +248,7 @@ pub const Tokenizer = struct {
             .byte_ids = byte_ids,
             .special_tokens = try special_tokens.toOwnedSlice(a),
             .special_start = special_start,
+            .nfc = nfc,
             .merges = rules,
             .eos_id = eos_id,
         };
@@ -278,6 +290,16 @@ pub const Tokenizer = struct {
             var segment_end = i + 1;
             while (segment_end < text.len and self.matchSpecial(text[segment_end..]) == null) segment_end += 1;
             const segment = text[0..segment_end];
+            if (!allAscii(text[i..segment_end])) {
+                var split: UnicodeSplit = .{ .tok = self, .gpa = gpa, .nodes = &nodes, .queue = &queue, .out = &out };
+                // NSString's UTF-8 initializer strips a leading U+FEFF, which
+                // is prompt content even at the start of a span.
+                const units = try std.unicode.utf8ToUtf16LeAlloc(gpa, text[i..segment_end]);
+                defer gpa.free(units);
+                if (!prg_split_unicode(units.ptr, units.len, self.nfc, &split, UnicodeSplit.emit)) return split.failure orelse error.InvalidUtf8;
+                i = segment_end;
+                continue;
+            }
             while (i < segment_end) {
                 const end = nextPreToken(segment, i);
                 std.debug.assert(end > i);
@@ -287,6 +309,32 @@ pub const Tokenizer = struct {
         }
         return out.toOwnedSlice(gpa);
     }
+
+    extern fn prg_split_unicode(
+        text: [*]const u16,
+        len: usize,
+        nfc: bool,
+        context: *UnicodeSplit,
+        emit: *const fn (*UnicodeSplit, [*]const u8, usize) callconv(.c) bool,
+    ) bool;
+
+    /// BPE state for tokenizer.m's callback, which gets each pre-token.
+    const UnicodeSplit = struct {
+        tok: *const Tokenizer,
+        gpa: std.mem.Allocator,
+        nodes: *std.ArrayList(Node),
+        queue: *MergeQueue,
+        out: *std.ArrayList(u32),
+        failure: ?anyerror = null,
+
+        fn emit(s: *UnicodeSplit, ptr: [*]const u8, len: usize) callconv(.c) bool {
+            s.tok.bpe(s.gpa, ptr[0..len], s.nodes, s.queue, s.out) catch |err| {
+                s.failure = err;
+                return false;
+            };
+            return true;
+        }
+    };
 
     fn matchSpecial(self: *const Tokenizer, text: []const u8) ?SpecialToken {
         if (!self.special_start[text[0]]) return null;
@@ -380,6 +428,11 @@ fn lower(c: u8) u8 {
 /// digit, optional-space punctuation, whitespace-ending-in-newline, then the
 /// `\s+(?!\S)` / `\s+` whitespace rules (the last whitespace of a run before a
 /// word attaches to the word). Returns the end index of the pre-token at `i`.
+fn allAscii(t: []const u8) bool {
+    for (t) |b| if (!std.ascii.isAscii(b)) return false;
+    return true;
+}
+
 fn nextPreToken(t: []const u8, i: usize) usize {
     const n = t.len;
     // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
@@ -484,6 +537,42 @@ test "encode splits added tokens before pre-tokenization; string merges load" {
     const ids = try tok.encode(gpa, "ab.<|im_end|>ab");
     defer gpa.free(ids);
     try std.testing.expectEqualSlices(u32, &.{ 3, 0, 6, 3 }, ids);
+}
+
+test "non-ASCII spans take the Unicode split, with NFC only when the tokenizer asks" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buf);
+    // "aÃ©" is a + é (C3 A9) and "ï»¿" is U+FEFF in byte-level form.
+    const model =
+        \\"model":{"vocab":{"a":0,"aÃ©":1,"ï»¿":2},"merges":[]},"added_tokens":[{"id":3,"content":"<|im_end|>"}]
+    ;
+    for ([_][]const u8{ "{\"type\":\"NFC\"}", "null", "{\"type\":\"NFKC\"}" }, 0..) |normalizer, i| {
+        const json = try std.fmt.allocPrint(gpa, "{{\"normalizer\":{s},{s}}}", .{ normalizer, model });
+        defer gpa.free(json);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "tokenizer.json", .data = json });
+        if (i == 2) {
+            try std.testing.expectError(error.UnsupportedTokenizer, Tokenizer.load(gpa, std.testing.io, path_buf[0..path_len]));
+            continue;
+        }
+        var tok = try Tokenizer.load(gpa, std.testing.io, path_buf[0..path_len]);
+        defer tok.deinit();
+        // é as e + U+0301 composes only under NFC. A U+FEFF right after an
+        // added token is kept, though Foundation drops a leading one from
+        // UTF-8.
+        if (i == 0) {
+            const ids = try tok.encode(gpa, "ae\u{301}<|im_end|>\u{feff}");
+            defer gpa.free(ids);
+            try std.testing.expectEqualSlices(u32, &.{ 1, 3, 2 }, ids);
+        } else {
+            try std.testing.expectError(error.UnknownToken, tok.encode(gpa, "ae\u{301}"));
+            const ids = try tok.encode(gpa, "a\u{e9}<|im_end|>\u{feff}");
+            defer gpa.free(ids);
+            try std.testing.expectEqualSlices(u32, &.{ 1, 3, 2 }, ids);
+        }
+    }
 }
 
 test "load rejects malformed tokenizer JSON shape" {
