@@ -19,6 +19,7 @@ const gdn = @import("gdn.zig");
 const attention = @import("attention.zig");
 const moe = @import("moe.zig");
 const ple = @import("ple.zig");
+const lookup = @import("lookup.zig");
 
 const head_threads = 1024;
 /// generate_step's prefill_step_size.
@@ -89,7 +90,7 @@ pub const Pipelines = struct {
 };
 
 const LayerState = union(enum) {
-    linear: struct { conv: metal.Buffer, recurrent: metal.Buffer },
+    linear: gdn.State,
     sparse: attention.Cache,
 };
 
@@ -105,7 +106,7 @@ pub const State = struct {
     inject: metal.Buffer,
     logits: metal.Buffer,
     lse: metal.Buffer,
-    next: metal.Buffer, // u32, the step's greedy token
+    next: metal.Buffer, // u32 token, plus the two preceding ids on the GPU path
     layers: [inv.num_layers]LayerState,
     ple: ple.State,
     pos: u32 = 0,
@@ -117,14 +118,24 @@ pub const State = struct {
 
     /// Bytes `init` allocates for `capacity` tokens.
     fn sizeFor(capacity: u64) u64 {
-        const fixed = (inv.hc_dim + 2 * inv.hidden + inv.hc_count + inv.vocab + 1) * 2 + 4 + ple.conv_state_bytes;
-        const linear_layers = inv.num_layers / 4 * 3;
-        return fixed + linear_layers * (gdn.conv_state_bytes + gdn.recurrent_state_bytes) + capacity * per_token;
+        const fixed = (inv.hc_dim + 2 * inv.hidden + inv.hc_count) * 2;
+        return fixed + rolling_bytes + capacity * per_token;
     }
+
+    // State replaced on each token: logits, LSE, token/history, PLE and GDN.
+    const rolling_bytes = (inv.vocab + 1) * 2 + 3 * @sizeOf(u32) + ple.conv_state_bytes +
+        inv.num_layers / 4 * 3 * (gdn.conv_state_bytes + gdn.recurrent_state_bytes);
 
     /// Allocates without admission; sequences take Model.initState.
     fn init(device: *metal.Device, capacity: u32) !State {
-        var self: State = undefined;
+        return allocate(device, capacity, null);
+    }
+
+    // A queued step shares the working activations and append-only KV
+    // cache, but writes its own rolling state. On cancellation only the
+    // rows below the accepted position are visible to future steps.
+    fn allocate(device: *metal.Device, capacity: u32, share: ?*const State) !State {
+        var self: State = if (share) |s| s.* else undefined;
         var owned_buf: [8 + 4 * inv.num_layers]metal.Buffer = undefined;
         var owned: std.ArrayList(metal.Buffer) = .initBuffer(&owned_buf);
         errdefer for (owned.items) |*b| b.destroy();
@@ -136,19 +147,22 @@ pub const State = struct {
                 return b;
             }
         }.f;
-        self.capacity = capacity;
-        self.pos = 0;
-        self.hyper = try shared(&owned, device, inv.hc_dim * 2);
-        self.x = try shared(&owned, device, inv.hidden * 2);
-        self.y = try shared(&owned, device, inv.hidden * 2);
-        self.inject = try shared(&owned, device, inv.hc_count * 2);
+        if (share == null) {
+            self.capacity = capacity;
+            self.pos = 0;
+            self.hyper = try shared(&owned, device, inv.hc_dim * 2);
+            self.x = try shared(&owned, device, inv.hidden * 2);
+            self.y = try shared(&owned, device, inv.hidden * 2);
+            self.inject = try shared(&owned, device, inv.hc_count * 2);
+        }
         self.logits = try shared(&owned, device, inv.vocab * 2);
         self.lse = try shared(&owned, device, 2);
-        self.next = try shared(&owned, device, 4);
+        self.next = try shared(&owned, device, 3 * @sizeOf(u32));
         self.ple = .{ .conv = try shared(&owned, device, ple.conv_state_bytes) };
         const kv_bytes = @as(usize, inv.num_kv_heads) * capacity * inv.head_dim * 2;
         const index_bytes = @as(usize, capacity) * attention.index_dim * 2;
         for (&self.layers, 0..) |*layer, i| {
+            if (share != null and !inv.isLinear(i)) continue;
             layer.* = if (inv.isLinear(i)) .{ .linear = .{
                 .conv = try shared(&owned, device, gdn.conv_state_bytes),
                 .recurrent = try shared(&owned, device, gdn.recurrent_state_bytes),
@@ -218,13 +232,22 @@ pub const State = struct {
         };
     }
 
-    pub fn deinit(self: *State) void {
-        for ([_]*metal.Buffer{ &self.hyper, &self.x, &self.y, &self.inject, &self.logits, &self.lse, &self.next, &self.ple.conv }) |b| b.destroy();
+    fn destroyRolling(self: *State) void {
+        for ([_]*metal.Buffer{ &self.logits, &self.lse, &self.next, &self.ple.conv }) |b| b.destroy();
         for (&self.layers) |*layer| switch (layer.*) {
             .linear => |*s| {
                 s.conv.destroy();
                 s.recurrent.destroy();
             },
+            .sparse => {},
+        };
+    }
+
+    pub fn deinit(self: *State) void {
+        self.destroyRolling();
+        for ([_]*metal.Buffer{ &self.hyper, &self.x, &self.y, &self.inject }) |b| b.destroy();
+        for (&self.layers) |*layer| switch (layer.*) {
+            .linear => {},
             .sparse => |*c| {
                 c.keys.destroy();
                 c.values.destroy();
@@ -257,6 +280,36 @@ pub const Model = struct {
     embed: Embed,
     tables: [inv.ngram_heads]ple.Table,
     pipelines: Pipelines,
+    resident: ?lookup.Tables = null,
+
+    /// Keep the memory-mapped tables for prefill and CPU staging. Only
+    /// reserve a GPU copy if it leaves room for the requested context,
+    /// both rolling states, prefill temporaries and decode headroom.
+    pub fn init(device: *metal.Device, library: metal.Library, w: *const weights.Weights, repo: *const safetensors.Repository, capacity: u32) !Model {
+        var model: Model = .{
+            .weights = w,
+            .embed = try Embed.init(repo),
+            .tables = try ple.tables(repo),
+            .pipelines = try Pipelines.init(device, library),
+        };
+        errdefer model.pipelines.deinit();
+        if (!model.pipelines.linear.family.m5Ultra()) return model;
+        if (std.c.getenv("PEREGRINE_QWEN4_CPU_LOOKUP")) |v| {
+            if (std.mem.eql(u8, std.mem.span(v), "1")) return model;
+        }
+        const needed = device.memory.current + lookup.bytes + State.sizeFor(capacity) + State.rolling_bytes + decode_reserve + prefill_reserve;
+        if (device.recommendedWorkingSet() < needed) return model;
+        model.resident = lookup.Tables.init(device, library, .{ model.embed.weight, model.embed.scales, model.embed.biases }, &model.tables) catch |err| switch (err) {
+            error.BufferCreateFailed => return model,
+            else => return err,
+        };
+        return model;
+    }
+
+    pub fn deinit(self: *Model) void {
+        if (self.resident) |*r| r.deinit();
+        self.pipelines.deinit();
+    }
 
     /// A sequence's state for up to `capacity` tokens, admitted once before
     /// its caches are allocated: a decode command must keep the weights,
@@ -271,6 +324,7 @@ pub const Model = struct {
     pub fn maxCapacity(self: *const Model, device: *const metal.Device) u64 {
         var resident: u64 = 0;
         for (self.weights.owned.items) |b| resident += b.length;
+        if (self.resident != null) resident += lookup.bytes + State.rolling_bytes + prefill_reserve;
         const used = resident + State.sizeFor(0) + decode_reserve;
         return (device.recommendedWorkingSet() -| used) / State.per_token;
     }
@@ -362,7 +416,7 @@ pub const Model = struct {
             var first: usize = 0;
             while (true) : (first += group) {
                 const end = first + group;
-                try encodeLayers(&ws, self.pipelines, self.weights, s, .prefill, first, end, rows, staged, h, x, y, inject);
+                try encodeLayers(&ws, self.pipelines, self.weights, s, s, .prefill, first, end, rows, staged, h, x, y, inject);
                 if (end == inv.num_layers) break;
                 const next = try queue.beginConcurrentCommandBuffer();
                 pending[submitted] = ws.cmd.commit();
@@ -388,25 +442,97 @@ pub const Model = struct {
         return s.next.slice(u32)[0];
     }
 
-    /// Greedy decoding after `first`, the last token fed: passes each next
-    /// token to `context.token`, which returns whether to go on. While one
-    /// step runs, the next is encoded into the other pool, and only its
-    /// token's embedding and PLE rows wait for the result; the GPU would
-    /// otherwise idle for the whole encode between tokens. The tokens and
-    /// logits are step's.
+    /// Generate greedily from the last prompt token until context.token
+    /// says to stop. With resident tables, queue the next GPU command
+    /// before waiting for this token. Otherwise only encode it ahead.
+    /// The latest completed logits are in s.logits during each callback
+    /// and on return. Its backing buffer alternates between queued steps.
     pub fn decode(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, context: anytype) !void {
+        return self.decodeBounded(device, queue, pools, s, first, std.math.maxInt(usize), context);
+    }
+
+    /// As decode, with a known token cap so the final callback needs no
+    /// extra GPU submission. Stopping earlier is always supported.
+    pub fn decodeBounded(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, context: anytype) !void {
+        if (limit == 0) return;
+        if (s.pos >= s.capacity) return error.ContextFull;
+        if (first >= inv.vocab) return error.InvalidToken;
+        if (self.resident != null and limit > 1) {
+            var other = State.allocate(device, s.capacity, s) catch |err| switch (err) {
+                error.BufferCreateFailed => return self.decodeStaged(device, queue, pools, s, first, limit, context),
+                else => return err,
+            };
+            defer other.destroyRolling();
+            return self.decodeQueued(device, queue, pools, s, &other, first, limit, context);
+        }
+        return self.decodeStaged(device, queue, pools, s, first, limit, context);
+    }
+
+    fn decodeQueued(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, other: *State, first: u32, limit: usize, context: anytype) !void {
+        var pending = try self.submitQueued(device, queue, &pools[0], s, other, first);
+        var count: usize = 1;
+        while (true) : (count += 1) {
+            // Both commands use tracked buffers on the same queue. The
+            // successor can read the token directly from the predecessor.
+            var ahead: ?metal.PendingCommandBuffer = null;
+            if (other.pos < other.capacity and count < limit) {
+                ahead = self.submitQueued(device, queue, &pools[count % 2], other, s, null) catch |err| {
+                    pending.wait() catch {};
+                    return err;
+                };
+            }
+            errdefer if (ahead) |*cmd| cmd.wait() catch {};
+            try pending.wait();
+            accept(s, other);
+            if (!try context.token(s.next.slice(u32)[0]) or count == limit) {
+                if (ahead) |cmd| {
+                    // The extra step may already be running. Drain it before
+                    // releasing its state, without accepting its KV row.
+                    var last = cmd;
+                    ahead = null;
+                    try last.wait();
+                }
+                return;
+            }
+            pending = ahead orelse return error.ContextFull;
+        }
+    }
+
+    fn accept(s: *State, other: *State) void {
+        std.mem.swap(State, s, other);
+        const words = s.next.slice(u32);
+        s.ple.history = .{ words[2], words[1] };
+    }
+
+    fn submitQueued(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, src: *State, dst: *State, first: ?u32) !metal.PendingCommandBuffer {
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, pool);
+        errdefer ws.abort();
+        ws.reuse_scalars = true;
+        try self.encodeQueued(&ws, src, dst, first);
+        return ws.commitPooled();
+    }
+
+    fn encodeQueued(self: *const Model, ws: *metal.Workspace, src: *State, dst: *State, first: ?u32) !void {
+        if (src.pos >= src.capacity) return error.ContextFull;
+        const input = if (first) |id| try ws.valueBuf([3]u32, .{ id, src.ple.history[1], src.ple.history[0] }) else src.next;
+        const staged = try self.resident.?.encode(ws, input, dst.next, src.hyper);
+        try encodeBody(ws, self.pipelines, self.weights, src, dst, staged);
+        dst.pos = src.pos + 1;
+    }
+
+    fn decodeStaged(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, context: anytype) !void {
         var e = try self.encodeStep(device, queue, &pools[0], s);
         var pending = try self.submit(&e, s, first);
         var i: usize = 1;
-        while (true) : (i ^= 1) {
+        while (true) : (i += 1) {
             var ahead: ?Encoded = null;
-            if (s.pos < s.capacity) ahead = self.encodeStep(device, queue, &pools[i], s) catch |err| {
+            if (s.pos < s.capacity and i < limit) ahead = self.encodeStep(device, queue, &pools[i % 2], s) catch |err| {
                 pending.wait() catch {};
                 return err;
             };
             errdefer if (ahead) |*a| a.ws.abort();
             try pending.wait();
-            if (!try context.token(s.next.slice(u32)[0])) {
+            if (!try context.token(s.next.slice(u32)[0]) or i == limit) {
                 if (ahead) |*a| a.ws.abort();
                 return;
             }
@@ -448,11 +574,15 @@ pub const Model = struct {
 /// before commit.
 fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, rows: [3]metal.Buffer, staged_buf: metal.Buffer) !void {
     try encodeEmbed(ws, p, rows, 1, s.hyper);
-    try encodeLayers(ws, p, w, s, .decode, 0, inv.num_layers, 1, staged_buf, s.hyper, s.x, s.y, s.inject);
+    try encodeBody(ws, p, w, s, s, staged_buf);
+}
+
+fn encodeBody(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, dst: *State, staged: metal.Buffer) !void {
+    try encodeLayers(ws, p, w, s, dst, .decode, 0, inv.num_layers, 1, staged, s.hyper, s.x, s.y, s.inject);
     ws.barrier();
-    try linear.encode(ws, p.linear, w.lm_head, s.x, s.logits);
+    try linear.encode(ws, p.linear, w.lm_head, s.x, dst.logits);
     ws.barrier();
-    try encodeHead(ws, p, s.logits, s.lse, s.next);
+    try encodeHead(ws, p, dst.logits, dst.lse, dst.next);
 }
 
 /// The rows `Embed.stage` copied into `staged`, tiled over the 4 hyper
@@ -467,9 +597,8 @@ fn encodeEmbed(ws: *metal.Workspace, p: Pipelines, staged: [3]metal.Buffer, rows
 const embed_row = inv.hidden / 2;
 const embed_group_row = inv.hidden / 64 * 2;
 
-/// The input embedding, served from the mapping like the PLE tables: each
-/// token reads one row, so the 284 MB table stays off the GPU, whose working
-/// set the weights nearly fill on a 20 GB GPU.
+/// The mapped input embedding. CPU lookup needs just one row per token,
+/// keeping the entire table off GPUs whose working set the weights fill.
 pub const Embed = struct {
     weight: []const u8,
     scales: []const u8,
@@ -507,10 +636,12 @@ pub const Embed = struct {
 /// physical limit: on air64_v27 (20.04 GB working set) a decode command
 /// failed with 19.99 GB tracked and ran at 19.91 GB.
 const decode_reserve = 256 << 20;
+/// A full native prefill chunk currently needs about 283 MiB of scratch.
+const prefill_reserve = 512 << 20;
 
 /// Keep a residual in (y, inject) until the next block reads the hyper
 /// state. Only PLE needs it applied separately, before the next mixer.
-fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, comptime mode: enum { prefill, decode }, first: usize, end: usize, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
+fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, dst: *State, comptime mode: enum { prefill, decode }, first: usize, end: usize, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
     const residual: hyper.Residual = .{ .y = y, .inject = inject };
     const last = inv.num_layers - 1;
     comptime std.debug.assert(inv.ple_layer < 4 and inv.num_layers % 4 == 0 and !inv.isLinear(last));
@@ -521,7 +652,7 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s
                 try hyper.encodeInject(ws, p.hyper, rows, h, y, inject);
                 ws.barrier();
             }
-            try ple.encodeRows(ws, p.ple, pl, &s.ple, staged, rows, h);
+            try ple.encodeInto(ws, p.ple, pl, &s.ple, if (dst == s) null else dst.ple.conv, staged, rows, h);
             ws.finishStage();
         }
         const previous = if (i == 0 or layer.ple != null) null else residual;
@@ -533,7 +664,7 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s
             return attention.encodeCacheRows(ws, p.attention, &layer.mixer.sparse, ls.sparse, s.pos, rows, x);
         }
         switch (layer.mixer) {
-            .linear => |*la| try gdn.encodeRows(ws, p.gdn, la, ls.linear.conv, ls.linear.recurrent, rows, x, y),
+            .linear => |*la| try gdn.encodeInto(ws, p.gdn, la, ls.linear, if (dst == s) null else dst.layers[i].linear, rows, x, y),
             .sparse => |*sa| try attention.encodeRows(ws, p.attention, sa, ls.sparse, s.pos, rows, x, y),
         }
         ws.finishStage();
@@ -619,6 +750,56 @@ test "the greedy head picks as mlx-lm's sampler does" {
     }
 }
 
+// Exercise odd and even stops, a failing consumer, and continuation after
+// all three. In particular, the step after EOS must ignore the older id.
+// Compare the entire persistent prefix with a sequence advanced serially.
+fn checkDecodeStops(gpa: std.mem.Allocator, model: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool) !void {
+    const Sink = struct {
+        expected: []const u32,
+        fail: bool,
+        n: usize = 0,
+
+        pub fn token(self: *@This(), t: u32) !bool {
+            try std.testing.expectEqual(self.expected[self.n], t);
+            self.n += 1;
+            if (self.fail and self.n == self.expected.len) return error.ConsumerClosed;
+            return self.n < self.expected.len;
+        }
+    };
+    const capacity = 7;
+    var serial = try model.initState(device, capacity);
+    defer serial.deinit();
+    var queued = try model.initState(device, capacity);
+    defer queued.deinit();
+    const inputs = [_]u32{ inv.vocab - 1, ple.eos, 0, 1 };
+    for (inputs, [_]usize{ 1, 2, 3, 1 }, 0..) |first, count, i| {
+        var expected: [3]u32 = undefined;
+        var id = first;
+        for (expected[0..count]) |*t| {
+            id = try model.step(device, queue, pool, &serial, id);
+            t.* = id;
+        }
+        var sink: Sink = .{ .expected = expected[0..count], .fail = i == 2 };
+        if (sink.fail) {
+            try std.testing.expectError(error.ConsumerClosed, model.decode(device, queue, pools, &queued, first, &sink));
+        } else {
+            try model.decode(device, queue, pools, &queued, first, &sink);
+        }
+        try std.testing.expectEqual(count, sink.n);
+        try std.testing.expectEqual(serial.pos, queued.pos);
+        try std.testing.expectEqual(serial.ple.history, queued.ple.history);
+        try std.testing.expectEqualSlices(u8, serial.logits.slice(u8), queued.logits.slice(u8));
+        try std.testing.expectEqual(serial.lse.slice(u16)[0], queued.lse.slice(u16)[0]);
+        var a = try serial.snapshot(gpa);
+        defer a.deinit(gpa);
+        var b = try queued.snapshot(gpa);
+        defer b.deinit(gpa);
+        try std.testing.expectEqualSlices(u8, a.bytes, b.bytes);
+    }
+    var empty: Sink = .{ .expected = &.{}, .fail = false };
+    try std.testing.expectError(error.ContextFull, model.decode(device, queue, pools, &queued, 0, &empty));
+}
+
 // Needs the real checkpoint: PEREGRINE_QWEN4_DIR names it and
 // PEREGRINE_QWEN4_PARITY a JSON object of cases {prompt_ids, greedy,
 // logits_sha256} and its schedule pin. Under generate_step's schedule (the
@@ -644,8 +825,9 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     defer library.destroy();
     var w = try weights.Weights.upload(gpa, &device, &queue, &repo);
     defer w.deinit(gpa);
-    var model: Model = .{ .weights = &w, .embed = try Embed.init(&repo), .tables = try ple.tables(&repo), .pipelines = try Pipelines.init(&device, library) };
-    defer model.pipelines.deinit();
+    var model = try Model.init(&device, library, &w, &repo, @import("../state.zig").MAX_CONTEXT_TOKENS);
+    defer model.deinit();
+    std.debug.print("Qwen4 decode lookup: {s}\n", .{if (model.resident != null) "GPU" else "CPU"});
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
     // Pools are 1.7 MB each; prefill keeps two more on the stack.
@@ -655,6 +837,11 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
         for (pools) |*pl| pl.deinit();
         gpa.destroy(pools);
     }
+
+    const before_stops = device.memory.current;
+    try checkDecodeStops(gpa, &model, &device, &queue, &pool, pools);
+    // The three pools may have grown, but no spare rolling state may leak.
+    try std.testing.expect(device.memory.current < before_stops + State.rolling_bytes);
 
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, parity_path, gpa, .limited(16 << 20));
     defer gpa.free(bytes);
@@ -693,12 +880,12 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
         var check: struct {
             name: []const u8,
             expected: []const std.json.Value,
-            logits: metal.Buffer,
+            state: *const State,
             sha: *std.crypto.hash.sha2.Sha256,
             n: usize = 0,
             ids_match: bool = true,
             pub fn token(c: *@This(), t: u32) !bool {
-                c.sha.update(c.logits.slice(u8)[0 .. inv.vocab * 2]);
+                c.sha.update(c.state.logits.slice(u8)[0 .. inv.vocab * 2]);
                 if (c.n == c.expected.len) return false;
                 if (t != c.expected[c.n].integer) {
                     std.debug.print("{s}: step {d} gives {d}, mlx-lm {d}\n", .{ c.name, c.n, t, c.expected[c.n].integer });
@@ -708,8 +895,9 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
                 c.n += 1;
                 return true;
             }
-        } = .{ .name = case.key_ptr.*, .expected = expected, .logits = s.logits, .sha = &sha };
+        } = .{ .name = case.key_ptr.*, .expected = expected, .state = &s, .sha = &sha };
         try model.decode(&device, &queue, pools, &s, ids[ids.len - 1], &check);
+        try std.testing.expectEqual(@as(u32, @intCast(ids.len + check.n)), s.pos);
         const ids_match = check.ids_match;
         const hex = std.fmt.bytesToHex(sha.finalResult(), .lower);
         const logits_match = ids_match and std.mem.eql(u8, &hex, digest);

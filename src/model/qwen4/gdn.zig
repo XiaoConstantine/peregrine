@@ -25,14 +25,18 @@ const qk_eps: f32 = @floatCast(1e-6 * (1.0 / @sqrt(128.0)) * (1.0 / @sqrt(128.0)
 pub const conv_state_bytes = 3 * conv_dim * 2;
 pub const recurrent_state_bytes = v_heads * head_dim * head_dim * 4;
 
+pub const State = struct { conv: metal.Buffer, recurrent: metal.Buffer };
+
 pub const Pipelines = struct {
     conv: metal.Pipeline,
     gates: metal.Pipeline,
     qk_norm: metal.Pipeline,
     conv_norm: metal.Pipeline,
+    conv_norm_next: metal.Pipeline,
     project_gates: metal.Pipeline,
     recurrence: metal.Pipeline,
     recurrence_norm: metal.Pipeline,
+    recurrence_norm_next: metal.Pipeline,
     norm: metal.Pipeline,
     linear: linear.Pipelines,
 
@@ -43,15 +47,25 @@ pub const Pipelines = struct {
         errdefer gates.destroy();
         var qk_norm = try device.createPipeline(library, "qwen4_gdn_qk_norm_bf16");
         errdefer qk_norm.destroy();
-        var conv_norm = try device.createPipeline(library, "qwen4_gdn_conv_norm");
+        var conv_norm = try device.createPipelineWithBoolConstants(library, "qwen4_gdn_conv_norm", &.{.{ .index = 5, .value = false }});
         errdefer conv_norm.destroy();
+        var conv_norm_next = try device.createPipelineWithBoolConstants(library, "qwen4_gdn_conv_norm", &.{.{ .index = 5, .value = true }});
+        errdefer conv_norm_next.destroy();
         var project_gates = try device.createPipeline(library, "qwen4_gdn_project_gates");
         errdefer project_gates.destroy();
         const name = if (gpu.Family.of(device).m5Ultra()) "qwen4_gdn_recurrence_8_bf16" else "qwen4_gdn_recurrence_bf16";
-        var recurrence = try device.createPipelineWithBoolConstants(library, name, &.{.{ .index = 4, .value = false }});
+        var recurrence = try device.createPipelineWithBoolConstants(library, name, &.{
+            .{ .index = 4, .value = false }, .{ .index = 5, .value = false },
+        });
         errdefer recurrence.destroy();
-        var recurrence_norm = try device.createPipelineWithBoolConstants(library, "qwen4_gdn_recurrence_8_bf16", &.{.{ .index = 4, .value = true }});
+        var recurrence_norm = try device.createPipelineWithBoolConstants(library, "qwen4_gdn_recurrence_8_bf16", &.{
+            .{ .index = 4, .value = true }, .{ .index = 5, .value = false },
+        });
         errdefer recurrence_norm.destroy();
+        var recurrence_norm_next = try device.createPipelineWithBoolConstants(library, "qwen4_gdn_recurrence_8_bf16", &.{
+            .{ .index = 4, .value = true }, .{ .index = 5, .value = true },
+        });
+        errdefer recurrence_norm_next.destroy();
         var norm = try device.createPipeline(library, "qwen4_gdn_norm_bf16");
         errdefer norm.destroy();
         return .{
@@ -59,9 +73,11 @@ pub const Pipelines = struct {
             .gates = gates,
             .qk_norm = qk_norm,
             .conv_norm = conv_norm,
+            .conv_norm_next = conv_norm_next,
             .project_gates = project_gates,
             .recurrence = recurrence,
             .recurrence_norm = recurrence_norm,
+            .recurrence_norm_next = recurrence_norm_next,
             .norm = norm,
             .linear = try linear.Pipelines.init(device, library),
         };
@@ -72,9 +88,11 @@ pub const Pipelines = struct {
         self.gates.destroy();
         self.qk_norm.destroy();
         self.conv_norm.destroy();
+        self.conv_norm_next.destroy();
         self.project_gates.destroy();
         self.recurrence.destroy();
         self.recurrence_norm.destroy();
+        self.recurrence_norm_next.destroy();
         self.norm.destroy();
         self.linear.deinit();
     }
@@ -101,6 +119,18 @@ pub fn encodeRows(
     x: metal.Buffer,
     y: metal.Buffer,
 ) !void {
+    return encodeInto(ws, p, la, .{ .conv = conv_state, .recurrent = recurrent_state }, null, rows, x, y);
+}
+
+/// A queued decode can preserve the input state by writing the next one
+/// separately. The other schedules update the input state in place.
+pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearAttention, state: State, next: ?State, rows: u32, x: metal.Buffer, y: metal.Buffer) !void {
+    const conv_state = state.conv;
+    const recurrent_state = state.recurrent;
+    if (next) |dst| {
+        if (rows != 1 or !p.linear.family.m5Ultra() or la.in_a.in_dim != hidden or la.in_b.in_dim != hidden) return error.InvalidLinearAttention;
+        if (dst.conv.length < conv_state_bytes or dst.recurrent.length < recurrent_state_bytes) return error.OutputBufferTooSmall;
+    }
     // The kernels hard-code these shapes.
     if (la.in_qkv.out_dim != conv_dim or la.in_z.out_dim != value_dim or la.in_a.out_dim != v_heads or
         la.in_b.out_dim != v_heads or la.out_proj.in_dim != value_dim or la.out_proj.out_dim != hidden)
@@ -129,7 +159,10 @@ pub fn encodeRows(
             x,        la.a_log_f32, la.dt_bias, g,        beta,
         }, v_heads * 32, 32);
         ws.barrier();
-        try ws.cmd.dispatch1DWithThreadgroup(p.conv_norm, &.{ qkv, conv_state, la.conv_weight, conv, try ws.f32buf(qk_eps) }, conv_dim / 4, 32);
+        const args = [_]metal.Buffer{ qkv, conv_state, la.conv_weight, conv, try ws.f32buf(qk_eps) };
+        if (next) |dst| {
+            try ws.cmd.dispatch1DWithThreadgroup(p.conv_norm_next, &(args ++ [_]metal.Buffer{dst.conv}), conv_dim / 4, 32);
+        } else try ws.cmd.dispatch1DWithThreadgroup(p.conv_norm, &args, conv_dim / 4, 32);
     } else {
         const a = try ws.scratch(rows * v_heads * 2);
         const b = try ws.scratch(rows * v_heads * 2);
@@ -146,10 +179,10 @@ pub fn encodeRows(
         // Eight lanes per value row, with all 128 rows of a head in
         // the same threadgroup for the BF16 RMSNormGated input.
         const threads = 8 * head_dim;
-        try ws.cmd.dispatch1DWithThreadgroup(p.recurrence_norm, &.{
-            conv, g,       beta,               recurrent_state, normed, try ws.u32buf(rows),
-            z,    la.norm, try ws.f32buf(eps),
-        }, v_heads * threads, threads);
+        const args = [_]metal.Buffer{ conv, g, beta, recurrent_state, normed, try ws.u32buf(rows), z, la.norm, try ws.f32buf(eps) };
+        if (next) |dst| {
+            try ws.cmd.dispatch1DWithThreadgroup(p.recurrence_norm_next, &(args ++ [_]metal.Buffer{dst.recurrent}), v_heads * threads, threads);
+        } else try ws.cmd.dispatch1DWithThreadgroup(p.recurrence_norm, &args, v_heads * threads, threads);
     } else {
         const core = try ws.scratch(rows * value_dim * 2);
         const lanes: u32 = if (ultra) 8 else 4;

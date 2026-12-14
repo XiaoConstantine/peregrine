@@ -91,6 +91,8 @@ kernel void qwen4_ple_gate_bf16(
 }
 
 
+constant bool qwen4_ple_next [[function_constant(5)]];
+
 // hyper[c] += gated[c] + silu(conv[c]): the depthwise conv of normed[c] and
 // the state, as MLX runs nn.Conv1d(dilation 3, groups 8192): its implicit
 // GEMM conv with one input channel, taps as k 0..3 of a 16-wide k tile, two
@@ -104,6 +106,7 @@ kernel void qwen4_ple_conv_bf16(
     device const bfloat *gated [[buffer(3)]],
     device bfloat *hyper [[buffer(4)]],
     constant uint &tokens [[buffer(5)]],
+    device bfloat *next [[buffer(6), function_constant(qwen4_ple_next)]],
     uint tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]])
@@ -149,9 +152,10 @@ kernel void qwen4_ple_conv_bf16(
     }
     simdgroup_barrier(mem_flags::mem_device);
     if (simd_lid == 0) {
+        device bfloat *dst = qwen4_ple_next ? next : state;
         for (uint r = 0; r < QWEN4_PLE_STATE; ++r) {
             const uint src = tokens + r;
-            state[r * QWEN4_PLE_WIDTH + ch] = src < QWEN4_PLE_STATE
+            dst[r * QWEN4_PLE_WIDTH + ch] = src < QWEN4_PLE_STATE
                 ? state[src * QWEN4_PLE_WIDTH + ch]
                 : normed[(src - QWEN4_PLE_STATE) * QWEN4_PLE_WIDTH + ch];
         }

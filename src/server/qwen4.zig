@@ -17,7 +17,6 @@ const Tokenizer = @import("../model/tokenizer.zig").Tokenizer;
 const inventory = @import("../model/qwen4/inventory.zig");
 const weights = @import("../model/qwen4/weights.zig");
 const qwen4 = @import("../model/qwen4/model.zig");
-const ple = @import("../model/qwen4/ple.zig");
 const api_error = @import("../api/error.zig");
 const api_request = @import("../api/request.zig");
 const api_response = @import("../api/response.zig");
@@ -75,8 +74,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     defer library.destroy();
     var w = try weights.Weights.upload(gpa, &device, &queue, repo);
     defer w.deinit(gpa);
-    var model: qwen4.Model = .{ .weights = &w, .embed = try qwen4.Embed.init(repo), .tables = try ple.tables(repo), .pipelines = try qwen4.Pipelines.init(&device, library) };
-    defer model.pipelines.deinit();
+    var model = try qwen4.Model.init(&device, library, &w, repo, std.math.cast(u32, options.max_total_tokens) orelse return error.SequenceTooLong);
+    defer model.deinit();
+    log.info("Qwen4 decode lookup: {s}", .{if (model.resident != null) "GPU" else "CPU"});
     var tok = try Tokenizer.load(gpa, io, model_dir);
     defer tok.deinit();
     api_response.served = api_response.qwen4_35b_a3b;
@@ -541,7 +541,7 @@ pub const Sequence = struct {
                 return g.n < g.out.len and !g.sink.stopped(g.sink.context) and !stop_sequences.generatedEndsWith(g.out[0..g.n], g.stop_tokens);
             }
         } = .{ .out = out, .stop_tokens = stop_tokens, .sink = sink };
-        try model.decode(device, queue, pools, &self.state, self.last, &gen);
+        try model.decodeBounded(device, queue, pools, &self.state, self.last, out.len, &gen);
         return gen.n;
     }
 };

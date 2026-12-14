@@ -47,7 +47,7 @@ fn splitmix(v: u64) u64 {
 
 /// _ngram_multipliers(vocab_size, 3, seed 1234 + 10007 * 0): odd, small
 /// enough that token * multiplier fits in int64.
-const multipliers = blk: {
+pub const multipliers = blk: {
     const half: u64 = ((1 << 63) - 1) / inv.vocab / 2;
     var m: [3]u64 = undefined;
     for (&m, 0..) |*x, i| x.* = 2 * (splitmix(1234 +% gamma *% (i + 1)) % half) + 1;
@@ -109,6 +109,7 @@ pub const Pipelines = struct {
     norm: metal.Pipeline,
     gate: metal.Pipeline,
     conv: metal.Pipeline,
+    conv_next: metal.Pipeline,
     linear: linear.Pipelines,
 
     pub fn init(device: *metal.Device, library: metal.Library) !Pipelines {
@@ -118,9 +119,11 @@ pub const Pipelines = struct {
         errdefer norm.destroy();
         var gate = try device.createPipeline(library, "qwen4_ple_gate_bf16");
         errdefer gate.destroy();
-        var conv = try device.createPipeline(library, "qwen4_ple_conv_bf16");
+        var conv = try device.createPipelineWithBoolConstants(library, "qwen4_ple_conv_bf16", &.{.{ .index = 5, .value = false }});
         errdefer conv.destroy();
-        return .{ .embed = embed, .norm = norm, .gate = gate, .conv = conv, .linear = try linear.Pipelines.init(device, library) };
+        var conv_next = try device.createPipelineWithBoolConstants(library, "qwen4_ple_conv_bf16", &.{.{ .index = 5, .value = true }});
+        errdefer conv_next.destroy();
+        return .{ .embed = embed, .norm = norm, .gate = gate, .conv = conv, .conv_next = conv_next, .linear = try linear.Pipelines.init(device, library) };
     }
 
     pub fn deinit(self: *Pipelines) void {
@@ -128,6 +131,7 @@ pub const Pipelines = struct {
         self.norm.destroy();
         self.gate.destroy();
         self.conv.destroy();
+        self.conv_next.destroy();
         self.linear.deinit();
     }
 };
@@ -153,6 +157,11 @@ pub fn checkRows(p: Pipelines, ple: *const weights.Ple, rows: u32) !void {
 /// hyper[r] += PLE(hyper[r]) for `rows` tokens as one mlx-lm call; `staged`
 /// holds their table rows, token after token. Updates the conv state.
 pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, state: *const State, staged: metal.Buffer, rows: u32, hyper: metal.Buffer) !void {
+    return encodeInto(ws, p, ple, state, null, staged, rows, hyper);
+}
+
+pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, state: *const State, next: ?metal.Buffer, staged: metal.Buffer, rows: u32, hyper: metal.Buffer) !void {
+    if (next) |dst| if (dst.length < conv_state_bytes) return error.OutputBufferTooSmall;
     if (ple.key_proj.out_dim != width or ple.key_proj.in_dim != hidden or ple.value_proj.out_dim != hidden or ple.value_proj.in_dim != hidden or rows == 0)
         return error.InvalidPle;
     if (state.conv.length < conv_state_bytes or hyper.length < rows * width * 2 or staged.length < rows * @sizeOf(Staged)) return error.InputBufferTooSmall;
@@ -177,7 +186,10 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, s
     ws.barrier();
     try rmsNorm(ws, p, gated, ple.norm_conv, normed, rows);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.conv, &.{ normed, state.conv, ple.conv_weight, gated, hyper, try ws.u32buf(rows) }, width * 32, 128);
+    const args = [_]metal.Buffer{ normed, state.conv, ple.conv_weight, gated, hyper, try ws.u32buf(rows) };
+    if (next) |dst| {
+        try ws.cmd.dispatch1DWithThreadgroup(p.conv_next, &(args ++ [_]metal.Buffer{dst}), width * 32, 128);
+    } else try ws.cmd.dispatch1DWithThreadgroup(p.conv, &args, width * 32, 128);
 }
 
 test "the PLE gate sums its dot product as MLX does" {

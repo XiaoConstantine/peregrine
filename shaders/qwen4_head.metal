@@ -4,6 +4,20 @@
 // generate_step): the token's embedding tiled over the 4 hyper streams, and
 // the greedy pick from logprobs = logits - logsumexp(logits), in BF16.
 
+static inline void qwen4_embed_byte(
+    device const uint8_t *w, device const bfloat *scales, device const bfloat *biases,
+    device bfloat *hyper, ulong row, uint i) {
+    const bfloat scale = scales[row * 32 + i / 32];
+    const bfloat bias = biases[row * 32 + i / 32];
+    const uint val = w[row * 1024 + i];
+    for (int j = 0; j < 2; j++) {
+        uint8_t d;
+        d = (val >> (4 * j)) & 0x0f;
+        const bfloat v = scale * d + bias;
+        for (uint s = 0; s < 4; s++) hyper[s * 2048 + i * 2 + j] = v;
+    }
+}
+
 // QuantizedEmbedding (affine_dequantize, 4 bits, group 64) of `count`
 // tokens whose q4 rows were staged in order from the [vocab, 2048] table,
 // row t written to all 4 streams of hyper row t (mx.tile). One thread per
@@ -20,15 +34,52 @@ kernel void qwen4_embed_bf16(
     if (t >= count) return;
     const ulong row = t;
     hyper += t * 4 * 2048;
-    const bfloat scale = scales[row * 32 + i / 32];
-    const bfloat bias = biases[row * 32 + i / 32];
-    const uint val = w[row * 1024 + i];
-    for (int j = 0; j < 2; j++) {
-        uint8_t d;
-        d = (val >> (4 * j)) & 0x0f;
-        const bfloat v = scale * d + bias;
-        for (uint s = 0; s < 4; s++) hyper[s * 2048 + i * 2 + j] = v;
+    qwen4_embed_byte(w, scales, biases, hyper, row, i);
+}
+
+struct Qwen4LookupParams {
+    ulong multipliers[3];
+    uint rows[16];
+    uint offsets[16];
+    uint eos;
+};
+
+// Each SIMD group dequantizes 64 embedding values. The first sixteen
+// also gather one packed PLE row each, in the layout used by prefill.
+// The sampler later fills next[0]. Only this kernel writes next[1..2].
+kernel void qwen4_lookup(
+    device const uint8_t *w [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device const bfloat *biases [[buffer(2)]],
+    device const uint *pw [[buffer(3)]],
+    device const uint *ps [[buffer(4)]],
+    device const uint *pb [[buffer(5)]],
+    device const uint *input [[buffer(6)]],
+    device uint *next [[buffer(7)]],
+    device bfloat *hyper [[buffer(8)]],
+    device uint *staged [[buffer(9)]],
+    constant Qwen4LookupParams &p [[buffer(10)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint id = input[0];
+    qwen4_embed_byte(w, scales, biases, hyper, id, h * 32 + lane);
+    if (h >= 16) return;
+    const uint prev = input[1];
+    if (h == 0 && lane == 0) {
+        next[1] = id;
+        next[2] = prev;
     }
+    // ple.nextRows: eight heads hash bigrams and eight hash trigrams.
+    // No n-gram can look across an EOS.
+    const uint older = prev == p.eos ? p.eos : input[2];
+    ulong mixed = ulong(id) * p.multipliers[0] ^ ulong(prev) * p.multipliers[1];
+    if (h >= 8) mixed ^= ulong(older) * p.multipliers[2];
+    const uint row = p.offsets[h] + uint(mixed % p.rows[h]);
+    staged += h * 18;
+    if (lane < 16) staged[lane] = pw[ulong(row) * 16 + lane];
+    if (lane == 16) staged[16] = ps[row];
+    if (lane == 17) staged[17] = pb[row];
 }
 
 // Preserve MLX's 1024-way loop and its exact two SIMD reductions. The

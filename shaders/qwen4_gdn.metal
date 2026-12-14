@@ -133,6 +133,10 @@ kernel void qwen4_gdn_qk_norm_bf16(
     qwen4_normalize_qk(x, head, eps);
 }
 
+// A command queued ahead of its consumer writes a separate state. If the
+// consumer stops early the completed input state is still usable.
+constant bool qwen4_gdn_next [[function_constant(5)]];
+
 // A single decode row needs no temporal tiling. Each lane convolves
 // the four consecutive channels it will contribute to the RMS reduction.
 kernel void qwen4_gdn_conv_norm(
@@ -141,11 +145,13 @@ kernel void qwen4_gdn_conv_norm(
     device const bfloat4 *taps [[buffer(2)]],
     device bfloat *out [[buffer(3)]],
     constant float &eps [[buffer(4)]],
+    device bfloat *next [[buffer(5), function_constant(qwen4_gdn_next)]],
     uint head [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
     constexpr uint width = QWEN4_GDN_CONV_DIM;
     const uint base = head * QWEN4_GDN_HEAD_DIM + lane * 4;
+    device bfloat *dst = qwen4_gdn_next ? next : state;
     bfloat values[4];
     for (uint i = 0; i < 4; ++i) {
         const uint c = base + i;
@@ -154,7 +160,7 @@ kernel void qwen4_gdn_conv_norm(
         float acc = 0;
         for (uint t = 0; t < 4; ++t) acc += float(in[t]) * w[t];
         values[i] = qwen4_silu(bfloat(acc));
-        for (uint t = 0; t < 3; ++t) state[t * width + c] = in[t + 1];
+        for (uint t = 0; t < 3; ++t) dst[t * width + c] = in[t + 1];
     }
     if (head < 2 * QWEN4_GDN_K_HEADS) qwen4_normalize_qk(values, head, eps);
     for (uint i = 0; i < 4; ++i) out[base + i] = values[i];
@@ -192,6 +198,7 @@ kernel void qwen4_gdn_recurrence(
     device const bfloat *z [[buffer(6), function_constant(qwen4_fuse_norm)]],
     device const bfloat *weight [[buffer(7), function_constant(qwen4_fuse_norm)]],
     constant float &eps [[buffer(8), function_constant(qwen4_fuse_norm)]],
+    device float *next [[buffer(9), function_constant(qwen4_gdn_next)]],
     uint tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simds [[simdgroups_per_threadgroup]],
@@ -215,7 +222,9 @@ kernel void qwen4_gdn_recurrence(
     device const bfloat *q_ = conv + hk_idx * QWEN4_GDN_HEAD_DIM + lane_in_row * values_per_lane;
     device const bfloat *k_ = q_ + QWEN4_GDN_KEY_DIM;
     device const bfloat *v_ = conv + 2 * QWEN4_GDN_KEY_DIM + hv_idx * QWEN4_GDN_HEAD_DIM;
-    device float *s_ = state + (hv_idx * QWEN4_GDN_HEAD_DIM + dv_idx) * QWEN4_GDN_HEAD_DIM + lane_in_row * values_per_lane;
+    const uint offset = (hv_idx * QWEN4_GDN_HEAD_DIM + dv_idx) * QWEN4_GDN_HEAD_DIM + lane_in_row * values_per_lane;
+    device float *s_ = state + offset;
+    device float *dst = qwen4_gdn_next ? next + offset : s_;
 
     threadgroup bfloat core[QWEN4_GDN_HEAD_DIM];
     float st[values_per_lane];
@@ -261,7 +270,7 @@ kernel void qwen4_gdn_recurrence(
         }
     }
 
-    for (int i = 0; i < values_per_lane; ++i) s_[i] = st[i];
+    for (int i = 0; i < values_per_lane; ++i) dst[i] = st[i];
 
     // In single-token mode the whole threadgroup owns one value head.
     if (qwen4_fuse_norm) {

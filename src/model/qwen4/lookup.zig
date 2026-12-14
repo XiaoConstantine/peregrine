@@ -1,0 +1,78 @@
+//! Optional resident copies of the input and n-gram tables. Each command
+//! consumes the previous command's [token, previous, older] and produces
+//! the same triple for its successor, without a host read between them.
+const std = @import("std");
+const metal = @import("../../runtime/metal.zig");
+const inv = @import("inventory.zig");
+const ple = @import("ple.zig");
+
+const Params = extern struct {
+    multipliers: [3]u64,
+    rows: [inv.ngram_heads]u32,
+    offsets: [inv.ngram_heads]u32,
+    eos: u32,
+};
+
+const layout = blk: {
+    var p: Params = .{ .multipliers = ple.multipliers, .rows = undefined, .offsets = undefined, .eos = ple.eos };
+    var total: u32 = 0;
+    for (inv.ngram_table_rows, 0..) |rows, i| {
+        p.rows[i] = @intCast(rows);
+        p.offsets[i] = total;
+        total += @intCast(rows);
+    }
+    break :blk .{ .params = p, .rows = @as(usize, total) };
+};
+
+const sizes = [_]usize{
+    inv.vocab * (inv.hidden / 2),
+    inv.vocab * (inv.hidden / 64 * 2),
+    inv.vocab * (inv.hidden / 64 * 2),
+    layout.rows * 64,
+    layout.rows * 4,
+    layout.rows * 4,
+};
+
+pub const bytes = blk: {
+    var sum: u64 = 0;
+    for (sizes) |n| sum += n;
+    break :blk sum;
+};
+
+pub const Tables = struct {
+    buffers: [sizes.len]metal.Buffer,
+    lookup: metal.Pipeline,
+
+    pub fn init(device: *metal.Device, library: metal.Library, embed: [3][]const u8, tables: *const [inv.ngram_heads]ple.Table) !Tables {
+        var result: Tables = undefined;
+        result.lookup = try device.createPipeline(library, "qwen4_lookup");
+        errdefer result.lookup.destroy();
+        // Allocate all six buffers before paging in any of the tables.
+        for (&result.buffers, sizes, 0..) |*buf, length, i| {
+            errdefer for (result.buffers[0..i]) |*b| b.destroy();
+            buf.* = try device.createSharedBuffer(length);
+        }
+        for (result.buffers[0..3], embed) |buf, src| @memcpy(buf.slice(u8), src);
+        // Concatenate the heads in each resource. Their three columns have
+        // identical row offsets, and the shader only needs three bindings.
+        for (tables, layout.params.offsets) |t, start| {
+            for (result.buffers[3..], [_][]const u8{ t.weight, t.scales, t.biases }, [_]usize{ 64, 4, 4 }) |buf, src, width| {
+                @memcpy(buf.slice(u8)[@as(usize, start) * width ..][0..src.len], src);
+            }
+        }
+        return result;
+    }
+
+    pub fn deinit(self: *Tables) void {
+        for (&self.buffers) |*b| b.destroy();
+        self.lookup.destroy();
+    }
+
+    pub fn encode(self: *const Tables, ws: *metal.Workspace, input: metal.Buffer, next: metal.Buffer, hyper: metal.Buffer) !metal.Buffer {
+        const staged = try ws.scratch(@sizeOf(ple.Staged));
+        const args = self.buffers ++ [_]metal.Buffer{ input, next, hyper, staged, try ws.valueBuf(Params, layout.params) };
+        try ws.cmd.dispatch1DWithThreadgroup(self.lookup, &args, inv.hidden / 2, 32);
+        ws.barrier();
+        return staged;
+    }
+};

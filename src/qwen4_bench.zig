@@ -7,7 +7,6 @@ const safetensors = @import("model/safetensors.zig");
 const inventory = @import("model/qwen4/inventory.zig");
 const weights = @import("model/qwen4/weights.zig");
 const qwen4 = @import("model/qwen4/model.zig");
-const ple = @import("model/qwen4/ple.zig");
 const Tokenizer = @import("model/tokenizer.zig").Tokenizer;
 const Stream = @import("model/qwen4/test_inputs.zig").Stream;
 const Timestamp = std.Io.Timestamp;
@@ -48,13 +47,9 @@ pub fn main(init: std.process.Init) !void {
     defer library.destroy();
     var w = try weights.Weights.upload(gpa, &device, &queue, &repo);
     defer w.deinit(gpa);
-    var model: qwen4.Model = .{
-        .weights = &w,
-        .embed = try qwen4.Embed.init(&repo),
-        .tables = try ple.tables(&repo),
-        .pipelines = try qwen4.Pipelines.init(&device, library),
-    };
-    defer model.pipelines.deinit();
+    var model = try qwen4.Model.init(&device, library, &w, &repo, max_tokens);
+    defer model.deinit();
+    print("Qwen4 decode lookup: {s}\n", .{if (model.resident != null) "GPU" else "CPU"});
     const pool = try arena.create(metal.ScratchPool);
     pool.* = .{};
     defer pool.deinit();
@@ -140,7 +135,7 @@ fn measure(io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.
         if (mode == 0) {
             var t = ids[rows];
             while (try gen.token(try model.step(device, queue, pool, &state, t))) t = gen.out[gen.n - 1];
-        } else try model.decode(device, queue, pools, &state, ids[rows], &gen);
+        } else try model.decodeBounded(device, queue, pools, &state, ids[rows], decode_tokens, &gen);
         const ns = start.durationTo(Timestamp.now(io, .awake)).toNanoseconds();
         if (gen.n != decode_tokens or gen.out[0] != next) return error.InconsistentDecode;
         ms_per_token[mode] = @as(f64, @floatFromInt(ns)) / 1e6 / decode_tokens;
