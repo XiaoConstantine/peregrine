@@ -180,8 +180,6 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, 
     const value = try ws.scratch(rows * hidden * 2);
     const nkey = try ws.scratch(rows * width * 2);
     const query = try ws.scratch(rows * width * 2);
-    const gated = try ws.scratch(rows * width * 2);
-    const normed = try ws.scratch(rows * width * 2);
 
     try ws.cmd.dispatch1D(p.embed, &.{ staged, emb, try ws.u32buf(rows * heads * 64) }, rows * heads * 64);
     try rmsNorm(ws, p, hyper, ple.norm_query, query, rows);
@@ -196,8 +194,12 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, 
     ws.barrier();
     try rmsNorm(ws, p, key, ple.norm_key, nkey, rows);
     ws.barrier();
+    // The gate reads only the normalized key. After the gate has run,
+    // the query buffer is also available through the convolution.
+    const gated = key;
     try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ nkey, query, value, gated }, rows * 4 * 512, 512);
     ws.barrier();
+    const normed = query;
     try rmsNorm(ws, p, gated, ple.norm_conv, normed, rows);
     ws.barrier();
     const tokens = try ws.u32buf(if (batch) 1 else rows);

@@ -139,7 +139,6 @@ pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearA
     const conv = try ws.scratch(rows * conv_dim * 2);
     const g = try ws.scratch(rows * v_heads * 4);
     const beta = try ws.scratch(rows * v_heads * 2);
-    const normed = try ws.scratch(rows * value_dim * 2);
 
     // The output gate is first consumed by the final RMSNorm. On the Ultra
     // a large NAX product can run alongside the scalar FP32 recurrence.
@@ -157,11 +156,14 @@ pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearA
     ws.barrier();
     try ws.cmd.dispatch1DWithThreadgroup(p.qk_norm, &.{ conv, try ws.f32buf(qk_eps) }, rows * 2 * k_heads * 32, 32);
     ws.barrier();
-    const core = try ws.scratch(rows * value_dim * 2);
+    // Convolution finished reading qkv before the barrier. Both of its
+    // buffers are wide enough for the smaller value projection.
+    const core = qkv;
     const lanes: u32 = if (ultra) 8 else 4;
     try ws.cmd.dispatch1DWithThreadgroup(p.recurrence, &.{ conv, g, beta, recurrent_state, core, try ws.u32buf(rows) }, v_heads * head_dim * lanes, if (ultra) 256 else 64);
     if (overlap_z) try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
     ws.barrier();
+    const normed = conv; // Recurrence was the last reader.
     try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(eps) }, rows * v_heads * 32, 32);
     ws.barrier();
     try linear.encodeRows(ws, p.linear, la.out_proj, normed, rows, y);

@@ -789,7 +789,7 @@ pub const Embed = struct {
 /// physical limit: on air64_v27 (20.04 GB working set) a decode command
 /// failed with 19.99 GB tracked and ran at 19.91 GB.
 const decode_reserve = 256 << 20;
-/// A full native prefill chunk currently needs about 283 MiB of scratch.
+/// A full native prefill chunk currently needs about 225 MiB of scratch.
 const prefill_reserve = 512 << 20;
 
 /// Keep a residual in (y, inject) until the next block reads the hyper
