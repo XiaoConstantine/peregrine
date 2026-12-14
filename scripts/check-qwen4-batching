@@ -5,8 +5,10 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
+import socket
+import struct
 from threading import Event
-from time import time_ns
+from time import sleep, time_ns
 
 
 def prompt(text, limit, stream=False, **kwargs):
@@ -17,11 +19,18 @@ def prompt(text, limit, stream=False, **kwargs):
     return data
 
 
-def request(port, data, started=None, disconnect=False):
+def request(port, data, started=None, disconnect=False, half_close=False, reset=False):
     conn = HTTPConnection("127.0.0.1", port, timeout=90)
     try:
         conn.request("POST", "/v1/chat/completions", json.dumps(data),
                      {"Content-Type": "application/json"})
+        if reset:
+            # Give the server a chance to start a cold, multi-chunk prefill.
+            sleep(0.05)
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            return
+        if half_close:
+            conn.sock.shutdown(socket.SHUT_WR)
         r = conn.getresponse()
         if r.status != 200:
             raise RuntimeError((r.status, r.read()[:300]))
@@ -98,6 +107,18 @@ def main():
     assert max(r[2] for r in results[-2:]) == 4096, "expected a 4096-token cache hit"
     assert request(args.port, cases[8])[:2] == reference[8], "post-disconnect mismatch"
     print("All JSON, SSE chunks and usage matched. Prefix reuse and disconnect recovery passed.")
+
+    # A client can finish sending its request and still want the response.
+    # A reset should abandon the prompt before its final snapshot is cached.
+    for i in (11, 12):
+        assert request(args.port, cases[i], half_close=True)[:2] == reference[i]
+    interrupted = prompt(f"Sample {time_ns()}. " + long_prompt, 3, True)
+    request(args.port, interrupted, reset=True)
+    retry = request(args.port, interrupted)
+    assert retry[2] == 0, "reset request populated the prefix cache"
+    warm = request(args.port, interrupted)
+    assert warm[2] == 4096 and retry[:2] == warm[:2], "retry after reset differs"
+    print("Half-closed clients received JSON and SSE. Reset left no cached prefix.")
 
     if not args.serial:
         # A cold prefill can take many times as long as a short generation.

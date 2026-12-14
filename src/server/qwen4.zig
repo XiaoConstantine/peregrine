@@ -125,7 +125,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
 
 fn connectionWorker(stream: net.Stream, ctx: *Context) void {
     defer ctx.connection_slots.post(ctx.io);
-    handleConnection(stream, ctx) catch |e| log.warn("connection error: {}", .{e});
+    handleConnection(stream, ctx) catch |e| switch (e) {
+        error.ConnectionResetByPeer => {},
+        else => log.warn("connection error: {}", .{e}),
+    };
 }
 
 fn handleConnection(stream: net.Stream, ctx: *Context) !void {
@@ -143,11 +146,11 @@ fn handleConnection(stream: net.Stream, ctx: *Context) !void {
             error.HttpConnectionClosing => return,
             else => return e,
         };
-        try serveRequest(&req, ctx);
+        try serveRequest(&req, ctx, s.socket.handle);
     }
 }
 
-fn serveRequest(req: *http.Server.Request, ctx: *Context) !void {
+fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t) !void {
     const gpa = ctx.gpa;
     const t = req.head.target;
     const path = t[0 .. std.mem.indexOfScalar(u8, t, '?') orelse t.len];
@@ -189,8 +192,8 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context) !void {
         return errors.respondRequestError(gpa, req, ctx.caps(), e);
     };
     defer params.deinit(gpa);
-    chat(req, ctx, &params) catch |e| switch (e) {
-        error.WriteFailed => return e,
+    chat(req, ctx, &params, socket) catch |e| switch (e) {
+        error.WriteFailed, error.ConnectionResetByPeer => return e,
         else => return errors.respondGenError(gpa, req, ctx.caps(), e),
     };
 }
@@ -411,7 +414,7 @@ const Output = struct {
     }
 };
 
-fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.ChatParams) !void {
+fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.ChatParams, socket: std.posix.fd_t) !void {
     const gpa = ctx.gpa;
     const ids = try ctx.tok.encode(gpa, params.prompt);
     defer gpa.free(ids);
@@ -433,7 +436,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     defer out.deinit();
 
     // A refusal during admission or prefill is still a plain HTTP error.
-    var job: batch.Request = .{ .engine = &ctx.engine, .ids = ids, .out = gen, .stop_tokens = stop_tokens };
+    var job: batch.Request = .{ .engine = &ctx.engine, .socket = socket, .ids = ids, .out = gen, .stop_tokens = stop_tokens };
     out.cached = try job.submit();
     defer job.close();
 
@@ -453,7 +456,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     var stream = try req.respondStreaming(&body_buf, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &api_response.sse_ct } });
     out.sse = .{ .stream = &stream, .metadata = metadata };
     streamChat(&out, &job, params.stream_include_usage) catch |e| {
-        if (e == error.WriteFailed) return e;
+        if (e == error.WriteFailed or e == error.ConnectionResetByPeer) return e;
         try api_response.writeSseError(&stream, e);
     };
     try api_response.writeSseDone(&stream);

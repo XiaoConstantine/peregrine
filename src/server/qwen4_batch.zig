@@ -116,7 +116,12 @@ pub const Sequence = struct {
         if (boundary > state.pos and boundary <= cache.budget) {
             try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos .. boundary + 1], progress);
             if (cache.makeRoom(gpa, ids[0..boundary])) {
-                if (state.snapshotInterleaved(gpa, progress)) |snap| cache.insert(gpa, ids[0..boundary], snap) else |_| {}
+                if (state.snapshotInterleaved(gpa, progress)) |snap| {
+                    cache.insert(gpa, ids[0..boundary], snap);
+                } else |err| {
+                    // An unavailable cache entry is optional. Cancellation is final.
+                    if (err != error.OutOfMemory) return err;
+                }
             }
         }
         try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos..], progress);
@@ -157,6 +162,7 @@ const Generation = struct {
 /// the worker writes out, and it never changes a published prefix.
 pub const Request = struct {
     engine: *Engine,
+    socket: std.posix.fd_t,
     ids: []const u32,
     out: []u32,
     stop_tokens: []const []const u32,
@@ -167,6 +173,17 @@ pub const Request = struct {
     cancelled: bool = false,
     done: bool = false,
     failure: ?anyerror = null,
+
+    /// The connection thread owns the socket until this request retires.
+    /// On Darwin, polling for reads also reports HUP for a write half-close.
+    /// Watch only the write side so clients can still receive their response.
+    /// Never read from the socket here. It can already hold the next request.
+    fn checkConnection(self: *const Request) error{ConnectionResetByPeer}!void {
+        const P = std.posix.POLL;
+        var fds = [_]std.posix.pollfd{.{ .fd = self.socket, .events = P.OUT, .revents = 0 }};
+        _ = std.posix.poll(&fds, 0) catch return;
+        if (fds[0].revents & (P.HUP | P.ERR | P.NVAL) != 0) return error.ConnectionResetByPeer;
+    }
 
     pub fn submit(self: *Request) !u32 {
         if (self.out.len == 0) return error.EmptyInput;
@@ -197,6 +214,8 @@ pub const Request = struct {
                 return n;
             }
             while (n < end) {
+                // A JSON response may go thousands of tokens without a write.
+                if (n % 16 == 0) try self.checkConnection();
                 n += 1;
                 try sink.emit(sink.context, self.out[0..n]);
                 if (sink.stopped(sink.context)) {
@@ -277,7 +296,10 @@ const Slot = struct {
                 // A serial fallback owns the worker until it finishes. Keep
                 // this prompt prefilled and out of the batch while older
                 // streams finish and release their rolling state first.
-                while (rounds.hasStreams()) rounds.step();
+                while (rounds.hasStreams()) {
+                    try self.job.checkConnection();
+                    rounds.step();
+                }
                 return self.runAlone(e);
             },
             else => return err,
@@ -368,24 +390,36 @@ const Rounds = struct {
         self.drain();
         self.pending = next;
     }
+};
+
+const Admission = struct {
+    rounds: *Rounds,
+    job: *const Request,
+
+    // The last submitted group may have been in flight for an entire chunk.
+    pub fn afterPrefillChunk(self: Admission) !void {
+        try self.job.checkConnection();
+    }
 
     /// Check after each group of layers. Copying tens of megabytes of
     /// cache on the CPU can hide a full independent round on the GPU.
-    pub fn afterCacheCopy(self: *Rounds, before: usize, after: usize) void {
+    pub fn afterCacheCopy(self: Admission, before: usize, after: usize) !void {
+        try self.job.checkConnection();
         const interval = 64 << 20;
-        if (after / interval != before / interval) self.step();
+        if (after / interval != before / interval) self.rounds.step();
     }
 
     /// Put up to five decode rounds near the centers of equal stretches
     /// of prefill work. Submit the next group before waiting on each round.
-    pub fn afterPrefillGroup(self: *Rounds, rows: u32, done: usize, groups: usize) void {
+    pub fn afterPrefillGroup(self: Admission, rows: u32, done: usize, groups: usize) !void {
+        try self.job.checkConnection();
         // Give active streams a turn while the CPU prepares the next
         // chunk, including any prefix snapshot.
-        if (done == groups and rows == qwen4.snapshot_step) return self.step();
-        if (done == groups or rows < 128) return self.drain();
+        if (done == groups and rows == qwen4.snapshot_step) return self.rounds.step();
+        if (done == groups or rows < 128) return self.rounds.drain();
         const rounds = 1 + rows / 512;
         const end = done * rounds + groups / 2;
-        if (end / groups != (end - rounds) / groups) self.step() else self.drain();
+        if (end / groups != (end - rounds) / groups) self.rounds.step() else self.rounds.drain();
     }
 };
 
@@ -467,8 +501,14 @@ pub const Engine = struct {
             // between groups of prefill layers, using separate scratch.
             if (empty) |entry| {
                 if (self.take(busy, &scratch)) |job| {
+                    job.checkConnection() catch |err| {
+                        job.finish(err);
+                        rounds.step();
+                        continue;
+                    };
                     rounds.drain();
-                    const seq = Sequence.startInterleaved(self.gpa, self.model, self.device, self.queue, &scratch, &self.cache, job.ids, @intCast(job.out.len), &rounds) catch |err| {
+                    const admission = Admission{ .rounds = &rounds, .job = job };
+                    const seq = Sequence.startInterleaved(self.gpa, self.model, self.device, self.queue, &scratch, &self.cache, job.ids, @intCast(job.out.len), admission) catch |err| {
                         scratch.deinit();
                         job.finish(err);
                         rounds.step();

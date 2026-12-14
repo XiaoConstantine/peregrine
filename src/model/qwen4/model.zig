@@ -203,8 +203,9 @@ pub const State = struct {
     /// long host copy need not block unrelated streams on the same worker.
     pub fn snapshotInterleaved(self: *const State, gpa: std.mem.Allocator, progress: anytype) !Snapshot {
         const bytes = try gpa.alloc(u8, snapshotBytes(self.pos));
+        errdefer gpa.free(bytes);
         var w: usize = 0;
-        self.copyPersistent(bytes, &w, .save, progress);
+        try self.copyPersistent(bytes, &w, .save, progress);
         std.debug.assert(w == bytes.len);
         return .{ .pos = self.pos, .history = self.ple.history, .bytes = bytes };
     }
@@ -221,11 +222,11 @@ pub const State = struct {
         self.pos = snap.pos;
         self.ple.history = snap.history;
         var r: usize = 0;
-        self.copyPersistent(snap.bytes, &r, .load, progress);
+        try self.copyPersistent(snap.bytes, &r, .load, progress);
         std.debug.assert(r == snap.bytes.len);
     }
 
-    fn copyPersistent(self: *const State, bytes: []u8, at: *usize, dir: enum { save, load }, progress: anytype) void {
+    fn copyPersistent(self: *const State, bytes: []u8, at: *usize, dir: enum { save, load }, progress: anytype) !void {
         const move = struct {
             fn f(host: []u8, i: *usize, buf: []u8, d: @TypeOf(dir)) void {
                 const h = host[i.*..][0..buf.len];
@@ -247,7 +248,7 @@ pub const State = struct {
                     move(bytes, at, b.slice(u8)[h * c.capacity * row ..][0 .. self.pos * row], dir);
                 };
                 for ([_]metal.Buffer{ c.index_keys, c.index_values }) |b| move(bytes, at, b.slice(u8)[0 .. self.pos * attention.index_dim * 2], dir);
-                if (@TypeOf(progress) != void) progress.afterCacheCopy(previous, at.*);
+                if (@TypeOf(progress) != void) try progress.afterCacheCopy(previous, at.*);
                 previous = at.*;
             },
         };
@@ -418,9 +419,10 @@ pub const Model = struct {
         return self.prefillInterleaved(device, queue, &pool, s, ids, {});
     }
 
-    /// Notify progress.afterPrefillGroup(rows, submitted, total) after
-    /// submitting each group. Other work on the queue must have separate
-    /// state and scratch. Chunk boundaries and reduction order stay fixed.
+    /// Call progress.afterPrefillGroup(rows, submitted, total) on submission
+    /// and progress.afterPrefillChunk() after the entire chunk completes.
+    /// If either fails, drain committed groups before returning. Concurrent
+    /// work needs its own state and scratch. Reduction order stays fixed.
     /// The caller may reuse the pool once all groups have retired on return.
     pub fn prefillInterleaved(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32, progress: anytype) !void {
         try self.checkPrefill(s, ids);
@@ -429,6 +431,7 @@ pub const Model = struct {
         while (rest.len > 1) {
             const n: u32 = @intCast(@min(prefill_step, rest.len - 1));
             try self.prefillChunk(device, queue, pool, s, rest[0..n], progress);
+            if (@TypeOf(progress) != void) try progress.afterPrefillChunk();
             rest = rest[n..];
         }
     }
@@ -512,13 +515,16 @@ pub const Model = struct {
                 pending[submitted] = ws.cmd.commit();
                 submitted += 1;
                 ws.cmd = next;
-                if (@TypeOf(progress) != void) progress.afterPrefillGroup(rows, submitted, inv.num_layers / group);
+                if (@TypeOf(progress) != void) try progress.afterPrefillGroup(rows, submitted, inv.num_layers / group);
             }
         }
         // Keep the worker free to publish the last decode while the GPU
         // runs the final group. The caller owns the pool until all are done.
         var last = ws.commitPooled();
-        if (@TypeOf(progress) != void) progress.afterPrefillGroup(rows, submitted + 1, submitted + 1);
+        if (@TypeOf(progress) != void) {
+            errdefer last.wait() catch {};
+            try progress.afterPrefillGroup(rows, submitted + 1, submitted + 1);
+        }
         try last.wait();
         // A successful last command does not report earlier failures.
         while (submitted != 0) {
