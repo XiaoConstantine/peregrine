@@ -56,6 +56,7 @@ const Native = struct {
     wide: metal.Pipeline,
     pv: metal.Pipeline,
     scores: metal.Pipeline,
+    rank: metal.Pipeline,
     /// Indexed by query and key alignment to 64 and 32, respectively.
     fused: [4]metal.Pipeline,
 
@@ -68,6 +69,8 @@ const Native = struct {
         errdefer pv.destroy();
         var scores = try device.createPipeline(library, "qwen4_index_scores_nax");
         errdefer scores.destroy();
+        var rank = try device.createPipeline(library, "qwen4_index_rank");
+        errdefer rank.destroy();
         var fused: [4]metal.Pipeline = undefined;
         for (&fused, 0..) |*f, i| {
             errdefer for (fused[0..i]) |*done| done.destroy();
@@ -77,10 +80,11 @@ const Native = struct {
                 .{ .index = 302, .value = false },      .{ .index = 303, .value = false },
             }, &.{.{ .index = 304, .value = 0 }});
         }
-        return .{ .qk = qk, .wide = wide, .pv = pv, .scores = scores, .fused = fused };
+        return .{ .qk = qk, .wide = wide, .pv = pv, .scores = scores, .rank = rank, .fused = fused };
     }
 
     fn deinit(self: *Native) void {
+        self.rank.destroy();
         self.qk.destroy();
         self.wide.destroy();
         self.pv.destroy();
@@ -411,7 +415,13 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, sa: *const weights.Sparse
         ws.barrier();
         for (streams, 0..) |s, i| {
             const dst = picked[i] orelse continue;
-            try selectBlocks(ws, p, scores[i].?, dst, (s.pos + 1) / 4, s.pos, 0, 1);
+            const n = (s.pos + 1) / 4;
+            // Ranking spends more comparisons to spread one decode row
+            // over many cores. Bound that work as the batch or context
+            // grows. Prefill still sorts and masks its multi-query rows.
+            if (p.native != null and n <= 2048 / count) {
+                try rankBlocks(ws, p.native.?.rank, scores[i].?, dst, n, s.pos);
+            } else try selectBlocks(ws, p, scores[i].?, dst, n, s.pos, 0, 1);
         }
         ws.barrier();
     }
@@ -492,6 +502,11 @@ fn scoreBlocks(ws: *metal.Workspace, p: Pipelines, iq: metal.Buffer, keys: metal
     } else {
         try ws.cmd.dispatchThreadgroups3D(p.scores, &score_args, .{ .x = count * tiles }, .{ .x = 128 });
     }
+}
+
+fn rankBlocks(ws: *metal.Workspace, rank: metal.Pipeline, scores: metal.Buffer, picked: metal.Buffer, n: u32, pos: u32) !void {
+    std.debug.assert(n >= index_budget / 4 and n == (pos + 1) / 4);
+    try ws.cmd.dispatch1DWithThreadgroup(rank, &.{ scores, picked, try ws.u32buf(n), try ws.u32buf(pos) }, n * 32, 32);
 }
 
 fn selectBlocks(ws: *metal.Workspace, p: Pipelines, scores: metal.Buffer, picked: metal.Buffer, n: u32, pos: u32, first: u32, count: u32) !void {
@@ -887,6 +902,8 @@ test "sparse top-k preserves increasing block order across radix and tie boundar
     defer library.destroy();
     var select = try device.createPipeline(library, "qwen4_index_select");
     defer select.destroy();
+    var rank = try device.createPipeline(library, "qwen4_index_rank");
+    defer rank.destroy();
     if (select.maxThreads() < 1024) return error.SkipZigTest;
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
@@ -895,7 +912,7 @@ test "sparse top-k preserves increasing block order across radix and tie boundar
             return scores[a] > scores[b] or (scores[a] == scores[b] and a < b);
         }
     }.better;
-    for ([_]u32{ 1023, 1024, 1025, 4097, 8192 }) |n| {
+    for ([_]u32{ 513, 514, 1023, 1024, 1025, 2048, 2049, 4097, 8192 }) |n| {
         // An all-zero cutoff, ties across SIMD groups, and a unique cutoff.
         const queries = 3;
         const pos = n * 4 - queries;
@@ -919,6 +936,21 @@ test "sparse top-k preserves increasing block order across radix and tie boundar
             for (indices[0..complete], 0..) |*idx, i| idx.* = @intCast(i);
             std.mem.sort(u32, indices[0..complete], scores.slice(f32)[r * n ..][0..n], order);
             const result = picked.slice(u32)[r * sparse_stride ..][0..sparse_stride];
+            if (complete <= 2048) {
+                // A decode scores just the complete blocks of this query.
+                // Check ties (including signed zeros), padding and the
+                // current partial block against the multi-query selector.
+                var one = try device.createSharedBuffer(complete * 4);
+                defer one.destroy();
+                @memcpy(one.slice(f32), scores.slice(f32)[r * n ..][0..complete]);
+                if (r == 0) one.slice(f32)[0] = -0.0;
+                var ranked = try device.createSharedBuffer(sparse_stride * 4);
+                defer ranked.destroy();
+                var single = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+                try rankBlocks(&single, rank, one, ranked, @intCast(complete), @intCast(pos + r));
+                try single.commitAndWait();
+                try std.testing.expectEqualSlices(u32, result, ranked.slice(u32));
+            }
             for (0..index_budget) |j| {
                 try std.testing.expectEqual(indices[j / 4] * 4 + j % 4, result[j]);
             }

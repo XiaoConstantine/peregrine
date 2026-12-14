@@ -518,6 +518,32 @@ static ulong qwen4_index_key(device const float *scores, uint i, uint complete)
     return (ulong(bits) << 32) | ulong(~i);
 }
 
+// For a short decode row, rank complete blocks in parallel. A group
+// counts how many keys precede its block. The low half of the selection
+// key breaks ties by increasing block index, so all stores are disjoint.
+kernel void qwen4_index_rank(
+    device const float *scores [[buffer(0)]],
+    device uint *rows [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    constant uint &pos [[buffer(3)]],
+    uint block [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (block < 8) {
+        const uint i = block * 32 + lane;
+        const uint token = n * 4 + i;
+        rows[2048 + i] = token <= pos ? token : ~0u;
+    }
+    const uint score = uint(qwen4_index_key(scores, block, n) >> 32);
+    uint before = 0;
+    for (uint i = lane; i < n; i += 32) {
+        const uint other = uint(qwen4_index_key(scores, i, n) >> 32);
+        before += uint(other > score || (other == score && i < block));
+    }
+    const uint rank = simd_sum(before);
+    if (rank < 512 && lane < 4) rows[rank * 4 + lane] = block * 4 + lane;
+}
+
 // A 1024-thread group sorts one row by descending (score, ~block).
 // Comparisons within a SIMD group need no threadgroup memory or barriers.
 // Both halves sort independently when count is 512.
