@@ -467,6 +467,18 @@ pub const ScratchPool = struct {
         }
     }
 
+    /// Sum the capacities of all retained Metal buffers, including slots
+    /// that were not used by the last command.
+    pub fn retainedBytes(self: *const ScratchPool) usize {
+        var bytes: usize = 0;
+        inline for (.{ &self.buffers, &self.constants }) |slots| {
+            for (slots) |slot| if (slot) |b| {
+                bytes += b.length;
+            };
+        }
+        return bytes;
+    }
+
     fn getScratch(self: *ScratchPool, device: *Device, index: usize, length: usize) Error!Buffer {
         return getFromSlots(&self.buffers, device, index, length, .private);
     }

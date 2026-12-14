@@ -413,21 +413,22 @@ pub const Model = struct {
     /// Its scratch is freed on return, so the decode pool keeps only
     /// one-token buffers.
     pub fn prefill(self: *const Model, device: *metal.Device, queue: *metal.Queue, s: *State, ids: []const u32) !void {
-        return self.prefillInterleaved(device, queue, s, ids, {});
+        var pool: metal.ScratchPool = .{};
+        defer pool.deinit();
+        return self.prefillInterleaved(device, queue, &pool, s, ids, {});
     }
 
     /// Notify progress.afterPrefillGroup(rows, submitted, total) after
     /// submitting each group. Other work on the queue must have separate
     /// state and scratch. Chunk boundaries and reduction order stay fixed.
-    pub fn prefillInterleaved(self: *const Model, device: *metal.Device, queue: *metal.Queue, s: *State, ids: []const u32, progress: anytype) !void {
+    /// The caller may reuse the pool once all groups have retired on return.
+    pub fn prefillInterleaved(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32, progress: anytype) !void {
         try self.checkPrefill(s, ids);
         if (ids.len <= 1) return;
-        var pool: metal.ScratchPool = .{};
-        defer pool.deinit();
         var rest = ids;
         while (rest.len > 1) {
             const n: u32 = @intCast(@min(prefill_step, rest.len - 1));
-            try self.prefillChunk(device, queue, &pool, s, rest[0..n], progress);
+            try self.prefillChunk(device, queue, pool, s, rest[0..n], progress);
             rest = rest[n..];
         }
     }
@@ -1016,7 +1017,9 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
         if (pos == 5 or pos == 2050) prompt[pos - 3] = ple.eos;
         c.state = try model.initState(device, pos + 16);
         errdefer c.state.deinit();
-        try model.prefill(device, queue, &c.state, prompt);
+        // Reuse one pool across prompt lengths as the server does.
+        // The CPU reference still starts with cold scratch every time.
+        try model.prefillInterleaved(device, queue, &pools[0], &c.state, prompt, {});
         c.serial = try cpu.initState(device, pos + 16);
         errdefer c.serial.deinit();
         try cpu.prefill(device, queue, &c.serial, prompt);
@@ -1025,6 +1028,9 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
         c.stream = try DecodeStream.init(device, &c.state, c.token);
         initialized += 1;
     }
+    try std.testing.expect(pools[0].retainedBytes() > 0);
+    pools[0].deinit();
+    try std.testing.expectEqual(@as(usize, 0), pools[0].retainedBytes());
     try std.testing.expectError(error.DuplicateStream, model.submitBatch(device, queue, &pools[0], &.{ &cases[0].stream, &cases[0].stream }));
     const rounds = [_][]const usize{
         &.{ 0, 3 },             &.{ 2, 0, 1, 3 }, &.{ 3, 2, 6, 4, 5, 0, 7, 1 },

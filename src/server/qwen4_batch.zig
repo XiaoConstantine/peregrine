@@ -98,10 +98,12 @@ pub const Sequence = struct {
     /// 2048-token boundary to snapshot it. Refuses before any response when
     /// the GPU cannot hold it or a route is not ported.
     pub fn start(gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, cache: *PrefixCache, ids: []const u32, max_new: u32) !Sequence {
-        return startInterleaved(gpa, model, device, queue, cache, ids, max_new, {});
+        var scratch: metal.ScratchPool = .{};
+        defer scratch.deinit();
+        return startInterleaved(gpa, model, device, queue, &scratch, cache, ids, max_new, {});
     }
 
-    fn startInterleaved(gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, cache: *PrefixCache, ids: []const u32, max_new: u32, progress: anytype) !Sequence {
+    fn startInterleaved(gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, scratch: *metal.ScratchPool, cache: *PrefixCache, ids: []const u32, max_new: u32, progress: anytype) !Sequence {
         if (ids.len == 0) return error.EmptyInput;
         if (ids[ids.len - 1] >= inventory.vocab) return error.InvalidToken;
         var state = try model.initState(device, std.math.cast(u32, ids.len + max_new) orelse return error.SequenceTooLong);
@@ -112,12 +114,12 @@ pub const Sequence = struct {
         try model.checkPrefill(&state, ids[state.pos..]);
         const boundary = (ids.len - 1) / qwen4.snapshot_step * qwen4.snapshot_step;
         if (boundary > state.pos and boundary <= cache.budget) {
-            try model.prefillInterleaved(device, queue, &state, ids[state.pos .. boundary + 1], progress);
+            try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos .. boundary + 1], progress);
             if (cache.makeRoom(gpa, ids[0..boundary])) {
                 if (state.snapshotInterleaved(gpa, progress)) |snap| cache.insert(gpa, ids[0..boundary], snap) else |_| {}
             }
         }
-        try model.prefillInterleaved(device, queue, &state, ids[state.pos..], progress);
+        try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos..], progress);
         return .{ .state = state, .last = ids[ids.len - 1], .cached = cached };
     }
 
@@ -411,19 +413,28 @@ pub const Engine = struct {
 
     /// Leave the oldest request queued if it fits alone but needs a running
     /// sequence to release memory. Only an idle worker waits here.
-    fn take(self: *Engine, busy: bool) ?*Request {
+    fn take(self: *Engine, busy: bool, scratch: *metal.ScratchPool) ?*Request {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         while (self.head == null and !busy and !self.stopping) self.ready.waitUncancelable(self.io, &self.mutex);
         const job = self.head orelse return null;
         const capacity: u32 = @intCast(job.ids.len + job.out.len);
-        if (busy and capacity <= self.model.maxCapacity(self.device) and !self.model.canCoexist(self.device, capacity)) return null;
+        if (self.model.resident != null and !self.model.canCoexist(self.device, capacity)) {
+            // Cached scratch must never delay a request or reduce the
+            // capacity of an otherwise idle server.
+            scratch.deinit();
+            if (busy and capacity <= self.model.maxCapacity(self.device) and !self.model.canCoexist(self.device, capacity)) return null;
+        }
         self.head = job.next;
         if (self.head == null) self.tail = null;
         return job;
     }
 
     fn run(self: *Engine) void {
+        // Prefill and decode can be in flight together. Only the next
+        // prefill can reuse these buffers, after the last group completes.
+        var scratch: metal.ScratchPool = .{};
+        defer scratch.deinit();
         var slots: [qwen4.max_batch]?Slot = @splat(null);
         const active = slots[0..self.limit()];
         var rounds: Rounds = .{ .engine = self, .active = active };
@@ -439,13 +450,17 @@ pub const Engine = struct {
             // Admit one prompt in FIFO order. Existing streams keep running
             // between groups of prefill layers, using separate scratch.
             if (empty) |entry| {
-                if (self.take(busy)) |job| {
+                if (self.take(busy, &scratch)) |job| {
                     rounds.drain();
-                    const seq = Sequence.startInterleaved(self.gpa, self.model, self.device, self.queue, &self.cache, job.ids, @intCast(job.out.len), &rounds) catch |err| {
+                    const seq = Sequence.startInterleaved(self.gpa, self.model, self.device, self.queue, &scratch, &self.cache, job.ids, @intCast(job.out.len), &rounds) catch |err| {
+                        scratch.deinit();
                         job.finish(err);
                         rounds.step();
                         continue;
                     };
+                    // Retain at most one full native chunk's reusable buffers.
+                    // Give them back on the smaller CPU-lookup working set.
+                    if (self.model.resident == null or scratch.retainedBytes() > 256 << 20) scratch.deinit();
                     rounds.drain();
                     entry.* = .{
                         .job = job,
