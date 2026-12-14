@@ -64,6 +64,14 @@ at each length.
 | 2,048 | 262.9 | 190.3 | 1,505.8 | 283.0 |
 | 4,096 | 529.1 | 390.2 | 1,533.8 | 283.0 |
 
+### Submitting prefill in layer groups
+
+In a separate run with seven timed samples, submitting every four layers
+cut median prefill from 8.13 to 6.37 ms at one row, 33.18 to 31.10 ms at
+128 rows and 188.92 to 184.53 ms at 2,048 rows. The control was
+`fdb5fd6`. Peak temporary bytes and the first and final logits digests
+matched at all six lengths tested (1, 16, 128, 512, 2,048 and 4,096).
+
 ### Original compatibility build
 
 The original build was `67cbb6d` with the benchmark target and the thread
@@ -120,9 +128,12 @@ would require 8.45 ms. These runs reached 187.8 ms.
 - The GPU counts and groups expert assignments in parallel. For grouped
   products, a tile reads token rows directly, computes gate and up
   projections together, and applies SwiGLU after rounding both to BF16.
-- Each chunk uses one command buffer. Barriers allow private buffers to
-  be reused across stages without overwriting live data. The next block
-  applies its incoming residual while normalizing the hidden state.
+- On M5 Ultra each chunk uses one command buffer per group of three GDN
+  layers and one attention layer. The CPU can encode subsequent groups
+  while the GPU runs the first. The groups share a scratch pool and
+  immutable scalar bindings. Each chunk waits for all groups before the
+  next chunk or a snapshot. The next block applies its incoming residual
+  while normalizing the hidden state.
 - The last prefill layer writes the key, value and two index caches and
   stops there. Its attention output and expert output have no later
   consumer. The final prompt token still takes the full decode path.

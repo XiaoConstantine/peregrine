@@ -5,8 +5,8 @@
 //! one before runs. Both run the embedding tiled to 4 hyper streams,
 //! 40 layers of hyper mix, GDN or sparse attention, inject, hyper mix, MoE,
 //! inject (PLE first on its layer); a step then adds the final mixer,
-//! lm_head, and argmax of logits - logsumexp(logits). Each decode step or
-//! prefill chunk is one command buffer.
+//! lm_head, and argmax of logits - logsumexp(logits). Each decode step
+//! uses one command buffer. Ultra prefill submits four layers at a time.
 
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
@@ -340,18 +340,37 @@ pub const Model = struct {
         }
         defer for (&rows_bufs) |*b| b.destroy();
         const h, const x, const y, const inject = rows_bufs;
-        // Submit a whole chunk at once. Only the explicit row buffers and
-        // model state cross stage boundaries, so PLE, hyper, GDN, attention
-        // and MoE can reuse the same private buffers.
+        // Submit each group of three GDN layers and one attention layer on
+        // Ultra so the GPU can start while the CPU encodes the rest. Keep
+        // one workspace for the chunk. All scalar bindings stay immutable,
+        // and Metal tracks dependencies on the same queue's private buffers.
+        const group: usize = if (self.pipelines.linear.family.m5Ultra()) 4 else inv.num_layers;
+        var pending: [inv.num_layers / 4 - 1]metal.PendingCommandBuffer = undefined;
+        var submitted: usize = 0;
+        errdefer for (pending[0..submitted]) |*cmd| cmd.wait() catch {};
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, pool);
         ws.reuse_scalars = true;
         ws.recycle_intermediates = true;
         {
             errdefer ws.abort();
             try encodeEmbed(&ws, self.pipelines, embed_rows, rows, h);
-            try encodeLayers(&ws, self.pipelines, self.weights, s, .prefill, rows, staged, h, x, y, inject);
+            var first: usize = 0;
+            while (true) : (first += group) {
+                const end = first + group;
+                try encodeLayers(&ws, self.pipelines, self.weights, s, .prefill, first, end, rows, staged, h, x, y, inject);
+                if (end == inv.num_layers) break;
+                const next = try queue.beginConcurrentCommandBuffer();
+                pending[submitted] = ws.cmd.commit();
+                submitted += 1;
+                ws.cmd = next;
+            }
         }
         try ws.commitAndWait();
+        // A successful last command does not report earlier failures.
+        while (submitted != 0) {
+            submitted -= 1;
+            try pending[submitted].wait();
+        }
         s.pos += rows;
     }
 
@@ -424,7 +443,7 @@ pub const Model = struct {
 /// before commit.
 fn encode(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, rows: [3]metal.Buffer, staged_buf: metal.Buffer) !void {
     try encodeEmbed(ws, p, rows, 1, s.hyper);
-    try encodeLayers(ws, p, w, s, .decode, 1, staged_buf, s.hyper, s.x, s.y, s.inject);
+    try encodeLayers(ws, p, w, s, .decode, 0, inv.num_layers, 1, staged_buf, s.hyper, s.x, s.y, s.inject);
     ws.barrier();
     try linear.encode(ws, p.linear, w.lm_head, s.x, s.logits);
     ws.barrier();
@@ -486,12 +505,12 @@ const decode_reserve = 256 << 20;
 
 /// Keep a residual in (y, inject) until the next block reads the hyper
 /// state. Only PLE needs it applied separately, before the next mixer.
-fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, comptime mode: enum { prefill, decode }, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
+fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, comptime mode: enum { prefill, decode }, first: usize, end: usize, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
     const residual: hyper.Residual = .{ .y = y, .inject = inject };
     const last = inv.num_layers - 1;
     comptime std.debug.assert(inv.ple_layer < 4 and inv.num_layers % 4 == 0 and !inv.isLinear(last));
     var group_mark: ?usize = null;
-    for (&w.layers, &s.layers, 0..) |*layer, *ls, i| {
+    for (w.layers[first..end], s.layers[first..end], first..) |*layer, *ls, i| {
         if (layer.ple) |*pl| {
             if (i != 0) {
                 try hyper.encodeInject(ws, p.hyper, rows, h, y, inject);
