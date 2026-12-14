@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# The checkpoint revision Peregrine's Qwen4 port is tested against.
+readonly MODEL=mlx-community/Qwen4-35B-A3B-4bit-text
+readonly REVISION=a273992c21ffb7ce7fdfd67c360a6497d5bb364f
+readonly ZIG_VERSION=0.16.0
+readonly CACHE="$HOME/.cache/peregrine"
+
+usage() {
+  cat >&2 <<EOF
+usage:
+  scripts/run-qwen4 [serve] [--repo DIR] [--host HOST] [--port PORT] [--setup-only] [--dry-run] [SERVE_FLAGS...]
+
+Sets up what is missing, builds ReleaseFast, and serves Qwen4-35B-A3B on an
+OpenAI-compatible API at http://HOST:PORT/v1 (model qwen4-35b-a3b-4bit).
+
+Setup, each step only when needed:
+  zig:        Zig $ZIG_VERSION from PATH, else downloaded to $CACHE/
+  metal:      the Metal toolchain (xcodebuild -downloadComponent MetalToolchain)
+  checkpoint: \$PEREGRINE_QWEN4_REPO, --repo, or $MODEL at
+              revision $REVISION in the Hugging Face cache, downloaded with
+              the hf CLI (installed into $CACHE/venv if missing); about 20 GB
+
+Defaults:
+  host:              127.0.0.1
+  port:              8080
+  serve total tokens: 32768 (the startup log prints how many fit this GPU)
+  serve default out: 512
+  serve max output:  4096
+  prefix cache:      24576 snapshot tokens
+
+Other flags, such as --max-total-tokens N or --prefix-cache-tokens N, are
+passed to 'peregrine serve' and override the defaults.
+EOF
+}
+
+die() {
+  printf 'peregrine: %s\n' "$*" >&2
+  exit 2
+}
+
+say() {
+  printf 'peregrine: %s\n' "$*" >&2
+}
+
+repo_root() {
+  local script_dir
+  script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  cd -- "$script_dir/.." && pwd
+}
+
+ensure_zig() {
+  if command -v zig >/dev/null && [[ "$(zig version)" == "$ZIG_VERSION" ]]; then
+    return
+  fi
+  local dir="$CACHE/zig-aarch64-macos-$ZIG_VERSION"
+  if [[ ! -x "$dir/zig" ]]; then
+    say "downloading Zig $ZIG_VERSION to $CACHE..."
+    mkdir -p "$CACHE"
+    curl -fsSL "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-macos-$ZIG_VERSION.tar.xz" | tar -xJ -C "$CACHE"
+  fi
+  PATH="$dir:$PATH"
+}
+
+ensure_metal() {
+  if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+    return
+  fi
+  say "installing the Metal toolchain..."
+  xcodebuild -downloadComponent MetalToolchain
+  xcrun -sdk macosx metal --version >/dev/null 2>&1 || die "the Metal toolchain is still missing; install Xcode and run: xcodebuild -downloadComponent MetalToolchain"
+}
+
+hf_cli() {
+  if command -v hf >/dev/null; then
+    printf 'hf\n'
+    return
+  fi
+  if [[ ! -x "$CACHE/venv/bin/hf" ]]; then
+    say "installing the Hugging Face CLI into $CACHE/venv..."
+    python3 -m venv "$CACHE/venv"
+    "$CACHE/venv/bin/pip" install -q huggingface_hub
+  fi
+  printf '%s\n' "$CACHE/venv/bin/hf"
+}
+
+find_checkpoint() {
+  local snapshot="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}/models--${MODEL//\//--}/snapshots/$REVISION"
+  if [[ ! -f "$snapshot/config.json" || ! -f "$snapshot/model.safetensors.index.json" ]]; then
+    say "downloading $MODEL ($REVISION), about 20 GB..."
+    "$(hf_cli)" download "$MODEL" --revision "$REVISION" >&2
+  fi
+  [[ -f "$snapshot/config.json" ]] || die "the download did not produce $snapshot"
+  printf '%s\n' "$snapshot"
+}
+
+main() {
+  local root
+  root="$(repo_root)"
+  if [[ $# -gt 0 && "$1" == "serve" ]]; then
+    shift
+  fi
+  local repo="${PEREGRINE_QWEN4_REPO:-}"
+  local host="127.0.0.1"
+  local port="8080"
+  local setup_only="0"
+  local dry_run="0"
+  local extra=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --repo)
+        [[ $# -ge 2 ]] || die "--repo requires a value"
+        repo="$2"
+        shift 2
+        ;;
+      --host)
+        [[ $# -ge 2 ]] || die "--host requires a value"
+        host="$2"
+        shift 2
+        ;;
+      --port)
+        [[ $# -ge 2 ]] || die "--port requires a value"
+        port="$2"
+        shift 2
+        ;;
+      --setup-only)
+        setup_only="1"
+        shift
+        ;;
+      --dry-run)
+        dry_run="1"
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        extra+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || die "Peregrine runs on Apple Silicon Macs"
+  if [[ -n "$repo" ]]; then
+    [[ -f "$repo/config.json" ]] || die "no Qwen4 checkpoint at $repo"
+  elif [[ "$dry_run" == "1" ]]; then
+    repo="<checkpoint>"
+  else
+    repo="$(find_checkpoint)"
+  fi
+
+  local cmd=(
+    "$root/zig-out/bin/peregrine" serve "$repo"
+    --host "$host" --port "$port"
+    --max-total-tokens 32768 --default-new-tokens 512 --max-new-tokens 4096
+    --prefix-cache-tokens 24576
+    ${extra[@]+"${extra[@]}"}
+  )
+  if [[ "$dry_run" == "1" ]]; then
+    printf 'peregrine: dry-run command:'
+    printf ' %q' "${cmd[@]}"
+    printf '\n'
+    return
+  fi
+
+  ensure_zig
+  ensure_metal
+  say "building ReleaseFast..."
+  (cd -- "$root" && zig build -Doptimize=ReleaseFast)
+  if [[ "$setup_only" == "1" ]]; then
+    say "ready: scripts/run-qwen4 serves $repo"
+    return
+  fi
+  say "serving on http://$host:$port/v1 (model qwen4-35b-a3b-4bit)"
+  exec "${cmd[@]}"
+}
+
+main "$@"

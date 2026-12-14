@@ -13,6 +13,21 @@ The wrapper builds `ReleaseFast`, finds the checkpoint from
 `$PEREGRINE_QWEN35_REPO`, the Hugging Face cache, or `/tmp/qwen3.5-9b-q4`, then
 starts the local OpenAI-compatible server.
 
+## Qwen4-35B-A3B
+
+```sh
+./scripts/run-qwen4
+```
+
+On first run this installs what is missing (Zig 0.16, the Metal toolchain,
+and `mlx-community/Qwen4-35B-A3B-4bit-text` at the revision Peregrine is
+tested against, about 20 GB), builds `ReleaseFast`, and serves the model on
+`http://127.0.0.1:8080/v1` as `qwen4-35b-a3b-4bit`. The startup log prints how
+many tokens fit the GPU. Thinking is off unless a request sets
+`enable_thinking` or `reasoning_effort`; tools work through the OpenAI `tools`
+field. `--setup-only` stops after building, `--repo DIR` uses a checkpoint
+you already have, and other flags go to `peregrine serve`.
+
 ## Model Download
 
 Peregrine does not download model files itself. Use the Hugging Face CLI once,

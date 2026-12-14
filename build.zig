@@ -89,8 +89,11 @@ pub fn build(b: *std.Build) void {
     // `zig build script-check`
     const shell_check = b.addSystemCommand(&.{ "bash", "-n" });
     shell_check.addFileArg(b.path("scripts/run-qwen35"));
+    const shell_check_qwen4 = b.addSystemCommand(&.{ "bash", "-n" });
+    shell_check_qwen4.addFileArg(b.path("scripts/run-qwen4"));
     const script_check_step = b.step("script-check", "Syntax-check shell and Python helper scripts");
     script_check_step.dependOn(&shell_check.step);
+    script_check_step.dependOn(&shell_check_qwen4.step);
 
     // `zig build ci` = fmt-check + tests + compile + script checks + metallib
     const ci_step = b.step("ci", "fmt-check, test, compile, script-check, and build metallib");
