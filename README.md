@@ -19,6 +19,10 @@ starts the local OpenAI-compatible server.
 ./scripts/run-qwen4
 ```
 
+Install full Xcode first. If `xcode-select` points to the Command Line Tools,
+the script and `zig build` use `/Applications/Xcode.app`. For a custom Xcode
+installation, set `DEVELOPER_DIR` to its `Contents/Developer` directory.
+
 On first run this installs what is missing (Zig 0.16, the Metal toolchain,
 and `mlx-community/Qwen4-35B-A3B-4bit-text` at the revision Peregrine is
 tested against, about 20 GB), builds `ReleaseFast`, and serves the model on

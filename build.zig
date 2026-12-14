@@ -144,13 +144,23 @@ fn addMetallib(b: *std.Build) *std.Build.Step.InstallFile {
         "qwen4_sparse_attn",
     };
 
+    // Command Line Tools can be selected even when full Xcode has Metal; the
+    // shader build then uses Xcode, as scripts/run-qwen4 does.
+    const xcode: ?[]const u8 = if (@import("builtin").os.tag == .macos and
+        b.graph.environ_map.get("DEVELOPER_DIR") == null and
+        std.mem.startsWith(u8, b.run(&.{ "xcode-select", "-p" }), "/Library/Developer/CommandLineTools"))
+        "/Applications/Xcode.app/Contents/Developer"
+    else
+        null;
     const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib" });
+    if (xcode) |dir| link.setEnvironmentVariable("DEVELOPER_DIR", dir);
     for (shaders) |name| {
         // No -ffast-math: correctness first. IEEE compliance keeps kernel
         // outputs faithful enough to match the MLX baseline token-for-token.
         const compile = b.addSystemCommand(&.{
             "xcrun", "-sdk", "macosx", "metal", "-c", "-O3", "-I", "shaders",
         });
+        if (xcode) |dir| compile.setEnvironmentVariable("DEVELOPER_DIR", dir);
         compile.addFileArg(b.path(b.fmt("shaders/{s}.metal", .{name})));
         // The cache sees only file arguments: the compiler's depfile names
         // every included header, so editing one rebuilds the shader.

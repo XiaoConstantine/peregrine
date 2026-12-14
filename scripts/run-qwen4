@@ -17,7 +17,7 @@ OpenAI-compatible API at http://HOST:PORT/v1 (model qwen4-35b-a3b-4bit).
 
 Setup, each step only when needed:
   zig:        Zig $ZIG_VERSION from PATH, else downloaded to $CACHE/
-  metal:      the Metal toolchain (xcodebuild -downloadComponent MetalToolchain)
+  metal:      the Metal toolchain via Xcode (set DEVELOPER_DIR for a custom install)
   checkpoint: \$PEREGRINE_QWEN4_REPO, --repo, or $MODEL at
               revision $REVISION in the Hugging Face cache, downloaded with
               the hf CLI (installed into $CACHE/venv if missing); about 20 GB
@@ -67,9 +67,23 @@ ensure_metal() {
   if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
     return
   fi
+
+  # Command Line Tools can be selected even when full Xcode has Metal.
+  # Keep the selection local to this script and Zig's shader build.
+  local developer_dir xcode=/Applications/Xcode.app/Contents/Developer
+  developer_dir="$(xcode-select -p 2>/dev/null || true)"
+  if [[ -z "$developer_dir" || ! -x "$developer_dir/usr/bin/xcodebuild" ]]; then
+    [[ -z "${DEVELOPER_DIR:-}" && -x "$xcode/usr/bin/xcodebuild" ]] ||
+      die "Metal requires full Xcode. Install Xcode or set DEVELOPER_DIR to its Contents/Developer directory."
+    export DEVELOPER_DIR="$xcode"
+    if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+      return
+    fi
+  fi
+
   say "installing the Metal toolchain..."
   xcodebuild -downloadComponent MetalToolchain
-  xcrun -sdk macosx metal --version >/dev/null 2>&1 || die "the Metal toolchain is still missing; install Xcode and run: xcodebuild -downloadComponent MetalToolchain"
+  xcrun -sdk macosx metal --version >/dev/null 2>&1 || die "the Metal toolchain is still missing. Check the Metal Toolchain component in Xcode settings."
 }
 
 hf_cli() {
@@ -146,10 +160,15 @@ main() {
   [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || die "Peregrine runs on Apple Silicon Macs"
   if [[ -n "$repo" ]]; then
     [[ -f "$repo/config.json" ]] || die "no Qwen4 checkpoint at $repo"
-  elif [[ "$dry_run" == "1" ]]; then
-    repo="<checkpoint>"
+  fi
+  if [[ "$dry_run" == "1" ]]; then
+    repo="${repo:-<checkpoint>}"
   else
-    repo="$(find_checkpoint)"
+    ensure_metal
+    ensure_zig
+    if [[ -z "$repo" ]]; then
+      repo="$(find_checkpoint)"
+    fi
   fi
 
   local cmd=(
@@ -166,8 +185,6 @@ main() {
     return
   fi
 
-  ensure_zig
-  ensure_metal
   say "building ReleaseFast..."
   (cd -- "$root" && zig build -Doptimize=ReleaseFast)
   if [[ "$setup_only" == "1" ]]; then
