@@ -229,18 +229,8 @@ kernel void qwen4_moe_pair(
 {
     const uint out = tg * simds + sg;
     const uint row = qwen4_routed ? ids[out / 512] * 512 + out % 512 : out;
-    float g = 0, u = 0;
-    for (uint k = lane * 16; k < 2048; k += 512) {
-        float xv[16];
-        const float sum = qwen4_load_x<16>(x + k, xv);
-        const uint offset = row * 2048 + k;
-        const uint i = offset / 64;
-        g += qwen4_qdot<16>(gate + offset / 2, xv, gs[i], gb[i], sum);
-        u += qwen4_qdot<16>(up + offset / 2, xv, us[i], ub[i], sum);
-    }
-    const bfloat a = bfloat(simd_sum(g));
-    const bfloat b = bfloat(simd_sum(u));
-    if (lane == 0) act[out] = qwen4_silu(a) * b;
+    const bfloat2 v = qwen4_qmv_pair(gate, gs, gb, up, us, ub, x, row, lane);
+    if (lane == 0) act[out] = qwen4_silu(v.x) * v.y;
 }
 
 // Each SIMD group projects one expert. Share the rounded down projection

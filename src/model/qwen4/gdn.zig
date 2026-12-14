@@ -29,7 +29,10 @@ pub const Pipelines = struct {
     conv: metal.Pipeline,
     gates: metal.Pipeline,
     qk_norm: metal.Pipeline,
+    conv_norm: metal.Pipeline,
+    project_gates: metal.Pipeline,
     recurrence: metal.Pipeline,
+    recurrence_norm: metal.Pipeline,
     norm: metal.Pipeline,
     linear: linear.Pipelines,
 
@@ -40,18 +43,38 @@ pub const Pipelines = struct {
         errdefer gates.destroy();
         var qk_norm = try device.createPipeline(library, "qwen4_gdn_qk_norm_bf16");
         errdefer qk_norm.destroy();
-        var recurrence = try device.createPipeline(library, if (gpu.Family.of(device).m5Ultra()) "qwen4_gdn_recurrence_8_bf16" else "qwen4_gdn_recurrence_bf16");
+        var conv_norm = try device.createPipeline(library, "qwen4_gdn_conv_norm");
+        errdefer conv_norm.destroy();
+        var project_gates = try device.createPipeline(library, "qwen4_gdn_project_gates");
+        errdefer project_gates.destroy();
+        const name = if (gpu.Family.of(device).m5Ultra()) "qwen4_gdn_recurrence_8_bf16" else "qwen4_gdn_recurrence_bf16";
+        var recurrence = try device.createPipelineWithBoolConstants(library, name, &.{.{ .index = 4, .value = false }});
         errdefer recurrence.destroy();
+        var recurrence_norm = try device.createPipelineWithBoolConstants(library, "qwen4_gdn_recurrence_8_bf16", &.{.{ .index = 4, .value = true }});
+        errdefer recurrence_norm.destroy();
         var norm = try device.createPipeline(library, "qwen4_gdn_norm_bf16");
         errdefer norm.destroy();
-        return .{ .conv = conv, .gates = gates, .qk_norm = qk_norm, .recurrence = recurrence, .norm = norm, .linear = try linear.Pipelines.init(device, library) };
+        return .{
+            .conv = conv,
+            .gates = gates,
+            .qk_norm = qk_norm,
+            .conv_norm = conv_norm,
+            .project_gates = project_gates,
+            .recurrence = recurrence,
+            .recurrence_norm = recurrence_norm,
+            .norm = norm,
+            .linear = try linear.Pipelines.init(device, library),
+        };
     }
 
     pub fn deinit(self: *Pipelines) void {
         self.conv.destroy();
         self.gates.destroy();
         self.qk_norm.destroy();
+        self.conv_norm.destroy();
+        self.project_gates.destroy();
         self.recurrence.destroy();
+        self.recurrence_norm.destroy();
         self.norm.destroy();
         self.linear.deinit();
     }
@@ -87,33 +110,54 @@ pub fn encodeRows(
 
     const qkv = try ws.scratch(rows * conv_dim * 2);
     const z = try ws.scratch(rows * value_dim * 2);
-    const a = try ws.scratch(rows * v_heads * 2);
-    const b = try ws.scratch(rows * v_heads * 2);
     const conv = try ws.scratch(rows * conv_dim * 2);
     const g = try ws.scratch(rows * v_heads * 4);
     const beta = try ws.scratch(rows * v_heads * 2);
-    const core = try ws.scratch(rows * value_dim * 2);
     const normed = try ws.scratch(rows * value_dim * 2);
 
     // The output gate is first consumed by the final RMSNorm. On the Ultra
     // a large NAX product can run alongside the scalar FP32 recurrence.
-    const overlap_z = p.linear.family.m5Ultra() and rows >= 128;
+    const ultra = p.linear.family.m5Ultra();
+    const overlap_z = ultra and rows >= 128;
     try linear.encodeRows(ws, p.linear, la.in_qkv, x, rows, qkv);
     if (!overlap_z) try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
-    try linear.encodeRows(ws, p.linear, la.in_a, x, rows, a);
-    try linear.encodeRows(ws, p.linear, la.in_b, x, rows, b);
+    if (ultra and rows == 1 and la.in_a.in_dim == hidden and la.in_b.in_dim == hidden) {
+        const a = la.in_a;
+        const b = la.in_b;
+        try ws.cmd.dispatch1DWithThreadgroup(p.project_gates, &.{
+            a.weight, a.scales,     a.biases,   b.weight, b.scales, b.biases,
+            x,        la.a_log_f32, la.dt_bias, g,        beta,
+        }, v_heads * 32, 32);
+        ws.barrier();
+        try ws.cmd.dispatch1DWithThreadgroup(p.conv_norm, &.{ qkv, conv_state, la.conv_weight, conv, try ws.f32buf(qk_eps) }, conv_dim / 4, 32);
+    } else {
+        const a = try ws.scratch(rows * v_heads * 2);
+        const b = try ws.scratch(rows * v_heads * 2);
+        try linear.encodeRows(ws, p.linear, la.in_a, x, rows, a);
+        try linear.encodeRows(ws, p.linear, la.in_b, x, rows, b);
+        ws.barrier();
+        try ws.cmd.dispatch1DWithThreadgroup(p.conv, &.{ qkv, conv_state, la.conv_weight, conv, try ws.u32buf(rows) }, conv_dim * ((rows + 15) / 16), 128);
+        try ws.cmd.dispatch1D(p.gates, &.{ a, b, la.a_log_f32, la.dt_bias, g, beta, try ws.u32buf(rows * v_heads) }, rows * v_heads);
+        ws.barrier();
+        try ws.cmd.dispatch1DWithThreadgroup(p.qk_norm, &.{ conv, try ws.f32buf(qk_eps) }, rows * 2 * k_heads * 32, 32);
+    }
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.conv, &.{ qkv, conv_state, la.conv_weight, conv, try ws.u32buf(rows) }, conv_dim * ((rows + 15) / 16), 128);
-    try ws.cmd.dispatch1D(p.gates, &.{ a, b, la.a_log_f32, la.dt_bias, g, beta, try ws.u32buf(rows * v_heads) }, rows * v_heads);
-    ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.qk_norm, &.{ conv, try ws.f32buf(qk_eps) }, rows * 2 * k_heads * 32, 32);
-    ws.barrier();
-    const ultra = p.linear.family.m5Ultra();
-    const lanes: u32 = if (ultra) 8 else 4;
-    try ws.cmd.dispatch1DWithThreadgroup(p.recurrence, &.{ conv, g, beta, recurrent_state, core, try ws.u32buf(rows) }, v_heads * head_dim * lanes, if (ultra) 256 else 64);
-    if (overlap_z) try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
-    ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(eps) }, rows * v_heads * 32, 32);
+    if (ultra and rows == 1) {
+        // Eight lanes per value row, with all 128 rows of a head in
+        // the same threadgroup for the BF16 RMSNormGated input.
+        const threads = 8 * head_dim;
+        try ws.cmd.dispatch1DWithThreadgroup(p.recurrence_norm, &.{
+            conv, g,       beta,               recurrent_state, normed, try ws.u32buf(rows),
+            z,    la.norm, try ws.f32buf(eps),
+        }, v_heads * threads, threads);
+    } else {
+        const core = try ws.scratch(rows * value_dim * 2);
+        const lanes: u32 = if (ultra) 8 else 4;
+        try ws.cmd.dispatch1DWithThreadgroup(p.recurrence, &.{ conv, g, beta, recurrent_state, core, try ws.u32buf(rows) }, v_heads * head_dim * lanes, if (ultra) 256 else 64);
+        if (overlap_z) try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
+        ws.barrier();
+        try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(eps) }, rows * v_heads * 32, 32);
+    }
     ws.barrier();
     try linear.encodeRows(ws, p.linear, la.out_proj, normed, rows, y);
 }

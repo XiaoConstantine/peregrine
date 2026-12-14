@@ -35,3 +35,21 @@ template <uint N>
 METAL_FUNC float qwen4_qdot(device const uchar *w, const thread float *x_thread, float scale, float bias, float sum) {
     return qwen4_qdot_words<N>((device const ushort *)w, x_thread, scale, bias, sum);
 }
+
+// Two projections of the same 2048-wide input, one output per SIMD group.
+// Keep the BF16 boundary between qmv_fast and the pointwise consumer.
+METAL_FUNC bfloat2 qwen4_qmv_pair(
+    device const uchar *gate, device const bfloat *gs, device const bfloat *gb,
+    device const uchar *up, device const bfloat *us, device const bfloat *ub,
+    device const bfloat *x, uint row, uint lane) {
+    float g = 0, u = 0;
+    for (uint k = lane * 16; k < 2048; k += 512) {
+        float xv[16];
+        const float sum = qwen4_load_x<16>(x + k, xv);
+        const uint offset = row * 2048 + k;
+        const uint i = offset / 64;
+        g += qwen4_qdot<16>(gate + offset / 2, xv, gs[i], gb[i], sum);
+        u += qwen4_qdot<16>(up + offset / 2, xv, us[i], ub[i], sum);
+    }
+    return bfloat2(bfloat(simd_sum(g)), bfloat(simd_sum(u)));
+}

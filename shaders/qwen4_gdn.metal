@@ -1,4 +1,4 @@
-#include "qwen4.h"
+#include "qwen4_qmv.h"
 
 // Qwen4 Gated DeltaNet over `rows` tokens (mlx-lm qwen4_exp GatedDeltaNet,
 // mask None). Each kernel computes a row as MLX does for any row count. Shapes are the 35B-A3B ones: 16 key heads and 32 value heads of
@@ -46,6 +46,12 @@ kernel void qwen4_gdn_conv_bf16(
     }
 }
 
+static inline float qwen4_decay(bfloat a, float a_log, bfloat dt_bias) {
+    const bfloat x = a + dt_bias;
+    const float decay_rate = -metal::precise::exp(a_log);
+    return metal::precise::exp(decay_rate * float(qwen4_softplus(x)));
+}
+
 // g (f32) and beta (BF16) per row and value head (`count` of them);
 // compute_g is mx.compile'd, so each op rounds to its own dtype.
 kernel void qwen4_gdn_gates(
@@ -60,15 +66,38 @@ kernel void qwen4_gdn_gates(
 {
     if (h >= count) return;
     const uint head = h % QWEN4_GDN_V_HEADS;
-    const bfloat x = a[h] + dt_bias[head];
-    const float decay_rate = -metal::precise::exp(a_log[head]);
-    g[h] = metal::precise::exp(decay_rate * float(qwen4_softplus(x)));
+    g[h] = qwen4_decay(a[h], a_log[head], dt_bias[head]);
     beta[h] = qwen4_sigmoid(b[h]);
+}
+
+// Single token: one SIMD group per head. Both projections round before
+// the bias, softplus and sigmoid, just as the standalone kernels do.
+kernel void qwen4_gdn_project_gates(
+    device const uchar *a [[buffer(0)]],
+    device const bfloat *as [[buffer(1)]],
+    device const bfloat *ab [[buffer(2)]],
+    device const uchar *b [[buffer(3)]],
+    device const bfloat *bs [[buffer(4)]],
+    device const bfloat *bb [[buffer(5)]],
+    device const bfloat *x [[buffer(6)]],
+    device const float *a_log [[buffer(7)]],
+    device const bfloat *dt_bias [[buffer(8)]],
+    device float *g [[buffer(9)]],
+    device bfloat *beta [[buffer(10)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const bfloat2 v = qwen4_qmv_pair(a, as, ab, b, bs, bb, x, head, lane);
+    if (lane == 0) {
+        g[head] = qwen4_decay(v.x, a_log[head], dt_bias[head]);
+        beta[head] = qwen4_sigmoid(v.y);
+    }
 }
 
 // MLX rms_single_row for a 128-wide row: one SIMD group, 4 values per lane,
 // f32 sums. Returns rsqrt(mean(x^2) + eps) and leaves the values in v.
-static inline float qwen4_head_rms(device const bfloat *x, thread float *v, float eps) {
+template<typename Input>
+static inline float qwen4_head_rms(Input x, thread float *v, float eps) {
     float acc = 0;
     for (int i = 0; i < 4; i++) {
         v[i] = x[i];
@@ -76,6 +105,17 @@ static inline float qwen4_head_rms(device const bfloat *x, thread float *v, floa
     }
     acc = simd_sum(acc);
     return metal::precise::rsqrt(acc / QWEN4_GDN_HEAD_DIM + eps);
+}
+
+template<typename Input>
+METAL_FUNC void qwen4_normalize_qk(Input x, uint head, float eps) {
+    float v[4];
+    const float inv = qwen4_head_rms(x, v, eps);
+    const bfloat scale = head < QWEN4_GDN_K_HEADS ? bfloat(1.0f / 128.0f) : bfloat(0.08838834764831845f);
+    for (int i = 0; i < 4; i++) {
+        const bfloat n = bfloat(v[i] * inv);
+        x[i] = n * scale;
+    }
 }
 
 // normalize_qk in place on conv[r, 0:4096], one 32-thread threadgroup per
@@ -90,14 +130,51 @@ kernel void qwen4_gdn_qk_norm_bf16(
     const uint row = head / (2 * QWEN4_GDN_K_HEADS);
     head %= 2 * QWEN4_GDN_K_HEADS;
     device bfloat *x = qk + row * QWEN4_GDN_CONV_DIM + head * QWEN4_GDN_HEAD_DIM + lane * 4;
+    qwen4_normalize_qk(x, head, eps);
+}
+
+// A single decode row needs no temporal tiling. Each lane convolves
+// the four consecutive channels it will contribute to the RMS reduction.
+kernel void qwen4_gdn_conv_norm(
+    device const bfloat *qkv [[buffer(0)]],
+    device bfloat *state [[buffer(1)]],
+    device const bfloat4 *taps [[buffer(2)]],
+    device bfloat *out [[buffer(3)]],
+    constant float &eps [[buffer(4)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint width = QWEN4_GDN_CONV_DIM;
+    const uint base = head * QWEN4_GDN_HEAD_DIM + lane * 4;
+    bfloat values[4];
+    for (uint i = 0; i < 4; ++i) {
+        const uint c = base + i;
+        const bfloat4 in(state[c], state[width + c], state[2 * width + c], qkv[c]);
+        const bfloat4 w = taps[c];
+        float acc = 0;
+        for (uint t = 0; t < 4; ++t) acc += float(in[t]) * w[t];
+        values[i] = qwen4_silu(bfloat(acc));
+        for (uint t = 0; t < 3; ++t) state[t * width + c] = in[t + 1];
+    }
+    if (head < 2 * QWEN4_GDN_K_HEADS) qwen4_normalize_qk(values, head, eps);
+    for (uint i = 0; i < 4; ++i) out[base + i] = values[i];
+}
+
+template<typename Input>
+METAL_FUNC void qwen4_gated_norm(Input y, device const bfloat *z, device const bfloat *weight,
+                                 device bfloat *out, float eps, uint lane) {
     float v[4];
-    const float inv = qwen4_head_rms(x, v, eps);
-    const bfloat scale = head < QWEN4_GDN_K_HEADS ? bfloat(1.0f / 128.0f) : bfloat(0.08838834764831845f);
+    const float inv = qwen4_head_rms(y, v, eps);
     for (int i = 0; i < 4; i++) {
-        const bfloat n = bfloat(v[i] * inv);
-        x[i] = n * scale;
+        const bfloat n = weight[lane * 4 + i] * bfloat(v[i] * inv);
+        const float gate = z[i];
+        const float e = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+        const float sig = (gate < 0) ? e : 1 - e;
+        out[i] = bfloat(float(n) * sig);
     }
 }
+
+constant bool qwen4_fuse_norm [[function_constant(4)]];
 
 // The packed gated-delta kernel (gated_delta_step_packed_btree; MIT, see
 // LICENSE-MLX). On Ultra, eight lanes share a value row to reduce register
@@ -112,6 +189,9 @@ kernel void qwen4_gdn_recurrence(
     device float *state [[buffer(3)]],
     device bfloat *y [[buffer(4)]],
     constant uint &rows [[buffer(5)]],
+    device const bfloat *z [[buffer(6), function_constant(qwen4_fuse_norm)]],
+    device const bfloat *weight [[buffer(7), function_constant(qwen4_fuse_norm)]],
+    constant float &eps [[buffer(8), function_constant(qwen4_fuse_norm)]],
     uint tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simds [[simdgroups_per_threadgroup]],
@@ -137,10 +217,11 @@ kernel void qwen4_gdn_recurrence(
     device const bfloat *v_ = conv + 2 * QWEN4_GDN_KEY_DIM + hv_idx * QWEN4_GDN_HEAD_DIM;
     device float *s_ = state + (hv_idx * QWEN4_GDN_HEAD_DIM + dv_idx) * QWEN4_GDN_HEAD_DIM + lane_in_row * values_per_lane;
 
+    threadgroup bfloat core[QWEN4_GDN_HEAD_DIM];
     float st[values_per_lane];
     for (int i = 0; i < values_per_lane; ++i) st[i] = s_[i];
 
-    for (uint t = 0; t < rows; ++t) {
+    for (uint t = 0; t < (qwen4_fuse_norm ? 1u : rows); ++t) {
         const float gt = g[t * QWEN4_GDN_V_HEADS + hv_idx];
         float part[partials_per_lane];
         for (int pb = 0; pb < partials_per_lane; ++pb) {
@@ -174,10 +255,22 @@ kernel void qwen4_gdn_recurrence(
         out += simd_shuffle_xor(out, 1);
         out += simd_shuffle_xor(out, 2);
         if constexpr (lanes_per_row == 8) out += simd_shuffle_xor(out, 4);
-        if (lane_in_row == 0) y[(t * QWEN4_GDN_V_HEADS + hv_idx) * QWEN4_GDN_HEAD_DIM + dv_idx] = bfloat(out);
+        if (lane_in_row == 0) {
+            if (qwen4_fuse_norm) core[dv_idx] = bfloat(out);
+            else y[(t * QWEN4_GDN_V_HEADS + hv_idx) * QWEN4_GDN_HEAD_DIM + dv_idx] = bfloat(out);
+        }
     }
 
     for (int i = 0; i < values_per_lane; ++i) s_[i] = st[i];
+
+    // In single-token mode the whole threadgroup owns one value head.
+    if (qwen4_fuse_norm) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_gid == 0) {
+            const uint base = hv_idx * QWEN4_GDN_HEAD_DIM + lane * 4;
+            qwen4_gated_norm(core + lane * 4, z + base, weight, y + base, eps, lane);
+        }
+    }
 }
 
 template [[host_name("qwen4_gdn_recurrence_bf16")]] kernel decltype(qwen4_gdn_recurrence<4>) qwen4_gdn_recurrence<4>;
@@ -196,13 +289,5 @@ kernel void qwen4_gdn_norm_bf16(
     uint lane [[thread_index_in_simdgroup]])
 {
     const uint base = head * QWEN4_GDN_HEAD_DIM + lane * 4;
-    float v[4];
-    const float inv = qwen4_head_rms(y + base, v, eps);
-    for (int i = 0; i < 4; i++) {
-        const bfloat n = weight[lane * 4 + i] * bfloat(v[i] * inv);
-        const float gate = z[base + i];
-        const float e = 1 / (1 + metal::precise::exp(metal::abs(gate)));
-        const float sig = (gate < 0) ? e : 1 - e;
-        out[base + i] = bfloat(float(n) * sig);
-    }
+    qwen4_gated_norm(y + base, z + base, weight, out + base, eps, lane);
 }
