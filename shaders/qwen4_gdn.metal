@@ -179,9 +179,9 @@ kernel void qwen4_gdn_conv_norm(
     for (uint i = 0; i < 4; ++i) out[base + i] = values[i];
 }
 
-template<typename Input>
+template<typename Input, typename Output>
 METAL_FUNC void qwen4_gated_norm(Input y, device const bfloat *z, device const bfloat *weight,
-                                 device bfloat *out, float eps, uint lane) {
+                                 Output out, float eps, uint lane) {
     float v[4];
     const float inv = qwen4_head_rms(y, v, eps);
     for (int i = 0; i < 4; i++) {
@@ -431,17 +431,36 @@ METAL_FUNC void verify_replay(thread float *s, device const bfloat *old, device 
     }
 }
 
+// Emit the exact Q4 input while the four rounded gated values are
+// still in registers. Each group of four lanes owns one qmv_fast sum.
+METAL_FUNC void verify_pack(device Qwen4Prepared *dst, const thread bfloat *v,
+                            uint offset, uint lane) {
+    const float4 a = float4(bfloat4(v[0], v[1], v[2], v[3]));
+    dst += offset / 512;
+    const uint col = offset / 16 % 32;
+    dst->x[lane % 4][col] = bfloat4(a * float4(1.0f, 1.0f / 16, 1.0f / 256, 1.0f / 4096));
+    const float partial = a.x + a.y + a.z + a.w;
+    float sum = 0;
+    for (ushort j = 0; j < 4; ++j) sum += simd_shuffle(partial, ushort((lane / 4) * 4 + j));
+    if (lane % 4 == 0) dst->sum[col] = sum;
+}
+
 // The full-checkpoint control materializes every row. The retained
 // variant writes just the committed anchor plus per-row rank-one terms.
-template <bool Keep>
+// For short drafts one 1024-thread group owns an entire 128-value
+// head. Each lane group stores one rounded value. After the barrier,
+// SIMD group t normalizes the t-th row and, optionally, packs the result.
+template <bool Keep, bool Fuse = false, bool Pack = false>
 kernel void verify_chain(device const bfloat *conv [[buffer(0)]], device const float *g [[buffer(1)]],
                          device const bfloat *beta [[buffer(2)]], device float *state [[buffer(3)]],
                          device bfloat *core [[buffer(4)]], device float *checkpoints [[buffer(5)]],
                          device const bfloat *old [[buffer(6)]], device const float *oldg [[buffer(7)]],
                          device const float *olddelta [[buffer(8)]], device float *newdelta [[buffer(9)]],
                          constant uint &accepted [[buffer(10)]], constant uint &count [[buffer(11)]],
+                         device const bfloat *z [[buffer(12)]], device const bfloat *weight [[buffer(13)]],
                          uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                          uint simds [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup bfloat values[Fuse ? 8 : 1][128];
     const uint v = (tg * simds + sg) * 4 + lane / 8, h = v / 128, c = (lane % 8) * 16;
     constexpr uint size = 4096 * 128;
     const uint offset = v * 128 + c;
@@ -472,10 +491,26 @@ kernel void verify_chain(device const bfloat *conv [[buffer(0)]], device const f
                 checkpoints[t * size + offset + i] = s[i];
         }
         const float val = verify_state_dot(s, q);
-        if (c == 0)
-            core[t * 4096 + v] = bfloat(val);
+        if (c == 0) {
+            if constexpr (Fuse) values[t][v % 128] = bfloat(val);
+            else core[t * 4096 + v] = bfloat(val);
+        }
+    }
+    if constexpr (Fuse) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg >= count) return;
+        const uint at = sg * 4096 + tg * 128 + lane * 4;
+        if constexpr (Pack) {
+            bfloat normalized[4];
+            qwen4_gated_norm(values[sg] + lane * 4, z + at, weight, normalized, 1e-6f, lane);
+            verify_pack((device Qwen4Prepared *)core, normalized, at, lane);
+        } else {
+            qwen4_gated_norm(values[sg] + lane * 4, z + at, weight, core + at, 1e-6f, lane);
+        }
     }
 }
+template [[host_name("verify_norm")]] kernel decltype(verify_chain<true, true>) verify_chain<true, true>;
+template [[host_name("verify_pack_norm")]] kernel decltype(verify_chain<true, true, true>) verify_chain<true, true, true>;
 template [[host_name("verify_store")]] kernel decltype(verify_chain<false>) verify_chain<false>;
 template [[host_name("verify_retain")]] kernel decltype(verify_chain<true>) verify_chain<true>;
 
@@ -499,4 +534,18 @@ kernel void verify_flush(device float *state [[buffer(0)]], device const bfloat 
         verify_replay(s, old, g, delta, n, v, c);
     for (uint i = 0; i < 16; ++i)
         state[idx * 16 + i] = s[i];
+}
+
+kernel void qwen4_prepare_gdn(
+    device const bfloat *y [[buffer(0)]],
+    device const bfloat *z [[buffer(1)]],
+    device const bfloat *weight [[buffer(2)]],
+    device Qwen4Prepared *dst [[buffer(3)]],
+    constant float &eps [[buffer(4)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint offset = head * QWEN4_GDN_HEAD_DIM + lane * 4;
+    bfloat v[4];
+    qwen4_gated_norm(y + offset, z + offset, weight, v, eps, lane);
+    verify_pack(dst, v, offset, lane);
 }

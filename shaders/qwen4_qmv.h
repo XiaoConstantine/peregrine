@@ -57,3 +57,22 @@ METAL_FUNC bfloat2 qwen4_qmv_pair(
     }
     return bfloat2(bfloat(simd_sum(g)), bfloat(simd_sum(u)));
 }
+
+// The same MLX lane input feeds many Q4 rows. On M5 Ultra the binary
+// power-of-two shifts of a BF16 lane are representable in BF16 (including
+// Metal's flush to zero). Keep the four-term bias sums in FP32.
+// Lay out the four vectors separately so adjacent lanes read together.
+struct Qwen4Prepared {
+    bfloat4 x[4][32];
+    float sum[32];
+};
+
+METAL_FUNC float qwen4_read_prepared(device const Qwen4Prepared *x, uint offset, thread float *v) {
+    const uint lane = (offset / 16) % 32;
+    x += offset / 512;
+    for (uint j = 0; j < 4; ++j) {
+        const float4 a = float4(x->x[j][lane]);
+        for (uint k = 0; k < 4; ++k) v[4 * j + k] = a[k];
+    }
+    return x->sum[lane];
+}

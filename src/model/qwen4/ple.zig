@@ -210,7 +210,7 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, 
         if (stream.dst) |dst| {
             if (dst.length < conv_state_bytes) return error.OutputBufferTooSmall;
             if (!batch and rows > 1) {
-                if (rows > 8 or stream.src.length < conv_state_bytes + stream.accepted * width * 2 or dst.length < conv_state_bytes + rows * width * 2) return error.InvalidPle;
+                if (rows > gpu.max_batch or stream.src.length < conv_state_bytes + stream.accepted * width * 2 or dst.length < conv_state_bytes + rows * width * 2) return error.InvalidPle;
                 try gpu.dispatchRow(ws, p.conv_next, stream.accepted, &(args ++ [_]metal.Buffer{dst}), &.{ 0, width * 2, 0, 0, 0, 0, 0 }, width * 32, 128);
             } else try gpu.dispatchRow(ws, p.conv_next, i, &(args ++ [_]metal.Buffer{dst}), &.{ width * 2, 0, 0, width * 2, width * 2, 0, 0 }, width * 32, 128);
         } else {

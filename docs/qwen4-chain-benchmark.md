@@ -1,9 +1,11 @@
 # Qwen4 verifier timing on M5 Ultra
 
-This branch isolates a same-sequence greedy verifier. It does not
-connect a drafter or change the HTTP protocol. Some shared kernels
-differ from the shipping tree, so use a separate worktree. The
-benchmark accepts two to eight target inputs per round. Input zero
+This page describes the original verifier experiment at `2f17443`.
+For the current server and its separate 2–32 row stress test, see
+[Qwen4 speculative decoding](qwen4-speculation.md). Check out the
+original revision in a separate worktree to reproduce the figures below.
+
+The original benchmark accepts two to eight target inputs per round. Input zero
 is the correction or bonus returned by the previous round. The rest
 are recorded candidate IDs. The target decides how many outputs to
 retain after every round.

@@ -5,7 +5,7 @@
 //! template. With GPU lookup, active requests decode in batches. Prompts
 //! resume from snapshots taken at 2048-token prefill boundaries of earlier
 //! prompts, where a cold prefill starts a call too, so a cached request
-//! matches a cold one bit for bit. No MTP yet.
+//! matches a cold one bit for bit. Single streams can verify DFlash2 proposals.
 
 const std = @import("std");
 const Io = std.Io;
@@ -26,6 +26,7 @@ const stop_sequences = @import("../stop_sequences.zig");
 const qwen4_chat = @import("../qwen4_chat.zig");
 
 const batch = @import("qwen4_batch.zig");
+const Spec = @import("../model/qwen4/spec.zig").Spec;
 pub const Sink = batch.Sink;
 pub const Sequence = batch.Sequence;
 
@@ -39,6 +40,7 @@ pub const max_batch = qwen4.max_batch;
 
 pub const Options = struct {
     batch_limit: usize,
+    dflash_dir: ?[]const u8 = null,
     max_total_tokens: usize,
     default_new_tokens: u32,
     max_new_tokens: u32,
@@ -88,6 +90,31 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     } else if (std.mem.eql(u8, device.architecture(&arch), "applegpu_g17d")) {
         log.info("MLX_METAL_GPU_ARCH overrides M5 Ultra detection. Unset it to use native prefill.", .{});
     }
+    const spec = if (options.dflash_dir) |path| blk: {
+        if (!family.m5Ultra() or model.resident == null) {
+            log.warn("DFlash2 needs native M5 Ultra GPU lookup. Continuing with regular decoding.", .{});
+            break :blk null;
+        }
+        const prior = device.memory.current;
+        const engine = Spec.create(gpa, io, &model, &device, &queue, library, path) catch |err| switch (err) {
+            error.BufferCreateFailed => {
+                log.warn("DFlash2 buffers unavailable. Continuing with regular decoding.", .{});
+                break :blk null;
+            },
+            else => return err,
+        };
+        model.speculative_bytes = device.memory.current - prior + Spec.scratch_reserve;
+        if (options.max_total_tokens > model.maxCapacity(&device)) {
+            engine.destroy();
+            model.speculative_bytes = 0;
+            log.warn("DFlash2 leaves too little room for the requested context. Continuing with regular decoding.", .{});
+            break :blk null;
+        }
+        log.info("Qwen4 DFlash2 enabled for single streams", .{});
+        break :blk engine;
+    } else null;
+    defer if (spec) |engine| engine.destroy();
+
     log.info("qwen4 weights resident: {d:.2} GiB; sequences up to {d} tokens fit this GPU", .{
         @as(f64, @floatFromInt(device.memory.current)) / (1 << 30),
         model.maxCapacity(&device),
@@ -103,6 +130,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .connection_slots = .{ .permits = options.max_active_connections },
     };
 
+    ctx.engine.spec = spec;
     const address = try net.IpAddress.parse(host, port);
     var server = try address.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);

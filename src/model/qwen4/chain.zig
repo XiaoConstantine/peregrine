@@ -1,4 +1,4 @@
-//! Isolated, same-sequence Qwen4 greedy verification for recorded proposals.
+//! Same-sequence Qwen4 greedy verification for live or replayed proposals.
 //! Callers may only observe the result once all submitted commands are done.
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
@@ -6,6 +6,7 @@ const q = @import("model.zig");
 const inv = @import("inventory.zig");
 const weights = @import("weights.zig");
 const linear = @import("linear.zig");
+const Inputs = @import("prepared.zig").Inputs;
 const hyper = @import("hyper.zig");
 const gdn = @import("gdn.zig");
 const attention = @import("attention.zig");
@@ -26,7 +27,7 @@ pub const Mode = enum {
         return self != .plain and self != .rolling;
     }
 };
-const width = 8;
+pub const width = 32;
 const layers = inv.num_layers;
 const logit_bytes = inv.vocab * 2;
 extern fn prg_chain_clock() u64;
@@ -50,8 +51,8 @@ pub const Stats = struct {
     }
 };
 
-// Hand groups to the GPU as soon as possible. No command is encoded for
-// the following round until this one has completed and been accepted.
+// Hand groups to the GPU as soon as possible. A queued drafter on the
+// same queue reads the completed target decisions without a CPU wait.
 const Pending = struct {
     list: [layers + 1]metal.PendingCommandBuffer = undefined,
     n: usize = 0,
@@ -68,7 +69,7 @@ const Pending = struct {
     fn wait(self: *Pending, stats: *Stats) !void {
         while (self.n > 0) {
             self.n -= 1;
-            stats.add(try self.list[self.n].waitTimed() orelse return error.TimestampsUnavailable);
+            if (try self.list[self.n].waitTimed()) |t| stats.add(t);
         }
     }
     fn drain(self: *Pending) void {
@@ -120,7 +121,19 @@ const Journal = struct {
     }
 };
 
+const Prefix = struct {
+    staged: Buffer,
+    h: Buffer,
+    x: Buffer,
+    y: Buffer,
+    inject: Buffer,
+    fn allocate(ws: *Workspace, count: u32) !Prefix {
+        return .{ .staged = try ws.scratch(count * @sizeOf(ple.Staged)), .h = try ws.scratch(count * inv.hc_dim * 2), .x = try ws.scratch(count * inv.hidden * 2), .y = try ws.scratch(count * inv.hidden * 2), .inject = try ws.scratch(count * inv.hc_count * 2) };
+    }
+};
 pub const Chain = struct {
+    waiting: ?metal.PendingCommandBuffer,
+    early: Prefix,
     model: *const q.Model,
     device: *metal.Device,
     queue: *metal.Queue,
@@ -135,10 +148,13 @@ pub const Chain = struct {
     prep: metal.Pipeline,
     advance: metal.Pipeline,
     recurrent: metal.Pipeline,
+    normalized: metal.Pipeline,
+    packed_norm: metal.Pipeline,
     flush: metal.Pipeline,
     journal: [layers]Journal,
     groups: moe.Groups,
-    history: [layers][width]gdn.State,
+    prepared: Inputs,
+    history: [layers][8]gdn.State,
     // Read back plans in audits only. Timing always uses normal GPU scratch.
     audit_plans: ?*[layers]Buffer,
     pub fn grouping(self: *const Chain, n: usize) bool {
@@ -146,12 +162,15 @@ pub const Chain = struct {
     }
 
     pub fn init(self: *Chain, m: *const q.Model, d: *metal.Device, lib: metal.Library, queue: *metal.Queue, pools: []metal.ScratchPool, mode: Mode, split: u32) !void {
-        if (m.resident == null or !m.pipelines.linear.family.m5Ultra() or pools.len != width) return error.BadConfiguration;
+        if (m.resident == null or !m.pipelines.linear.family.m5Ultra() or pools.len < 2) return error.BadConfiguration;
         self.model = m;
+        self.waiting = null;
         self.device = d;
         self.queue = queue;
         self.pools = pools;
         self.mode = mode;
+        self.prepared = try Inputs.init(d, lib);
+        errdefer self.prepared.deinit();
         self.groups = try moe.Groups.init(d, lib);
         self.groups.pair_only = mode == .adaptive;
         self.audit_plans = null;
@@ -163,6 +182,11 @@ pub const Chain = struct {
         errdefer self.advance.destroy();
         self.recurrent = try d.createPipeline(lib, if (mode == .store) "verify_store" else "verify_retain");
         errdefer self.recurrent.destroy();
+        self.normalized = try d.createPipeline(lib, "verify_norm");
+        errdefer self.normalized.destroy();
+        self.packed_norm = try d.createPipeline(lib, "verify_pack_norm");
+        errdefer self.packed_norm.destroy();
+        if (self.packed_norm.maxThreads() < 1024 or self.normalized.maxThreads() < 1024) return error.UnsupportedVerifier;
         self.flush = try d.createPipeline(lib, "verify_flush");
         errdefer self.flush.destroy();
         self.split = split;
@@ -207,9 +231,12 @@ pub const Chain = struct {
     pub fn deinit(self: *Chain) void {
         self.freeHistory(layers);
         self.prep.destroy();
+        self.prepared.deinit();
         self.groups.deinit();
         self.advance.destroy();
         self.recurrent.destroy();
+        self.normalized.destroy();
+        self.packed_norm.destroy();
         self.flush.destroy();
         self.next.destroy();
         self.logits.destroy();
@@ -228,31 +255,43 @@ pub const Chain = struct {
         const z = try ws.scratch(count * 4096 * 2);
         const g = if (self.mode.chained()) self.journal[i].banks[self.bank ^ 1].decay else try ws.scratch(count * 32 * 4);
         const beta = try ws.scratch(count * 32 * 2);
-        const normed = try ws.scratch(count * 4096 * 2);
+        const reuse = self.mode == .adaptive and count >= 3;
+        const normed = try ws.scratch(if (reuse) Inputs.bytes(count * 4096) else count * 4096 * 2);
         const a = la.in_a;
         const b = la.in_b;
+        const input_x = if (reuse) try self.prepared.prepare(ws, x, count * inv.hidden) else x;
+        if (reuse) ws.barrier();
+        // Gate projections read the original input. Issue them alongside
+        // the wide projection so both can use the same consumer barrier.
         try gpu.dispatchRows(ws, p.project_gates, &.{
             a.weight, a.scales,     a.biases,   b.weight, b.scales, b.biases,
             x,        la.a_log_f32, la.dt_bias, g,        beta,
         }, 32 * 32, 32, count);
-        try linear.encodeBatch(ws, p.linear, la.in_qkv, x, count, qkv);
+        if (reuse) try self.prepared.project(ws, la.in_qkv, input_x, count, qkv, false) else try linear.encodeBatch(ws, p.linear, la.in_qkv, x, count, qkv);
         if (self.mode.chained()) {
             const j = &self.journal[i];
             const old = &j.banks[self.bank];
             const bank = &j.banks[self.bank ^ 1];
-            const core = try ws.scratch(count * 8192);
+            const fuse = self.mode == .adaptive and count <= 8;
+            const core = if (fuse) normed else try ws.scratch(count * 8192);
             const accepted = try ws.u32buf(self.prev);
             const input = if (self.prev == 0) s.conv else old.raw;
             ws.barrier();
             try gpu.dispatchRows(ws, self.prep, &.{ qkv, input, la.conv_weight, bank.raw, bank.conv, try ws.f32buf(@floatCast(1e-6 / 128.0)), accepted }, 64 * 32, 32, count);
-            try linear.encodeBatch(ws, p.linear, la.in_z, x, count, z);
+            if (reuse) {
+                try self.prepared.project(ws, la.in_z, input_x, count, z, false);
+            } else try linear.encodeBatch(ws, p.linear, la.in_z, x, count, z);
             ws.barrier();
-            try ws.cmd.dispatch1DWithThreadgroup(self.recurrent, &.{
-                bank.conv, g, beta, s.recurrent, core, j.checkpoints orelse bank.raw, old.conv, old.decay, old.delta, bank.delta, accepted, try ws.u32buf(count),
-            }, 32768, 128);
+            const recurrence = if (!fuse) self.recurrent else if (reuse) self.packed_norm else self.normalized;
+            try ws.cmd.dispatch1DWithThreadgroup(recurrence, &.{
+                bank.conv, g, beta, s.recurrent, core, j.checkpoints orelse bank.raw, old.conv, old.decay, old.delta, bank.delta, accepted, try ws.u32buf(count), z, la.norm,
+            }, 32768, if (fuse) 1024 else 128);
             ws.barrier();
-            try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(1e-6) }, count * 32 * 32, 32);
-            ws.barrier();
+            if (!fuse) {
+                try ws.cmd.dispatch1DWithThreadgroup(if (reuse) self.prepared.norm else p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(1e-6) }, count * 32 * 32, 32);
+                ws.barrier();
+            }
+            if (reuse) return self.prepared.project(ws, la.out_proj, normed, count, y, false);
             return linear.encodeBatch(ws, p.linear, la.out_proj, normed, count, y);
         }
         if (self.mode != .plain) {
@@ -270,8 +309,9 @@ pub const Chain = struct {
                 previous = dst.recurrent;
             }
             ws.barrier();
-            try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(1e-6) }, count * 32 * 32, 32);
+            try ws.cmd.dispatch1DWithThreadgroup(if (reuse) self.prepared.norm else p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(1e-6) }, count * 32 * 32, 32);
             ws.barrier();
+            if (reuse) return self.prepared.project(ws, la.out_proj, normed, count, y, false);
             return linear.encodeBatch(ws, p.linear, la.out_proj, normed, count, y);
         }
         try linear.encodeBatch(ws, p.linear, la.in_z, x, count, z);
@@ -295,7 +335,11 @@ pub const Chain = struct {
         const lse = try ws.scratch(count * 4);
         const vocab = try ws.u32buf(inv.vocab);
         const tiles = try ws.u32buf(512);
-        try linear.encodeBatch(ws, p.linear, self.model.weights.lm_head, x, count, self.logits);
+        if (self.mode == .adaptive) {
+            const projected = try self.prepared.prepare(ws, x, count * inv.hidden);
+            ws.barrier();
+            try self.prepared.project(ws, self.model.weights.lm_head, projected, count, self.logits, true);
+        } else try linear.encodeBatch(ws, p.linear, self.model.weights.lm_head, x, count, self.logits);
         ws.barrier();
         for (0..count) |i| try gpu.dispatchRow(ws, p.lse_tiles, i, &.{ self.logits, partial, vocab }, &.{ logit_bytes, 32 * 8, 0 }, 1024, 32);
         ws.barrier();
@@ -304,23 +348,61 @@ pub const Chain = struct {
         for (0..count) |i| try gpu.dispatchRow(ws, p.arg_merge, i, &.{ best, self.next, tiles }, &.{ 512 * 8, 4, 0 }, 32, 32);
     }
 
+    pub fn start(self: *Chain, s: *q.State, anchor: u32, result: Buffer, stage: metal.Pipeline) !void {
+        std.debug.assert(self.waiting == null and self.mode == .adaptive);
+        var ws = try Workspace.beginConcurrentWithScratchPool(self.device, self.queue, &self.pools[0]);
+        ws.reuse_scalars = true;
+        ws.grow_intermediates = true;
+        {
+            errdefer ws.abort();
+            const ids = try ws.scratch(10 * 4);
+            const src = try ws.valueBuf([3]u32, .{ s.ple.history[0], s.ple.history[1], anchor });
+            try ws.cmd.dispatch1DWithThreadgroup(stage, &.{ result, src, ids }, 32, 32);
+            ws.barrier();
+            self.early = try Prefix.allocate(&ws, 8);
+            try self.model.resident.?.encodeIds(&ws, ids, 8, self.early.h, self.early.staged);
+            try self.layersFrom(&ws, null, s, 8, self.early, 0);
+        }
+        self.waiting = ws.commitPooled();
+    }
+    pub fn cancelEarly(self: *Chain) void {
+        if (self.waiting) |*cmd| cmd.wait() catch {};
+        self.waiting = null;
+    }
     fn encode(self: *Chain, ws: *Workspace, pending: *Pending, state: *q.State, ids: []const u32) !void {
+        const count: u32 = @intCast(ids.len);
+        if (self.waiting) |cmd| {
+            self.waiting = null;
+            std.debug.assert(count <= 8);
+            pending.list[0] = cmd;
+            pending.n = 1;
+            return self.layersFrom(ws, pending, state, count, self.early, 1);
+        }
+        const b = try Prefix.allocate(ws, count);
+        try self.model.resident.?.encodePrompt(ws, state.ple.history, ids, b.h, b.staged);
+        if (state.capture != null) try pending.submit(ws);
+        return self.layersFrom(ws, pending, state, count, b, 0);
+    }
+    fn layersFrom(self: *Chain, ws: *Workspace, after: ?*Pending, state: *q.State, count: u32, b: Prefix, begin: usize) !void {
         const p = &self.model.pipelines;
         const w = self.model.weights;
-        const count: u32 = @intCast(ids.len);
-        const staged = try ws.scratch(count * @sizeOf(ple.Staged));
-        const h = try ws.scratch(count * inv.hc_dim * 2);
-        const x = try ws.scratch(count * inv.hidden * 2);
-        const y = try ws.scratch(count * inv.hidden * 2);
-        const inject = try ws.scratch(count * inv.hc_count * 2);
-        try self.model.resident.?.encodePrompt(ws, state.ple.history, ids, h, staged);
+        const staged = b.staged;
+        const h = b.h;
+        const x = b.x;
+        const y = b.y;
+        const inject = b.inject;
         const residual: hyper.Residual = .{ .y = y, .inject = inject };
-        var group_mark: ?usize = null;
+        // Prefix buffers and residuals stay live for the full chain.
+        // Only private stage temporaries above this mark can be reused
+        // after a barrier. Constants live through all submissions.
+        const mark = ws.scratchMark();
         for (&w.layers, &state.layers, 0..) |*layer, *ls, i| {
+            if (i < begin) continue;
             if (layer.ple) |*pl| {
                 if (i != 0) {
                     try hyper.encodeInject(ws, p.hyper, count, h, y, inject);
                     ws.barrier();
+                    ws.resetReusableScratchTo(mark);
                 }
                 try ple.encodeBatch(ws, p.ple, pl, &.{.{
                     .src = if (self.prev == 0) state.ple.conv else self.conv[self.bank],
@@ -328,30 +410,40 @@ pub const Chain = struct {
                     .accepted = self.prev,
                 }}, staged, count, h);
                 ws.barrier();
+                ws.resetReusableScratchTo(mark);
             }
             try hyper.encodeBatch(ws, p.hyper, &layer.attn_hc, count, h, x, inject, if (i == 0 or layer.ple != null) null else residual);
             ws.barrier();
+            ws.resetReusableScratchTo(mark);
+            if (state.capture) |tap| try tap.collect(ws, i, x, state.pos, count);
             switch (layer.mixer) {
                 .linear => |*la| try self.sequential(ws, ls.linear, i, la, x, y, count),
-                .sparse => |*sa| try attention.encodeChain(ws, p.attention, sa, ls.sparse, state.pos, count, x, y),
+                .sparse => |*sa| try attention.encodeChain(ws, p.attention, sa, ls.sparse, state.pos, count, x, y, if (self.mode == .adaptive and count >= 5) &self.prepared else null),
             }
             ws.barrier();
+            ws.resetReusableScratchTo(mark);
             try hyper.encodeBatch(ws, p.hyper, &layer.mlp_hc, count, h, x, inject, residual);
             ws.barrier();
+            ws.resetReusableScratchTo(mark);
             self.groups.audit_plan = if (self.audit_plans) |buffers| buffers[i] else null;
-            try moe.encodeVerify(ws, p.moe, &layer.moe, x, count, y, if (self.grouping(count)) &self.groups else null);
+            try moe.encodeVerify(ws, p.moe, &layer.moe, x, count, y, if (self.grouping(count)) &self.groups else null, if (self.mode == .adaptive or self.mode == .grouped) &self.prepared else null);
             ws.barrier();
-            if (!inv.isLinear(i) and i + 1 != layers) {
-                if (group_mark) |mark| ws.resetReusableScratchTo(mark) else group_mark = ws.scratchMark();
-            }
+            ws.resetReusableScratchTo(mark);
+            const pending = after orelse {
+                if (i == 0) return;
+                continue;
+            };
             if (self.split == 1) {
-                if (i == 0 or i == 2 or i == 6 or i == 14 or i == 27) try pending.submit(ws);
+                if (state.capture != null) {
+                    if (i == begin or i == 2 or i == 5 or i == 12 or i == 25) try pending.submit(ws);
+                } else if (i == 0 or i == 2 or i == 6 or i == 14 or i == 27) try pending.submit(ws);
             } else if (self.split == 2) {
                 if (i == 1 or i == 6 or i == 17) try pending.submit(ws);
             } else if (self.split != 0 and i + 1 < layers and (i + 1) % self.split == 0) try pending.submit(ws);
         }
         try hyper.encodeBatch(ws, p.hyper, &w.final_mixer, count, h, x, null, residual);
         ws.barrier();
+        ws.resetReusableScratchTo(mark);
         try self.head(ws, x, count);
     }
 
@@ -372,8 +464,13 @@ pub const Chain = struct {
     }
 
     pub fn verify(self: *Chain, state: *q.State, anchor: u32, proposals: []const u32, limit: usize) !Result {
+        return self.verifyThen(state, anchor, proposals, limit, null);
+    }
+
+    pub fn verifyThen(self: *Chain, state: *q.State, anchor: u32, proposals: []const u32, limit: usize, after: anytype) !Result {
         if (proposals.len < 1 or proposals.len >= width or limit == 0) return error.InvalidBatch;
         const count = proposals.len + 1;
+        if (count > 8 and self.mode != .adaptive) return error.InvalidBatch;
         if (count > state.capacity -| state.pos) return error.ContextFull;
         var input: [width]u32 = undefined;
         input[0] = anchor;
@@ -382,8 +479,11 @@ pub const Chain = struct {
         const entered = prg_chain_clock();
         var pending: Pending = .{};
         defer pending.drain();
-        var ws = try Workspace.beginConcurrentWithScratchPool(self.device, self.queue, &self.pools[count - 1]);
+        var ws = try Workspace.beginConcurrentWithScratchPool(self.device, self.queue, &self.pools[1]);
         ws.reuse_scalars = true;
+        // Only the early layer and the drafter can overlap a round.
+        // All completed rounds reuse pool 1, regardless of width.
+        ws.grow_intermediates = true;
         {
             errdefer ws.abort();
             try self.encode(&ws, &pending, state, input[0..count]);
@@ -395,6 +495,9 @@ pub const Chain = struct {
         result.stats.ready = pending.ready;
         result.stats.sent = pending.sent;
         result.stats.committed = prg_chain_clock();
+        if (comptime @TypeOf(after) != @TypeOf(null)) {
+            if (limit > count) try after.submit(self.device, self.queue, self.next, state.pos, proposals);
+        }
         try pending.wait(&result.stats);
         result.stats.returned = prg_chain_clock();
         @memcpy(result.next[0..count], self.next.slice(u32)[0..count]);
@@ -426,7 +529,7 @@ pub const Chain = struct {
                 }
             }
             var last = ws.commitPooled();
-            stats.add(try last.waitTimed() orelse return error.TimestampsUnavailable);
+            if (try last.waitTimed()) |t| stats.add(t);
         }
         if (self.mode == .rolling) for (&state.layers, 0..) |*l, i| {
             if (!inv.isLinear(i)) continue;

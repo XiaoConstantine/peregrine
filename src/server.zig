@@ -44,6 +44,7 @@ pub const Options = struct {
     max_active_connections: usize = 32,
     /// Qwen4 decode streams per GPU submission. CPU lookup stays serial.
     qwen4_max_batch: usize = 8,
+    dflash_dir: ?[]const u8 = null,
     socket_timeout_seconds: u32 = 30,
     prewarm_prompt_file: ?[]const u8 = null,
     prewarm_request_file: ?[]const u8 = null,
@@ -131,6 +132,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     try options.validate();
     // Reject unsupported checkpoints before any weight upload.
     const kind = try config.detect(gpa, io, model_dir);
+    if (options.dflash_dir) |path| {
+        if (kind != .qwen4_35b_a3b or options.mtp_dir != null) return error.IncompatibleDraftModel;
+        if (!std.fs.path.isAbsolute(path)) return error.DraftRequiresAbsolutePath;
+    }
     log.info("loading {s}", .{model_dir});
     var repo = try safetensors.Repository.open(gpa, io, model_dir);
     defer repo.deinit();
@@ -141,6 +146,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .prefix_cache_tokens = options.prefix_cache_tokens,
         .max_active_connections = options.max_active_connections,
         .batch_limit = options.qwen4_max_batch,
+        .dflash_dir = options.dflash_dir,
         .socket_timeout_seconds = options.socket_timeout_seconds,
     });
     var device = try metal.Device.create();

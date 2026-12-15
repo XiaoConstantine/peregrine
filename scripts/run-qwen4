@@ -39,6 +39,9 @@ On M5 Ultra the server batches up to eight streams by default when the input
 tables fit on the GPU. Use --qwen4-max-batch N (1 to 32) to change this limit.
 Larger batches can serve more tokens per second while slowing each stream.
 Set PEREGRINE_QWEN4_CPU_LOOKUP=1 for serial CPU lookup.
+For single-stream speculation on the native M5 Ultra GPU path, add
+--dflash-dir /absolute/path/to/the/Inco/DFlash2/snapshot.
+See docs/qwen4-speculation.md for the supported revision.
 
 The bench command measures uncached prefill with resident weights. It runs
 one warmup per length, followed by RUNS timed samples (default 5 at 128,

@@ -483,6 +483,20 @@ pub const ScratchPool = struct {
         return getFromSlots(&self.buffers, device, index, length, .private);
     }
 
+    /// For a fixed sequence of allocations with varying row counts, grow
+    /// each slot in place. Each view exposes only the bytes for this call.
+    fn getGrowing(self: *ScratchPool, device: *Device, index: usize, length: usize) Error!Buffer {
+        if (index >= self.buffers.len) return error.TooManyBuffers;
+        if (self.buffers[index]) |buf| {
+            if (buf.length >= length) {
+                var view = buf;
+                view.length = length;
+                return view;
+            }
+        }
+        return self.getScratch(device, index, length);
+    }
+
     /// Reuse the smallest free buffer large enough for this temporary.
     /// Live slots before index are never moved. Keep allocation capacity in
     /// the pool and report only the requested length to the caller.
@@ -549,6 +563,8 @@ pub const Workspace = struct {
     reuse_scalars: bool = false,
     /// Use best-fit private buffers for stages with different scratch shapes.
     recycle_intermediates: bool = false,
+    /// Retain the largest allocation at each scratch index across commands.
+    grow_intermediates: bool = false,
     scalar_count: usize = 0,
     scalar_bits: [256]u32 = undefined,
     scalar_bufs: [256]Buffer = undefined,
@@ -581,6 +597,8 @@ pub const Workspace = struct {
     pub fn scratch(self: *Workspace, length: usize) Error!Buffer {
         const b = if (self.recycle_intermediates)
             try self.scratch_pool.getBySize(self.device, self.n, length)
+        else if (self.grow_intermediates)
+            try self.scratch_pool.getGrowing(self.device, self.n, length)
         else
             try self.scratch_pool.getScratch(self.device, self.n, length);
         self.n += 1;
@@ -745,6 +763,17 @@ test "a stage recycles private buffers by capacity and keeps CPU constants alive
         const larger = try ws.scratch(16384);
         try std.testing.expect(larger.handle != exact.handle);
         try std.testing.expectEqual(big.handle, (try ws.scratch(8192)).handle);
+        ws.finishStage();
+        ws.recycle_intermediates = false;
+        ws.grow_intermediates = true;
+        const grown = try ws.scratch(32768);
+        for (0..4096) |i| {
+            ws.resetReusableScratchTo(0);
+            const view = try ws.scratch(1 + (i % 32) * 1024);
+            try std.testing.expectEqual(grown.handle, view.handle);
+            try std.testing.expectEqual(1 + (i % 32) * 1024, view.length);
+        }
+        try std.testing.expect(pool.buffers[3] == null);
     }
     try std.testing.expectEqual(before, device.memory.current);
 }

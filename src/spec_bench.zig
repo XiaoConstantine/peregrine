@@ -1,0 +1,146 @@
+//! Generate directly from prompt IDs with the same Qwen4 engine used by
+//! the server. Optional logit hashing is a separate, untimed audit.
+const std = @import("std");
+const metal = @import("runtime/metal.zig");
+const safetensors = @import("model/safetensors.zig");
+const inv = @import("model/qwen4/inventory.zig");
+const weights = @import("model/qwen4/weights.zig");
+const q = @import("model/qwen4/model.zig");
+const df = @import("model/qwen4/dflash.zig");
+const spec = @import("model/qwen4/spec.zig");
+const verify = @import("model/qwen4/chain.zig");
+const Hash = std.crypto.hash.sha2.Sha256;
+const print = std.debug.print;
+
+const Job = struct { label: []const u8, ids: []const u32, limit: u32 = 768 };
+const Suite = struct { cases: []const Job };
+const Event = struct { width: usize, take: usize, draft_ns: u64, verify_ns: u64, draft_gpu: u64, verify_gpu: u64, block: ?df.Block, matched: bool };
+extern fn prg_chain_qos() c_int;
+extern fn prg_chain_clock() u64;
+const Sink = struct {
+    ids: []u32,
+    events: []Event,
+    n: usize = 0,
+    rounds: usize = 0,
+    hash: ?Hash = null,
+    taps: ?Hash = null,
+    n_taps: usize = 0,
+    stop_round: usize = 0,
+    start: u64 = 0,
+    pub fn forceFallback(self: *Sink, rounds: usize) bool {
+        return self.stop_round == rounds;
+    }
+    pub fn observe(self: *Sink, logits: []const u8, taps: []const u8) void {
+        if (self.taps) |*h| {
+            h.update(taps);
+            self.n_taps += taps.len / (df.features * 2);
+        }
+        if (self.hash) |*h| h.update(logits);
+    }
+    pub fn token(self: *Sink, id: u32) !bool {
+        if (self.n == 0) self.start = prg_chain_clock();
+        self.ids[self.n] = id;
+        self.n += 1;
+        return self.n < self.ids.len;
+    }
+    pub fn recordRound(self: *Sink, block: ?df.Block, matched: bool, r: verify.Result, width: usize, draft_ns: u64, verify_ns: u64) void {
+        self.events[self.rounds] = .{ .width = width, .take = r.accepted, .draft_ns = draft_ns, .verify_ns = verify_ns, .draft_gpu = if (block) |b| b.gpu_ns else 0, .matched = matched, .verify_gpu = r.stats.gpu, .block = block };
+        self.rounds += 1;
+    }
+};
+
+fn run(gpa: std.mem.Allocator, engine: *spec.Spec, pools: *[2]metal.ScratchPool, job: Job, audit: bool, trace: bool, stop_round: usize, tight: bool) !void {
+    if (job.ids.len < 1 or job.ids.len + job.limit > 32768 or job.limit < 2 or job.limit > 32768) return error.InvalidJob;
+    const c = &engine.chain;
+    var s = try c.model.initState(c.device, @intCast(job.ids.len + job.limit - @as(usize, @intFromBool(tight))));
+    defer s.deinit();
+    s.capture = engine.promptCapture(job.ids.len);
+    var sink: Sink = .{ .ids = try gpa.alloc(u32, job.limit), .events = &.{} };
+    defer gpa.free(sink.ids);
+    sink.stop_round = stop_round;
+    if (audit) {
+        sink.hash = Hash.init(.{});
+        sink.taps = Hash.init(.{});
+    }
+    sink.events = try gpa.alloc(Event, job.limit);
+    defer gpa.free(sink.events);
+    const t = prg_chain_clock();
+    try c.model.prefill(c.device, c.queue, &s, job.ids);
+    const stats = try engine.generate(pools, &s, job.ids, job.limit, &sink);
+    const end = prg_chain_clock();
+    if (sink.n != job.limit or s.pos != job.ids.len + job.limit - 1 or s.capture != null) return error.BadLength;
+    var digest: [32]u8 = undefined;
+    Hash.hash(std.mem.sliceAsBytes(sink.ids), &digest, .{});
+    const rate = @as(f64, @floatFromInt(sink.n - 1)) * 1e9 / @as(f64, @floatFromInt(end - sink.start));
+    print("SPEC,{s},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d:.3},{x}\n", .{ job.label, job.limit, sink.start - t, end - sink.start, stats.rounds, stats.rows, stats.emitted, stats.fallback, stats.draft_ns, stats.draft_gpu_ns, stats.verify_ns, stats.verify_gpu_ns, rate, &digest });
+    print("LOOKUP,{s},{d},{d}\n", .{ job.label, stats.prompt_rounds, stats.prompt_emitted });
+    if (sink.hash) |*h| {
+        var prefix = h.*;
+        print("LOGITS,{s},{x}\n", .{ job.label, &prefix.finalResult() });
+        // The MLX golden also hashes the row after the last generated
+        // token. This step checks that the scalar decoder can continue.
+        if (!tight) {
+            _ = try c.model.step(c.device, c.queue, &pools[0], &s, sink.ids[sink.n - 1]);
+            h.update(s.logits.slice(u8)[0 .. inv.vocab * 2]);
+            print("FULL,{s},{x}\n", .{ job.label, &h.finalResult() });
+        }
+    }
+    if (sink.taps) |*h| print("TAPS,{s},{d},{x}\n", .{ job.label, sink.n_taps, &h.finalResult() });
+    if (trace) {
+        var pos: usize = 1;
+        for (sink.events[0..sink.rounds]) |e| {
+            print("ROUND,{s},{d},{d},{d},{d},{d},{d},{d}", .{ job.label, pos, e.width, e.take, e.draft_ns, e.draft_gpu, e.verify_ns, e.verify_gpu });
+            if (e.matched) print(",prompt", .{}) else for (e.block.?.path) |choice| print(",{d},{d:.4}", .{ choice.token, choice.odds });
+            print("\n", .{});
+            pos += e.take;
+        }
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    if (prg_chain_qos() != 0) return error.ThreadQoS;
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    if (args.len < 5 or args.len > 6) return error.NeedTargetDraftSuiteAction;
+    const gpa = init.gpa;
+    const data = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], a, .limited(8 << 20));
+    const suite = try std.json.parseFromSliceLeaky(Suite, a, data, .{ .ignore_unknown_fields = true });
+    const Action = enum { time, audit, tight, handoff };
+    const mode = std.meta.stringToEnum(Action, args[4]) orelse return error.InvalidAction;
+    const tight = mode == .tight;
+    const audit = mode != .time;
+    if ((args.len == 6) != (mode == .handoff)) return error.MissingOrExtraHandoffRound;
+    const stop_round = if (mode == .handoff) try std.fmt.parseInt(usize, args[5], 10) else 0;
+    if (mode == .handoff and stop_round == 0) return error.InvalidHandoffRound;
+    var repo = try safetensors.Repository.open(gpa, init.io, args[1]);
+    defer repo.deinit();
+    try inv.validate(&repo);
+    var d = try metal.Device.create();
+    defer d.destroy();
+    var queue = try d.createQueue();
+    defer queue.destroy();
+    var lib = try d.loadDefaultLibrary();
+    defer lib.destroy();
+    var w = try weights.Weights.upload(gpa, &d, &queue, &repo);
+    defer w.deinit(gpa);
+    var m = try q.Model.init(&d, lib, &w, &repo, 32768);
+    defer m.deinit();
+    const pools = try a.create([2]metal.ScratchPool);
+    for (pools) |*p| p.* = .{};
+    defer for (pools) |*p| p.deinit();
+    const engine = try spec.Spec.create(gpa, init.io, &m, &d, &queue, lib, args[2]);
+    defer engine.destroy();
+    // No second set of tuning defaults. Audit exactly what serve loads.
+    print("MODE,{s},server,method=mixed,short_columns={d},lead=1,rate={d:.2},copy={d},handoff={d}\n", .{
+        args[4], df.short_vocab, spec.Spec.target_per_ms, verify.width, stop_round,
+    });
+    if (suite.cases.len == 0) return error.EmptySuite;
+    var warm = suite.cases[0];
+    warm.label = "warm";
+    warm.limit = @intCast(@min(80, 32768 -| @min(warm.ids.len, 32768)));
+    try run(gpa, engine, pools, warm, false, false, 0, false);
+    const trace = std.c.getenv("DF_TRACE") != null;
+    for (suite.cases) |job| try run(gpa, engine, pools, job, audit, trace, stop_round, tight);
+    print("SCRATCH,{d},{d}\n", .{ engine.scratchBytes(), spec.Spec.scratch_reserve });
+    print("DONE\n", .{});
+}

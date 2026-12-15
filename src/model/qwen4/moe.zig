@@ -4,6 +4,7 @@
 //! weights, and the gated shared expert is added in BF16.
 
 const std = @import("std");
+const Inputs = @import("prepared.zig").Inputs;
 const metal = @import("../../runtime/metal.zig");
 const weights = @import("weights.zig");
 const linear = @import("linear.zig");
@@ -302,12 +303,13 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
 // Only the routed expert depends on the router. Overlap shared SwiGLU
 // with routing, then its down projection with top-k and gate projection.
 pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, count: u32, y: metal.Buffer) !void {
-    return encodeVerify(ws, p, moe, x, count, y, null);
+    return encodeVerify(ws, p, moe, x, count, y, null, null);
 }
 
 pub const Groups = struct {
     audit_plan: ?metal.Buffer = null,
     route: metal.Pipeline,
+    wide: metal.Pipeline,
     pair: metal.Pipeline,
     down: [3]metal.Pipeline,
     tile: u32 = 4,
@@ -318,6 +320,9 @@ pub const Groups = struct {
     pub fn init(device: *metal.Device, lib: metal.Library) !Groups {
         var route = try device.createPipeline(lib, "verify_route");
         errdefer route.destroy();
+        var wide = try device.createPipeline(lib, "verify_route_wide");
+        errdefer wide.destroy();
+        if (route.maxThreads() < 512 or wide.maxThreads() < 1024) return error.UnsupportedVerifier;
         var pair = try device.createPipeline(lib, "verify_pair");
         errdefer pair.destroy();
         var down: [3]metal.Pipeline = undefined;
@@ -325,16 +330,17 @@ pub const Groups = struct {
             errdefer for (down[0..i]) |*v| v.destroy();
             d.* = try device.createPipeline(lib, std.fmt.comptimePrint("verify_down_{d}", .{2 << i}));
         }
-        return .{ .route = route, .pair = pair, .down = down };
+        return .{ .route = route, .wide = wide, .pair = pair, .down = down };
     }
     pub fn deinit(self: *Groups) void {
         self.route.destroy();
+        self.wide.destroy();
         self.pair.destroy();
         for (&self.down) |*d| d.destroy();
     }
 };
 
-pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, count: u32, y: metal.Buffer, group: ?*const Groups) !void {
+pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, count: u32, y: metal.Buffer, group: ?*const Groups, prepared: ?*const Inputs) !void {
     const native = p.native orelse return error.UnsupportedDevice;
     const experts = 256;
     const inter = 512;
@@ -353,19 +359,21 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
     const g = moe.gate_proj;
     const u = moe.up_proj;
     const d = moe.down_proj;
+    const scaled = if (prepared) |prep| try prep.prepare(ws, x, count * hidden) else x;
     try gpu.dispatchRows(ws, p.router, &.{ moe.router, x, logits }, experts * 32, 64, count);
     try gpu.dispatchRows(ws, native.shared_pair, &.{ sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases, x, sh_act }, inter * 32, 64, count);
     ws.barrier();
     if (group) |grp| {
-        if (count < 2 or count > 8 or grp.tile > 4 or grp.tile < 1) return error.BadExpertPlan;
+        if (prepared == null or count < 2 or count > gpu.max_batch or grp.tile > 4 or grp.tile < 1) return error.BadExpertPlan;
         const slots = count * top_k;
         const plan = grp.audit_plan orelse try ws.scratch(slots * 8);
-        try ws.cmd.dispatch1DWithThreadgroup(grp.route, &.{
-            logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale, plan, try ws.u32buf(grp.tile),
-        }, count * 64, count * 64);
+        const threads = count * if (count > 8) @as(u32, 32) else 64;
+        try ws.cmd.dispatch1DWithThreadgroup(if (count > 8) grp.wide else grp.route, &.{
+            logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale, plan, try ws.u32buf(grp.tile), try ws.u32buf(count),
+        }, threads, threads);
         try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
         ws.barrier();
-        try gpu.dispatchRows(ws, grp.pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, x, act, plan }, inter * 32, grp.pair_size, slots);
+        try gpu.dispatchRows(ws, grp.pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, scaled, act, plan }, inter * 32, if (count > 16) 128 else grp.pair_size, slots);
         ws.barrier();
         if (!grp.pair_only) {
             const routed = try ws.scratch(slots * hidden * 2);
@@ -380,7 +388,7 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
         }, count * 64, 64);
         try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
         ws.barrier();
-        try gpu.dispatchRows(ws, native.routed_pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, x, act, ids }, top_k * inter * 32, 64, count);
+        try gpu.dispatchRows(ws, if (prepared) |prep| prep.routed else native.routed_pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, scaled, act, ids }, top_k * inter * 32, 64, count);
         ws.barrier();
     }
     // Two output features per SIMD group give small batches more parallelism.

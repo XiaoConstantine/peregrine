@@ -40,6 +40,17 @@ pub const Repository = struct {
     /// Open a checkpoint directory: discover shards from the safetensors index,
     /// mmap each, and build the tensor table from their headers.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !Repository {
+        return openFiles(gpa, io, dir_path, false);
+    }
+
+    /// Single-file checkpoints, such as a standalone proposal model,
+    /// have no shard index. Keep regular checkpoint loading unchanged.
+    pub fn openSingle(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !Repository {
+        if (!std.fs.path.isAbsolute(dir_path)) return error.DraftRequiresAbsolutePath;
+        return openFiles(gpa, io, dir_path, true);
+    }
+
+    fn openFiles(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, single: bool) !Repository {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -47,7 +58,7 @@ pub const Repository = struct {
         var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
         defer dir.close(io);
 
-        const shard_names = try discoverShards(gpa, a, io, dir);
+        const shard_names: []const []const u8 = if (single) &.{"model.safetensors"} else try discoverShards(gpa, a, io, dir);
 
         const shard_maps = try a.alloc([]u8, shard_names.len);
         const shard_files = try a.alloc(std.Io.File, shard_names.len);

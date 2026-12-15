@@ -1,0 +1,246 @@
+//! Exact, single-stream Qwen4 verification of DFlash2 proposals.
+const std = @import("std");
+const metal = @import("../../runtime/metal.zig");
+const safetensors = @import("../safetensors.zig");
+const q = @import("model.zig");
+const inv = @import("inventory.zig");
+const Lookup = @import("prompt.zig").Lookup;
+const df = @import("dflash.zig");
+const oracle = @import("chain.zig");
+extern fn prg_chain_clock() u64;
+
+pub const Stats = struct {
+    rounds: usize = 0,
+    rows: usize = 0,
+    emitted: usize = 0,
+    draft_ns: u64 = 0,
+    draft_gpu_ns: u64 = 0,
+    verify_ns: u64 = 0,
+    verify_gpu_ns: u64 = 0,
+    fallback: usize = 0,
+    prompt_rounds: usize = 0,
+    prompt_emitted: usize = 0,
+    // Last emitted token. Its input row belongs to the regular decoder
+    // when a waiting request turns a single stream into a batch.
+    next_anchor: ?u32 = null,
+};
+
+// Expected verifier time on M5 Ultra in microseconds for widths 2..8.
+// Selection uses a calibrated probability of reaching each successive
+// position. The common cost of the drafter cancels when comparing widths.
+const Policy = struct {
+    const latency = [_]u32{ 4650, 5370, 6110, 6840, 7390, 8200, 8880 };
+    const draft_us = 750;
+
+    fn width(block: df.Block, rate: f32) u32 {
+        var reach: f32 = 1;
+        var expected: f32 = 1;
+        var best: f32 = -std.math.inf(f32);
+        var rows: u32 = 2;
+        for (block.path, 0..) |c, i| {
+            reach /= 1 + @exp(-0.7 * (@min(13.8, c.odds) - 1.0));
+            expected += reach;
+            const score = expected - rate * @as(f32, @floatFromInt(latency[i])) / 1000.0;
+            if (score > best) {
+                best = score;
+                rows = @intCast(i + 2);
+            }
+        }
+        return rows;
+    }
+
+    // Compare fixed-cost windows of 32 rounds with ordinary decode.
+    // Decisions depend only on draft widths and verified token counts,
+    // so preemption, tracing, and first-use costs cannot change the path.
+    us: u64 = 0,
+    tokens: u64 = 0,
+    fn slow(self: *Policy, rounds: usize, rows: usize, kept: usize, drafted: bool, full: bool) bool {
+        self.us += if (rows <= 8) latency[rows - 2] else latency[6] + 680 * (rows - 8);
+        if (drafted) self.us += if (full) draft_us + 170 else draft_us;
+        self.tokens += kept;
+        if (rounds % 32 != 0) return false;
+        const fallback = self.tokens * 1_000_000 < @as(u64, if (full) 258 else 245) * self.us;
+        self.* = .{};
+        return fallback;
+    }
+};
+
+// Skip the high end of the draft vocabulary for streams that rarely
+// use it. Three high token IDs within the last 32 ordinary tokens enable
+// the complete head for the rest of this request. Chat control tokens
+// do not count. The target always scores the entire vocabulary.
+const Vocabulary = struct {
+    recent: u32 = 0,
+    fn include(self: *Vocabulary, draft: *df.Draft, id: u32) void {
+        if (id >= 248044 or draft.columns == inv.vocab) return;
+        self.recent = (self.recent << 1) | @as(u32, @intFromBool(id >= df.short_vocab));
+        if (@popCount(self.recent) >= 3) draft.columns = inv.vocab;
+    }
+};
+
+pub const Spec = struct {
+    chain: oracle.Chain,
+    draft: df.Draft,
+    pools: []metal.ScratchPool,
+    gpa: std.mem.Allocator,
+    pub const target_per_ms: f32 = 0.43;
+    // Keep room for the context projections and all verifier widths in
+    // addition to the ordinary prefill and decode workspaces.
+    pub const scratch_reserve = 256 << 20;
+
+    pub fn scratchBytes(self: *const Spec) usize {
+        var bytes: usize = 0;
+        for (self.pools) |*pool| bytes += pool.retainedBytes();
+        return bytes;
+    }
+
+    pub fn create(gpa: std.mem.Allocator, io: std.Io, model: *const q.Model, d: *metal.Device, queue: *metal.Queue, lib: metal.Library, dir: []const u8) !*Spec {
+        const self = try gpa.create(Spec);
+        errdefer gpa.destroy(self);
+        self.* = .{ .chain = undefined, .draft = undefined, .pools = try gpa.alloc(metal.ScratchPool, 3), .gpa = gpa };
+        for (self.pools) |*pool| pool.* = .{};
+        errdefer self.freePools();
+        var repo = try safetensors.Repository.openSingle(gpa, io, dir);
+        defer repo.deinit();
+        try self.draft.init(model, d, lib, &self.pools[0], &repo);
+        errdefer self.draft.deinit();
+        try self.draft.prepare(d, queue);
+        try self.chain.init(model, d, lib, queue, self.pools[1..], .adaptive, 1);
+        return self;
+    }
+    fn freePools(self: *Spec) void {
+        for (self.pools) |*pool| pool.deinit();
+        self.gpa.free(self.pools);
+    }
+    pub fn destroy(self: *Spec) void {
+        self.chain.deinit();
+        self.draft.deinit();
+        self.freePools();
+        self.gpa.destroy(self);
+    }
+    pub fn promptCapture(self: *const Spec, tokens: usize) q.Capture {
+        return self.capture(@intCast(tokens -| df.window));
+    }
+    pub fn capture(self: *const Spec, origin: u32) q.Capture {
+        return .{ .pipeline = self.draft.p.tap, .buffer = self.draft.taps, .origin = origin };
+    }
+
+    pub fn generate(self: *Spec, pools: *[2]metal.ScratchPool, s: *q.State, prompt: []const u32, limit: usize, context: anytype) !Stats {
+        const c = &self.chain;
+        var stats: Stats = .{};
+        defer s.capture = null;
+        // An interrupted request discards its private state. No speculative
+        // history or past target features may carry over to a new request.
+        c.prev = 0;
+        defer c.prev = 0;
+        if (limit == 0) return stats;
+        if (limit > s.capacity -| s.pos or s.capture == null or s.capture.?.origin < (s.pos + 1 -| df.window) or s.capture.?.origin > s.pos) return error.InvalidDraftParameters;
+        if (prompt.len != s.pos + 1) return error.InvalidDraftParameters;
+        self.draft.origin = s.capture.?.origin;
+        var vocab: Vocabulary = .{};
+        self.draft.columns = df.short_vocab;
+        for (prompt) |id| vocab.include(&self.draft, id);
+        const first = try c.model.step(c.device, c.queue, &pools[0], s, prompt[prompt.len - 1]);
+        if (comptime std.meta.hasMethod(@TypeOf(context), "observe")) context.observe(s.logits.slice(u8)[0 .. inv.vocab * 2], self.draft.taps.slice(u8)[0 .. (s.pos - s.capture.?.origin) * df.features * 2]);
+        if (!try context.token(first) or limit == 1) return stats;
+        var anchor = first;
+        var lookup = Lookup.init(prompt, oracle.width);
+        vocab.include(&self.draft, first);
+        lookup.append(first);
+        var origin = s.capture.?.origin;
+        var remaining: usize = limit - 1;
+        var policy: Policy = .{};
+        var ahead: df.Lookahead = .{ .draft = &self.draft };
+        defer ahead.drain();
+        defer c.cancelEarly();
+        const handoff = comptime std.meta.hasMethod(@TypeOf(context), "yieldToBatch");
+        while (remaining != 0) {
+            // A single free input row can still produce the last output.
+            if (s.capacity - s.pos == 1) break;
+            const t = prg_chain_clock();
+            const span = lookup.next();
+            // During prompt matches accumulate only verified target features.
+            // Once we need DFlash2 again, project that contiguous range once.
+            if (ahead.pending != null and span.len == 0 and s.capacity - s.pos >= 8)
+                try c.start(s, anchor, self.draft.result, self.draft.lookup());
+            var draft: ?df.Block = null;
+            if (ahead.pending != null or span.len == 0 or s.pos - origin + span.len + 1 > df.window) {
+                draft = if (ahead.pending != null) try ahead.receive() else try self.draft.propose(c.device, c.queue, anchor, s.pos, s.pos - origin);
+                origin = s.pos;
+            }
+            // The early pass can already have committed the anchor state.
+            // If so, consume it using exactly the proposal df_input read.
+            // Starting over would apply the recurrent update twice.
+            const invalid = if (draft) |d| !d.valid else false;
+            if (invalid and c.waiting == null) break;
+            var path: [7]u32 = undefined;
+            const proposals: []const u32 = if (span.len != 0) span else blk: {
+                const k = if (invalid) @as(u32, 2) else Policy.width(draft.?, target_per_ms);
+                if (k < 2 or k > 8) return error.InvalidDraftParameters;
+                for (draft.?.path, 0..) |choice, i| path[i] = choice.token;
+                break :blk path[0 .. k - 1];
+            };
+            const width = @min(proposals.len + 1, remaining + 1, s.capacity - s.pos);
+            const prior = s.ple.history;
+            s.capture = self.capture(origin);
+            const offset = s.pos - origin;
+            const ready = prg_chain_clock();
+            const result = if (span.len != 0 or invalid) try c.verify(s, anchor, proposals[0 .. width - 1], remaining) else try c.verifyThen(s, anchor, proposals[0 .. width - 1], remaining, &ahead);
+            const end = prg_chain_clock();
+            stats.rounds += 1;
+            stats.rows += width;
+            stats.draft_ns += ready - t;
+            stats.verify_ns += end - ready;
+            if (draft) |d| stats.draft_gpu_ns += d.gpu_ns;
+            if (span.len != 0) {
+                stats.prompt_rounds += 1;
+                stats.prompt_emitted += result.accepted;
+            }
+            stats.verify_gpu_ns += result.stats.gpu;
+            if (comptime std.meta.hasMethod(@TypeOf(context), "recordRound")) context.recordRound(draft, span.len != 0, result, width, ready - t, end - ready);
+            const count = result.accepted;
+            for (result.next[0..count], 0..) |token, i| {
+                if (comptime std.meta.hasMethod(@TypeOf(context), "observe")) context.observe(c.rowLogits(i), self.draft.taps.slice(u8)[(i + offset) * df.features * 2 ..][0 .. df.features * 2]);
+                lookup.append(token);
+                vocab.include(&self.draft, token);
+                stats.emitted += 1;
+                remaining -= 1;
+                if (!try context.token(token) or remaining == 0) {
+                    if (i + 1 < count) {
+                        const consumed: u32 = @intCast(i + 1);
+                        s.pos -= count - consumed;
+                        c.prev = consumed;
+                        s.ple.history = .{ if (i == 0) prior[1] else if (i == 1) anchor else proposals[i - 2], if (i == 0) anchor else proposals[i - 1] };
+                    }
+                    _ = try c.finish(s);
+                    return stats;
+                }
+            }
+            anchor = result.next[count - 1];
+            if (invalid or (handoff and context.yieldToBatch())) break;
+            if (comptime std.meta.hasMethod(@TypeOf(context), "forceFallback")) {
+                if (context.forceFallback(stats.rounds)) break;
+            }
+            if (policy.slow(stats.rounds, width, count, draft != null, self.draft.columns == inv.vocab)) break;
+        }
+        ahead.drain();
+        s.capture = null;
+        _ = try c.finish(s);
+        stats.fallback = remaining;
+        if (handoff) {
+            stats.next_anchor = anchor;
+        } else {
+            const Rest = struct {
+                ctx: @TypeOf(context),
+                state: *q.State,
+                pub fn token(self_rest: *@This(), id: u32) !bool {
+                    if (comptime std.meta.hasMethod(@TypeOf(context), "observe")) self_rest.ctx.observe(self_rest.state.logits.slice(u8)[0 .. inv.vocab * 2], &.{});
+                    return self_rest.ctx.token(id);
+                }
+            };
+            var rest: Rest = .{ .ctx = context, .state = s };
+            try c.model.decodeBounded(c.device, c.queue, pools, s, anchor, remaining, &rest);
+        }
+        return stats;
+    }
+};

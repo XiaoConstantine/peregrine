@@ -52,6 +52,13 @@ rows on the CPU, serving one generation at a time.
 Set `PEREGRINE_QWEN4_CPU_LOOKUP=1` to force that path. The startup log
 reports the lookup mode and batch limit.
 
+For faster single-stream greedy decode, the native M5 Ultra GPU path
+can verify proposals from a local Inco DFlash2 checkpoint. Enable it with
+`./scripts/run-qwen4 --dflash-dir "$DRAFT"`, using the absolute snapshot
+directory. The normal batching path takes over when another stream joins.
+See [Qwen4 speculative decoding](docs/qwen4-speculation.md) for the
+pinned draft, validation commands and limits.
+
 Run `./scripts/check-qwen4-batching` against a local server with the
 default settings to compare simultaneous JSON and streaming responses with
 isolated runs. Use `--serial` for the CPU lookup path.

@@ -7,6 +7,7 @@ const Io = std.Io;
 const metal = @import("../runtime/metal.zig");
 const inventory = @import("../model/qwen4/inventory.zig");
 const qwen4 = @import("../model/qwen4/model.zig");
+const Spec = @import("../model/qwen4/spec.zig").Spec;
 const stop_sequences = @import("../stop_sequences.zig");
 
 /// generation_config.json's eos_token_id: <|im_end|>, <|endoftext|>.
@@ -100,16 +101,23 @@ pub const Sequence = struct {
     pub fn start(gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, cache: *PrefixCache, ids: []const u32, max_new: u32) !Sequence {
         var scratch: metal.ScratchPool = .{};
         defer scratch.deinit();
-        return startInterleaved(gpa, model, device, queue, &scratch, cache, ids, max_new, {});
+        return startInterleaved(gpa, model, device, queue, &scratch, cache, ids, max_new, null, {});
     }
 
-    fn startInterleaved(gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, scratch: *metal.ScratchPool, cache: *PrefixCache, ids: []const u32, max_new: u32, progress: anytype) !Sequence {
+    fn startInterleaved(gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, scratch: *metal.ScratchPool, cache: *PrefixCache, ids: []const u32, max_new: u32, capture: ?qwen4.Capture, progress: anytype) !Sequence {
         if (ids.len == 0) return error.EmptyInput;
         if (ids[ids.len - 1] >= inventory.vocab) return error.InvalidToken;
         var state = try model.initState(device, std.math.cast(u32, ids.len + max_new) orelse return error.SequenceTooLong);
         errdefer state.deinit();
         if (cache.lookup(ids)) |snap| try state.restoreInterleaved(snap, progress);
         const cached = state.pos;
+        // Snapshots contain the exact target state. A drafter can start
+        // with only the suffix we prefill now. Keep the absolute RoPE
+        // positions and never attend to leftover KV from another request.
+        if (capture) |tap| {
+            state.capture = tap;
+            state.capture.?.origin = @max(cached, tap.origin);
+        }
         // Check the entire prompt before computing or caching part of it.
         try model.checkPrefill(&state, ids[state.pos..]);
         const boundary = (ids.len - 1) / qwen4.snapshot_step * qwen4.snapshot_step;
@@ -147,7 +155,14 @@ const Generation = struct {
     out: []u32,
     stop_tokens: []const []const u32,
     sink: Sink,
+    scheduler: ?*Engine = null,
     n: usize = 0,
+
+    pub fn yieldToBatch(self: *const Generation) bool {
+        const engine = self.scheduler orelse return false;
+        return engine.limit() > 1 and engine.queued();
+    }
+
     pub fn token(g: *@This(), t: u32) !bool {
         if (std.mem.indexOfScalar(u32, &eos, t) != null) return false;
         g.out[g.n] = t;
@@ -248,9 +263,13 @@ pub const Request = struct {
         const e = self.engine;
         e.mutex.lockUncancelable(e.io);
         defer e.mutex.unlock(e.io);
+        self.finishLocked(failure);
+    }
+
+    fn finishLocked(self: *Request, failure: ?anyerror) void {
         self.failure = failure;
         self.done = true;
-        self.changed.signal(e.io);
+        self.changed.signal(self.engine.io);
     }
 
     fn sinkForWorker(self: *Request) Sink {
@@ -291,6 +310,17 @@ const Slot = struct {
         // is no successor to queue, so it needs no second rolling state.
         // A request joining other streams still shares their next round.
         if (e.model.resident == null or (self.gen.out.len == 1 and !rounds.hasStreams())) return self.runAlone(e);
+        if (self.seq.state.capture != null) {
+            if (!e.queued() or e.limit() == 1) {
+                self.job.admit(self.seq.cached);
+                const stats = try e.spec.?.generate(&e.pools, &self.seq.state, self.job.ids, self.gen.out.len, &self.gen);
+                std.log.scoped(.peregrine_serve).info("Qwen4 DFlash2 rounds={d} verified_rows={d} emitted_after_seed={d} prompt_rounds={d} prompt_emitted={d} resume={any}", .{ stats.rounds, stats.rows, stats.emitted, stats.prompt_rounds, stats.prompt_emitted, stats.next_anchor != null });
+                self.seq.last = stats.next_anchor orelse {
+                    self.closed = true;
+                    return;
+                };
+            } else self.seq.state.capture = null;
+        }
         const stream = qwen4.DecodeStream.init(e.device, &self.seq.state, self.seq.last) catch |err| switch (err) {
             error.BufferCreateFailed => {
                 // A serial fallback owns the worker until it finishes. Keep
@@ -305,12 +335,12 @@ const Slot = struct {
             else => return err,
         };
         self.stream = stream;
-        self.job.admit(self.seq.cached);
+        if (self.gen.n == 0) self.job.admit(self.seq.cached);
     }
 
     fn runAlone(self: *Slot, e: *Engine) !void {
-        self.job.admit(self.seq.cached);
-        try e.model.decodeBounded(e.device, e.queue, &e.pools, &self.seq.state, self.seq.last, self.gen.out.len, &self.gen);
+        if (self.gen.n == 0) self.job.admit(self.seq.cached);
+        try e.model.decodeBounded(e.device, e.queue, &e.pools, &self.seq.state, self.seq.last, self.gen.out.len - self.gen.n, &self.gen);
         self.closed = true;
     }
 
@@ -430,6 +460,7 @@ pub const Engine = struct {
     queue: *metal.Queue,
     model: *const qwen4.Model,
     cache: PrefixCache,
+    spec: ?*Spec = null,
     batch_limit: usize,
     pools: [2]metal.ScratchPool = .{ .{}, .{} },
     turn: u1 = 0,
@@ -455,6 +486,24 @@ pub const Engine = struct {
 
     pub fn limit(self: *const Engine) usize {
         return if (self.model.resident != null) self.batch_limit else 1;
+    }
+
+    fn queued(self: *Engine) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.head) |job| {
+            // The connection thread is blocked in submit and cannot mark a
+            // disconnect yet. Retire a dead head before handing off a live
+            // speculative stream. A nonblocking poll preserves half-closes.
+            job.checkConnection() catch |err| {
+                self.head = job.next;
+                if (self.head == null) self.tail = null;
+                job.finishLocked(err);
+                continue;
+            };
+            return self.model.canCoexist(self.device, @intCast(job.ids.len + job.out.len));
+        }
+        return false;
     }
 
     pub fn start(self: *Engine) !std.Thread {
@@ -518,7 +567,8 @@ pub const Engine = struct {
                     };
                     rounds.drain();
                     const admission = Admission{ .rounds = &rounds, .job = job };
-                    const seq = Sequence.startInterleaved(self.gpa, self.model, self.device, self.queue, &scratch, &self.cache, job.ids, @intCast(job.out.len), admission) catch |err| {
+                    const tap = if (self.spec != null and !busy and job.out.len >= 8) self.spec.?.promptCapture(job.ids.len) else null;
+                    const seq = Sequence.startInterleaved(self.gpa, self.model, self.device, self.queue, &scratch, &self.cache, job.ids, @intCast(job.out.len), tap, admission) catch |err| {
                         scratch.deinit();
                         job.finish(err);
                         rounds.step();
@@ -531,7 +581,7 @@ pub const Engine = struct {
                     entry.* = .{
                         .job = job,
                         .seq = seq,
-                        .gen = .{ .out = job.out, .stop_tokens = job.stop_tokens, .sink = job.sinkForWorker() },
+                        .gen = .{ .out = job.out, .stop_tokens = job.stop_tokens, .sink = job.sinkForWorker(), .scheduler = self },
                     };
                     const slot = &entry.*.?;
                     slot.activate(&rounds) catch |err| slot.fail(err);

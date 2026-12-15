@@ -8,7 +8,7 @@ pub const std_options: std.Options = .{ .log_level = .info };
 
 const USAGE =
     \\usage:
-    \\  peregrine serve <dir> [--host H] [--port P] [--agent-optimized] [--max-total-tokens N] [--default-new-tokens N] [--max-new-tokens N] [--prefix-cache-tokens N] [--prefill-chunk-tokens N] [--prefill-chunk-group N] [--max-active-connections N] [--qwen4-max-batch N] [--socket-timeout-s N] [--prewarm-prompt-file FILE] [--prewarm-request-file FILE] [--prefix-state-file FILE] [--no-prefix-state] [--mtp-dir DIR]
+    \\  peregrine serve <dir> [--host H] [--port P] [--agent-optimized] [--max-total-tokens N] [--default-new-tokens N] [--max-new-tokens N] [--prefix-cache-tokens N] [--prefill-chunk-tokens N] [--prefill-chunk-group N] [--max-active-connections N] [--qwen4-max-batch N] [--socket-timeout-s N] [--prewarm-prompt-file FILE] [--prewarm-request-file FILE] [--prefix-state-file FILE] [--no-prefix-state] [--mtp-dir DIR] [--dflash-dir DIR]
     \\  peregrine mtp-bench <target-dir> <mtp-dir> [--prompt TEXT|--prompt-file FILE] [--tokens N]
     \\
 ;
@@ -111,6 +111,8 @@ fn parseServe(argv: []const []const u8) error{ Usage, BadNumber }!ServeArgs {
             out.options.prefix_state_file = try nextArg(argv, &i);
         } else if (std.mem.eql(u8, argv[i], "--no-prefix-state")) {
             out.options.persist_prefix_state = false;
+        } else if (std.mem.eql(u8, argv[i], "--dflash-dir")) {
+            out.options.dflash_dir = try nextArg(argv, &i);
         } else if (std.mem.eql(u8, argv[i], "--mtp-dir")) {
             out.options.mtp_dir = try nextArg(argv, &i);
         } else return error.Usage;
@@ -192,6 +194,10 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expectEqual(@as(usize, 800), parsed.options.prefill_chunk_tokens);
     try std.testing.expectEqual(@as(usize, 4), parsed.options.prefill_chunk_group_size);
     try std.testing.expectEqual(@as(usize, 8), parsed.options.qwen4_max_batch);
+    try std.testing.expect(parsed.options.dflash_dir == null);
+    const draft = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--dflash-dir" };
+    try std.testing.expectError(error.Usage, parseServe(&draft));
+    try std.testing.expectEqualStrings("/tmp/draft", (try parseServe(&(draft ++ .{"/tmp/draft"}))).options.dflash_dir.?);
     const batch = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--qwen4-max-batch" };
     try std.testing.expectEqual(@as(usize, 32), (try parseServe(&(batch ++ .{"32"}))).options.qwen4_max_batch);
     for ([_][]const u8{ "0", "33" }) |width|

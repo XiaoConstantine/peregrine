@@ -118,11 +118,10 @@ kernel void qwen4_hc_inject_bf16(
     hyper[i] += scaled;
 }
 
-// Each SIMD group handles one 512-element block of the 8192-wide QMV.
-// Share the packed weights across B independent tokens. For each token,
-// add the 16 blocks in MLX's order before the lane reduction and round
-// the projection to BF16 before applying the gate.
-template<uint B>
+// Split the 8192-wide input over 16 SIMD groups. Each lane loads and
+// rescales its 16 activations once for R adjacent output features. The
+// partial sums for each feature still follow the serial MLX order.
+template<uint R>
 kernel void qwen4_hc_down_gate(
     device const uchar *w [[buffer(0)]],
     device const bfloat *scales [[buffer(1)]],
@@ -130,32 +129,29 @@ kernel void qwen4_hc_down_gate(
     device const bfloat *x [[buffer(3)]],
     device bfloat *act [[buffer(4)]],
     device bfloat *inject [[buffer(5)]],
-    constant uint &count [[buffer(6)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    const uint row = group.x;
-    const uint first = B == 1 ? group.y : min(group.y * B, count - B);
-    const uint skip = group.y * B - first;
-    threadgroup float partial[B][16][32];
+    threadgroup float partial[R][16][32];
+    const uint token = group.y;
     const uint k = sg * 512 + lane * 16;
-    const uint base = row * 8192 + k;
-    const ushort4 bits = *((device const ushort4 *)(w + base / 2));
-    const float scale = scales[base / 64], bias = biases[base / 64];
-    for (uint b = 0; b < B; ++b) {
-        float xv[16];
-        const float sum = qwen4_load_x<16>(x + (first + b) * 8192 + k, xv);
-        partial[b][sg][lane] = qwen4_qdot_words<16>(bits, xv, scale, bias, sum);
+    const uint first = group.x * R;
+    float xv[16];
+    const float sum = qwen4_load_x<16>(x + token * 8192 + k, xv);
+    for (uint r = 0; r < R; ++r) {
+        const uint base = (first + r) * 8192 + k;
+        const ushort4 bits = *((device const ushort4 *)(w + base / 2));
+        const float scale = scales[base / 64], bias = biases[base / 64];
+        partial[r][sg][lane] = qwen4_qdot_words<16>(bits, xv, scale, bias, sum);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // On an odd count, only the first group stores the overlapping row.
-    if (sg >= B || sg < skip) return;
+    if (sg >= R) return;
     float y = 0;
     for (uint block = 0; block < 16; ++block) y += partial[sg][block][lane];
     const bfloat v = bfloat(simd_sum(y)) / bfloat(QWEN4_HC_STREAMS);
     if (lane == 0) {
-        const uint token = first + sg;
+        const uint row = first + sg;
         if (row < QWEN4_HC_RANK) act[token * QWEN4_HC_RANK + row] = qwen4_silu(v);
         else inject[token * QWEN4_HC_STREAMS + row - QWEN4_HC_RANK] = 2 * qwen4_sigmoid(v);
     }
@@ -220,7 +216,6 @@ kernel void qwen4_hc_up_mix(
 
 template [[host_name("qwen4_hc_down_gate_1")]] kernel decltype(qwen4_hc_down_gate<1>) qwen4_hc_down_gate<1>;
 template [[host_name("qwen4_hc_down_gate_2")]] kernel decltype(qwen4_hc_down_gate<2>) qwen4_hc_down_gate<2>;
-template [[host_name("qwen4_hc_down_gate_3")]] kernel decltype(qwen4_hc_down_gate<3>) qwen4_hc_down_gate<3>;
 template [[host_name("qwen4_hc_down_gate_4")]] kernel decltype(qwen4_hc_down_gate<4>) qwen4_hc_down_gate<4>;
 
 template [[host_name("qwen4_hc_up_mix_1")]] kernel decltype(qwen4_hc_up_mix<1>) qwen4_hc_up_mix<1>;

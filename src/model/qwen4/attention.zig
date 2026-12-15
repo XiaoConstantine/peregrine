@@ -23,6 +23,7 @@ const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
 const weights = @import("weights.zig");
 const linear = @import("linear.zig");
+const Inputs = @import("prepared.zig").Inputs;
 const gpu = @import("gpu.zig");
 const inputs = @import("test_inputs.zig");
 
@@ -358,17 +359,17 @@ pub const Stream = struct { cache: Cache, pos: u32 };
 /// Share the five dense projections. Every stream still gets the exact
 /// attention route (including sparse selection) for its own prefix.
 pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer) !void {
-    return encodeDecode(ws, p, sa, streams, x, y, false);
+    return encodeDecode(ws, p, sa, streams, x, y, false, null);
 }
 
-pub fn encodeChain(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, count: u32, x: metal.Buffer, y: metal.Buffer) !void {
-    if (count < 2 or count > 8 or count > cache.capacity -| pos) return error.InvalidBatch;
-    var lanes: [8]Stream = undefined;
+pub fn encodeChain(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, count: u32, x: metal.Buffer, y: metal.Buffer, prep: ?*const Inputs) !void {
+    if (count < 2 or count > gpu.max_batch or count > cache.capacity -| pos) return error.InvalidBatch;
+    var lanes: [gpu.max_batch]Stream = undefined;
     for (lanes[0..count], 0..) |*l, i| l.* = .{ .cache = cache, .pos = pos + @as(u32, @intCast(i)) };
-    return encodeDecode(ws, p, sa, lanes[0..count], x, y, true);
+    return encodeDecode(ws, p, sa, lanes[0..count], x, y, true, prep);
 }
 
-fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer, comptime chain: bool) !void {
+fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer, comptime chain: bool, prep: ?*const Inputs) !void {
     if (sa.q_proj.out_dim != heads * head_dim * 2 or sa.k_proj.out_dim != kv_heads * head_dim or
         sa.index_qk_proj.out_dim != (index_heads + 1) * index_dim or sa.o_proj.in_dim != heads * head_dim)
         return error.InvalidAttention;
@@ -390,22 +391,35 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
     const iq = try ws.scratch(count * index_heads * index_dim * 2);
     const gated = try ws.scratch(count * q_bytes);
 
-    try linear.encodeBatch(ws, p.linear, sa.q_proj, x, count, qg);
-    try linear.encodeBatch(ws, p.linear, sa.k_proj, x, count, k);
-    try linear.encodeBatch(ws, p.linear, sa.v_proj, x, count, v);
-    try linear.encodeBatch(ws, p.linear, sa.index_qk_proj, x, count, iqk);
+    if (prep) |prepared| {
+        const packed_x = try prepared.prepare(ws, x, count * hidden);
+        ws.barrier();
+        try prepared.project(ws, sa.q_proj, packed_x, count, qg, false);
+        try prepared.project(ws, sa.k_proj, packed_x, count, k, false);
+        try prepared.project(ws, sa.v_proj, packed_x, count, v, false);
+        try prepared.project(ws, sa.index_qk_proj, packed_x, count, iqk, false);
+    } else {
+        try linear.encodeBatch(ws, p.linear, sa.q_proj, x, count, qg);
+        try linear.encodeBatch(ws, p.linear, sa.k_proj, x, count, k);
+        try linear.encodeBatch(ws, p.linear, sa.v_proj, x, count, v);
+        try linear.encodeBatch(ws, p.linear, sa.index_qk_proj, x, count, iqk);
+    }
     ws.barrier();
-    const Params = extern struct { pos: u32, kv_stride: u32, eps: f32, log2_base: f32, within: u32 };
-    for (streams, 0..) |s, i| {
+    const Params = extern struct { pos: u32, kv_stride: u32, eps: f32, log2_base: f32 };
+    const rows = if (chain) count else 1;
+    for (streams[0..if (chain) 1 else count], 0..) |s, i| {
         const c = s.cache;
-        const params = try ws.valueBuf(Params, .{ .pos = s.pos, .kv_stride = c.capacity * head_dim, .eps = eps, .log2_base = log2_theta, .within = if (chain) @intCast(i) else 0 });
-        const groups: u32 = heads + kv_heads + 1 + @as(u32, if (s.pos + 1 > index_budget) index_heads else 0);
-        try gpu.dispatchRow(ws, p.prepare_decode, i, &.{
+        const params = try ws.valueBuf(Params, .{ .pos = s.pos, .kv_stride = c.capacity * head_dim, .eps = eps, .log2_base = log2_theta });
+        const groups: u32 = heads + kv_heads + 1 + @as(u32, if (s.pos + rows > index_budget) index_heads else 0);
+        const args = [_]metal.Buffer{
             qg, k,      v,        iqk,          sa.q_norm,      sa.k_norm, sa.index_k_norm, sa.index_q_norm,
             q,  c.keys, c.values, c.index_keys, c.index_values, iq,        params,
-        }, &.{
-            2 * q_bytes, kv_bytes, kv_bytes, if (chain) 0 else (index_heads + 1) * index_dim * 2, 0, 0,                           0, 0,
-            q_bytes,     0,        0,        0,                                                   0, index_heads * index_dim * 2, 0,
+        };
+        if (chain) {
+            try gpu.dispatchRows(ws, p.prepare_decode, &args, groups * 64, 64, rows);
+        } else try gpu.dispatchRow(ws, p.prepare_decode, i, &args, &.{
+            2 * q_bytes, kv_bytes, kv_bytes, (index_heads + 1) * index_dim * 2, 0, 0,                           0, 0,
+            q_bytes,     0,        0,        0,                                 0, index_heads * index_dim * 2, 0,
         }, groups * 64, 64);
     }
     ws.barrier();
@@ -418,7 +432,7 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
             try ws.u32buf(c.capacity * head_dim), try ws.f32buf(1.0 / 16.0), qg,
         }, count * heads * 1024, 1024);
         ws.barrier();
-        return linear.encodeBatch(ws, p.linear, sa.o_proj, gated, count, y);
+        return projectOutput(ws, p, sa, gated, count, y, prep);
     }
     // Different streams have disjoint caches and scratch. Submit each
     // phase across the batch before the one barrier its consumers need.
@@ -463,7 +477,16 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
         }
     }
     ws.barrier();
-    try linear.encodeBatch(ws, p.linear, sa.o_proj, gated, count, y);
+    try projectOutput(ws, p, sa, gated, count, y, prep);
+}
+
+fn projectOutput(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, gated: metal.Buffer, count: u32, y: metal.Buffer, prep: ?*const Inputs) !void {
+    if (prep) |prepared| {
+        const packed_x = try prepared.prepare(ws, gated, count * sa.o_proj.in_dim);
+        ws.barrier();
+        return prepared.project(ws, sa.o_proj, packed_x, count, y, false);
+    }
+    return linear.encodeBatch(ws, p.linear, sa.o_proj, gated, count, y);
 }
 
 /// MLX's causal multi-row routes (scaled_dot_product_attention.cpp). The

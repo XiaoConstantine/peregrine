@@ -330,21 +330,24 @@ kernel void qwen4_moe_down_combine(
 template [[host_name("qwen4_moe_down_2")]] kernel decltype(qwen4_moe_down_combine<2>) qwen4_moe_down_combine<2>;
 template [[host_name("qwen4_moe_down_4")]] kernel decltype(qwen4_moe_down_combine<4>) qwen4_moe_down_combine<4>;
 
-// One layer's full route fits in 64 slots. Each SIMD group handles four
-// slots after the top-k and shared gate. Store a descriptor at each
-// tile boundary for an expert, pointing to the original unsorted slots.
-kernel void verify_route(device const float *logits [[buffer(0)]], device uint *ids [[buffer(1)]],
+// At most 32 rows, each picking 8 distinct experts. A byte is
+// enough for any of the original slot indices. For short drafts use
+// two SIMD groups per token to overlap top-k with the shared gate.
+// Wide copies give each token one SIMD group to fit a single plan.
+template<bool Wide>
+kernel void verify_route_plan(device const float *logits [[buffer(0)]], device uint *ids [[buffer(1)]],
                          device float *weights [[buffer(2)]], device const uchar *w [[buffer(3)]],
                          device const bfloat *scales [[buffer(4)]], device const bfloat *biases [[buffer(5)]],
                          device const bfloat *x [[buffer(6)]], device bfloat *gate [[buffer(7)]],
                          device uint2 *plan [[buffer(8)]], constant uint &tile [[buffer(9)]],
-                         uint sg [[simdgroup_index_in_threadgroup]], uint simds [[simdgroups_per_threadgroup]],
+                         constant uint &rows [[buffer(10)]], uint tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup uint index[64];
-    const uint row = sg / 2, slots = simds * 4;
-    if ((sg & 1) == 0) {
+    threadgroup uint index[Wide ? 256 : 64];
+    const uint row = Wide ? sg : sg / 2;
+    if (Wide || (sg & 1) == 0)
         qwen4_topk(logits + row * 256, index + row * 8, weights + row * 8, 256, lane);
-    } else {
+    if (Wide || (sg & 1) != 0) {
         float result = 0;
         for (uint k = lane * 16; k < 2048; k += 512) {
             float xv[16];
@@ -356,6 +359,34 @@ kernel void verify_route(device const float *logits [[buffer(0)]], device uint *
             gate[row] = bfloat(value);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (Wide) {
+        // Lane l owns the slots of token l. An expert occurs at
+        // most once per token, in increasing token order.
+        uint other[8];
+        for (uint t = 0; t < 8; ++t) other[t] = lane < rows ? index[lane * 8 + t] : 256;
+        for (uint j = 0; j < 8; ++j) {
+            const uint s = row * 8 + j, e = index[s];
+            uint slot = 8;
+            for (uint t = 0; t < 8; ++t) if (other[t] == e) slot = t;
+            const uint mask = simd_sum(slot < 8 ? 1u << lane : 0u);
+            uint rem = mask & (0xffffffffu << row);
+            const uint n = popcount(rem), prior = popcount(mask) - n;
+            const uint batch = prior % tile == 0 ? min(n, tile) : 0;
+            uint packed = 0;
+            for (uint k = 0; k < batch; ++k) {
+                const uint which = ctz(rem);
+                const uint next = simd_shuffle(slot, ushort(which));
+                packed |= (which * 8 + next) << (8 * k);
+                rem &= rem - 1;
+            }
+            if (lane == 0) {
+                ids[s] = e;
+                plan[s] = uint2(e | (batch << 8), packed);
+            }
+        }
+        return;
+    }
+    const uint slots = rows * 8;
     const uint bit = 1u << lane;
     const uint a = lane < slots ? index[lane] : 256;
     const uint b = lane + 32 < slots ? index[lane + 32] : 256;
@@ -375,7 +406,7 @@ kernel void verify_route(device const float *logits [[buffer(0)]], device uint *
         uint packed = 0;
         for (uint r = 0; r < batch; ++r) {
             const uint pick = rem.x ? ctz(rem.x) : 32 + ctz(rem.y);
-            packed |= pick << (8 * r);
+            packed |= (pick) << (8 * r);
             if (rem.x)
                 rem.x &= rem.x - 1;
             else
@@ -388,10 +419,13 @@ kernel void verify_route(device const float *logits [[buffer(0)]], device uint *
     }
 }
 
+template [[host_name("verify_route")]] kernel decltype(verify_route_plan<false>) verify_route_plan<false>;
+template [[host_name("verify_route_wide")]] kernel decltype(verify_route_plan<true>) verify_route_plan<true>;
+
 template <uint B>
 METAL_FUNC void verify_pair_tile(device const ushort4 *gw, device const bfloat *gs, device const bfloat *gb,
                                  device const ushort4 *uw, device const bfloat *us, device const bfloat *ub,
-                                 device const bfloat *x, device bfloat *y, uint packed, uint e, uint col,
+                                 device const Qwen4Prepared *x, device bfloat *y, uint packed, uint e, uint col,
                                  uint lane) {
     const uint row = e * 512 + col;
     float gate[B] = {}, up[B] = {};
@@ -403,7 +437,7 @@ METAL_FUNC void verify_pair_tile(device const ushort4 *gw, device const bfloat *
         for (uint j = 0; j < B; ++j) {
             const uint slot = (packed >> (8 * j)) & 255;
             float xv[16];
-            const float sum = qwen4_load_x<16>(x + (slot / 8) * 2048 + k, xv);
+            const float sum = qwen4_read_prepared(x, (slot / 8) * 2048 + k, xv);
             gate[j] += qwen4_qdot_words<16>(g, xv, sg, bg, sum);
             up[j] += qwen4_qdot_words<16>(u, xv, su, bu, sum);
         }
@@ -419,7 +453,7 @@ METAL_FUNC void verify_pair_tile(device const ushort4 *gw, device const bfloat *
 kernel void verify_pair(device const ushort4 *gw [[buffer(0)]], device const bfloat *gs [[buffer(1)]],
                         device const bfloat *gb [[buffer(2)]], device const ushort4 *uw [[buffer(3)]],
                         device const bfloat *us [[buffer(4)]], device const bfloat *ub [[buffer(5)]],
-                        device const bfloat *x [[buffer(6)]], device bfloat *y [[buffer(7)]],
+                        device const Qwen4Prepared *x [[buffer(6)]], device bfloat *y [[buffer(7)]],
                         device const uint2 *plan [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
                         uint sg [[simdgroup_index_in_threadgroup]], uint simds [[simdgroups_per_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
@@ -433,6 +467,18 @@ kernel void verify_pair(device const ushort4 *gw [[buffer(0)]], device const bfl
         verify_pair_tile<3>(gw, gs, gb, uw, us, ub, x, y, info.y, e, col, lane);
     else if (n == 4)
         verify_pair_tile<4>(gw, gs, gb, uw, us, ub, x, y, info.y, e, col, lane);
+}
+
+kernel void verify_routed_pair(device const ushort4 *gw [[buffer(0)]], device const bfloat *gs [[buffer(1)]],
+                        device const bfloat *gb [[buffer(2)]], device const ushort4 *uw [[buffer(3)]],
+                        device const bfloat *us [[buffer(4)]], device const bfloat *ub [[buffer(5)]],
+                        device const Qwen4Prepared *x [[buffer(6)]], device bfloat *y [[buffer(7)]],
+                        device const uint *ids [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint simds [[simdgroups_per_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    const uint out = tg.x * simds + sg;
+    const uint slot = tg.y * 8 + out / 512;
+    verify_pair_tile<1>(gw, gs, gb, uw, us, ub, x, y, slot, ids[slot], out % 512, lane);
 }
 
 template <uint B, uint R>

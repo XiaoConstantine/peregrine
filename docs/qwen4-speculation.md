@@ -1,0 +1,132 @@
+# Qwen4 speculative decoding on M5 Ultra
+
+Use this mode for one active greedy generation. It adds a small prediction
+model to the regular 4-bit Qwen4 server. Peregrine checks each proposed
+token against the full target model before it can reach a client. The API
+and the target checkpoint stay the same.
+
+## Run it
+
+Use full Xcode 27 with its Metal toolchain, Zig 0.16.0 and the native
+M5 Ultra path (`applegpu_g17d`). The supported target is
+`mlx-community/Qwen4-35B-A3B-4bit-text` at
+`a273992c21ffb7ce7fdfd67c360a6497d5bb364f`. The wrapper can fetch the
+target. Obtain the draft separately, for example with the Hugging Face CLI.
+
+```sh
+unset MLX_METAL_GPU_ARCH PEREGRINE_QWEN4_CPU_LOOKUP
+DRAFT="$(hf download --quiet incoai/Qwen4-35B-A3B-DFlash2 \
+  --revision c5a9152602aa9af9165e518f1df3aa09688217fe \
+  model.safetensors config.json)"
+./scripts/run-qwen4 --dflash-dir "$DRAFT"
+```
+
+With an existing download, set `DRAFT` to its absolute snapshot directory.
+The loader checks the single file `model.safetensors`, including its
+SHA-256 `9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1`.
+An incompatible file fails startup. Omit the flag for ordinary decoding.
+
+Check the log for `Qwen4 DFlash2 enabled for single streams`. On the
+64-core M5 Ultra the initial tracked GPU allocation was about 29.73 GiB
+with DFlash2 and 29.11 GiB without it. Activations, caches and transient
+allocations need additional room. The CPU table lookup path and GPUs
+without the native M5 Ultra kernels use ordinary decoding. If the
+proposal buffers cannot fit alongside the configured context, the server
+warns and continues with ordinary decoding.
+
+## What the server does
+
+1. Prefill the prompt and compute the first token with the normal target.
+   Save five layer inputs from up to 2,048 recent tokens. When a prefix
+   snapshot is restored, only freshly computed features are available.
+2. Predict seven continuations in parallel with Inco DFlash2. The draft
+   uses packed 4-bit feed-forward and 8-bit attention and selector
+   projections for small batches. The draft initially scores 98,304
+   vocabulary entries. Three high token IDs among 32 ordinary tokens
+   enable its full head for the rest of the request.
+3. Choose between two and eight input rows using draft confidence and
+   measured verifier costs. During close copying, a request-local
+   eight-token match in the prompt can suggest up to 31 subsequent
+   tokens. Short replacements, insertions and deletions are learned only
+   after realignment with verified output. Prompt matches use the same
+   verifier as neural proposals.
+4. Compute full-vocabulary target logits in causal order. Keep the target
+   outputs up to and including the first correction, or the extra target
+   token after a fully accepted block. Retain only the state for consumed
+   rows. Speculative writes beyond that prefix are invalid. The next
+   proposal runs on the same Metal queue while the CPU emits verified
+   tokens. The GPU can also start the first target layer before the CPU
+   selects the final width.
+5. Reassess the cost after each 32 rounds. Poor acceptance can retire the
+   drafter for the rest of the request. An incoming request that can join
+   the batch also triggers handoff at a round boundary. Ordinary batched
+   decoding continues from the last verified token. Text stops, output
+   caps and client cancellation still apply.
+
+The log for a speculative request includes rounds, target input rows,
+tokens emitted after the first token, prompt-copy counts and whether
+ordinary decoding took over. These counts describe worker progress.
+An HTTP stop can trim visible text. Count the actual streamed output
+when measuring user-facing throughput.
+
+## Check exactness
+
+Generate MLX reference cases on the same GPU using the environment in
+[Qwen4 on M5 Ultra](qwen4-m5-ultra.md). Set `MODEL` to the absolute
+target snapshot. The example tests the prompt and 256 greedy tokens.
+
+```sh
+zig build test-spec
+zig build bench-chain bench-draft bench-spec -Doptimize=ReleaseFast
+./zig-out/bin/qwen4-chain "$MODEL" adaptive 1 stress 1 .
+python src/model/qwen4/testdata/qwen4_golden.py "$MODEL" --steps 256 \
+  --prompt-file src/model/qwen4/lookup.zig > reference.json
+./scripts/check-qwen4-spec "$MODEL" "$DRAFT" reference.json
+./scripts/check-qwen4-spec "$MODEL" "$DRAFT" reference.json --handoff 2
+```
+
+The stress test injects incorrect candidates at every possible rejection
+point for widths 2 through 32. It also crosses attention boundaries at
+longer contexts. It compares per-row BF16 logits, saved state and a
+subsequent ordinary step with serial decoding. The golden check supplies
+the verifier only the prompt and output limit. It compares SHA-256
+digests of the generated IDs and all BF16 logits including the extra row
+after the final token. This exercises the production speculation policy.
+The HTTP server additionally handles EOS and text stops.
+
+## Benchmark and diagnose
+
+`bench-qwen4` continues to measure ordinary prefill and decode. For the
+speculative engine, create `inputs.json` with an array of independent
+pretokenized prompts. Each case needs at least one input and a limit of
+at least two. The total must fit in 32,768 tokens.
+
+```json
+{"cases":[{"label":"example","ids":[151,775,1432,52],"limit":256}]}
+```
+
+```sh
+./zig-out/bin/qwen4-spec "$MODEL" "$DRAFT" inputs.json time
+./zig-out/bin/qwen4-spec "$MODEL" "$DRAFT" inputs.json audit
+DF_TRACE=1 ./zig-out/bin/qwen4-spec "$MODEL" "$DRAFT" inputs.json handoff 2
+./zig-out/bin/qwen4-spec "$MODEL" "$DRAFT" inputs.json tight
+```
+
+Output goes to stderr. `time` measures the cold prompt and then decode
+after the first token. It runs a fixed count even across EOS. `audit`
+hashes every target row. `handoff N` requests ordinary decode after N
+rounds. `tight` removes the spare context slot and omits the extra
+post-output row. Use only `time` for timing. `DF_TRACE` adds the chosen
+width and accepted count for each round. The `SPEC` fields give the
+label, output limit, time to first token, remaining time, rounds, rows,
+emissions during speculation, remaining ordinary tokens, draft wall and
+GPU times, verifier wall and GPU times, tokens per second and ID hash.
+Times are in nanoseconds. Queued work can overlap host-side processing.
+
+For a separate drafter replay, use
+`./zig-out/bin/qwen4-draft "$MODEL" "$DRAFT" "$TARGETS" "$TAPS" LABEL ...`.
+For each label supply `$TARGETS/LABEL.json` with `first_output_context`
+and at least 775 greedy IDs, plus `$TAPS/LABEL.bf16` with 10,240 BF16
+features per position for the prompt and continuation. This measures
+fixed seven-token proposals on a recorded trajectory. It does not
+measure generation throughput.

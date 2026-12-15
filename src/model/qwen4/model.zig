@@ -26,6 +26,28 @@ const head_threads = 1024;
 /// generate_step's prefill_step_size.
 const prefill_step = 2048;
 
+/// Attention hyper-connection outputs after target layers 19,23,27,31,35.
+/// A verification round writes provisional rows in order. Only its committed
+/// prefix can be appended to the draft's context.
+pub const Capture = struct {
+    pipeline: metal.Pipeline,
+    buffer: metal.Buffer,
+    origin: u32,
+
+    pub fn collect(self: Capture, ws: *metal.Workspace, i: usize, x: metal.Buffer, start: u32, count: u32) !void {
+        if (i < 20 or i > 36 or i % 4 != 0 or start + count <= self.origin) return;
+        const skip = self.origin -| start;
+        const r = start -| self.origin;
+        const rows = count - skip;
+        const width = inv.hidden * 5;
+        if (@as(usize, r + rows) * width * 2 > self.buffer.length) return error.InvalidCaptureRange;
+        const offset = try ws.u32buf(r * (width / 4) + @as(u32, @intCast((i - 20) / 4)) * (inv.hidden / 4));
+        try ws.cmd.dispatchThreadgroups3D(self.pipeline, &.{
+            .{ .index = 0, .buffer = x, .offset = skip * inv.hidden * 2 }, .{ .index = 1, .buffer = self.buffer }, .{ .index = 2, .buffer = offset },
+        }, .{ .x = rows * 4 }, .{ .x = 128 });
+    }
+};
+
 pub const Pipelines = struct {
     hyper: hyper.Pipelines,
     gdn: gdn.Pipelines,
@@ -101,6 +123,9 @@ const LayerState = union(enum) {
 /// changes anything, but a failure while encoding or running a layer can
 /// leave earlier layers updated.)
 pub const State = struct {
+    /// Set only for single-stream lookahead. This non-owning destination
+    /// belongs to the proposal model, never to a prefix snapshot.
+    capture: ?Capture = null,
     hyper: metal.Buffer, // BF16 [4, 2048]
     x: metal.Buffer,
     y: metal.Buffer,
@@ -143,6 +168,9 @@ pub const State = struct {
     // rows below the accepted position are visible to future steps.
     fn allocate(device: *metal.Device, capacity: u32, share: ?*const State) !State {
         var self: State = if (share) |s| s.* else undefined;
+        // Allocate initializes fields individually. Never inherit a tap
+        // through a rolling state or leave it unset on a fresh request.
+        self.capture = null;
         var owned_buf: [8 + 4 * inv.num_layers]metal.Buffer = undefined;
         var owned: std.ArrayList(metal.Buffer) = .initBuffer(&owned_buf);
         errdefer for (owned.items) |*b| b.destroy();
@@ -353,6 +381,8 @@ pub const Model = struct {
     tables: [inv.ngram_heads]ple.Table,
     pipelines: Pipelines,
     resident: ?lookup.Tables = null,
+    /// Fixed proposal engine allocations plus headroom for its own pools.
+    speculative_bytes: u64 = 0,
 
     /// Keep the memory-mapped tables for the CPU staging path. Only
     /// reserve a GPU copy if it leaves room for the requested context,
@@ -402,7 +432,7 @@ pub const Model = struct {
 
     /// The largest capacity initState admits on `device`.
     pub fn maxCapacity(self: *const Model, device: *const metal.Device) u64 {
-        var resident: u64 = 0;
+        var resident: u64 = self.speculative_bytes;
         for (self.weights.owned.items) |b| resident += b.length;
         if (self.resident != null) resident += lookup.bytes + State.rolling_bytes + prefill_reserve;
         const used = resident + State.sizeFor(0) + decode_reserve;
@@ -825,6 +855,7 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
         const previous = if (i == 0 or layer.ple != null) null else residual;
         try mix(ws, p.hyper, &layer.attn_hc, rows, h, x, inject, previous);
         ws.finishStage();
+        if (mode != .batch) if (s.capture) |tap| try tap.collect(ws, i, x, s.pos, rows);
         if (mode == .prefill and i == last) {
             // The next step consumes only the caches. The last attention
             // output and final MoE feed no further prefill layers.
@@ -960,6 +991,7 @@ fn checkDecodeStops(gpa: std.mem.Allocator, model: *const Model, device: *metal.
     const capacity = pos + 7;
     var serial = try model.initState(device, capacity);
     defer serial.deinit();
+    try std.testing.expect(serial.capture == null);
     var queued = try model.initState(device, capacity);
     defer queued.deinit();
     if (pos != 0) {

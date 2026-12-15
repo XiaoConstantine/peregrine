@@ -18,29 +18,14 @@ const rank = 256;
 const eps: f32 = 1e-6;
 const norm_threads = 512;
 
-const Decode = struct {
-    down: metal.Pipeline,
-    up: metal.Pipeline,
-
-    fn init(device: *metal.Device, library: metal.Library, comptime b: u32) !Decode {
-        var down = try device.createPipeline(library, std.fmt.comptimePrint("qwen4_hc_down_gate_{d}", .{b}));
-        errdefer down.destroy();
-        return .{ .down = down, .up = try device.createPipeline(library, std.fmt.comptimePrint("qwen4_hc_up_mix_{d}", .{b})) };
-    }
-
-    fn deinit(self: *Decode) void {
-        self.down.destroy();
-        self.up.destroy();
-    }
-};
-
 pub const Pipelines = struct {
     norm: metal.Pipeline,
     inject_norm: metal.Pipeline,
     gate: metal.Pipeline,
     mix: metal.Pipeline,
     inject: metal.Pipeline,
-    decode: [4]Decode,
+    down: [3]metal.Pipeline,
+    up: [4]metal.Pipeline,
     linear: linear.Pipelines,
 
     pub fn init(device: *metal.Device, library: metal.Library) !Pipelines {
@@ -54,13 +39,19 @@ pub const Pipelines = struct {
         errdefer mix.destroy();
         var inject = try device.createPipeline(library, "qwen4_hc_inject_bf16");
         errdefer inject.destroy();
-        var decode: [4]Decode = undefined;
-        inline for (&decode, 0..) |*pair, i| {
-            errdefer for (decode[0..i]) |*d| d.deinit();
-            pair.* = try Decode.init(device, library, i + 1);
+        var down: [3]metal.Pipeline = undefined;
+        inline for (&down, 0..) |*pipe, i| {
+            errdefer for (down[0..i]) |*d| d.destroy();
+            pipe.* = try device.createPipeline(library, std.fmt.comptimePrint("qwen4_hc_down_gate_{d}", .{1 << i}));
         }
-        errdefer for (&decode) |*d| d.deinit();
-        return .{ .decode = decode, .norm = norm, .inject_norm = inject_norm, .gate = gate, .mix = mix, .inject = inject, .linear = try linear.Pipelines.init(device, library) };
+        errdefer for (&down) |*d| d.destroy();
+        var up: [4]metal.Pipeline = undefined;
+        inline for (&up, 0..) |*pipe, i| {
+            errdefer for (up[0..i]) |*d| d.destroy();
+            pipe.* = try device.createPipeline(library, std.fmt.comptimePrint("qwen4_hc_up_mix_{d}", .{i + 1}));
+        }
+        errdefer for (&up) |*d| d.destroy();
+        return .{ .down = down, .up = up, .norm = norm, .inject_norm = inject_norm, .gate = gate, .mix = mix, .inject = inject, .linear = try linear.Pipelines.init(device, library) };
     }
 
     pub fn deinit(self: *Pipelines) void {
@@ -69,7 +60,8 @@ pub const Pipelines = struct {
         self.gate.destroy();
         self.mix.destroy();
         self.inject.destroy();
-        for (&self.decode) |*d| d.deinit();
+        for (&self.down) |*d| d.destroy();
+        for (&self.up) |*d| d.destroy();
         self.linear.deinit();
     }
 };
@@ -135,16 +127,17 @@ fn encodeMixImpl(
         u.in_dim == rank and u.out_dim == width and d.experts == 1 and u.experts == 1)
     {
         const act = try ws.scratch(rows * rank * 2);
-        // Use at least two tiles to keep the Ultra occupied and cap
-        // each at four rows so its mix fits in one SIMD group.
+        // Share the input across more outputs once there are enough
+        // tokens to occupy the GPU. Both 256 and 260 divide by four.
+        const shift: u2 = if (rows == 1) 0 else if (rows <= 4) 1 else 2;
+        try gpu.dispatchRows(ws, p.down[shift], &.{ d.weight, d.scales, d.biases, normed, act, inject orelse act }, (d.out_dim >> shift) * 512, 512, rows);
+        ws.barrier();
+        // Mix at most four tokens so all gates fit in one SIMD group.
         const tile = if (rows >= 4) @min(4, (rows + 1) / 2) else 1;
-        const pair = p.decode[tile - 1];
         const groups = (rows + tile - 1) / tile;
         const count = try ws.u32buf(rows);
-        try gpu.dispatchRows(ws, pair.down, &.{ d.weight, d.scales, d.biases, normed, act, inject orelse act, count }, d.out_dim * 512, 512, groups);
-        ws.barrier();
         // Four SIMD groups per threadgroup, two features per group.
-        return gpu.dispatchRows(ws, pair.up, &.{ u.weight, u.scales, u.biases, act, normed, mixed, count }, (hidden / 2) * 32, 128, groups);
+        return gpu.dispatchRows(ws, p.up[tile - 1], &.{ u.weight, u.scales, u.biases, act, normed, mixed, count }, (hidden / 2) * 32, 128, groups);
     }
     const down = try ws.scratch(rows * hc.down.out_dim * 2);
     const act = try ws.scratch(rows * rank * 2);

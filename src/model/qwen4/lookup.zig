@@ -80,8 +80,11 @@ pub const Tables = struct {
         const tokens = input.slice(u32);
         tokens[0..2].* = history;
         @memcpy(tokens[2..], ids);
+        return self.encodeIds(ws, input, @intCast(ids.len), hyper, staged);
+    }
+    pub fn encodeIds(self: *const Tables, ws: *metal.Workspace, input: metal.Buffer, n: u32, hyper: metal.Buffer, staged: metal.Buffer) !void {
         const args = self.buffers ++ [_]metal.Buffer{ input, hyper, staged, try ws.valueBuf(Params, layout.params) };
-        try gpu.dispatchRows(ws, self.prompt, &args, inv.hidden / 2, 32, @intCast(ids.len));
+        try gpu.dispatchRows(ws, self.prompt, &args, inv.hidden / 2, 32, n);
         ws.barrier();
     }
 

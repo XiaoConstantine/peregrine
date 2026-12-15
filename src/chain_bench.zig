@@ -11,7 +11,7 @@ const Hash = std.crypto.hash.sha2.Sha256;
 const Timestamp = std.Io.Timestamp;
 const print = std.debug.print;
 const max_tokens = @import("model/state.zig").MAX_CONTEXT_TOKENS;
-const Action = enum { check, time, widths, oracle };
+const Action = enum { check, time, widths, oracle, stress };
 const Job = struct { label: []const u8, prompt: []const u32, proposals: []const []const u32 };
 const Event = struct { result: verify.Result, ns: u64, at: u32, width: u32 };
 const App = struct {
@@ -44,13 +44,16 @@ const App = struct {
         _ = try self.chain.finish(&state);
     }
 
-    fn oracle(self: App) !void {
+    fn oracle(self: App, stress: bool) !void {
         // Cross the single/two-pass boundary, first indexed query,
         // pooled block boundaries and the scalar rank-to-sort switch.
         const c = self.chain;
         const gpa = self.gpa;
-        for ([_]u32{ 0, 9, 1020, 2045, 8191, 8194 }) |pos| {
-            const cap = pos + 17;
+        if (stress and c.mode != .adaptive) return error.AdaptiveModeRequired;
+        const max = verify.width;
+        const cases_at: []const u32 = if (stress) &.{ 9, 1020, 2045, 4093, 8191, 8194 } else &.{ 0, 9, 1020, 2045, 8191, 8194 };
+        for (cases_at) |pos| {
+            const cap = pos + 2 * max + 1;
             var rng = @import("model/qwen4/test_inputs.zig").Stream{ .s = 1234 + pos };
             const prompt = try gpa.alloc(u32, pos + 1);
             defer gpa.free(prompt);
@@ -61,11 +64,12 @@ const App = struct {
             try c.model.prefill(c.device, c.queue, &main_state, prompt);
             var prefix = try main_state.snapshot(gpa);
             defer prefix.deinit(gpa);
-            var truth: [18]u32 = undefined;
+            var truth: [2 * max + 2]u32 = undefined;
             truth[0] = if (pos == 0) inv.vocab - 1 else prompt[pos];
-            const serial_bytes = try gpa.alloc(u8, 16 * inv.vocab * 2);
+            const last: usize = if (stress) max else 8;
+            const serial_bytes = try gpa.alloc(u8, 2 * last * inv.vocab * 2);
             defer gpa.free(serial_bytes);
-            for (0..16) |r| {
+            for (0..2 * last) |r| {
                 truth[r + 1] = try c.model.step(c.device, c.queue, self.pool, &main_state, truth[r]);
                 @memcpy(serial_bytes[r * inv.vocab * 2 ..][0 .. inv.vocab * 2], main_state.logits.slice(u8)[0 .. inv.vocab * 2]);
             }
@@ -73,11 +77,14 @@ const App = struct {
             var verified: usize = 0;
             var rejects: usize = 0;
             var resumes: usize = 0;
-            for (2..9) |w| for (1..w + 1) |good| {
+            for (2..last + 1) |w| for (1..w + 1) |good| {
+                // Exhaust every width and rejection index at a short prefix.
+                // Exercise both ends and a middle cut at routing boundaries.
+                if (stress and pos != 9 and w > 8 and good != 1 and good != w / 2 and good != w - 1 and good != w) continue;
                 var a = try c.model.initState(c.device, cap);
                 defer a.deinit();
                 try a.restore(&prefix);
-                var proposed = truth[0..8].*;
+                var proposed = truth[0..max].*;
                 if (good < w) {
                     proposed[good] = if (truth[good] != 248044) 248044 else 1;
                     for (good + 1..w) |j| proposed[j] = @intCast(rng.next() % inv.vocab);
@@ -102,7 +109,7 @@ const App = struct {
                 rejects += w - good;
                 // Resume immediately from the computed correction. Force
                 // an early output limit every other time even if all match.
-                const w2 = 2 + ((good + w) % 7);
+                const w2 = 2 + ((good + w) % (last - 1));
                 const limit = if ((good + w) % 2 == 0) (w2 + 1) / 2 else w2;
                 const resumed = try c.verify(&a, r.next[good - 1], truth[good + 1 .. good + w2], limit);
                 if (resumed.accepted != limit or a.pos != pos + good + limit) return error.BadResumeCount;
@@ -196,7 +203,7 @@ const App = struct {
                 if (res.accepted != w or !std.mem.eql(u32, res.next[0..w], truth[k + 1 .. k + 1 + w])) return error.BadOracle;
                 next = res.next[w - 1];
                 busy += res.stats.gpu;
-                span += res.stats.last - res.stats.first;
+                span += res.stats.last -| res.stats.first;
                 if (rep == 0) for (0..w) |j| {
                     var digest: [32]u8 = undefined;
                     Hash.hash(c.rowLogits(j), &digest, .{});
@@ -335,7 +342,7 @@ pub fn main(init: std.process.Init) !void {
     defer m.deinit();
     var arch: [64]u8 = undefined;
     if (!std.mem.eql(u8, d.architecture(&arch), "applegpu_g17d") or m.resident == null) return error.GpuLookupRequired;
-    const pools = try a.alloc(metal.ScratchPool, 9);
+    const pools = try a.alloc(metal.ScratchPool, 3);
     for (pools) |*p| p.* = .{};
     defer for (pools) |*p| p.deinit();
     const c = try a.create(verify.Chain);
@@ -359,8 +366,8 @@ pub fn main(init: std.process.Init) !void {
         print("DONE\n", .{});
         return;
     }
-    if (action == .oracle) {
-        try app.oracle();
+    if (action == .oracle or action == .stress) {
+        try app.oracle(action == .stress);
         print("DONE\n", .{});
         return;
     }

@@ -144,7 +144,6 @@ struct Qwen4DecodeParams {
     uint kv_stride;
     float eps;
     float log2_base;
-    uint within;
 };
 
 // One threadgroup per decode head: 16 Q, 2 KV, one pooled index key,
@@ -165,17 +164,27 @@ kernel void qwen4_prepare_decode(
     device bfloat *index_keys [[buffer(11)]],
     device bfloat *index_values [[buffer(12)]],
     device bfloat *iq [[buffer(13)]],
-    constant Qwen4DecodeParams &p [[buffer(14)]],
-    uint head [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
+    constant Qwen4DecodeParams &start [[buffer(14)]],
+    uint2 grid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     const uint d = tid * 4;
+    // A verification grid shares the cache. Each y slice handles the
+    // next consecutive position. Independent streams dispatch with y=0.
+    const uint head = grid.x;
+    Qwen4DecodeParams p = start;
+    p.pos += grid.y;
+    qg += grid.y * 8192;
+    q += grid.y * 4096;
+    k += grid.y * 512;
+    v += grid.y * 512;
+    iq += grid.y * 512;
     const uint width = head < 18 ? 256 : 128;
     int pos = int(p.pos);
     device const bfloat *block = iqk;
-    iqk += p.within * (5 * 128);
+    iqk += grid.y * (5 * 128);
     device const bfloat *w;
     device bfloat *dst;
     float x[4] = {};
@@ -203,7 +212,7 @@ kernel void qwen4_prepare_decode(
                 // Rows in this dispatch share KV. Read any earlier raw keys of
                 // this round from the completed projection, never a concurrent
                 // cache append, even when this row closes a selection block.
-                const int first = int(p.pos - p.within);
+                const int first = int(start.pos);
                 float taps[4];
                 for (int j = 0; j < 3; ++j) {
                     const int t = int(p.pos) - 3 + j;

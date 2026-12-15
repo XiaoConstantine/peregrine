@@ -71,6 +71,30 @@ pub fn build(b: *std.Build) void {
     install_chain.step.dependOn(&install_metallib.step);
     b.step("bench-chain", "Build the isolated oracle verifier").dependOn(&install_chain.step);
 
+    const draft_mod = b.createModule(.{
+        .root_source_file = b.path("src/draft_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addMetalRuntime(b, draft_mod, options);
+    const draft_bench = b.addExecutable(.{ .name = "qwen4-draft", .root_module = draft_mod });
+    const install_draft = b.addInstallArtifact(draft_bench, .{});
+    install_draft.step.dependOn(&install_metallib.step);
+    b.step("bench-draft", "Build the DFlash2 benchmark").dependOn(&install_draft.step);
+
+    const spec_mod = b.createModule(.{
+        .root_source_file = b.path("src/spec_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addMetalRuntime(b, spec_mod, options);
+    const spec_bench = b.addExecutable(.{ .name = "qwen4-spec", .root_module = spec_mod });
+    const install_spec = b.addInstallArtifact(spec_bench, .{});
+    install_spec.step.dependOn(&install_metallib.step);
+    b.step("bench-spec", "Build the live Qwen4 speculation benchmark").dependOn(&install_spec.step);
+
     // `zig build fmt-check`
     const fmt = b.addFmt(.{ .paths = &.{ "src", "build.zig" }, .check = true });
     const fmt_step = b.step("fmt-check", "Check Zig formatting");
@@ -80,6 +104,9 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Compile-check without installing");
     check_step.dependOn(&exe.step);
     check_step.dependOn(&bench.step);
+    check_step.dependOn(&chain_bench.step);
+    check_step.dependOn(&draft_bench.step);
+    check_step.dependOn(&spec_bench.step);
 
     // `zig build test`
     const unit_tests = b.addTest(.{
@@ -93,6 +120,16 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run Zig unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_cli_tests.step);
+    // Request-local proposal tests have no runtime, model or GPU dependency.
+    const spec_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/model/qwen4/prompt_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const spec_step = b.step("test-spec", "Check speculative prompt lookup and edit learning");
+    spec_step.dependOn(&b.addRunArtifact(spec_tests).step);
     const runtime_context_test_files = [_][]const u8{
         "src/model_unit_tests.zig",
     };
@@ -121,11 +158,15 @@ pub fn build(b: *std.Build) void {
     const script_check_step = b.step("script-check", "Syntax-check shell and Python helper scripts");
     script_check_step.dependOn(&shell_check.step);
     script_check_step.dependOn(&shell_check_qwen4.step);
+    const check_spec = b.addSystemCommand(&.{ "python3", "-IB", "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())" });
+    check_spec.addFileArg(b.path("scripts/check-qwen4-spec"));
+    script_check_step.dependOn(&check_spec.step);
 
     // `zig build ci` = fmt-check + tests + compile + script checks + metallib
     const ci_step = b.step("ci", "fmt-check, test, compile, script-check, and build metallib");
     ci_step.dependOn(fmt_step);
     ci_step.dependOn(test_step);
+    ci_step.dependOn(spec_step);
     ci_step.dependOn(check_step);
     ci_step.dependOn(script_check_step);
     ci_step.dependOn(&install_metallib.step);
@@ -163,6 +204,7 @@ fn addMetallib(b: *std.Build) *std.Build.Step.InstallFile {
         "qwen4_hyper",
         "qwen4_moe",
         "qwen4_gdn",
+        "qwen4_dflash",
         "qwen4_attn",
         "qwen4_ple",
         "qwen4_head",

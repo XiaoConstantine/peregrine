@@ -94,12 +94,11 @@ kernel void qwen4_qmv_aligned(
 // Independent decode streams share weights. Each stream keeps its own
 // qmv_fast accumulator, 16 values per lane and increasing 512-wide blocks.
 // In particular, never switch to the prefill QMM for a larger batch.
-template<uint B>
+template<uint B, uint R, bool Prepared>
 METAL_FUNC void qwen4_qmv_tile(
     device const ushort4 *w, device const bfloat *scales, device const bfloat *biases,
     device const bfloat *x, device bfloat *y, uint k, uint n, uint col, uint lane)
 {
-    constexpr uint R = 2;
     float result[B][R] = {};
     for (uint base = lane * 16; base < k; base += 512) {
         ushort4 bits[R];
@@ -113,7 +112,9 @@ METAL_FUNC void qwen4_qmv_tile(
         #pragma clang loop unroll(full)
         for (uint b = 0; b < B; ++b) {
             float xv[16];
-            const float sum = qwen4_load_x<16>(x + b * k + base, xv);
+            const float sum = Prepared
+                ? qwen4_read_prepared((device const Qwen4Prepared *)x, b * k + base, xv)
+                : qwen4_load_x<16>(x + b * k + base, xv);
             for (uint r = 0; r < R; ++r)
                 result[b][r] += qwen4_qdot_words<16>(bits[r], xv, scale[r], bias[r], sum);
         }
@@ -147,14 +148,66 @@ kernel void qwen4_qmv_batch(
     x += first * k;
     y += first * n;
     if (B > 2 && sg >= full)
-        qwen4_qmv_tile<B - 1>(w, scales, biases, x, y, k, n, tg * 2, lane);
+        qwen4_qmv_tile<B - 1, 2, false>(w, scales, biases, x, y, k, n, tg * 2, lane);
     else
-        qwen4_qmv_tile<B>(w, scales, biases, x, y, k, n, tg * 2, lane);
+        qwen4_qmv_tile<B, 2, false>(w, scales, biases, x, y, k, n, tg * 2, lane);
 }
 
 template [[host_name("qwen4_qmv_batch_2")]] kernel decltype(qwen4_qmv_batch<2>) qwen4_qmv_batch<2>;
 template [[host_name("qwen4_qmv_batch_3")]] kernel decltype(qwen4_qmv_batch<3>) qwen4_qmv_batch<3>;
 template [[host_name("qwen4_qmv_batch_4")]] kernel decltype(qwen4_qmv_batch<4>) qwen4_qmv_batch<4>;
+
+kernel void qwen4_prepare(device const bfloat *x [[buffer(0)]],
+                          device Qwen4Prepared *dst [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) {
+    float v[16];
+    const float sum = qwen4_load_x<16>(x + i * 16, v);
+    const uint lane = i % 32;
+    dst += i / 32;
+    dst->sum[lane] = sum;
+    for (uint j = 0; j < 4; ++j) {
+        dst->x[j][lane] = bfloat4(float4(v[4 * j], v[4 * j + 1], v[4 * j + 2], v[4 * j + 3]));
+    }
+}
+
+// Tile prepared projections along both axes. A SIMD group handles
+// four vocabulary logits for up to eight rows, or two features for
+// up to four rows on the narrower gated-delta projections.
+template<uint B, uint R>
+kernel void qwen4_prepared(
+    device const ushort4 *w [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device const bfloat *biases [[buffer(2)]],
+    device const bfloat *x [[buffer(3)]],
+    device bfloat *y [[buffer(4)]],
+    constant uint &k [[buffer(5)]],
+    constant uint &n [[buffer(6)]],
+    constant uint &count [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint simds [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint cap = R == 4 ? 8 : 4;
+    const uint tiles = (count + cap - 1) / cap;
+    const uint full = count - tiles * (B - 1);
+    const uint first = tg.y * (B - 1) + min(tg.y, full);
+    const uint col = (tg.x * simds + sg) * R;
+    x += first * (k + k / 8);
+    y += first * n;
+    if (tg.y >= full)
+        qwen4_qmv_tile<B - 1, R, true>(w, scales, biases, x, y, k, n, col, lane);
+    else
+        qwen4_qmv_tile<B, R, true>(w, scales, biases, x, y, k, n, col, lane);
+}
+
+template [[host_name("qwen4_prepared_2")]] kernel decltype(qwen4_prepared<2, 2>) qwen4_prepared<2, 2>;
+template [[host_name("qwen4_prepared_3")]] kernel decltype(qwen4_prepared<3, 2>) qwen4_prepared<3, 2>;
+template [[host_name("qwen4_prepared_4")]] kernel decltype(qwen4_prepared<4, 2>) qwen4_prepared<4, 2>;
+template [[host_name("qwen4_packed_head_4")]] kernel decltype(qwen4_prepared<4, 4>) qwen4_prepared<4, 4>;
+template [[host_name("qwen4_packed_head_5")]] kernel decltype(qwen4_prepared<5, 4>) qwen4_prepared<5, 4>;
+template [[host_name("qwen4_packed_head_6")]] kernel decltype(qwen4_prepared<6, 4>) qwen4_prepared<6, 4>;
+template [[host_name("qwen4_packed_head_7")]] kernel decltype(qwen4_prepared<7, 4>) qwen4_prepared<7, 4>;
+template [[host_name("qwen4_packed_head_8")]] kernel decltype(qwen4_prepared<8, 4>) qwen4_prepared<8, 4>;
 
 // True for the gather (expert) specialization; dense projections bind no
 // expert ids or input stride and skip the slot arithmetic.

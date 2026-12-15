@@ -1,0 +1,417 @@
+//! DFlash2 draft for the 4-bit Qwen4 target. The draft may approximate
+//! logits. Every returned proposal must be checked by the real model.
+const std = @import("std");
+const metal = @import("../../runtime/metal.zig");
+const safetensors = @import("../safetensors.zig");
+const gpu = @import("gpu.zig");
+const inv = @import("inventory.zig");
+const linear = @import("linear.zig");
+const q = @import("model.zig");
+const Buffer = metal.Buffer;
+const Workspace = metal.Workspace;
+const Pipe = metal.Pipeline;
+pub const window = 2048;
+pub const features = 10240;
+pub const steps = 7;
+const attention_parts = 16;
+pub const short_vocab = 98304;
+
+pub const Choice = extern struct { odds: f32, token: u32 };
+pub const Block = struct {
+    valid: bool = true,
+    path: [steps]Choice,
+    gpu_ns: u64,
+};
+
+const Kernels = struct {
+    mm: Pipe,
+    pack: Pipe,
+    int4: Pipe,
+    int8: Pipe,
+    norm: Pipe,
+    pre: Pipe,
+    post: Pipe,
+    silu: Pipe,
+    keys: Pipe,
+    query: Pipe,
+    attn: Pipe,
+    merge: Pipe,
+    embed: Pipe,
+    first: Pipe,
+    other: Pipe,
+    select: Pipe,
+    tap: Pipe,
+    advance: Pipe,
+    input: Pipe,
+
+    fn init(device: *metal.Device, lib: metal.Library) !Kernels {
+        var p: Kernels = undefined;
+        const fields = std.meta.fields(Kernels);
+        inline for (fields, 0..) |f, i| {
+            errdefer inline for (fields[0..i]) |done| @field(p, done.name).destroy();
+            @field(p, f.name) = try device.createPipeline(lib, "df_" ++ f.name);
+        }
+        return p;
+    }
+    fn deinit(self: *Kernels) void {
+        inline for (std.meta.fields(Kernels)) |f| @field(self, f.name).destroy();
+    }
+};
+
+// Only context projections ever multiply more than sixteen rows.
+// Keep their BF16 weights for prefill. The other projections can release
+// the staging buffers once the packed matrices are on the GPU.
+const Projection = struct {
+    data: Buffer,
+    raw: ?Buffer,
+    bits: u32,
+    k: u32,
+    n: u32,
+    context: bool,
+    fn deinit(self: *Projection) void {
+        if (self.raw) |*b| b.destroy();
+        self.data.destroy();
+    }
+};
+const Matrix = *const Projection;
+const Filter = struct { base: Buffer, kernel: Matrix, norm: Buffer };
+const Layer = struct {
+    attn: Filter,
+    mlp: Filter,
+    q: Matrix,
+    k: Matrix,
+    v: Matrix,
+    o: Matrix,
+    q_norm: Buffer,
+    k_norm: Buffer,
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
+    kv: Buffer,
+};
+
+const Loader = struct {
+    device: *metal.Device,
+    repo: *const safetensors.Repository,
+    draft: *Draft,
+    layer: ?usize = null,
+    fn tensor(self: Loader, suffix: []const u8, shape: []const u64) !Buffer {
+        var buf: [160]u8 = undefined;
+        const key = if (self.layer) |i| try std.fmt.bufPrint(&buf, "layers.{d}.{s}", .{ i, suffix }) else suffix;
+        const info = self.repo.get(key) orelse return error.MissingDraftTensor;
+        var size: usize = 2;
+        for (shape) |d| size *= d;
+        if (info.dtype != .bf16 or !std.mem.eql(u64, info.shape, shape) or try self.repo.tensorByteLen(info) != size) return error.InvalidDraftTensor;
+        var dst = try self.device.createSharedBuffer(size);
+        errdefer dst.destroy();
+        try self.repo.readInto(info, dst.slice(u8)[0..size]);
+        return dst;
+    }
+    fn read(self: Loader, suffix: []const u8, shape: []const u64) !Buffer {
+        return self.draft.keep(try self.tensor(suffix, shape));
+    }
+    fn matrix(self: Loader, suffix: []const u8, n: u32, k: u32, context: bool) !Matrix {
+        const i = self.draft.converted_n;
+        if (i == self.draft.converted.len) return error.DraftBufferLimit;
+        var raw = try self.tensor(suffix, &.{ n, k });
+        errdefer raw.destroy();
+        // MLP weights are 4-bit. The attention, convolution and selector
+        // projections are 8-bit. Every group of 64 has a BF16 scale/bias.
+        const bits: u32 = if (n == 6144 or k == 6144) 4 else 8;
+        const size = n * k / 8 * bits + n * k / 16;
+        const dst = &self.draft.converted[i];
+        dst.* = .{ .raw = raw, .data = try self.device.createPrivateBuffer(size), .bits = bits, .n = n, .k = k, .context = context };
+        self.draft.converted_n += 1;
+        return dst;
+    }
+    fn filter(self: Loader, comptime name: []const u8, norm: []const u8) !Filter {
+        return .{
+            .base = try self.read(name ++ "_conv.base_kernel", &.{ 2, 2, 2048 }),
+            .kernel = try self.matrix(name ++ "_conv.kernel_projection.weight", 512, 2048, false),
+            .norm = try self.read(norm, &.{2048}),
+        };
+    }
+};
+
+/// Initialize in place. Layer matrices refer to entries in converted and
+/// remain valid only while this object stays at its original address.
+pub const Draft = struct {
+    p: Kernels,
+    layers: [5]Layer,
+    fc: Matrix,
+    context_norm: Buffer,
+    final_norm: Buffer,
+    pred: Buffer,
+    succ: Buffer,
+    projection: Matrix,
+    target: *const q.Model,
+    origin: u32 = 0,
+    taps: Buffer,
+    result: Buffer,
+    converted: [47]Projection = undefined,
+    converted_n: usize = 0,
+    owned: [48]Buffer,
+    count: usize,
+    columns: u32,
+    pool: *metal.ScratchPool,
+
+    pub fn init(self: *Draft, model: *const q.Model, device: *metal.Device, lib: metal.Library, pool: *metal.ScratchPool, repo: *const safetensors.Repository) !void {
+        if (model.resident == null or !model.pipelines.linear.family.m5Ultra()) return error.DraftNeedsGpuLookup;
+        if (repo.shard_maps.len != 1 or repo.tensorCount() != 81) return error.IncompatibleDFlash2;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(repo.shard_maps[0], &digest, .{});
+        if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), "9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1")) return error.IncompatibleDFlash2;
+        self.p = try Kernels.init(device, lib);
+        self.count = 0;
+        self.converted_n = 0;
+        errdefer self.deinit();
+        self.columns = short_vocab;
+        self.origin = 0;
+        self.target = model;
+        self.pool = pool;
+        var loader = Loader{ .device = device, .repo = repo, .draft = self };
+        self.fc = try loader.matrix("fc.weight", 2048, features, true);
+        self.context_norm = try loader.read("hidden_norm.weight", &.{2048});
+        self.final_norm = try loader.read("norm.weight", &.{2048});
+        self.pred = try loader.read("candidate_selector.predecessor_codebook", &.{ inv.vocab, 256 });
+        self.succ = try loader.read("candidate_selector.successor_codebook", &.{ inv.vocab, 256 });
+        self.projection = try loader.matrix("candidate_selector.hidden_projection.weight", 256, 2048, false);
+        for (&self.layers, 0..) |*l, i| {
+            loader.layer = i;
+            l.* = .{
+                .attn = try loader.filter("attention", "input_layernorm.weight"),
+                .mlp = try loader.filter("mlp", "post_attention_layernorm.weight"),
+                .q = try loader.matrix("self_attn.q_proj.weight", 2048, 2048, false),
+                .k = try loader.matrix("self_attn.k_proj.weight", 256, 2048, true),
+                .v = try loader.matrix("self_attn.v_proj.weight", 256, 2048, true),
+                .o = try loader.matrix("self_attn.o_proj.weight", 2048, 2048, false),
+                .q_norm = try loader.read("self_attn.q_norm.weight", &.{128}),
+                .k_norm = try loader.read("self_attn.k_norm.weight", &.{128}),
+                .gate = try loader.matrix("mlp.gate_proj.weight", 6144, 2048, false),
+                .up = try loader.matrix("mlp.up_proj.weight", 6144, 2048, false),
+                .down = try loader.matrix("mlp.down_proj.weight", 2048, 6144, false),
+                .kv = try self.keep(try device.createPrivateBuffer((window + 8) * 512 * 2)),
+            };
+        }
+        self.taps = try self.keep(try device.createSharedBuffer(window * features * 2));
+        self.result = try self.keep(try device.createSharedBuffer(steps * @sizeOf(Choice)));
+    }
+    fn keep(self: *Draft, buffer: Buffer) !Buffer {
+        if (self.count == self.owned.len) {
+            var b = buffer;
+            b.destroy();
+            return error.DraftBufferLimit;
+        }
+        self.owned[self.count] = buffer;
+        self.count += 1;
+        return buffer;
+    }
+    pub fn deinit(self: *Draft) void {
+        for (self.converted[0..self.converted_n]) |*matrix| matrix.deinit();
+        for (self.owned[0..self.count]) |*b| b.destroy();
+        self.p.deinit();
+    }
+    pub fn lookup(self: *const Draft) Pipe {
+        return self.p.input;
+    }
+    pub fn prepare(self: *Draft, device: *metal.Device, queue: *metal.Queue) !void {
+        var ws = try Workspace.beginConcurrentWithScratchPool(device, queue, self.pool);
+        ws.reuse_scalars = true;
+        {
+            errdefer ws.abort();
+            for (self.converted[0..self.converted_n]) |matrix| {
+                const size = matrix.k * matrix.n;
+                try launch(&ws, self.p.pack, &.{ matrix.raw.?, matrix.data, try ws.u32buf(size), try ws.u32buf(matrix.bits) }, size / 2, 32);
+            }
+        }
+        try ws.commitAndWait();
+        for (self.converted[0..self.converted_n]) |*matrix| {
+            if (matrix.context) continue;
+            matrix.raw.?.destroy();
+            matrix.raw = null;
+        }
+    }
+    fn mul(self: *const Draft, ws: *Workspace, x: Buffer, w: Matrix, m: u32) !Buffer {
+        const n = w.n;
+        const k = w.k;
+        if (m <= 16) {
+            const b = w.data;
+            const hi = w.bits == 8;
+            const off = k * n / 8 * w.bits;
+            const y = try ws.scratch(m * n * 2);
+            try ws.cmd.dispatchThreadgroups3D(if (hi) self.p.int8 else self.p.int4, &.{
+                .{ .index = 0, .buffer = b },                .{ .index = 1, .buffer = b, .offset = off }, .{ .index = 2, .buffer = b, .offset = off + k * n / 32 },
+                .{ .index = 3, .buffer = x },                .{ .index = 4, .buffer = y },                .{ .index = 5, .buffer = try ws.u32buf(k) },
+                .{ .index = 6, .buffer = try ws.u32buf(n) }, .{ .index = 7, .buffer = try ws.u32buf(m) },
+            }, .{ .x = n / 32 }, .{ .x = 32, .y = 8 });
+            return y;
+        }
+        const dims = try ws.valueBuf([4]u32, .{ m, n, k, 0 });
+        const y = try ws.scratch(m * n * 2);
+        try ws.cmd.dispatchThreadgroups3D(self.p.mm, &.{
+            .{ .index = 0, .buffer = x }, .{ .index = 1, .buffer = w.raw orelse return error.InvalidDraftParameters },
+            .{ .index = 2, .buffer = y }, .{ .index = 3, .buffer = dims },
+        }, .{ .x = n / 32, .y = (m + 15) / 16 }, .{ .x = 32 });
+        return y;
+    }
+    fn launch(ws: *Workspace, p: Pipe, buffers: []const Buffer, count: u32, threads: u32) !void {
+        try ws.cmd.dispatch1DWithThreadgroup(p, buffers, count, threads);
+    }
+    fn norm(self: *const Draft, ws: *Workspace, input: Buffer, w: Buffer, m: u32) !Buffer {
+        const out = try ws.scratch(m * 2048 * 2);
+        try launch(ws, self.p.norm, &.{ input, w, out }, m * 512, 512);
+        return out;
+    }
+    const Pre = struct { x: Buffer, dynamic: Buffer };
+    fn pre(self: *const Draft, ws: *Workspace, xn: Buffer, f: Filter) !Pre {
+        const dyn = try self.mul(ws, xn, f.kernel, 8);
+        ws.barrier();
+        const x = try ws.scratch(8 * 2048 * 2);
+        try launch(ws, self.p.pre, &.{ xn, f.base, dyn, x }, 4096, 128);
+        ws.barrier();
+        return .{ .x = x, .dynamic = dyn };
+    }
+    // All five layers use the same normalized target features. Encode
+    // the ten independent projections before a single barrier.
+    fn extend(self: *const Draft, ws: *Workspace, ctx: Buffer, amount: u32, now: Buffer) !void {
+        var kv: [5][2]Buffer = undefined;
+        for (&self.layers, &kv) |*l, *dst| {
+            dst[0] = try self.mul(ws, ctx, l.k, amount);
+            dst[1] = try self.mul(ws, ctx, l.v, amount);
+        }
+        ws.barrier();
+        for (&self.layers, &kv) |*l, pair| {
+            try launch(ws, self.p.keys, &.{ pair[0], pair[1], l.k_norm, l.kv, now, try ws.u32buf(0) }, amount * 2 * 32, 32);
+        }
+    }
+    fn block(self: *const Draft, ws: *Workspace, l: *const Layer, h: Buffer, hidden: Buffer, next_norm: ?Buffer, now: Buffer) !void {
+        const a = try self.pre(ws, hidden, l.attn);
+        const k = try self.mul(ws, a.x, l.k, 8);
+        const v = try self.mul(ws, a.x, l.v, 8);
+        const queries = try self.mul(ws, a.x, l.q, 8);
+        ws.barrier();
+        try launch(ws, self.p.keys, &.{ k, v, l.k_norm, l.kv, now, try ws.u32buf(1) }, 8 * 2 * 32, 32);
+        try launch(ws, self.p.query, &.{ queries, l.q_norm, now }, 128 * 32, 32);
+        ws.barrier();
+        const parts = try ws.u32buf(attention_parts);
+        const origin = try ws.u32buf(self.origin);
+        const partial = try ws.scratch(128 * attention_parts * 128 * 4);
+        const stats = try ws.scratch(128 * attention_parts * 8);
+        try launch(ws, self.p.attn, &.{ queries, l.kv, partial, stats, now, parts, origin }, 128 * attention_parts * 32, 32);
+        ws.barrier();
+        const attn = try ws.scratch(8 * 2048 * 2);
+        try launch(ws, self.p.merge, &.{ partial, stats, attn, parts }, 128 * 32, 32);
+        ws.barrier();
+        const value = try self.mul(ws, attn, l.o, 8);
+        ws.barrier();
+        try launch(ws, self.p.post, &.{ value, l.attn.base, a.dynamic, h, l.mlp.norm, hidden, try ws.u32buf(0) }, 4096, 512);
+        ws.barrier();
+        const z = try self.pre(ws, hidden, l.mlp);
+        const gate = try self.mul(ws, z.x, l.gate, 8);
+        const up = try self.mul(ws, z.x, l.up, 8);
+        const intermediate = try ws.scratch(8 * 6144 * 2);
+        ws.barrier();
+        try launch(ws, self.p.silu, &.{ gate, up, intermediate }, 8 * 6144, 128);
+        ws.barrier();
+        const down = try self.mul(ws, intermediate, l.down, 8);
+        ws.barrier();
+        try launch(ws, self.p.post, &.{ down, l.mlp.base, z.dynamic, h, next_norm orelse self.final_norm, hidden, try ws.u32buf(if (next_norm == null) 512 else 0) }, 4096, 512);
+        ws.barrier();
+    }
+
+    fn encode(self: *const Draft, ws: *Workspace, now: Buffer, amount: u32) !void {
+        const e = self.target.resident.?.buffers;
+        const h = try ws.scratch(8 * 2048 * 2);
+        try launch(ws, self.p.embed, &.{ e[0], e[1], e[2], h, now }, 8 * 1024, 128);
+        const raw = try self.mul(ws, self.taps, self.fc, amount);
+        ws.barrier();
+        const ctx = try self.norm(ws, raw, self.context_norm, amount);
+        const hidden = try self.norm(ws, h, self.layers[0].attn.norm, 8);
+        ws.barrier();
+        try self.extend(ws, ctx, amount, now);
+        const mark = ws.scratchMark();
+        for (&self.layers, 0..) |*l, i| {
+            const next_norm = if (i + 1 < self.layers.len) self.layers[i + 1].attn.norm else null;
+            try self.block(ws, l, h, hidden, next_norm, now);
+            ws.resetReusableScratchTo(mark);
+        }
+        // The final fused normalization drops the anchor.
+        const proj = try self.mul(ws, hidden, self.projection, steps);
+        var head = self.target.weights.lm_head;
+        head.out_dim = self.columns;
+        var scores = try ws.scratch(steps * self.columns * 2);
+        try linear.encodeRows(ws, self.target.pipelines.linear, head, hidden, steps, scores);
+        ws.barrier();
+        var n = self.columns;
+        while (n > 16) {
+            const groups = (n + 255) / 256;
+            const dest = try ws.scratch(steps * groups * 16 * 8);
+            try gpu.dispatchRows(ws, if (n == self.columns) self.p.first else self.p.other, &.{ scores, dest, try ws.u32buf(n) }, groups * 32, 32, steps);
+            ws.barrier();
+            n = groups * 16;
+            scores = dest;
+        }
+        try launch(ws, self.p.select, &.{ scores, proj, self.pred, self.succ, self.result, now }, 512, 512);
+    }
+
+    /// The first call reads the prompt. Subsequent calls append exactly
+    /// the features of the anchor and accepted proposals of the prior round.
+    pub fn propose(self: *const Draft, device: *metal.Device, queue: *metal.Queue, token: u32, pos: u32, amount: u32) !Block {
+        if (token >= inv.vocab or amount == 0 or amount > window or pos < amount or pos - amount < self.origin or self.columns < 512 or self.columns > inv.vocab or self.columns % 32 != 0) return error.InvalidDraftParameters;
+        var ws = try Workspace.beginConcurrentWithScratchPool(device, queue, self.pool);
+        ws.reuse_scalars = true;
+        {
+            errdefer ws.abort();
+            try self.encode(&ws, try ws.valueBuf([3]u32, .{ token, pos, pos - amount }), amount);
+        }
+        var cmd = ws.commitPooled();
+        const interval = try cmd.waitTimed();
+        return self.output(interval);
+    }
+    fn output(self: *const Draft, interval: ?metal.PendingCommandBuffer.Interval) !Block {
+        var path = self.result.slice(Choice)[0..steps].*;
+        var valid = true;
+        for (&path) |*c| {
+            if (c.token >= inv.vocab) {
+                c.token = 0;
+                valid = false;
+            }
+            if (!std.math.isFinite(c.odds)) valid = false;
+        }
+        return .{ .valid = valid, .path = path, .gpu_ns = if (interval) |i| i.duration_ns else 0 };
+    }
+};
+
+/// One in-flight proposal. This command follows the target on the same
+/// tracked Metal queue and uses a disjoint scratch pool. The CPU can stream
+/// this round's results while the GPU works on the next block.
+pub const Lookahead = struct {
+    draft: *const Draft,
+    pending: ?metal.PendingCommandBuffer = null,
+
+    pub fn submit(self: *Lookahead, device: *metal.Device, queue: *metal.Queue, next: Buffer, pos: u32, proposals: []const u32) !void {
+        std.debug.assert(self.pending == null and proposals.len < 8);
+        var ws = try Workspace.beginConcurrentWithScratchPool(device, queue, self.draft.pool);
+        ws.reuse_scalars = true;
+        {
+            errdefer ws.abort();
+            var inputs: [9]u32 = @splat(0);
+            inputs[0] = pos;
+            inputs[1] = @intCast(1 + proposals.len);
+            @memcpy(inputs[2..][0..proposals.len], proposals);
+            const now = try ws.scratch(12);
+            try Draft.launch(&ws, self.draft.p.advance, &.{ next, try ws.valueBuf([9]u32, inputs), now }, 1, 1);
+            ws.barrier();
+            try self.draft.encode(&ws, now, 8);
+        }
+        self.pending = ws.commitPooled();
+    }
+    pub fn receive(self: *Lookahead) !Block {
+        defer self.pending = null;
+        return self.draft.output(try self.pending.?.waitTimed());
+    }
+    pub fn drain(self: *Lookahead) void {
+        if (self.pending) |*cmd| cmd.wait() catch {};
+        self.pending = null;
+    }
+};
