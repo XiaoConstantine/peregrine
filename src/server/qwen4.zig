@@ -508,6 +508,35 @@ fn streamChat(out: *Output, job: *batch.Request, include_usage: bool) !void {
     if (include_usage) try api_response.writeSseUsage(out.gpa, sse.stream, sse.metadata, c);
 }
 
+test "Qwen4 tokenizes tags quoted in user source like mlx-lm" {
+    const gpa = std.testing.allocator;
+    // The two delimiter declarations from revision-45-edit. The end tags
+    // are in the user's code, separate from the assistant's empty thought.
+    const params = try api_request.parseQwen4ChatParams(gpa,
+        \\{"messages":[{"role":"user","content":"const close = \"</think>\";\nconst close = \"</tool_call>\";"}],"enable_thinking":false}
+    , 512, 4096);
+    defer params.deinit(gpa);
+    try std.testing.expectEqualStrings(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" ++
+            "<|im_start|>user\nconst close = \"</think>\";\nconst close = \"</tool_call>\";<|im_end|>\n" ++
+            "<|im_start|>assistant\n<think></think>",
+        params.prompt,
+    );
+
+    // With the checkpoint, check the entire apply_chat_template result.
+    // Splitting a tag into ordinary pieces can even leave the count unchanged.
+    const dir = std.c.getenv("PEREGRINE_QWEN4_DIR") orelse return;
+    var tok = try Tokenizer.load(gpa, std.testing.io, std.mem.span(dir));
+    defer tok.deinit();
+    const ids = try tok.encode(gpa, params.prompt);
+    defer gpa.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{
+        248045, 8678,   198,  24342,  286,  4879,   369,   716,    310,    974,    13,  248046, 198,
+        248045, 846,    198,  989,    3160, 283,    328,   248069, 4961,   198,    989, 3160,   283,
+        328,    248059, 4961, 248046, 198,  248045, 74455, 198,    248068, 248069,
+    }, ids);
+}
+
 test "Reader splits reasoning, content and tool calls as mlx-lm does" {
     const gpa = std.testing.allocator;
     const cases = [_]struct { text: []const u8, tools: bool, thinking: bool, reasoning: []const u8, content: []const u8, calls: []const []const u8 }{

@@ -2,9 +2,10 @@
 //! system turn that sets the reasoning effort and lists the tools, then
 //! system, developer, user, assistant and tool turns, then the generation
 //! prompt; and parsing the tool calls the model writes in that format. Each
-//! field's text parts are joined, then escaped once (qwen_escape), so
-//! control-token text cannot become a control token, even split across
-//! parts.
+//! field's text parts are joined before escaping the <|im_ prefix
+//! (qwen_escape), even when it spans parts. The template preserves
+//! <think> and <tool_call> tags in user text. The checkpoint tokenizer
+//! recognizes them as added tokens anywhere in the rendered prompt.
 
 const std = @import("std");
 const api_response = @import("api/response.zig");
