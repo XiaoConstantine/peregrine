@@ -227,7 +227,7 @@ pub const State = struct {
         return self.snapshotInterleaved(gpa, {});
     }
 
-    /// As snapshot(), with a progress hook between layer groups so a
+    /// As snapshot(), with a progress hook between buffers so a
     /// long host copy need not block unrelated streams on the same worker.
     pub fn snapshotInterleaved(self: *const State, gpa: std.mem.Allocator, progress: anytype) !Snapshot {
         const bytes = try gpa.alloc(u8, snapshotBytes(self.pos));
@@ -256,28 +256,27 @@ pub const State = struct {
 
     fn copyPersistent(self: *const State, bytes: []u8, at: *usize, dir: enum { save, load }, progress: anytype) !void {
         const move = struct {
-            fn f(host: []u8, i: *usize, buf: []u8, d: @TypeOf(dir)) void {
-                const h = host[i.*..][0..buf.len];
+            fn f(host: []u8, i: *usize, buf: []u8, d: @TypeOf(dir), hook: @TypeOf(progress)) !void {
+                const before = i.*;
+                const h = host[before..][0..buf.len];
                 if (d == .save) @memcpy(h, buf) else @memcpy(buf, h);
                 i.* += buf.len;
+                if (@TypeOf(hook) != void) try hook.afterCacheCopy(before, i.*);
             }
         }.f;
-        move(bytes, at, self.ple.conv.slice(u8)[0..ple.conv_state_bytes], dir);
+        try move(bytes, at, self.ple.conv.slice(u8)[0..ple.conv_state_bytes], dir, progress);
         const row = inv.head_dim * 2;
-        var previous: usize = 0;
         for (&self.layers) |*layer| switch (layer.*) {
             .linear => |s| {
-                move(bytes, at, s.conv.slice(u8)[0..gdn.conv_state_bytes], dir);
-                move(bytes, at, s.recurrent.slice(u8)[0..gdn.recurrent_state_bytes], dir);
+                try move(bytes, at, s.conv.slice(u8)[0..gdn.conv_state_bytes], dir, progress);
+                try move(bytes, at, s.recurrent.slice(u8)[0..gdn.recurrent_state_bytes], dir, progress);
             },
             // Keys and values are [kv_heads, capacity, head_dim].
             .sparse => |c| {
                 for ([_]metal.Buffer{ c.keys, c.values }) |b| for (0..inv.num_kv_heads) |h| {
-                    move(bytes, at, b.slice(u8)[h * c.capacity * row ..][0 .. self.pos * row], dir);
+                    try move(bytes, at, b.slice(u8)[h * c.capacity * row ..][0 .. self.pos * row], dir, progress);
                 };
-                for ([_]metal.Buffer{ c.index_keys, c.index_values }) |b| move(bytes, at, b.slice(u8)[0 .. self.pos * attention.index_dim * 2], dir);
-                if (@TypeOf(progress) != void) try progress.afterCacheCopy(previous, at.*);
-                previous = at.*;
+                for ([_]metal.Buffer{ c.index_keys, c.index_values }) |b| try move(bytes, at, b.slice(u8)[0 .. self.pos * attention.index_dim * 2], dir, progress);
             },
         };
     }
@@ -399,7 +398,7 @@ pub const Model = struct {
         if (std.c.getenv("PEREGRINE_QWEN4_CPU_LOOKUP")) |v| {
             if (std.mem.eql(u8, std.mem.span(v), "1")) return model;
         }
-        const needed = device.memory.current + lookup.bytes + State.sizeFor(capacity) + State.rolling_bytes + decode_reserve + prefill_reserve;
+        const needed = device.memory.current + lookup.bytes + batchBytes(capacity, 1);
         if (device.recommendedWorkingSet() < needed) return model;
         model.resident = lookup.Tables.init(device, library, .{ model.embed.weight, model.embed.scales, model.embed.biases }, &model.tables) catch |err| switch (err) {
             error.BufferCreateFailed => return model,
@@ -426,8 +425,14 @@ pub const Model = struct {
     /// both versions of their rolling state and a prefill's temporary buffers.
     pub fn canCoexist(self: *const Model, device: *const metal.Device, capacity: u32) bool {
         if (self.resident == null) return false;
-        const extra = State.sizeFor(capacity) + State.rolling_bytes + decode_reserve + prefill_reserve;
-        return device.memory.current + extra <= device.recommendedWorkingSet();
+        return device.memory.current + batchBytes(capacity, 1) <= device.recommendedWorkingSet();
+    }
+
+    /// Peak state for a full batch, in addition to the weights and any
+    /// speculator. Each stream has its own KV and double-buffered rolling
+    /// state. The worker shares the prefill and decode scratch pools.
+    pub fn batchBytes(capacity: u32, streams: usize) u64 {
+        return (State.sizeFor(capacity) + State.rolling_bytes) * streams + decode_reserve + prefill_reserve;
     }
 
     /// The largest capacity initState admits on `device`.

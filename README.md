@@ -26,8 +26,8 @@ installation, set `DEVELOPER_DIR` to its `Contents/Developer` directory.
 On first run this installs what is missing (Zig 0.16, the Metal toolchain,
 and `mlx-community/Qwen4-35B-A3B-4bit-text` at the revision Peregrine is
 tested against, about 31 GB), builds `ReleaseFast`, and serves the model on
-`http://127.0.0.1:8080/v1` as `qwen4-35b-a3b-4bit`. The startup log prints how
-many tokens fit the GPU. Thinking is off unless a request sets
+`http://127.0.0.1:8080/v1` as `qwen4-35b-a3b-4bit`. The default context is
+65,536 tokens including output. Thinking is off unless a request sets
 `enable_thinking` or `reasoning_effort`; tools work through the OpenAI `tools`
 field. `--setup-only` stops after building, `--repo DIR` uses a checkpoint
 you already have, and other flags go to `peregrine serve`.
@@ -51,6 +51,17 @@ With less room, the server uses 18.12 GiB of GPU weights and looks up
 rows on the CPU, serving one generation at a time.
 Set `PEREGRINE_QWEN4_CPU_LOOKUP=1` to force that path. The startup log
 reports the lookup mode and batch limit.
+
+Qwen4 sizes its in-memory prefix cache at startup after reserving space
+for the weights, the full decode batch at the configured context length,
+and scratch buffers. The log shows the chosen budget. Set
+`--prefix-cache-tokens N` to override it (`1` disables caching). If the
+requested configuration exceeds the Metal working set, reduce the cache,
+`--qwen4-max-batch`, or `--max-total-tokens` as indicated in the startup error.
+The cache reuses exact prompt prefixes in 2,048-token steps. Check
+`usage.prompt_tokens_details.cached_tokens` on each response.
+See [Qwen4 prefix caching](docs/qwen4-prefix-cache.md) for sizing, eviction,
+and long-session measurements.
 
 For faster single-stream greedy decode, the native M5 Ultra GPU path
 can verify proposals from a local Inco DFlash2 checkpoint. Enable it with

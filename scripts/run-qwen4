@@ -27,10 +27,10 @@ Setup, each step only when needed:
 Defaults:
   host:              127.0.0.1
   port:              8080
-  serve total tokens: 32768 (the startup log prints how many fit this GPU)
+  serve total tokens: 65536
   serve default out: 512
   serve max output:  4096
-  prefix cache:      24576 snapshot tokens
+  prefix cache:      sized at startup from the remaining Metal working set
 
 Other flags, such as --max-total-tokens N or --prefix-cache-tokens N, are
 passed to 'peregrine serve' and override the defaults.
@@ -240,8 +240,7 @@ main() {
     cmd=(
       "$root/zig-out/bin/peregrine" serve "$repo"
       --host "$host" --port "$port"
-      --max-total-tokens 32768 --default-new-tokens 512 --max-new-tokens 4096
-      --prefix-cache-tokens 24576
+      --default-new-tokens 512 --max-new-tokens 4096
       ${extra[@]+"${extra[@]}"}
     )
   fi

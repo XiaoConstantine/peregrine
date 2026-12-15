@@ -18,7 +18,6 @@ const default_port: u16 = 8080;
 const agent_optimized_total_tokens: usize = peregrine.model.MAX_CONTEXT_TOKENS;
 const agent_optimized_default_new_tokens: u32 = 512;
 const agent_optimized_max_new_tokens: u32 = 4096;
-const agent_optimized_prefix_cache_tokens: usize = 24 * 1024;
 const agent_optimized_prefill_chunk_tokens: usize = peregrine.model.DEFAULT_BATCHED_PREFILL_CHUNK_TOKENS;
 const agent_optimized_prefill_chunk_group_size: usize = peregrine.model.DEFAULT_BATCHED_PREFILL_CHUNK_GROUP_SIZE;
 
@@ -38,18 +37,16 @@ const MtpBenchArgs = struct {
 };
 
 const AgentOptimizedOverrides = struct {
-    max_total_tokens: ?usize = null,
     default_new_tokens: ?u32 = null,
     max_new_tokens: ?u32 = null,
-    prefix_cache_tokens: ?usize = null,
     prefill_chunk_tokens: ?usize = null,
     prefill_chunk_group_size: ?usize = null,
 
     fn apply(self: AgentOptimizedOverrides, options: *peregrine.server.Options) void {
-        if (self.max_total_tokens == null) options.max_total_tokens = agent_optimized_total_tokens;
+        if (options.max_total_tokens == null) options.max_total_tokens = agent_optimized_total_tokens;
         if (self.default_new_tokens == null) options.default_new_tokens = agent_optimized_default_new_tokens;
         if (self.max_new_tokens == null) options.max_new_tokens = agent_optimized_max_new_tokens;
-        if (self.prefix_cache_tokens == null) options.prefix_cache_tokens = agent_optimized_prefix_cache_tokens;
+        options.qwen35_default_prefix_cache_tokens = 24 * 1024;
         if (self.prefill_chunk_tokens == null) options.prefill_chunk_tokens = agent_optimized_prefill_chunk_tokens;
         if (self.prefill_chunk_group_size == null) options.prefill_chunk_group_size = agent_optimized_prefill_chunk_group_size;
     }
@@ -81,7 +78,6 @@ fn parseServe(argv: []const []const u8) error{ Usage, BadNumber }!ServeArgs {
             out.port = try nextInt(u16, argv, &i);
         } else if (std.mem.eql(u8, argv[i], "--max-total-tokens")) {
             out.options.max_total_tokens = try nextInt(usize, argv, &i);
-            overrides.max_total_tokens = out.options.max_total_tokens;
         } else if (std.mem.eql(u8, argv[i], "--default-new-tokens")) {
             out.options.default_new_tokens = try nextInt(u32, argv, &i);
             overrides.default_new_tokens = out.options.default_new_tokens;
@@ -90,7 +86,6 @@ fn parseServe(argv: []const []const u8) error{ Usage, BadNumber }!ServeArgs {
             overrides.max_new_tokens = out.options.max_new_tokens;
         } else if (std.mem.eql(u8, argv[i], "--prefix-cache-tokens")) {
             out.options.prefix_cache_tokens = try nextInt(usize, argv, &i);
-            overrides.prefix_cache_tokens = out.options.prefix_cache_tokens;
         } else if (std.mem.eql(u8, argv[i], "--prefill-chunk-tokens")) {
             out.options.prefill_chunk_tokens = try nextInt(usize, argv, &i);
             overrides.prefill_chunk_tokens = out.options.prefill_chunk_tokens;
@@ -161,9 +156,23 @@ test "serve args parse agent optimized defaults" {
     try std.testing.expectEqual(@as(usize, peregrine.model.MAX_CONTEXT_TOKENS), parsed.options.max_total_tokens);
     try std.testing.expectEqual(@as(u32, agent_optimized_default_new_tokens), parsed.options.default_new_tokens);
     try std.testing.expectEqual(@as(u32, agent_optimized_max_new_tokens), parsed.options.max_new_tokens);
-    try std.testing.expectEqual(@as(usize, agent_optimized_prefix_cache_tokens), parsed.options.prefix_cache_tokens);
+    try std.testing.expectEqual(null, parsed.options.prefix_cache_tokens);
+    try std.testing.expectEqual(24 * 1024, parsed.options.qwen35PrefixTokens());
     try std.testing.expectEqual(@as(usize, agent_optimized_prefill_chunk_tokens), parsed.options.prefill_chunk_tokens);
     try std.testing.expectEqual(@as(usize, agent_optimized_prefill_chunk_group_size), parsed.options.prefill_chunk_group_size);
+}
+
+test "serve resolves Qwen4 defaults by model and keeps explicit cache budgets" {
+    const args = [_][]const u8{ "peregrine", "serve", "/tmp/model" };
+    const plain = (try parseServe(&args)).options;
+    try std.testing.expectEqual(65536, plain.contextTokens(.qwen4_35b_a3b));
+    try std.testing.expectEqual(8192, plain.contextTokens(.qwen35_9b));
+    try std.testing.expectEqual(8192, plain.qwen35PrefixTokens());
+    try std.testing.expectEqual(null, plain.prefix_cache_tokens);
+    const override = (try parseServe(&(args ++ .{ "--prefix-cache-tokens", "1", "--agent-optimized" }))).options;
+    try std.testing.expectEqual(1, override.prefix_cache_tokens.?);
+    try std.testing.expectEqual(1, override.qwen35PrefixTokens());
+    try std.testing.expectError(error.Usage, parseServe(&(args ++ .{ "--prefix-cache-tokens", "0" })));
 }
 
 test "serve args keep explicit overrides and validate Qwen4 batch limits" {

@@ -1,0 +1,211 @@
+# Qwen4 prefix caching
+
+`peregrine serve` and `scripts/run-qwen4` default to 65,536 tokens of
+context for Qwen4, including output. The server chooses the cache budget
+after loading the checkpoint. The same rule applies with
+`--agent-optimized`. To override it, set `--prefix-cache-tokens N` for
+the whole server. A positive value below 2,048 disables caching.
+
+The startup log reports the chosen budget and memory reservation.
+Check `usage.prompt_tokens_details.cached_tokens` for the number of
+restored prompt tokens. Set `stream_options.include_usage` for streaming
+requests. Snapshots live in the server process and disappear on restart.
+
+## Memory budget
+
+From Metal's recommended working set, subtract live GPU allocations,
+including resident lookup and DFlash2 tables. Reserve the full context's
+KV and both copies of rolling state per stream. Use the smaller of
+`--qwen4-max-batch` and `--max-active-connections`, or one stream for
+CPU lookup. Allow 512 MiB for prefill and 256 MiB for decode scratch and
+headroom across the worker. DFlash2 adds another 256 MiB for scratch.
+
+A snapshot holds 61.546875 MiB of recurrent state plus 25 KiB per token.
+The cache also stores the exact token IDs. The worst case is a cache full
+of separate 2,048-token entries, each with its own recurrent state.
+Charging each block that full cost and rounding up to 64 KiB gives
+111.5625 MiB per block. Longer snapshots need less memory per token.
+
+By default the cache gets half the blocks that fit, rounded down, with
+a minimum of one when a prompt can use it. Snapshots allocate on demand.
+On a 96 GiB M5 Ultra with eight 65,536-token streams and GPU lookup,
+Metal reported 77.76 GiB. Inference reserved 43.33 GiB, including
+29.11 GiB of weights. Of the 315 remaining blocks, the cache got 157,
+or **321,536 tokens**. Even a cache full of short entries fits within
+17.11 GiB, leaving another 17.32 GiB in the working set. An explicit
+budget can use all 315 blocks (645,120 tokens) on this configuration.
+Loading DFlash2 reduced the automatic budget to 315,392 tokens.
+The server rejects configurations that cannot fit before opening a socket.
+
+To check the full batch, we sent a 64,576-token prompt with a 960-token
+output limit, then repeated it on eight concurrent connections. All
+eight restored 63,488 tokens and matched the cold response through
+token 960. Their streams overlapped for 6.80 s. The process peaked at
+44.84 GiB including the shared snapshot. This tests eight full KV
+allocations with one cached prompt.
+
+## Reuse across turns
+
+1. Restore the longest exact token prefix that leaves at least one token
+   for decode. The drafter sees the newly computed suffix at its original
+   positions.
+2. Pick the largest complete 2,048-token boundary that fits. A lone
+   request can use the entire budget. When another conversation joins,
+   cap its first snapshot at a quarter of the budget, with a minimum
+   of one block when caching is enabled.
+3. Replace the previous private snapshot on growth. Protect up to three
+   recent peers and reclaim older entries in least-recently-used order.
+   On a miss, leave at least the oldest entry eligible for eviction so
+   a full cache can admit new work.
+4. For long system messages and tool definitions, consider a second
+   snapshot at the last complete boundary before the first non-system
+   turn. Save it if it fits alongside the private snapshot and the
+   budget can hold that header plus four such private snapshots. Role
+   markers guide placement only. Every lookup compares the actual IDs.
+
+The worker publishes snapshots only after prefill finishes. A disconnect
+during prefill cannot publish a partial prompt. While copying, the worker
+can advance other streams between KV heads roughly every 32 MiB.
+Snapshot boundaries preserve prefill chunking and floating-point reductions.
+
+The three-peer rule protects recent entries in a shared cache. It gives
+no per-client reservation. If the budget can hold only one snapshot, a
+new prompt can still evict the previous one.
+
+## Studio replay
+
+On a 96 GiB M5 Ultra running macOS 27.2, compare `0daf733` with this
+change. Both servers ran ReleaseFast with native kernels, GPU lookup,
+`--agent-optimized`, 65,536 tokens of context and eight decode slots.
+Each run used a fresh process with one warm-up request. The main replay
+used ordinary greedy decode. DFlash2 was checked separately.
+
+Four code review sessions shared 4,564 initial system and tool tokens.
+Each grew from roughly 8k to 64k over 15 turns. The captured histories
+include model-generated replies, tool calls and repository excerpts.
+The two- and three-agent runs replayed subsets of the same request bodies.
+Clients started 20 ms apart in rotating order and all finished a turn
+before starting the next.
+
+TTFT includes queueing and runs to the first visible text or tool call
+in the stream. Each row below counts every request, including first
+turns. The p95 uses nearest rank. Memory is the server process's lifetime
+peak physical footprint reported by macOS.
+
+| Agents | Server | Hits | Prefill tokens saved | TTFT p50 | TTFT p95 | Peak GiB |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2 | Original | 15/30 | 307,200 | 3.71 s | 10.70 s | 33.73 |
+| 2 | Revised | 29/30 | 868,352 | 1.46 s | 2.58 s | 36.43 |
+| 3 | Original | 13/45 | 270,336 | 6.13 s | 15.73 s | 34.22 |
+| 3 | Revised | 44/45 | 1,300,480 | 1.96 s | 4.18 s | 38.01 |
+| 4 | Original | 11/60 | 253,952 | 7.96 s | 19.63 s | 33.78 |
+| 4 | Revised | 59/60 | 1,744,896 | 2.35 s | 4.87 s | 39.59 |
+
+The four-agent replay contained 2,054,598 prompt tokens. The revised
+server reused 84.93% of them, including a hit on all 40 requests at or
+above 26,625 tokens. The original server hit on ten of those requests.
+It could still restore an earlier snapshot, but could no longer update
+it at those lengths. Every reply matched a separate cache-disabled run.
+Repeating the four-agent comparison in reverse build order gave the
+same hit counts and saved tokens, with p95 of 19.43 s and 4.89 s for
+the original and revised servers, respectively.
+
+Raising the original server's budget alone to 321,536 tokens gave
+51/60 hits, 9.30 s p95 and a 44.21 GiB peak.
+
+Keeping the revised server at the old 24,576-token limit gave 56/60
+hits across four agents. Each could reuse 6,144 tokens. This saved
+344,064 tokens overall, but the 40 long requests reused the same
+245,760 tokens in total as on the original server. Overall p95 was
+20.02 s. With two agents the same limit gave 28/30 hits and saved
+303,104 tokens, 4,096 fewer than the original. The larger budget lets
+each agent reuse a much longer prefix.
+
+With DFlash2 loaded, the four-agent replay gave the same hits and
+saved tokens as ordinary decode. P95 fell from 19.78 s to 4.90 s.
+Only the warm-up used speculation. The concurrent requests ran in
+ordinary batches.
+
+To exercise DFlash2 on every prompt, we also ran all 60 prompts
+individually. Both ordinary cached decoding and cached DFlash2 matched
+the cold greedy reference on 4,514 token IDs and all 4,574 BF16 logit
+rows, including one extra continuation row per prompt. The DFlash2
+pass ran 1,672 speculative rounds.
+
+In eight groups of fresh sessions, the shared 4,096-token snapshot
+served all 16 additional agents. Their median TTFT fell from 2.30 s
+to 1.69 s. The first agent's median moved from 884 ms to 886 ms.
+We repeated the test in reverse order with only the extra snapshot
+toggled on the final build. All 16 peers started faster, with a median
+of 1.71 s versus 2.29 s. The first agent's median rose from 875 ms to
+895 ms. Over the full 60 requests, sharing saved an extra 12,288
+tokens and elapsed time fell from 58.63 s to 57.90 s. P95 rose
+slightly from 4.82 s to 4.89 s.
+
+In a separate 65,536-token cache filled with eight previous projects,
+protecting three recent entries allowed an active agent to reuse
+45,056 tokens on a 64,380-token prompt. Limiting growth to free space
+had pinned it to 12,288 tokens. Both recent 8,192-token projects and
+the shared tools snapshot still hit afterward.
+
+## Individual prompt sizes
+
+Values are medians of three trials in milliseconds. Each pair shows
+original / revised. The direct model test measures prefill alone, then
+the cost to save or restore that many rows. It times snapshot copies
+even where the original server skipped saving. Each HTTP trial sends a
+new prompt, then repeats it immediately.
+
+| Prompt | Cached boundary | Payload MiB | Cold prefill | Save | Restore | Cold TTFT | Repeat TTFT |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,193 | 8,192 | 261.55 | 776.6 / 768.3 | 34.2 / 29.9 | 38.6 / 18.4 | 846.2 / 826.9 | 44.4 / 39.0 |
+| 16,385 | 16,384 | 461.55 | 1,579.1 / 1,563.7 | 60.0 / 54.5 | 46.6 / 36.3 | 1,706.5 / 1,679.4 | 88.5 / 76.0 |
+| 26,625 | 26,624 | 711.55 | 2,595.5 / 2,569.0 | 89.9 / 80.5 | 73.2 / 69.6 | 2,668.5 / 2,770.2 | 2,667.4 / 129.1 |
+| 40,961 | 40,960 | 1,061.55 | 4,034.9 / 4,003.7 | 132.3 / 122.9 | 117.3 / 87.1 | 4,134.7 / 4,278.2 | 4,142.5 / 190.9 |
+| 65,504 | 63,488 | 1,611.55 | 6,565.6 / 6,500.9 | 210.5 / 187.2 | 173.6 / 139.8 | 6,708.1 / 6,907.6 | 6,707.0 / 458.3 |
+
+The first four prompts leave exactly one token for decode after a full
+chunk. The 65,504-token prompt leaves room for output at the context
+limit. A hit there still needs 2,015 prefill rows after restore.
+The revised server pays for a snapshot on the first long turn. In the
+largest case this added about 200 ms to cold TTFT.
+
+## Active streams during a save
+
+A 960-token stream was decoding when a second request arrived. Clock
+reads around the copy in a separate instrumented build identify the
+overlapping SSE gaps. Each visible chunk held one token. Each figure
+is the median of three trials. The original server needed a 131,072-token
+override for the large save, which it would otherwise skip.
+
+| Snapshot tokens | Original gap | Revised gap | Isolated gap on revised server |
+| ---: | ---: | ---: | ---: |
+| 24,576 | 10.64 ms | 5.64 ms | 3.83 ms |
+| 63,488 | 22.07 ms | 6.46 ms | 3.84 ms |
+
+The large save took 328 ms with another stream active, up from 224 ms.
+During that copy the other stream delivered 49 tokens, up from nine.
+With a 65,504-token joining prompt the entire 960-token stream took
+10.40 s compared with 10.32 s with caching disabled. Its median gap
+during the joining prefill itself was about 45 ms.
+
+Repeating with a 262,144-token limit on both servers gave median
+gaps of 23.43 ms and 6.40 ms during the 63,488-token save. The full
+stream took 10.61 s and 10.72 s, respectively. Interleaving improves
+token delivery during the copy. Total stream duration varied by more
+than that difference across runs.
+
+## Native regression
+
+The test uses a 24,576-token budget. It submits 27,001 tokens, continues
+to 29,021, then checks the hit count and every BF16 logit for 16 greedy
+steps against an independent cold prefill. Run it on a native M5 Ultra
+with the Qwen4 checkpoint.
+
+```sh
+PEREGRINE_QWEN4_DIR="$CKPT" zig build test -Doptimize=ReleaseFast --summary all
+```
+
+Set `PEREGRINE_QWEN4_PARITY` to a golden JSON file generated on the same
+GPU to include the mlx-lm parity suite. The [Qwen4 setup guide](../README.md#qwen4-35b-a3b)
+describes how to generate one.

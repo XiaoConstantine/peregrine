@@ -35,10 +35,12 @@ const monotonicNowNs = runtime_time.monotonicNowNs;
 const msFromNs = runtime_time.msFromNs;
 const log = std.log.scoped(.peregrine_serve);
 pub const Options = struct {
-    max_total_tokens: usize = 8192,
+    max_total_tokens: ?usize = null,
     default_new_tokens: u32 = 512,
     max_new_tokens: u32 = 512,
-    prefix_cache_tokens: usize = 8192,
+    /// Null selects the checkpoint's default. Qwen4 sizes the cache after loading.
+    prefix_cache_tokens: ?usize = null,
+    qwen35_default_prefix_cache_tokens: usize = 8192,
     prefill_chunk_tokens: usize = model_mod.DEFAULT_BATCHED_PREFILL_CHUNK_TOKENS,
     prefill_chunk_group_size: usize = model_mod.DEFAULT_BATCHED_PREFILL_CHUNK_GROUP_SIZE,
     max_active_connections: usize = 32,
@@ -58,18 +60,30 @@ pub const Options = struct {
     /// Experimental Qwen3.5 MTP sidecar directory. Disabled by default.
     mtp_dir: ?[]const u8 = null,
 
+    pub fn contextTokens(self: Options, kind: config.ModelKind) usize {
+        return self.max_total_tokens orelse switch (kind) {
+            .qwen35_9b => 8192,
+            .qwen4_35b_a3b => model_mod.MAX_CONTEXT_TOKENS,
+        };
+    }
+
+    pub fn qwen35PrefixTokens(self: Options) usize {
+        return self.prefix_cache_tokens orelse self.qwen35_default_prefix_cache_tokens;
+    }
+
     pub fn validate(self: Options) !void {
-        if (self.max_total_tokens == 0 or
-            self.max_total_tokens > model_mod.MAX_CONTEXT_TOKENS or
+        const total = self.max_total_tokens orelse model_mod.MAX_CONTEXT_TOKENS;
+        if (total == 0 or
+            total > model_mod.MAX_CONTEXT_TOKENS or
             self.default_new_tokens == 0 or
             self.max_new_tokens == 0 or
-            self.prefix_cache_tokens == 0 or
+            self.qwen35PrefixTokens() == 0 or
             self.prefill_chunk_tokens == 0 or
             self.prefill_chunk_tokens > model_mod.MAX_BATCHED_PREFILL_CHUNK_TOKENS or
             self.prefill_chunk_group_size == 0 or
             self.prefill_chunk_group_size > model_mod.MAX_BATCHED_PREFILL_CHUNK_GROUP_SIZE or
             self.default_new_tokens > self.max_new_tokens or
-            self.max_new_tokens > self.max_total_tokens or
+            self.max_new_tokens > total or
             self.max_active_connections == 0 or
             self.qwen4_max_batch == 0 or
             self.qwen4_max_batch > qwen4_server.max_batch or
@@ -132,6 +146,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     try options.validate();
     // Reject unsupported checkpoints before any weight upload.
     const kind = try config.detect(gpa, io, model_dir);
+    const max_total = options.contextTokens(kind);
+    if (options.max_new_tokens > max_total) return error.InvalidServerOptions;
     if (options.dflash_dir) |path| {
         if (kind != .qwen4_35b_a3b or options.mtp_dir != null) return error.IncompatibleDraftModel;
         if (!std.fs.path.isAbsolute(path)) return error.DraftRequiresAbsolutePath;
@@ -140,7 +156,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     var repo = try safetensors.Repository.open(gpa, io, model_dir);
     defer repo.deinit();
     if (kind == .qwen4_35b_a3b) return qwen4_server.run(gpa, io, model_dir, &repo, host, port, .{
-        .max_total_tokens = options.max_total_tokens,
+        .max_total_tokens = max_total,
         .default_new_tokens = options.default_new_tokens,
         .max_new_tokens = options.max_new_tokens,
         .prefix_cache_tokens = options.prefix_cache_tokens,
@@ -186,12 +202,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .model = model,
         .mtp = mtp,
         .tok = &tok,
-        .max_total = options.max_total_tokens,
+        .max_total = max_total,
         .default_new = options.default_new_tokens,
         .max_new_cap = options.max_new_tokens,
         .prefill_chunk_tokens = options.prefill_chunk_tokens,
         .prefill_chunk_group_size = options.prefill_chunk_group_size,
-        .prefix_cache = try prefix_state_cache.Cache.init(@min(options.prefix_cache_tokens, options.max_total_tokens), options.prefill_chunk_tokens),
+        .prefix_cache = try prefix_state_cache.Cache.init(@min(options.qwen35PrefixTokens(), max_total), options.prefill_chunk_tokens),
         .connection_slots = .{ .permits = options.max_active_connections },
         .socket_timeout_seconds = options.socket_timeout_seconds,
         .metrics = metrics_mod.MetricsState.init(io),

@@ -44,8 +44,8 @@ pub const Options = struct {
     max_total_tokens: usize,
     default_new_tokens: u32,
     max_new_tokens: u32,
-    /// Snapshot tokens the prefix cache keeps in all.
-    prefix_cache_tokens: usize,
+    /// Total snapshot tokens. Null chooses a budget after weight upload.
+    prefix_cache_tokens: ?usize = null,
     max_active_connections: usize,
     socket_timeout_seconds: u32,
 };
@@ -62,6 +62,40 @@ const Context = struct {
         return .{ .default_new = self.options.default_new_tokens, .max_new_cap = self.options.max_new_tokens, .max_total = self.options.max_total_tokens };
     }
 };
+
+// The worst case is a cache full of single-step entries: every 2,048
+// tokens incur the fixed recurrent state as well as KV and the ID key.
+// Round up for allocator pages and entry metadata.
+const snapshot_step = qwen4.snapshot_step;
+const step_bytes = std.mem.alignForward(u64, qwen4.State.snapshotBytes(snapshot_step) + snapshot_step * @sizeOf(u32), 64 << 10);
+
+fn ceilMiB(bytes: u64) u64 {
+    return std.mem.alignForward(u64, bytes, 1 << 20) >> 20;
+}
+
+fn cacheBudget(available: u64, requested: ?usize, context: usize) !usize {
+    const blocks = available / step_bytes;
+    if (requested) |n| {
+        if (n > blocks * snapshot_step and n >= snapshot_step) return error.PrefixCacheTooLarge;
+        return n;
+    }
+    if (context <= snapshot_step + 1) return 0;
+    if (blocks == 0) return error.PrefixCacheTooLarge;
+    // Leave half the spare working set for other users of unified memory.
+    return @max(1, blocks / 2) * snapshot_step;
+}
+
+test "Qwen4 sizes even the shortest cache entries and checks overrides before multiplication" {
+    const room = 8 * step_bytes;
+    try std.testing.expectEqual(4 * snapshot_step, try cacheBudget(room, null, 65536));
+    try std.testing.expectEqual(8 * snapshot_step, try cacheBudget(room, 8 * snapshot_step, 65536));
+    try std.testing.expectEqual(1, try cacheBudget(0, 1, 65536));
+    try std.testing.expectEqual(0, try cacheBudget(0, null, snapshot_step + 1));
+    try std.testing.expectEqual(snapshot_step, try cacheBudget(step_bytes, null, snapshot_step + 2));
+    try std.testing.expectError(error.PrefixCacheTooLarge, cacheBudget(step_bytes - 1, null, 65536));
+    try std.testing.expectError(error.PrefixCacheTooLarge, cacheBudget(room - 1, 8 * snapshot_step, 65536));
+    try std.testing.expectError(error.PrefixCacheTooLarge, cacheBudget(room, std.math.maxInt(usize), 65536));
+}
 
 /// Serves the checkpoint in `repo` until the process exits.
 pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const safetensors.Repository, host: []const u8, port: u16, options: Options) !void {
@@ -116,16 +150,36 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     } else null;
     defer if (spec) |engine| engine.destroy();
 
-    log.info("qwen4 weights resident: {d:.2} GiB; sequences up to {d} tokens fit this GPU", .{
+    log.info("qwen4 weights resident: {d:.2} GiB", .{
         @as(f64, @floatFromInt(device.memory.current)) / (1 << 30),
-        model.maxCapacity(&device),
     });
 
-    const batch_limit = @min(options.batch_limit, options.max_active_connections);
+    const batch_limit = if (model.resident == null) 1 else @min(options.batch_limit, options.max_active_connections);
+    // The live buffer counter already includes the uploaded lookup tables
+    // and DFlash2 allocations. Only the speculator's scratch is still due.
+    const working = device.recommendedWorkingSet();
+    const required = device.memory.current + qwen4.Model.batchBytes(@intCast(options.max_total_tokens), batch_limit) +
+        @as(u64, if (spec != null) Spec.scratch_reserve else 0);
+    if (required > working) {
+        log.err("Qwen4 needs {d} MiB for weights, scratch and {d} streams of {d} tokens. Metal allows {d} MiB. Reduce --qwen4-max-batch or --max-total-tokens.", .{
+            ceilMiB(required), batch_limit, options.max_total_tokens, working >> 20,
+        });
+        return error.ContextTooLarge;
+    }
+    const spare = working - required;
+    const budget = cacheBudget(spare, options.prefix_cache_tokens, options.max_total_tokens) catch |err| {
+        log.err("Qwen4 has {d} MiB free after reserving weights, batch state and scratch. Set --prefix-cache-tokens to at most {d} (1 disables caching), or reduce --qwen4-max-batch or --max-total-tokens.", .{
+            spare >> 20, @max(1, spare / step_bytes * snapshot_step),
+        });
+        return err;
+    };
+    log.info("Qwen4 prefix cache: {d} tokens, up to {d} MiB. Reserved {d} of {d} MiB for inference.", .{
+        budget, ceilMiB(budget / snapshot_step * step_bytes), ceilMiB(required), working >> 20,
+    });
     var ctx: Context = .{
         .io = io,
         .gpa = std.heap.smp_allocator,
-        .engine = batch.Engine.init(io, std.heap.smp_allocator, &device, &queue, &model, options.prefix_cache_tokens, batch_limit),
+        .engine = batch.Engine.init(io, std.heap.smp_allocator, &device, &queue, &model, budget, batch_limit),
         .tok = &tok,
         .options = options,
         .connection_slots = .{ .permits = options.max_active_connections },
