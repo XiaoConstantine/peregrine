@@ -18,15 +18,19 @@ METAL_FUNC float qwen4_load_x(device const bfloat *x, thread float *x_thread) {
 }
 
 // qdot<bits=4>, from a buffer or a packed row already held in registers.
+// Each masked integer is j*2^(4*i), with j <= 15 and i <= 3. These
+// numbers (up to 61440) are exactly representable even in binary16.
+// Widen the decoded integer before multiplying. All arithmetic remains
+// in float, with the original input scaling and order of additions.
 template <uint N, typename Words>
 METAL_FUNC float qwen4_qdot_words(Words ws, const thread float *x_thread, float scale, float bias, float sum) {
     float accum = 0;
     for (uint i = 0; i < N / 4; i++) {
         accum +=
-            (x_thread[4 * i] * (ws[i] & 0x000f) +
-             x_thread[4 * i + 1] * (ws[i] & 0x00f0) +
-             x_thread[4 * i + 2] * (ws[i] & 0x0f00) +
-             x_thread[4 * i + 3] * (ws[i] & 0xf000));
+            (x_thread[4 * i] * float(half(ws[i] & 0x000f)) +
+             x_thread[4 * i + 1] * float(half(ws[i] & 0x00f0)) +
+             x_thread[4 * i + 2] * float(half(ws[i] & 0x0f00)) +
+             x_thread[4 * i + 3] * float(half(ws[i] & 0xf000)));
     }
     return scale * accum + sum * bias;
 }

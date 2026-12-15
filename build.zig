@@ -59,6 +59,18 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_bench.addArgs(args);
     b.step("bench-qwen4", "Benchmark uncached Qwen4 prefill and greedy decode").dependOn(&run_bench.step);
 
+    const chain_mod = b.createModule(.{
+        .root_source_file = b.path("src/chain_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addMetalRuntime(b, chain_mod, options);
+    const chain_bench = b.addExecutable(.{ .name = "qwen4-chain", .root_module = chain_mod });
+    const install_chain = b.addInstallArtifact(chain_bench, .{});
+    install_chain.step.dependOn(&install_metallib.step);
+    b.step("bench-chain", "Build the isolated oracle verifier").dependOn(&install_chain.step);
+
     // `zig build fmt-check`
     const fmt = b.addFmt(.{ .paths = &.{ "src", "build.zig" }, .check = true });
     const fmt_step = b.step("fmt-check", "Check Zig formatting");

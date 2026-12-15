@@ -341,3 +341,162 @@ kernel void qwen4_gdn_norm_bf16(
     const uint base = head * QWEN4_GDN_HEAD_DIM + lane * 4;
     qwen4_gated_norm(y + base, z + base, weight, out + base, eps, lane);
 }
+
+// The verifier keeps three input rows followed by every proposed raw row.
+// A subsequent verification can bind the window at the accepted offset.
+// Normalized convolution rows are independent once all QKV projections land.
+kernel void verify_conv(device const bfloat *qkv [[buffer(0)]], device const bfloat *history [[buffer(1)]],
+                        device const bfloat4 *taps [[buffer(2)]], device bfloat *window [[buffer(3)]],
+                        device bfloat *conv [[buffer(4)]], constant float &eps [[buffer(5)]],
+                        constant uint &accepted [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint width = QWEN4_GDN_CONV_DIM;
+    const uint t = tg.y, head = tg.x, first = head * 128 + lane * 4;
+    history += accepted * width;
+    bfloat values[4];
+    for (uint i = 0; i < 4; ++i) {
+        const uint c = first + i;
+        const bfloat4 w = taps[c];
+        float sum = 0;
+        for (uint j = 0; j < 4; ++j) {
+            uint at = t + j;
+            bfloat x = at < 3 ? history[at * width + c] : qkv[(at - 3) * width + c];
+            sum += float(x) * w[j];
+            if (t == 0 || j == 3)
+                window[at * width + c] = x;
+        }
+        values[i] = qwen4_silu(bfloat(sum));
+    }
+    if (head < 32)
+        qwen4_normalize_qk(values, head, eps);
+    for (uint i = 0; i < 4; ++i)
+        conv[t * width + first + i] = values[i];
+}
+
+// Eight lanes own a 128-wide state row. Preserve the four products per
+// partial and the exact scalar addition tree through both reductions.
+METAL_FUNC float verify_state_dot(thread const float *s, device const bfloat *x) {
+    float part[4];
+    for (uint j = 0; j < 4; ++j) {
+        float sum = 0;
+        for (uint i = 0; i < 4; ++i)
+            sum += s[4 * j + i] * float(x[4 * j + i]);
+        part[j] = sum;
+    }
+    float total = (part[0] + part[1]) + (part[2] + part[3]);
+    total += simd_shuffle_xor(total, 1);
+    total += simd_shuffle_xor(total, 2);
+    total += simd_shuffle_xor(total, 4);
+    return total;
+}
+
+// The separate-state control launches once per position. It reads and
+// writes a complete FP32 state per row, with a barrier between positions.
+kernel void verify_step(device const bfloat *conv [[buffer(0)]], device const float *g [[buffer(1)]],
+                        device const bfloat *beta [[buffer(2)]], device const float *src [[buffer(3)]],
+                        device bfloat *core [[buffer(4)]], device float *dst [[buffer(5)]],
+                        uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint simds [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint v = (tg * simds + sg) * 4 + lane / 8, h = v / 128, c = (lane % 8) * 16;
+    device const bfloat *q = conv + (h / 2) * 128 + c;
+    device const bfloat *k = q + 2048;
+    float s[16];
+    const float gt = g[h];
+    for (uint i = 0; i < 16; ++i)
+        s[i] = src[v * 128 + c + i] * gt;
+    const float delta = (float(conv[4096 + v]) - verify_state_dot(s, k)) * float(beta[h]);
+    for (uint i = 0; i < 16; ++i) {
+        s[i] = s[i] + float(k[i]) * delta;
+        dst[v * 128 + c + i] = s[i];
+    }
+    const float val = verify_state_dot(s, q);
+    if (c == 0)
+        core[v] = bfloat(val);
+}
+
+// One full register row after the anchor is always committed. For a
+// nonempty accepted suffix, replay its scale and rank-one update in
+// exactly the same order as the forward pass. No inverse or subtraction.
+METAL_FUNC void verify_replay(thread float *s, device const bfloat *old, device const float *g,
+                              device const float *delta, uint accepted, uint v, uint c) {
+    const uint h = v / 128;
+    for (uint t = 1; t < accepted; ++t) {
+        const float scale = g[t * 32 + h];
+        const float d = delta[t * 4096 + v];
+        device const bfloat *k = old + t * 8192 + 2048 + (h / 2) * 128 + c;
+        for (uint i = 0; i < 16; ++i) {
+            s[i] = s[i] * scale;
+            s[i] = s[i] + float(k[i]) * d;
+        }
+    }
+}
+
+// The full-checkpoint control materializes every row. The retained
+// variant writes just the committed anchor plus per-row rank-one terms.
+template <bool Keep>
+kernel void verify_chain(device const bfloat *conv [[buffer(0)]], device const float *g [[buffer(1)]],
+                         device const bfloat *beta [[buffer(2)]], device float *state [[buffer(3)]],
+                         device bfloat *core [[buffer(4)]], device float *checkpoints [[buffer(5)]],
+                         device const bfloat *old [[buffer(6)]], device const float *oldg [[buffer(7)]],
+                         device const float *olddelta [[buffer(8)]], device float *newdelta [[buffer(9)]],
+                         constant uint &accepted [[buffer(10)]], constant uint &count [[buffer(11)]],
+                         uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint simds [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint v = (tg * simds + sg) * 4 + lane / 8, h = v / 128, c = (lane % 8) * 16;
+    constexpr uint size = 4096 * 128;
+    const uint offset = v * 128 + c;
+    // Each thread reads and writes just its own disjoint 16 values.
+    device const float *src = Keep || !accepted ? state : checkpoints + (accepted - 1) * size;
+    float s[16];
+    for (uint i = 0; i < 16; ++i)
+        s[i] = src[offset + i];
+    if constexpr (Keep)
+        verify_replay(s, old, oldg, olddelta, accepted, v, c);
+    for (uint t = 0; t < count; ++t) {
+        device const bfloat *q = conv + t * 8192 + (h / 2) * 128 + c;
+        device const bfloat *k = q + 2048;
+        const float scale = g[t * 32 + h];
+        for (uint i = 0; i < 16; ++i)
+            s[i] = s[i] * scale;
+        const float delta = (float(conv[t * 8192 + 4096 + v]) - verify_state_dot(s, k)) * float(beta[t * 32 + h]);
+        for (uint i = 0; i < 16; ++i)
+            s[i] = s[i] + float(k[i]) * delta;
+        if constexpr (Keep) {
+            if (t == 0) {
+                for (uint i = 0; i < 16; ++i)
+                    state[offset + i] = s[i];
+            } else if (c == 0)
+                newdelta[t * 4096 + v] = delta;
+        } else {
+            for (uint i = 0; i < 16; ++i)
+                checkpoints[t * size + offset + i] = s[i];
+        }
+        const float val = verify_state_dot(s, q);
+        if (c == 0)
+            core[t * 4096 + v] = bfloat(val);
+    }
+}
+template [[host_name("verify_store")]] kernel decltype(verify_chain<false>) verify_chain<false>;
+template [[host_name("verify_retain")]] kernel decltype(verify_chain<true>) verify_chain<true>;
+
+// Restore the scalar layout for a snapshot or scalar continuation. Charge
+// the final materialization to the request, even if it is ending at length.
+kernel void verify_flush(device float *state [[buffer(0)]], device const bfloat *old [[buffer(1)]],
+                         device const float *g [[buffer(2)]], device const float *delta [[buffer(3)]],
+                         constant uint &n [[buffer(4)]], device bfloat *conv [[buffer(5)]],
+                         device const bfloat *window [[buffer(6)]], device const float *checkpoints [[buffer(7)]],
+                         constant uint &keep [[buffer(8)]], uint idx [[thread_position_in_grid]]) {
+    const uint v = idx / 8, c = (idx % 8) * 16;
+    if (idx < 3 * 8192)
+        conv[idx] = window[n * 8192 + idx];
+    if (keep && n == 1)
+        return;
+    device const float *src = keep ? state : checkpoints + (n - 1) * 4096 * 128;
+    float s[16];
+    for (uint i = 0; i < 16; ++i)
+        s[i] = src[idx * 16 + i];
+    if (keep)
+        verify_replay(s, old, g, delta, n, v, c);
+    for (uint i = 0; i < 16; ++i)
+        state[idx * 16 + i] = s[i];
+}

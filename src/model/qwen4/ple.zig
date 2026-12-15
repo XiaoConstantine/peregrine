@@ -164,7 +164,7 @@ pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, s
     return encodeBatch(ws, p, ple, &.{.{ .src = state.conv, .dst = next }}, staged, rows, hyper);
 }
 
-pub const Stream = struct { src: metal.Buffer, dst: ?metal.Buffer };
+pub const Stream = struct { src: metal.Buffer, dst: ?metal.Buffer, accepted: u32 = 0 };
 
 /// A prefill spans time within one stream. A batch of decode steps has
 /// independent convolution states and one row per stream.
@@ -184,7 +184,8 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, 
     try ws.cmd.dispatch1D(p.embed, &.{ staged, emb, try ws.u32buf(rows * heads * 64) }, rows * heads * 64);
     try rmsNorm(ws, p, hyper, ple.norm_query, query, rows);
     ws.barrier();
-    if (batch) {
+    // The verifier has one history but must use decode projections for every row.
+    if (batch or (rows > 1 and streams[0].dst != null)) {
         try linear.encodeBatch(ws, p.linear, ple.key_proj, emb, rows, key);
         try linear.encodeBatch(ws, p.linear, ple.value_proj, emb, rows, value);
     } else {
@@ -208,7 +209,10 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, 
         const args = [_]metal.Buffer{ normed, stream.src, ple.conv_weight, gated, hyper, tokens };
         if (stream.dst) |dst| {
             if (dst.length < conv_state_bytes) return error.OutputBufferTooSmall;
-            try gpu.dispatchRow(ws, p.conv_next, i, &(args ++ [_]metal.Buffer{dst}), &.{ width * 2, 0, 0, width * 2, width * 2, 0, 0 }, width * 32, 128);
+            if (!batch and rows > 1) {
+                if (rows > 8 or stream.src.length < conv_state_bytes + stream.accepted * width * 2 or dst.length < conv_state_bytes + rows * width * 2) return error.InvalidPle;
+                try gpu.dispatchRow(ws, p.conv_next, stream.accepted, &(args ++ [_]metal.Buffer{dst}), &.{ 0, width * 2, 0, 0, 0, 0, 0 }, width * 32, 128);
+            } else try gpu.dispatchRow(ws, p.conv_next, i, &(args ++ [_]metal.Buffer{dst}), &.{ width * 2, 0, 0, width * 2, width * 2, 0, 0 }, width * 32, 128);
         } else {
             std.debug.assert(!batch);
             try ws.cmd.dispatch1DWithThreadgroup(p.conv, &args, width * 32, 128);

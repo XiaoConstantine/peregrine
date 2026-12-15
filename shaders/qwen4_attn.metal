@@ -144,6 +144,7 @@ struct Qwen4DecodeParams {
     uint kv_stride;
     float eps;
     float log2_base;
+    uint within;
 };
 
 // One threadgroup per decode head: 16 Q, 2 KV, one pooled index key,
@@ -173,6 +174,8 @@ kernel void qwen4_prepare_decode(
     const uint d = tid * 4;
     const uint width = head < 18 ? 256 : 128;
     int pos = int(p.pos);
+    device const bfloat *block = iqk;
+    iqk += p.within * (5 * 128);
     device const bfloat *w;
     device bfloat *dst;
     float x[4] = {};
@@ -197,7 +200,22 @@ kernel void qwen4_prepare_decode(
             for (uint i = 0; i < 4; ++i) {
                 const bfloat last = iqk[4 * 128 + d + i];
                 index_keys[p.pos * 128 + d + i] = last;
-                x[i] = float(qwen4_pool_key(index_keys, int(p.pos), d + i, last));
+                // Rows in this dispatch share KV. Read any earlier raw keys of
+                // this round from the completed projection, never a concurrent
+                // cache append, even when this row closes a selection block.
+                const int first = int(p.pos - p.within);
+                float taps[4];
+                for (int j = 0; j < 3; ++j) {
+                    const int t = int(p.pos) - 3 + j;
+                    float val = 0;
+                    if (t >= first) val = float(block[(t - first) * 640 + 512 + d + i]);
+                    else if (t >= 0) val = float(index_keys[t * 128 + d + i]);
+                    taps[j] = val + 0.0f;
+                }
+                taps[3] = float(last) + 0.0f;
+                float total = taps[0];
+                for (int j = 1; j < 4; ++j) total = taps[j] + total;
+                x[i] = float(bfloat(total * 0.25f));
             }
         }
     } else {

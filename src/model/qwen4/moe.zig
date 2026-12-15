@@ -302,6 +302,39 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
 // Only the routed expert depends on the router. Overlap shared SwiGLU
 // with routing, then its down projection with top-k and gate projection.
 pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, count: u32, y: metal.Buffer) !void {
+    return encodeVerify(ws, p, moe, x, count, y, null);
+}
+
+pub const Groups = struct {
+    audit_plan: ?metal.Buffer = null,
+    route: metal.Pipeline,
+    pair: metal.Pipeline,
+    down: [3]metal.Pipeline,
+    tile: u32 = 4,
+    pair_size: u32 = 64,
+    down_size: u32 = 64,
+    features: u32 = 4,
+    pair_only: bool = false,
+    pub fn init(device: *metal.Device, lib: metal.Library) !Groups {
+        var route = try device.createPipeline(lib, "verify_route");
+        errdefer route.destroy();
+        var pair = try device.createPipeline(lib, "verify_pair");
+        errdefer pair.destroy();
+        var down: [3]metal.Pipeline = undefined;
+        inline for (&down, 0..) |*d, i| {
+            errdefer for (down[0..i]) |*v| v.destroy();
+            d.* = try device.createPipeline(lib, std.fmt.comptimePrint("verify_down_{d}", .{2 << i}));
+        }
+        return .{ .route = route, .pair = pair, .down = down };
+    }
+    pub fn deinit(self: *Groups) void {
+        self.route.destroy();
+        self.pair.destroy();
+        for (&self.down) |*d| d.destroy();
+    }
+};
+
+pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, count: u32, y: metal.Buffer, group: ?*const Groups) !void {
     const native = p.native orelse return error.UnsupportedDevice;
     const experts = 256;
     const inter = 512;
@@ -323,13 +356,33 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, 
     try gpu.dispatchRows(ws, p.router, &.{ moe.router, x, logits }, experts * 32, 64, count);
     try gpu.dispatchRows(ws, native.shared_pair, &.{ sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases, x, sh_act }, inter * 32, 64, count);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(native.route_gate, &.{
-        logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale,
-    }, count * 64, 64);
-    try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
-    ws.barrier();
-    try gpu.dispatchRows(ws, native.routed_pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, x, act, ids }, top_k * inter * 32, 64, count);
-    ws.barrier();
+    if (group) |grp| {
+        if (count < 2 or count > 8 or grp.tile > 4 or grp.tile < 1) return error.BadExpertPlan;
+        const slots = count * top_k;
+        const plan = grp.audit_plan orelse try ws.scratch(slots * 8);
+        try ws.cmd.dispatch1DWithThreadgroup(grp.route, &.{
+            logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale, plan, try ws.u32buf(grp.tile),
+        }, count * 64, count * 64);
+        try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
+        ws.barrier();
+        try gpu.dispatchRows(ws, grp.pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, x, act, plan }, inter * 32, grp.pair_size, slots);
+        ws.barrier();
+        if (!grp.pair_only) {
+            const routed = try ws.scratch(slots * hidden * 2);
+            const pipeline = grp.down[@ctz(grp.features) - 1];
+            try gpu.dispatchRows(ws, pipeline, &.{ d.weight, d.scales, d.biases, plan, act, routed }, hidden / grp.features * 32, grp.down_size, slots);
+            ws.barrier();
+            return ws.cmd.dispatch1DWithThreadgroup(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(count * hidden) }, count * hidden, 128);
+        }
+    } else {
+        try ws.cmd.dispatch1DWithThreadgroup(native.route_gate, &.{
+            logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale,
+        }, count * 64, 64);
+        try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
+        ws.barrier();
+        try gpu.dispatchRows(ws, native.routed_pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, x, act, ids }, top_k * inter * 32, 64, count);
+        ws.barrier();
+    }
     // Two output features per SIMD group give small batches more parallelism.
     const small = count <= 2;
     const features: u32 = if (small) 2 else 4;

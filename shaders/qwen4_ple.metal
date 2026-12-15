@@ -150,6 +150,16 @@ kernel void qwen4_ple_conv_bf16(
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
+    if (qwen4_ple_next && tokens > 1) {
+        // Retain the whole window. The next round reads nine rows starting
+        // at the accepted count, including across consecutive rejections.
+        if (simd_lid < QWEN4_PLE_STATE + tokens) {
+            const uint at = simd_lid * QWEN4_PLE_WIDTH + ch;
+            next[at] = simd_lid < QWEN4_PLE_STATE ? state[at]
+                : normed[at - QWEN4_PLE_STATE * QWEN4_PLE_WIDTH];
+        }
+        return;
+    }
     simdgroup_barrier(mem_flags::mem_device);
     if (simd_lid == 0) {
         device bfloat *dst = qwen4_ple_next ? next : state;

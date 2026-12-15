@@ -427,3 +427,11 @@ void prg_cmdbuf_destroy(PrgCmdBuf *cb) {
     [cb->command release];
     free(cb);
 }
+
+#include <pthread/qos.h>
+int prg_chain_qos(void) {
+    return pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+
+#include <time.h>
+uint64_t prg_chain_clock(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
