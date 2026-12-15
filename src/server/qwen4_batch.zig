@@ -314,7 +314,7 @@ const Slot = struct {
             if (!e.queued() or e.limit() == 1) {
                 self.job.admit(self.seq.cached);
                 const stats = try e.spec.?.generate(&e.pools, &self.seq.state, self.job.ids, self.gen.out.len, &self.gen);
-                std.log.scoped(.peregrine_serve).info("Qwen4 DFlash2 rounds={d} verified_rows={d} emitted_after_seed={d} prompt_rounds={d} prompt_emitted={d} resume={any}", .{ stats.rounds, stats.rows, stats.emitted, stats.prompt_rounds, stats.prompt_emitted, stats.next_anchor != null });
+                std.log.scoped(.peregrine_serve).info("Qwen4 DFlash2 rounds={d} verified_rows={d} emitted_after_seed={d} prompt_rounds={d} prompt_emitted={d} resume={any} repeat_rounds={d} repeat_emitted={d}", .{ stats.rounds, stats.rows, stats.emitted, stats.prompt_rounds, stats.prompt_emitted, stats.next_anchor != null, stats.repeat_rounds, stats.repeat_emitted });
                 self.seq.last = stats.next_anchor orelse {
                     self.closed = true;
                     return;

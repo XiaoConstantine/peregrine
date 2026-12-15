@@ -4,10 +4,13 @@ const metal = @import("../../runtime/metal.zig");
 const safetensors = @import("../safetensors.zig");
 const q = @import("model.zig");
 const inv = @import("inventory.zig");
+const Repeater = @import("repeat.zig").Repeater;
 const Lookup = @import("prompt.zig").Lookup;
 const df = @import("dflash.zig");
 const oracle = @import("chain.zig");
 extern fn prg_chain_clock() u64;
+
+pub const Proposal = enum { dflash, prompt, repeat };
 
 pub const Stats = struct {
     rounds: usize = 0,
@@ -20,6 +23,8 @@ pub const Stats = struct {
     fallback: usize = 0,
     prompt_rounds: usize = 0,
     prompt_emitted: usize = 0,
+    repeat_rounds: usize = 0,
+    repeat_emitted: usize = 0,
     // Last emitted token. Its input row belongs to the regular decoder
     // when a waiting request turns a single stream into a batch.
     next_anchor: ?u32 = null,
@@ -55,7 +60,10 @@ const Policy = struct {
     us: u64 = 0,
     tokens: u64 = 0,
     fn slow(self: *Policy, rounds: usize, rows: usize, kept: usize, drafted: bool, full: bool) bool {
-        self.us += if (rows <= 8) latency[rows - 2] else latency[6] + 680 * (rows - 8);
+        self.us += if (rows <= 8) latency[rows - 2] else if (rows < 16)
+            latency[6] + 640 * (rows - 8)
+        else
+            13900 + 425 * (rows - 16);
         if (drafted) self.us += if (full) draft_us + 170 else draft_us;
         self.tokens += kept;
         if (rounds % 32 != 0) return false;
@@ -81,6 +89,10 @@ const Vocabulary = struct {
 pub const Spec = struct {
     chain: oracle.Chain,
     draft: df.Draft,
+    // Token spellings borrowed from the target tokenizer.
+    pieces: []const []const u8,
+    // The direct benchmark can measure DFlash2 alone as a control.
+    local_proposals: bool = true,
     pools: []metal.ScratchPool,
     gpa: std.mem.Allocator,
     pub const target_per_ms: f32 = 0.43;
@@ -94,10 +106,10 @@ pub const Spec = struct {
         return bytes;
     }
 
-    pub fn create(gpa: std.mem.Allocator, io: std.Io, model: *const q.Model, d: *metal.Device, queue: *metal.Queue, lib: metal.Library, dir: []const u8) !*Spec {
+    pub fn create(gpa: std.mem.Allocator, io: std.Io, model: *const q.Model, d: *metal.Device, queue: *metal.Queue, lib: metal.Library, dir: []const u8, pieces: []const []const u8) !*Spec {
         const self = try gpa.create(Spec);
         errdefer gpa.destroy(self);
-        self.* = .{ .chain = undefined, .draft = undefined, .pools = try gpa.alloc(metal.ScratchPool, 3), .gpa = gpa };
+        self.* = .{ .chain = undefined, .draft = undefined, .pieces = pieces, .pools = try gpa.alloc(metal.ScratchPool, 3), .gpa = gpa };
         for (self.pools) |*pool| pool.* = .{};
         errdefer self.freePools();
         var repo = try safetensors.Repository.openSingle(gpa, io, dir);
@@ -144,9 +156,13 @@ pub const Spec = struct {
         if (comptime std.meta.hasMethod(@TypeOf(context), "observe")) context.observe(s.logits.slice(u8)[0 .. inv.vocab * 2], self.draft.taps.slice(u8)[0 .. (s.pos - s.capture.?.origin) * df.features * 2]);
         if (!try context.token(first) or limit == 1) return stats;
         var anchor = first;
-        var lookup = Lookup.init(prompt, oracle.width);
+        const use_repeat = self.local_proposals and Repeater.supported(self.pieces);
+        var lookup = Lookup.init(prompt, if (self.local_proposals) oracle.width else 0);
+        lookup.pieces = self.pieces;
         vocab.include(&self.draft, first);
         lookup.append(first);
+        var repeat: Repeater = .{};
+        if (use_repeat) repeat.append(first);
         var origin = s.capture.?.origin;
         var remaining: usize = limit - 1;
         var policy: Policy = .{};
@@ -158,8 +174,10 @@ pub const Spec = struct {
             // A single free input row can still produce the last output.
             if (s.capacity - s.pos == 1) break;
             const t = prg_chain_clock();
-            const span = lookup.next();
-            // During prompt matches accumulate only verified target features.
+            const copied = lookup.next();
+            const span = if (use_repeat and copied.len == 0) repeat.next() else copied;
+            const source: Proposal = if (copied.len != 0) .prompt else if (span.len != 0) .repeat else .dflash;
+            // During non-neural proposals accumulate only verified target features.
             // Once we need DFlash2 again, project that contiguous range once.
             if (ahead.pending != null and span.len == 0 and s.capacity - s.pos >= 8)
                 try c.start(s, anchor, self.draft.result, self.draft.lookup());
@@ -192,17 +210,20 @@ pub const Spec = struct {
             stats.draft_ns += ready - t;
             stats.verify_ns += end - ready;
             if (draft) |d| stats.draft_gpu_ns += d.gpu_ns;
-            if (span.len != 0) {
-                stats.prompt_rounds += 1;
-                stats.prompt_emitted += result.accepted;
-            }
+            repeat.feedback(width, if (source == .repeat) result.accepted else 0);
+            if (source == .repeat) stats.repeat_rounds += 1;
+            if (source == .prompt) stats.prompt_rounds += 1;
             stats.verify_gpu_ns += result.stats.gpu;
-            if (comptime std.meta.hasMethod(@TypeOf(context), "recordRound")) context.recordRound(draft, span.len != 0, result, width, ready - t, end - ready);
+            if (comptime std.meta.hasMethod(@TypeOf(context), "recordRound")) context.recordRound(draft, source, result, width, ready - t, end - ready);
             const count = result.accepted;
             for (result.next[0..count], 0..) |token, i| {
                 if (comptime std.meta.hasMethod(@TypeOf(context), "observe")) context.observe(c.rowLogits(i), self.draft.taps.slice(u8)[(i + offset) * df.features * 2 ..][0 .. df.features * 2]);
                 lookup.append(token);
+                if (use_repeat) repeat.append(token);
                 vocab.include(&self.draft, token);
+                // A stop or cancellation can truncate a verified span.
+                if (source == .prompt) stats.prompt_emitted += 1;
+                if (source == .repeat) stats.repeat_emitted += 1;
                 stats.emitted += 1;
                 remaining -= 1;
                 if (!try context.token(token) or remaining == 0) {

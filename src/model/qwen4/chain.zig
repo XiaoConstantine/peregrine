@@ -169,10 +169,10 @@ pub const Chain = struct {
         self.queue = queue;
         self.pools = pools;
         self.mode = mode;
-        self.prepared = try Inputs.init(d, lib);
+        self.prepared = try Inputs.init(d, lib, queue);
         errdefer self.prepared.deinit();
         self.groups = try moe.Groups.init(d, lib);
-        self.groups.pair_only = mode == .adaptive;
+        self.groups.adaptive = mode == .adaptive;
         self.audit_plans = null;
         if (mode == .adaptive) self.groups.tile = 3;
         errdefer self.groups.deinit();
@@ -256,10 +256,11 @@ pub const Chain = struct {
         const g = if (self.mode.chained()) self.journal[i].banks[self.bank ^ 1].decay else try ws.scratch(count * 32 * 4);
         const beta = try ws.scratch(count * 32 * 2);
         const reuse = self.mode == .adaptive and count >= 3;
-        const normed = try ws.scratch(if (reuse) Inputs.bytes(count * 4096) else count * 4096 * 2);
+        const pack_norm = reuse and !self.prepared.wide(count);
+        const normed = try ws.scratch(if (pack_norm) Inputs.bytes(count * 4096) else count * 4096 * 2);
         const a = la.in_a;
         const b = la.in_b;
-        const input_x = if (reuse) try self.prepared.prepare(ws, x, count * inv.hidden) else x;
+        const input_x = if (reuse) try self.prepared.prepareDense(ws, x, count, inv.hidden) else x;
         if (reuse) ws.barrier();
         // Gate projections read the original input. Issue them alongside
         // the wide projection so both can use the same consumer barrier.
@@ -288,13 +289,17 @@ pub const Chain = struct {
             }, 32768, if (fuse) 1024 else 128);
             ws.barrier();
             if (!fuse) {
-                try ws.cmd.dispatch1DWithThreadgroup(if (reuse) self.prepared.norm else p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(1e-6) }, count * 32 * 32, 32);
+                try ws.cmd.dispatch1DWithThreadgroup(if (pack_norm) self.prepared.norm else p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(1e-6) }, count * 32 * 32, 32);
                 ws.barrier();
             }
-            if (reuse) return self.prepared.project(ws, la.out_proj, normed, count, y, false);
+            if (reuse) {
+                const packed_y = if (pack_norm) normed else try self.prepared.prepareDense(ws, normed, count, 4096);
+                if (!pack_norm) ws.barrier();
+                return self.prepared.project(ws, la.out_proj, packed_y, count, y, false);
+            }
             return linear.encodeBatch(ws, p.linear, la.out_proj, normed, count, y);
         }
-        if (self.mode != .plain) {
+        if (self.mode == .rolling) {
             const conv = try ws.scratch(count * 16384);
             const core = try ws.scratch(count * 8192);
             const bank = self.history[i][self.bank ^ 1].conv;
@@ -309,9 +314,8 @@ pub const Chain = struct {
                 previous = dst.recurrent;
             }
             ws.barrier();
-            try ws.cmd.dispatch1DWithThreadgroup(if (reuse) self.prepared.norm else p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(1e-6) }, count * 32 * 32, 32);
+            try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(1e-6) }, count * 32 * 32, 32);
             ws.barrier();
-            if (reuse) return self.prepared.project(ws, la.out_proj, normed, count, y, false);
             return linear.encodeBatch(ws, p.linear, la.out_proj, normed, count, y);
         }
         try linear.encodeBatch(ws, p.linear, la.in_z, x, count, z);
@@ -332,20 +336,20 @@ pub const Chain = struct {
         const p = &self.model.pipelines;
         const partial = try ws.scratch(count * 32 * 8);
         const best = try ws.scratch(count * 512 * 8);
-        const lse = try ws.scratch(count * 4);
+        const lse = try ws.scratch(count * 2);
         const vocab = try ws.u32buf(inv.vocab);
         const tiles = try ws.u32buf(512);
         if (self.mode == .adaptive) {
-            const projected = try self.prepared.prepare(ws, x, count * inv.hidden);
+            const projected = try self.prepared.prepareDense(ws, x, count, inv.hidden);
             ws.barrier();
             try self.prepared.project(ws, self.model.weights.lm_head, projected, count, self.logits, true);
         } else try linear.encodeBatch(ws, p.linear, self.model.weights.lm_head, x, count, self.logits);
         ws.barrier();
-        for (0..count) |i| try gpu.dispatchRow(ws, p.lse_tiles, i, &.{ self.logits, partial, vocab }, &.{ logit_bytes, 32 * 8, 0 }, 1024, 32);
+        try gpu.dispatchRows(ws, p.lse_tiles, &.{ self.logits, partial, vocab }, 1024, 32, count);
         ws.barrier();
-        for (0..count) |i| try gpu.dispatchRow(ws, p.arg_tiles, i, &.{ self.logits, partial, best, vocab, lse }, &.{ logit_bytes, 32 * 8, 512 * 8, 0, 4 }, 512 * 32, 32);
+        try gpu.dispatchRows(ws, p.arg_tiles, &.{ self.logits, partial, best, vocab, lse }, 512 * 32, 32, count);
         ws.barrier();
-        for (0..count) |i| try gpu.dispatchRow(ws, p.arg_merge, i, &.{ best, self.next, tiles }, &.{ 512 * 8, 4, 0 }, 32, 32);
+        try gpu.dispatchRows(ws, p.arg_merge, &.{ best, self.next, tiles }, 32, 32, count);
     }
 
     pub fn start(self: *Chain, s: *q.State, anchor: u32, result: Buffer, stage: metal.Pipeline) !void {

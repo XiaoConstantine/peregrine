@@ -50,6 +50,7 @@ const App = struct {
         const c = self.chain;
         const gpa = self.gpa;
         if (stress and c.mode != .adaptive) return error.AdaptiveModeRequired;
+        if (stress and !c.prepared.wide(32)) return error.WideVerifierDisabled;
         const max = verify.width;
         const cases_at: []const u32 = if (stress) &.{ 9, 1020, 2045, 4093, 8191, 8194 } else &.{ 0, 9, 1020, 2045, 8191, 8194 };
         for (cases_at) |pos| {
@@ -159,7 +160,7 @@ const App = struct {
             var rows: usize = 0;
             for (0..w * 8) |i| {
                 const n = words[2 * i] >> 8;
-                if (n > c.groups.tile) return error.BadTileCount;
+                if (n > c.groups.tileFor(w)) return error.BadTileCount;
                 rows += n;
                 histogram[n] += 1;
             }

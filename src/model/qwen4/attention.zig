@@ -53,6 +53,7 @@ pub const Cache = struct {
 };
 
 const Native = struct {
+    pairs: metal.Pipeline,
     qk: metal.Pipeline,
     wide: metal.Pipeline,
     pv: metal.Pipeline,
@@ -62,6 +63,8 @@ const Native = struct {
     fused: [4]metal.Pipeline,
 
     fn init(device: *metal.Device, library: metal.Library) !Native {
+        var pairs = try device.createPipeline(library, "verify_sdpa_pairs");
+        errdefer pairs.destroy();
         var qk = try device.createPipeline(library, "qwen4_qk_nax");
         errdefer qk.destroy();
         var wide = try device.createPipeline(library, "qwen4_qk_wide");
@@ -81,11 +84,12 @@ const Native = struct {
                 .{ .index = 302, .value = false },      .{ .index = 303, .value = false },
             }, &.{.{ .index = 304, .value = 0 }});
         }
-        return .{ .qk = qk, .wide = wide, .pv = pv, .scores = scores, .rank = rank, .fused = fused };
+        return .{ .pairs = pairs, .qk = qk, .wide = wide, .pv = pv, .scores = scores, .rank = rank, .fused = fused };
     }
 
     fn deinit(self: *Native) void {
         self.rank.destroy();
+        self.pairs.destroy();
         self.qk.destroy();
         self.wide.destroy();
         self.pv.destroy();
@@ -392,7 +396,7 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
     const gated = try ws.scratch(count * q_bytes);
 
     if (prep) |prepared| {
-        const packed_x = try prepared.prepare(ws, x, count * hidden);
+        const packed_x = try prepared.prepareDense(ws, x, count, hidden);
         ws.barrier();
         try prepared.project(ws, sa.q_proj, packed_x, count, qg, false);
         try prepared.project(ws, sa.k_proj, packed_x, count, k, false);
@@ -433,6 +437,27 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
         }, count * heads * 1024, 1024);
         ws.barrier();
         return projectOutput(ws, p, sa, gated, count, y, prep);
+    }
+    // Batch both dense passes when the chain stays on one MLX route.
+    // Across an algorithm boundary use the individual per-row paths.
+    if (chain and count >= 2 and p.native != null and streams[0].pos + count <= index_budget) {
+        const first = streams[0];
+        const blocks = route(p, first.pos).?;
+        if (blocks != 0 and blocks == route(p, streams[count - 1].pos).?) {
+            const entries = count * heads * blocks;
+            const partials = try ws.scratch(entries * head_dim * 2);
+            const sums = try ws.scratch(entries * 4);
+            const maxs = try ws.scratch(entries * 4);
+            const n = try ws.u32buf(blocks);
+            try gpu.dispatchRows(ws, p.native.?.pairs, &.{
+                q,                            first.cache.keys,                               first.cache.values,   partials, sums, maxs, n,
+                try ws.u32buf(first.pos + 1), try ws.u32buf(first.cache.capacity * head_dim), try ws.u32buf(count),
+            }, ((count + 1) / 2) * 64, 64, kv_heads * blocks * 4);
+            ws.barrier();
+            try gpu.dispatchRows(ws, p.sdpa_merge, &.{ partials, sums, maxs, gated, n, qg }, heads * (head_dim / 4) * 32, merge_threads, count);
+            ws.barrier();
+            return projectOutput(ws, p, sa, gated, count, y, prep);
+        }
     }
     // Different streams have disjoint caches and scratch. Submit each
     // phase across the batch before the one barrier its consumers need.
@@ -482,7 +507,7 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
 
 fn projectOutput(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, gated: metal.Buffer, count: u32, y: metal.Buffer, prep: ?*const Inputs) !void {
     if (prep) |prepared| {
-        const packed_x = try prepared.prepare(ws, gated, count * sa.o_proj.in_dim);
+        const packed_x = try prepared.prepareDense(ws, gated, count, sa.o_proj.in_dim);
         ws.barrier();
         return prepared.project(ws, sa.o_proj, packed_x, count, y, false);
     }

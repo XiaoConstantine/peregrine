@@ -96,7 +96,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
             break :blk null;
         }
         const prior = device.memory.current;
-        const engine = Spec.create(gpa, io, &model, &device, &queue, library, path) catch |err| switch (err) {
+        const engine = Spec.create(gpa, io, &model, &device, &queue, library, path, tok.id_to_token) catch |err| switch (err) {
             error.BufferCreateFailed => {
                 log.warn("DFlash2 buffers unavailable. Continuing with regular decoding.", .{});
                 break :blk null;
@@ -111,6 +111,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
             break :blk null;
         }
         log.info("Qwen4 DFlash2 enabled for single streams", .{});
+        if (engine.chain.prepared.wide(32)) log.info("Qwen4 wide verifier passed startup checks", .{});
         break :blk engine;
     } else null;
     defer if (spec) |engine| engine.destroy();

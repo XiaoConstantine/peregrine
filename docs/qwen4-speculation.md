@@ -48,8 +48,13 @@ warns and continues with ordinary decoding.
    measured verifier costs. During close copying, a request-local
    eight-token match in the prompt can suggest up to 31 subsequent
    tokens. Short replacements, insertions and deletions are learned only
-   after realignment with verified output. Prompt matches use the same
-   verifier as neural proposals.
+   after realignment with verified output. The lookup can distinguish
+   names that share a suffix by checking the preceding token.
+   Separately, four or more repeated records in verified output can
+   predict fixed fields and decimal counters. This predictor starts
+   with at most seven tokens and widens after a successful probe. Both
+   histories are private to the request. The target verifies every
+   proposed token, including literal copies.
 4. Compute full-vocabulary target logits in causal order. Keep the target
    outputs up to and including the first correction, or the extra target
    token after a fully accepted block. Retain only the state for consumed
@@ -64,10 +69,28 @@ warns and continues with ordinary decoding.
    caps and client cancellation still apply.
 
 The log for a speculative request includes rounds, target input rows,
-tokens emitted after the first token, prompt-copy counts and whether
-ordinary decoding took over. These counts describe worker progress.
+tokens emitted after the first token, prompt and repetition counts,
+and whether ordinary decoding took over. A source's emission count
+includes the correction or bonus token at the end of each round.
 An HTTP stop can trim visible text. Count the actual streamed output
 when measuring user-facing throughput.
+
+## Wide verification
+
+At 16 to 32 rows the verifier can use the M5 matrix unit for the
+16-element integer-weight dot inside a Q4 lane. Each input block
+is checked against a bound on the largest possible partial sum.
+When FP32 could round a partial sum, the kernel repeats that dot
+in the original vector order. The bias sum, affine terms, accumulation
+across K blocks, SIMD reduction and BF16 output keep their original
+precision and order. The verifier also shares router weights between
+rows, groups repeated expert projections and reuses key and value
+reads between consecutive queries on the dense two-pass route.
+
+At startup the server tests the dot products, repair masks and the
+production projection against scalar and vector references. Look for
+`Qwen4 wide verifier passed startup checks`. A failed check logs a
+warning and leaves the vector path available for every width.
 
 ## Check exactness
 
@@ -85,7 +108,8 @@ python src/model/qwen4/testdata/qwen4_golden.py "$MODEL" --steps 256 \
 ./scripts/check-qwen4-spec "$MODEL" "$DRAFT" reference.json --handoff 2
 ```
 
-The stress test injects incorrect candidates at every possible rejection
+The stress test requires a successful wide-kernel startup check.
+It injects incorrect candidates at every possible rejection
 point for widths 2 through 32. It also crosses attention boundaries at
 longer contexts. It compares per-row BF16 logits, saved state and a
 subsequent ordinary step with serial decoding. The golden check supplies
@@ -107,6 +131,7 @@ at least two. The total must fit in 32,768 tokens.
 
 ```sh
 ./zig-out/bin/qwen4-spec "$MODEL" "$DRAFT" inputs.json time
+./zig-out/bin/qwen4-spec "$MODEL" "$DRAFT" inputs.json neural
 ./zig-out/bin/qwen4-spec "$MODEL" "$DRAFT" inputs.json audit
 DF_TRACE=1 ./zig-out/bin/qwen4-spec "$MODEL" "$DRAFT" inputs.json handoff 2
 ./zig-out/bin/qwen4-spec "$MODEL" "$DRAFT" inputs.json tight
@@ -116,12 +141,20 @@ Output goes to stderr. `time` measures the cold prompt and then decode
 after the first token. It runs a fixed count even across EOS. `audit`
 hashes every target row. `handoff N` requests ordinary decode after N
 rounds. `tight` removes the spare context slot and omits the extra
-post-output row. Use only `time` for timing. `DF_TRACE` adds the chosen
-width and accepted count for each round. The `SPEC` fields give the
+post-output row. `neural` measures the same engine with prompt copying
+and repetition disabled. Both timing modes omit logit hashing.
+`DF_TRACE` adds each round's source, width and accepted count.
+`LOOKUP` and `REPEAT` give rounds and token counts per source. The `SPEC` fields give the
 label, output limit, time to first token, remaining time, rounds, rows,
 emissions during speculation, remaining ordinary tokens, draft wall and
 GPU times, verifier wall and GPU times, tokens per second and ID hash.
 Times are in nanoseconds. Queued work can overlap host-side processing.
+
+To check a stop inside an accepted block, use the `interrupt` action
+with a `stop_after` token count on each case. Choose a count strictly
+inside a verified span using `DF_TRACE`. The test checks the retained
+prefix, finishes the remaining tokens with ordinary single-token steps
+and reports the same ID and full-logit hashes as `audit`.
 
 For a separate drafter replay, use
 `./zig-out/bin/qwen4-draft "$MODEL" "$DRAFT" "$TARGETS" "$TAPS" LABEL ...`.

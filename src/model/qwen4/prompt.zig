@@ -13,6 +13,7 @@ const Token = u32;
 
 const Rule = struct {
     from: []const Token,
+    left: ?Token,
     to: [max_edit + 1]Token,
     len: usize,
 };
@@ -41,6 +42,7 @@ const Gap = struct { source: usize, n: usize = 0 };
 
 pub const Lookup = struct {
     prompt: []const Token,
+    pieces: []const []const u8 = &.{},
     last: [history]Token = @splat(0),
     n: usize = 0,
     limit: usize,
@@ -67,12 +69,26 @@ pub const Lookup = struct {
         return self;
     }
 
+    // The same name can start a token or follow whitespace or
+    // punctuation in that token. Compare the preceding word either way.
+    fn sameLeft(self: *const Lookup, a: Token, b: Token) bool {
+        if (a == b) return true;
+        if (a >= self.pieces.len or b >= self.pieces.len) return false;
+        const separators = " .\t()[]{}";
+        const x = std.mem.trimStart(u8, self.pieces[a], separators);
+        const y = std.mem.trimStart(u8, self.pieces[b], separators);
+        return x.len > 0 and std.ascii.isAlphanumeric(x[0]) and std.mem.eql(u8, x, y);
+    }
+
     // More specific matches take priority. A recently verified edit wins
     // ties. Contradicting a rule removes it for the rest of this scan.
     fn ruleAt(self: *const Lookup, pos: usize) ?usize {
         var best: ?usize = null;
         for (self.subs[0..self.used], 0..) |*r, i| {
             if (best != null and r.from.len < self.subs[best.?].from.len) continue;
+            if (r.left) |id| {
+                if (pos == 0 or !self.sameLeft(self.prompt[pos - 1], id)) continue;
+            }
             if (std.mem.startsWith(Token, self.prompt[pos..], r.from)) best = i;
         }
         return best;
@@ -130,6 +146,23 @@ pub const Lookup = struct {
                 rule.from = self.prompt[lo - anchor .. pos];
                 rule.len = changed + anchor;
                 @memcpy(rule.to[0..rule.len], self.last[begin - anchor ..][0..rule.len]);
+                // A common suffix can belong to several distinct names.
+                // If the prompt contains the new form with the same left
+                // context as the edit, keep that context on subsequent
+                // substitutions. Also scope spelling variants separately.
+                rule.left = null;
+                if (anchor == 0 and lo > 0 and begin > 0 and self.last[begin - 1] == self.prompt[lo - 1]) {
+                    const new_form = self.last[begin - 1 ..][0 .. changed + 1];
+                    const left = self.prompt[lo - 1];
+                    if (std.mem.indexOf(Token, self.prompt, new_form) != null) {
+                        rule.left = left;
+                    } else for (self.subs[0..self.used]) |*prior| {
+                        if (prior.left != null and std.mem.eql(Token, prior.from, rule.from)) {
+                            rule.left = left;
+                            break;
+                        }
+                    }
+                }
                 self.used += 1;
             }
             self.cursor = .{ .pos = pos + sync };
@@ -141,12 +174,15 @@ pub const Lookup = struct {
 
     pub fn next(self: *Lookup) []const Token {
         if (self.n < match or self.limit < 2) return &.{};
-        const continued = self.cursor != null;
+        var continued = self.cursor != null;
         if (!continued) {
             const recent = self.last[history - match ..];
             for (self.index[key(recent)]) |end| {
                 if (end == 0) break;
                 if (std.mem.eql(Token, self.prompt[end - match .. end], recent)) {
+                    // Long verbatim matches need no short probe first.
+                    continued = self.n >= history and end >= history and
+                        std.mem.eql(Token, self.prompt[end - history .. end], &self.last);
                     self.cursor = .{ .pos = end };
                     self.gap = null;
                     break;

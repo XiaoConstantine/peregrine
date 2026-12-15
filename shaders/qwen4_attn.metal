@@ -421,6 +421,69 @@ kernel void qwen4_sdpa_2pass_1_bf16(
     for (int i = 0; i < per_thread; i++) out[i] = static_cast<bfloat>(o[i]);
 }
 
+// Two consecutive dense verifier rows share each K/V read. Assign
+// two query heads to each threadgroup. Neighboring threadgroups walk
+// the same KV block for other pairs of tokens. Match the scalar block
+// order, causal limit, FP32 softmax and BF16 partials above.
+kernel void verify_sdpa_pairs(
+    device const bfloat *queries [[buffer(0)]],
+    device const bfloat *keys [[buffer(1)]],
+    device const bfloat *values [[buffer(2)]],
+    device bfloat *out [[buffer(3)]],
+    device float *sums [[buffer(4)]],
+    device float *maxs [[buffer(5)]],
+    constant uint &blocks [[buffer(6)]],
+    constant uint &initial [[buffer(7)]],
+    constant uint &stride [[buffer(8)]],
+    constant uint &count [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint kv = tg.y / (blocks * 4);
+    const uint block = tg.y / 4 % blocks;
+    const uint head = kv * 8 + (tg.y % 4) * 2 + sg;
+    // Overlap an odd tail by one query, without writing it twice.
+    const uint first = min(tg.x * 2, count - 2);
+    const uint end = initial + first;
+    keys += kv * stride + lane * 8;
+    values += kv * stride + lane * 8;
+    float q[2][8], o[2][8] = {}, best[2] = {-FLT_MAX, -FLT_MAX}, total[2] = {};
+    for (uint t = 0; t < 2; ++t) {
+        const uint src = ((first + t) * 16 + head) * 256 + lane * 8;
+        for (uint j = 0; j < 8; ++j) q[t][j] = (1.0f / 16.0f) * float(queries[src + j]);
+    }
+    for (uint i = block; i <= end; i += blocks) {
+        float k[8], v[8];
+        for (uint j = 0; j < 8; ++j) {
+            k[j] = float(keys[i * 256 + j]);
+            v[j] = float(values[i * 256 + j]);
+        }
+        for (uint t = 0; t < 2; ++t) {
+            if (t == 0 && i == end) continue;
+            float score = 0;
+            for (uint j = 0; j < 8; ++j) score += q[t][j] * k[j];
+            score = simd_sum(score);
+            const float next = max(best[t], score);
+            const float factor = fast::exp(best[t] - next);
+            const float e = fast::exp(score - next);
+            best[t] = next;
+            total[t] = total[t] * factor + e;
+            for (uint j = 0; j < 8; ++j) o[t][j] = o[t][j] * factor + e * v[j];
+        }
+    }
+    for (uint t = 0; t < 2; ++t) {
+        if (first + t < tg.x * 2) continue;
+        const uint dst = ((first + t) * 16 + head) * blocks + block;
+        if (lane == 0) {
+            sums[dst] = total[t];
+            maxs[dst] = best[t];
+        }
+        for (uint j = 0; j < 8; ++j)
+            out[dst * 256 + lane * 8 + j] = bfloat(o[t][j]);
+    }
+}
+
 // sdpa_vector_2pass_2 (kernels/sdpa_vector.h; MIT, see LICENSE-MLX) for
 // D = 256. A SIMD group merges four features. Give lane i the same
 // blocks i, i + 32, ... as the reference reduction. Loading four
@@ -432,14 +495,14 @@ kernel void qwen4_sdpa_2pass_2_bf16(
     device bfloat *out [[buffer(3)]],
     constant int &blocks [[buffer(4)]],
     device const bfloat *qg [[buffer(5)]],
-    uint group [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint simds [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
     constexpr uint D = 256;
     constexpr uint features = 4;
-    const uint offset = (group * simds + sg) * features;
+    const uint offset = tg.y * 16 * D + (tg.x * simds + sg) * features;
     const uint head = offset / D;
     const uint d = offset % D;
     sums += head * blocks;

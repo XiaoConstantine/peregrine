@@ -36,6 +36,36 @@ kernel void qwen4_router_f32(
     if (lane == 0) logits[row] = result;
 }
 
+// For long proposals, reuse the router row across eight queries. Each
+// dot keeps the scalar K order and the same shuffle-down reductions.
+kernel void verify_router(
+    device const bfloat *mat [[buffer(0)]],
+    device const bfloat *x [[buffer(1)]],
+    device float *logits [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint row = tg.x * 4 + sg;
+    mat += row * 2048;
+    x += tg.y * 8 * 2048;
+    logits += tg.y * 8 * 256;
+    float out[8] = {};
+    #pragma clang loop unroll(disable)
+    for (uint k = lane * 4; k < 2048; k += 128) {
+        const float4 w = float4(*(device const bfloat4 *)(mat + k));
+        for (uint t = 0; t < 8; ++t) {
+            const float4 v = float4(*(device const bfloat4 *)(x + t * 2048 + k));
+            for (uint j = 0; j < 4; ++j) out[t] += w[j] * v[j];
+        }
+    }
+    for (ushort sn = 16; sn >= 1; sn >>= 1)
+        for (uint t = 0; t < 8; ++t)
+            out[t] += simd_shuffle_down(out[t], sn);
+    if (lane == 0)
+        for (uint t = 0; t < 8; ++t) logits[t * 256 + row] = out[t];
+}
+
 // Unsigned keys let a SIMD maximum find the winning logit. NaNs sort
 // below -inf, signed zeros tie, and 0 is reserved for removed experts.
 static inline uint qwen4_logit_key(float v) {

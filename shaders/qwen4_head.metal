@@ -98,9 +98,14 @@ kernel void qwen4_lse_tiles(
     device const bfloat *in [[buffer(0)]],
     device float2 *partial [[buffer(1)]],
     constant int &axis_size [[buffer(2)]],
-    uint group [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
+    // The second grid dimension is a contiguous verifier row, or
+    // zero for scalar decode and separately bound batch streams.
+    const uint group = tg.x;
+    in += tg.y * axis_size;
+    partial += tg.y * 32;
     constexpr int N_READS = 4;
     constexpr uint lsize = 1024;
     const uint lid = group * 32 + lane;
@@ -149,10 +154,16 @@ kernel void qwen4_arg_tiles(
     device uint2 *best [[buffer(2)]],
     constant uint &n [[buffer(3)]],
     device bfloat *lse [[buffer(4)]],
-    uint group [[threadgroup_position_in_grid]],
-    uint groups [[threadgroups_per_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 grid [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
+    const uint group = tg.x;
+    const uint groups = grid.x;
+    logits += tg.y * n;
+    partial += tg.y * 32;
+    best += tg.y * groups;
+    lse += tg.y;
     // Finish logsumexp independently in each SIMD group. The second
     // reduction has the same lane order as MLX, including the rounding
     // of l before subtracting it from each logit.
@@ -175,9 +186,12 @@ kernel void qwen4_arg_merge(
     device const uint2 *best [[buffer(0)]],
     device uint *next [[buffer(1)]],
     constant uint &groups [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
     uint2 b(0, UINT_MAX);
+    best += tg.y * groups;
+    next += tg.y;
     for (uint i = lane; i < groups; i += 32) {
         const uint2 other = best[i];
         if (other.x > b.x || (other.x == b.x && other.y < b.y)) b = other;

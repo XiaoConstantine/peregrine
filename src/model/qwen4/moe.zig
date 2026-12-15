@@ -308,6 +308,7 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, 
 
 pub const Groups = struct {
     audit_plan: ?metal.Buffer = null,
+    router: metal.Pipeline,
     route: metal.Pipeline,
     wide: metal.Pipeline,
     pair: metal.Pipeline,
@@ -316,8 +317,17 @@ pub const Groups = struct {
     pair_size: u32 = 64,
     down_size: u32 = 64,
     features: u32 = 4,
-    pair_only: bool = false,
+    // Adaptive verification groups only the first projection pair
+    // on short drafts. Long drafts use both grouped projections.
+    adaptive: bool = false,
+
+    pub fn tileFor(self: *const Groups, count: usize) u32 {
+        return if (self.adaptive and count >= 16) 4 else self.tile;
+    }
+
     pub fn init(device: *metal.Device, lib: metal.Library) !Groups {
+        var router = try device.createPipeline(lib, "verify_router");
+        errdefer router.destroy();
         var route = try device.createPipeline(lib, "verify_route");
         errdefer route.destroy();
         var wide = try device.createPipeline(lib, "verify_route_wide");
@@ -330,9 +340,10 @@ pub const Groups = struct {
             errdefer for (down[0..i]) |*v| v.destroy();
             d.* = try device.createPipeline(lib, std.fmt.comptimePrint("verify_down_{d}", .{2 << i}));
         }
-        return .{ .route = route, .wide = wide, .pair = pair, .down = down };
+        return .{ .router = router, .route = route, .wide = wide, .pair = pair, .down = down };
     }
     pub fn deinit(self: *Groups) void {
+        self.router.destroy();
         self.route.destroy();
         self.wide.destroy();
         self.pair.destroy();
@@ -360,25 +371,30 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
     const u = moe.up_proj;
     const d = moe.down_proj;
     const scaled = if (prepared) |prep| try prep.prepare(ws, x, count * hidden) else x;
-    try gpu.dispatchRows(ws, p.router, &.{ moe.router, x, logits }, experts * 32, 64, count);
+    if (group != null and count >= 16 and count % 8 == 0) {
+        try gpu.dispatchRows(ws, group.?.router, &.{ moe.router, x, logits }, experts * 32, 128, count / 8);
+    } else try gpu.dispatchRows(ws, p.router, &.{ moe.router, x, logits }, experts * 32, 64, count);
     try gpu.dispatchRows(ws, native.shared_pair, &.{ sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases, x, sh_act }, inter * 32, 64, count);
     ws.barrier();
     if (group) |grp| {
         if (prepared == null or count < 2 or count > gpu.max_batch or grp.tile > 4 or grp.tile < 1) return error.BadExpertPlan;
         const slots = count * top_k;
+        // Long proposals revisit enough experts to pay for the extra
+        // write of grouped down projections before the ordered mix.
+        const wide = grp.adaptive and count >= 16;
         const plan = grp.audit_plan orelse try ws.scratch(slots * 8);
         const threads = count * if (count > 8) @as(u32, 32) else 64;
         try ws.cmd.dispatch1DWithThreadgroup(if (count > 8) grp.wide else grp.route, &.{
-            logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale, plan, try ws.u32buf(grp.tile), try ws.u32buf(count),
+            logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale, plan, try ws.u32buf(grp.tileFor(count)), try ws.u32buf(count),
         }, threads, threads);
         try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
         ws.barrier();
         try gpu.dispatchRows(ws, grp.pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, scaled, act, plan }, inter * 32, if (count > 16) 128 else grp.pair_size, slots);
         ws.barrier();
-        if (!grp.pair_only) {
+        if (!grp.adaptive or wide) {
             const routed = try ws.scratch(slots * hidden * 2);
             const pipeline = grp.down[@ctz(grp.features) - 1];
-            try gpu.dispatchRows(ws, pipeline, &.{ d.weight, d.scales, d.biases, plan, act, routed }, hidden / grp.features * 32, grp.down_size, slots);
+            try gpu.dispatchRows(ws, pipeline, &.{ d.weight, d.scales, d.biases, plan, act, routed }, hidden / grp.features * 32, if (wide) 128 else grp.down_size, slots);
             ws.barrier();
             return ws.cmd.dispatch1DWithThreadgroup(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(count * hidden) }, count * hidden, 128);
         }

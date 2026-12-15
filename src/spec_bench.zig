@@ -12,9 +12,9 @@ const verify = @import("model/qwen4/chain.zig");
 const Hash = std.crypto.hash.sha2.Sha256;
 const print = std.debug.print;
 
-const Job = struct { label: []const u8, ids: []const u32, limit: u32 = 768 };
+const Job = struct { label: []const u8, ids: []const u32, limit: u32 = 768, stop_after: usize = 0 };
 const Suite = struct { cases: []const Job };
-const Event = struct { width: usize, take: usize, draft_ns: u64, verify_ns: u64, draft_gpu: u64, verify_gpu: u64, block: ?df.Block, matched: bool };
+const Event = struct { width: usize, take: usize, draft_ns: u64, verify_ns: u64, draft_gpu: u64, verify_gpu: u64, block: ?df.Block, source: spec.Proposal };
 extern fn prg_chain_qos() c_int;
 extern fn prg_chain_clock() u64;
 const Sink = struct {
@@ -26,6 +26,7 @@ const Sink = struct {
     taps: ?Hash = null,
     n_taps: usize = 0,
     stop_round: usize = 0,
+    interrupt: usize = 0,
     start: u64 = 0,
     pub fn forceFallback(self: *Sink, rounds: usize) bool {
         return self.stop_round == rounds;
@@ -41,10 +42,10 @@ const Sink = struct {
         if (self.n == 0) self.start = prg_chain_clock();
         self.ids[self.n] = id;
         self.n += 1;
-        return self.n < self.ids.len;
+        return self.n < self.ids.len and self.n != self.interrupt;
     }
-    pub fn recordRound(self: *Sink, block: ?df.Block, matched: bool, r: verify.Result, width: usize, draft_ns: u64, verify_ns: u64) void {
-        self.events[self.rounds] = .{ .width = width, .take = r.accepted, .draft_ns = draft_ns, .verify_ns = verify_ns, .draft_gpu = if (block) |b| b.gpu_ns else 0, .matched = matched, .verify_gpu = r.stats.gpu, .block = block };
+    pub fn recordRound(self: *Sink, block: ?df.Block, source: spec.Proposal, r: verify.Result, width: usize, draft_ns: u64, verify_ns: u64) void {
+        self.events[self.rounds] = .{ .width = width, .take = r.accepted, .draft_ns = draft_ns, .verify_ns = verify_ns, .draft_gpu = if (block) |b| b.gpu_ns else 0, .source = source, .verify_gpu = r.stats.gpu, .block = block };
         self.rounds += 1;
     }
 };
@@ -58,6 +59,8 @@ fn run(gpa: std.mem.Allocator, engine: *spec.Spec, pools: *[2]metal.ScratchPool,
     var sink: Sink = .{ .ids = try gpa.alloc(u32, job.limit), .events = &.{} };
     defer gpa.free(sink.ids);
     sink.stop_round = stop_round;
+    if (job.stop_after >= job.limit) return error.BadInterrupt;
+    sink.interrupt = job.stop_after;
     if (audit) {
         sink.hash = Hash.init(.{});
         sink.taps = Hash.init(.{});
@@ -67,6 +70,23 @@ fn run(gpa: std.mem.Allocator, engine: *spec.Spec, pools: *[2]metal.ScratchPool,
     const t = prg_chain_clock();
     try c.model.prefill(c.device, c.queue, &s, job.ids);
     const stats = try engine.generate(pools, &s, job.ids, job.limit, &sink);
+    if (job.stop_after != 0) {
+        // Test a real stop inside a verified span. Continue one token at a
+        // time from that prefix and include every row in the full hash.
+        if (sink.n != job.stop_after or s.pos != job.ids.len + sink.n - 1 or s.capture != null or
+            stats.fallback != 0 or stats.emitted + 1 != sink.n or sink.rounds == 0 or
+            stats.prompt_emitted + stats.repeat_emitted > stats.emitted) return error.BadInterrupt;
+        var consumed = sink.n - 1;
+        for (sink.events[0 .. sink.rounds - 1]) |event| consumed -= event.take;
+        const last = sink.events[sink.rounds - 1];
+        if (consumed == 0 or consumed >= last.take) return error.NotInsideProposal;
+        print("CUT,{s},{d},{s},{d},{d},{d}\n", .{ job.label, sink.n, @tagName(last.source), last.width, last.take, consumed });
+        while (sink.n < job.limit) {
+            const id = try c.model.step(c.device, c.queue, &pools[0], &s, sink.ids[sink.n - 1]);
+            sink.observe(s.logits.slice(u8)[0 .. inv.vocab * 2], &.{});
+            _ = try sink.token(id);
+        }
+    }
     const end = prg_chain_clock();
     if (sink.n != job.limit or s.pos != job.ids.len + job.limit - 1 or s.capture != null) return error.BadLength;
     var digest: [32]u8 = undefined;
@@ -74,6 +94,7 @@ fn run(gpa: std.mem.Allocator, engine: *spec.Spec, pools: *[2]metal.ScratchPool,
     const rate = @as(f64, @floatFromInt(sink.n - 1)) * 1e9 / @as(f64, @floatFromInt(end - sink.start));
     print("SPEC,{s},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d:.3},{x}\n", .{ job.label, job.limit, sink.start - t, end - sink.start, stats.rounds, stats.rows, stats.emitted, stats.fallback, stats.draft_ns, stats.draft_gpu_ns, stats.verify_ns, stats.verify_gpu_ns, rate, &digest });
     print("LOOKUP,{s},{d},{d}\n", .{ job.label, stats.prompt_rounds, stats.prompt_emitted });
+    print("REPEAT,{s},{d},{d}\n", .{ job.label, stats.repeat_rounds, stats.repeat_emitted });
     if (sink.hash) |*h| {
         var prefix = h.*;
         print("LOGITS,{s},{x}\n", .{ job.label, &prefix.finalResult() });
@@ -90,7 +111,7 @@ fn run(gpa: std.mem.Allocator, engine: *spec.Spec, pools: *[2]metal.ScratchPool,
         var pos: usize = 1;
         for (sink.events[0..sink.rounds]) |e| {
             print("ROUND,{s},{d},{d},{d},{d},{d},{d},{d}", .{ job.label, pos, e.width, e.take, e.draft_ns, e.draft_gpu, e.verify_ns, e.verify_gpu });
-            if (e.matched) print(",prompt", .{}) else for (e.block.?.path) |choice| print(",{d},{d:.4}", .{ choice.token, choice.odds });
+            if (e.source != .dflash) print(",{s}", .{@tagName(e.source)}) else for (e.block.?.path) |choice| print(",{d},{d:.4}", .{ choice.token, choice.odds });
             print("\n", .{});
             pos += e.take;
         }
@@ -105,10 +126,10 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const data = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], a, .limited(8 << 20));
     const suite = try std.json.parseFromSliceLeaky(Suite, a, data, .{ .ignore_unknown_fields = true });
-    const Action = enum { time, audit, tight, handoff };
+    const Action = enum { time, audit, tight, handoff, interrupt, neural };
     const mode = std.meta.stringToEnum(Action, args[4]) orelse return error.InvalidAction;
     const tight = mode == .tight;
-    const audit = mode != .time;
+    const audit = mode != .time and mode != .neural;
     if ((args.len == 6) != (mode == .handoff)) return error.MissingOrExtraHandoffRound;
     const stop_round = if (mode == .handoff) try std.fmt.parseInt(usize, args[5], 10) else 0;
     if (mode == .handoff and stop_round == 0) return error.InvalidHandoffRound;
@@ -128,19 +149,26 @@ pub fn main(init: std.process.Init) !void {
     const pools = try a.create([2]metal.ScratchPool);
     for (pools) |*p| p.* = .{};
     defer for (pools) |*p| p.deinit();
-    const engine = try spec.Spec.create(gpa, init.io, &m, &d, &queue, lib, args[2]);
+    var tok = try @import("model/tokenizer.zig").Tokenizer.load(gpa, init.io, args[1]);
+    defer tok.deinit();
+    const engine = try spec.Spec.create(gpa, init.io, &m, &d, &queue, lib, args[2], tok.id_to_token);
     defer engine.destroy();
+    engine.local_proposals = mode != .neural;
     // No second set of tuning defaults. Audit exactly what serve loads.
-    print("MODE,{s},server,method=mixed,short_columns={d},lead=1,rate={d:.2},copy={d},handoff={d}\n", .{
-        args[4], df.short_vocab, spec.Spec.target_per_ms, verify.width, stop_round,
+    print("MODE,{s},server,method={s},short_columns={d},lead=1,rate={d:.2},copy={d},handoff={d}\n", .{
+        args[4], if (engine.local_proposals) "mixed" else "dflash", df.short_vocab, spec.Spec.target_per_ms, if (engine.local_proposals) verify.width else @as(usize, 0), stop_round,
     });
     if (suite.cases.len == 0) return error.EmptySuite;
     var warm = suite.cases[0];
     warm.label = "warm";
+    warm.stop_after = 0;
     warm.limit = @intCast(@min(80, 32768 -| @min(warm.ids.len, 32768)));
     try run(gpa, engine, pools, warm, false, false, 0, false);
     const trace = std.c.getenv("DF_TRACE") != null;
-    for (suite.cases) |job| try run(gpa, engine, pools, job, audit, trace, stop_round, tight);
+    for (suite.cases) |job| {
+        if ((job.stop_after != 0) != (mode == .interrupt)) return error.BadInterrupt;
+        try run(gpa, engine, pools, job, audit, trace, stop_round, tight);
+    }
     print("SCRATCH,{d},{d}\n", .{ engine.scratchBytes(), spec.Spec.scratch_reserve });
     print("DONE\n", .{});
 }

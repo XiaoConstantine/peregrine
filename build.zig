@@ -211,6 +211,7 @@ fn addMetallib(b: *std.Build) *std.Build.Step.InstallFile {
         "qwen4_prefill",
         "qwen4_prefill_nax",
         "qwen4_nax_gemm",
+        "qwen4_verify_nax",
         "qwen4_prefill_nax_attn",
         "qwen4_prefill_attn",
         "qwen4_prefill_fused_attn",
