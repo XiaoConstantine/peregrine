@@ -167,10 +167,9 @@ kernel void qwen4_prepare_decode(
     device bfloat *keys [[buffer(9)]],
     device bfloat *values [[buffer(10)]],
     device bfloat *index_keys [[buffer(11)]],
-    device bfloat *index_values [[buffer(12)]],
+    device bfloat *blocks [[buffer(12)]],
     device bfloat *iq [[buffer(13)]],
     constant Qwen4DecodeParams &start [[buffer(14)]],
-    device bfloat *blocks [[buffer(15)]],
     uint2 grid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -208,24 +207,30 @@ kernel void qwen4_prepare_decode(
             values[off + d + i] = v[h * 256 + d + i];
         }
     } else if (head == 18) {
+        const uint base = (p.pos & qwen4_window_mask) * 128;
+        if (d < width) {
+            for (uint i = 0; i < 4; ++i)
+                index_keys[base + d + i] = iqk[512 + d + i];
+        }
+        // Only a window ending at 4*b + 3 is searchable. The whole
+        // threadgroup can stop after saving an unfinished block's key.
+        if ((p.pos & 3) != 3) return;
         w = ik_norm;
-        dst = index_values + (p.pos & qwen4_window_mask) * 128;
-        pos -= 3; // single-position RoPE keeps the window start signed
+        dst = blocks + (p.pos / 4) * 128;
+        pos -= 3;
         if (d < width) {
             for (uint i = 0; i < 4; ++i) {
-                const bfloat last = iqk[4 * 128 + d + i];
-                index_keys[(p.pos & qwen4_window_mask) * 128 + d + i] = last;
-                // Rows in this dispatch share KV. Read any earlier raw keys of
-                // this round from the completed projection, never a concurrent
-                // cache append, even when this row closes a selection block.
-                const int first = int(start.pos);
+                const bfloat last = iqk[512 + d + i];
+                // A complete block cannot straddle the ring boundary.
+                // Rows from this dispatch must come from its projection,
+                // since other threadgroups may still be storing them.
                 float taps[4];
-                for (int j = 0; j < 3; ++j) {
-                    const int t = int(p.pos) - 3 + j;
-                    float val = 0;
-                    if (t >= first) val = float(block[(t - first) * 640 + 512 + d + i]);
-                    else if (t >= 0) val = float(index_keys[(uint(t) & qwen4_window_mask) * 128 + d + i]);
-                    taps[j] = val + 0.0f;
+                for (uint j = 0; j < 3; ++j) {
+                    const uint t = uint(pos) + j;
+                    const bfloat val = t >= start.pos ?
+                        block[(t - start.pos) * 640 + 512 + d + i] :
+                        index_keys[base - (3 - j) * 128 + d + i];
+                    taps[j] = float(val) + 0.0f;
                 }
                 taps[3] = float(last) + 0.0f;
                 float total = taps[0];
@@ -250,18 +255,12 @@ kernel void qwen4_prepare_decode(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = metal::precise::rsqrt(simd_sum(lane < 2 ? sums[lane] : 0.0f) / width + p.eps);
 
-    // Only the window ending at 4*b + 3 becomes a searchable key.
-    // Write the same rounded values to the compact block table.
-    const bool complete = head == 18 && p.pos % 4 == 3;
     threadgroup bfloat rotated[64];
     if (d < width) {
         for (uint i = 0; i < 4; ++i) {
             const bfloat normed = w[d + i] * bfloat(x[i] * inv);
             if (d < 64) rotated[d + i] = normed;
-            else {
-                dst[d + i] = normed;
-                if (complete) blocks[(p.pos / 4) * 128 + d + i] = normed;
-            }
+            else dst[d + i] = normed;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -269,10 +268,6 @@ kernel void qwen4_prepare_decode(
         const bfloat2 pair = qwen4_rotate(rotated[tid], rotated[tid + 32], tid, float(pos), p.log2_base);
         dst[tid] = pair.x;
         dst[tid + 32] = pair.y;
-        if (complete) {
-            blocks[(p.pos / 4) * 128 + tid] = pair.x;
-            blocks[(p.pos / 4) * 128 + tid + 32] = pair.y;
-        }
     }
 }
 

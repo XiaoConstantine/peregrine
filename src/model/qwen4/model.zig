@@ -117,11 +117,10 @@ const LayerState = union(enum) {
     sparse: attention.Cache,
 };
 
-/// One sequence's decode state for up to `capacity` tokens. After a failed
-/// step or prefill it is inconsistent: drop it, and never retry on it or
-/// keep it as a prefix. (A prefill refuses unported routes before it
-/// changes anything, but a failure while encoding or running a layer can
-/// leave earlier layers updated.)
+/// One sequence's decode state for up to `capacity` tokens. A failed step
+/// or prefill can leave earlier layers updated. Discard the state on any
+/// GPU error. After a cancelled prefill, the only safe reuse is to rewind
+/// to a saved, complete block boundary once all submissions have succeeded.
 pub const State = struct {
     /// Set only for single-stream lookahead. This non-owning destination
     /// belongs to the proposal model, never to a prefix snapshot.
@@ -146,11 +145,11 @@ pub const State = struct {
 
     const sparse_layers = inv.num_layers / 4;
 
-    // At 1M, rotating through the layers can repeatedly compress and
-    // fault back the same 20 GiB of KV between 2048-token chunks. Ask
-    // Metal for these existing buffers together for the prefill only.
-    fn prefillResidency(self: *const State, device: *metal.Device) ?metal.Residency {
-        if (self.capacity <= 512 * 1024) return null;
+    // At 512k and 1M, rotating through the layers can repeatedly fault
+    // 10 or 20 GiB of KV back in between chunks. A single chunk never
+    // revisits a layer, so skip the residency request on short cache hits.
+    fn prefillResidency(self: *const State, device: *metal.Device, rows: usize) ?metal.Residency {
+        if (self.capacity < 512 * 1024 or rows <= prefill_step) return null;
         var buffers: [3 * sparse_layers]metal.Buffer = undefined;
         var n: usize = 0;
         for (&self.layers) |*layer| switch (layer.*) {
@@ -540,7 +539,7 @@ pub const Model = struct {
     pub fn prefillInterleaved(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32, progress: anytype) !void {
         try self.checkPrefill(s, ids);
         if (ids.len <= 1) return;
-        const residency = s.prefillResidency(device);
+        const residency = s.prefillResidency(device, ids.len - 1);
         defer if (residency) |r| r.end();
         var rest = ids;
         while (rest.len > 1) {
@@ -584,6 +583,15 @@ pub const Model = struct {
         }
     }
 
+    // Wait for the last group first, then check all earlier groups. A
+    // successful last command does not report failures in earlier ones.
+    fn waitPrefill(pending: []metal.PendingCommandBuffer, submitted: *usize) !void {
+        while (submitted.* != 0) {
+            submitted.* -= 1;
+            try pending[submitted.*].wait();
+        }
+    }
+
     fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32, progress: anytype) !void {
         const rows: u32 = @intCast(ids.len);
         const bytes = rows * @sizeOf(ple.Staged);
@@ -603,7 +611,7 @@ pub const Model = struct {
         // one workspace for the chunk. All scalar bindings stay immutable,
         // and Metal tracks dependencies on the same queue's private buffers.
         const group: usize = if (self.pipelines.linear.family.m5Ultra()) 4 else inv.num_layers;
-        var pending: [inv.num_layers / 4 - 1]metal.PendingCommandBuffer = undefined;
+        var pending: [inv.num_layers / 4]metal.PendingCommandBuffer = undefined;
         var submitted: usize = 0;
         errdefer for (pending[0..submitted]) |*cmd| cmd.wait() catch {};
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, pool);
@@ -630,22 +638,21 @@ pub const Model = struct {
                 pending[submitted] = ws.cmd.commit();
                 submitted += 1;
                 ws.cmd = next;
-                if (@TypeOf(progress) != void) try progress.afterPrefillGroup(rows, submitted, inv.num_layers / group);
+                if (@TypeOf(progress) != void) progress.afterPrefillGroup(rows, submitted, inv.num_layers / group) catch |err| {
+                    // Cancellation may return a borrowed checkpoint. A
+                    // concurrent GPU error takes precedence over a reset.
+                    try waitPrefill(&pending, &submitted);
+                    return err;
+                };
             }
         }
         // Keep the worker free to publish the last decode while the GPU
         // runs the final group. The caller owns the pool until all are done.
-        var last = ws.commitPooled();
-        if (@TypeOf(progress) != void) {
-            errdefer last.wait() catch {};
-            try progress.afterPrefillGroup(rows, submitted + 1, submitted + 1);
-        }
-        try last.wait();
-        // A successful last command does not report earlier failures.
-        while (submitted != 0) {
-            submitted -= 1;
-            try pending[submitted].wait();
-        }
+        pending[submitted] = ws.commitPooled();
+        submitted += 1;
+        const status = if (@TypeOf(progress) != void) progress.afterPrefillGroup(rows, submitted, submitted) else {};
+        try waitPrefill(&pending, &submitted);
+        if (@TypeOf(progress) != void) try status;
         s.ple.history = ple_state.history;
         s.pos += rows;
     }

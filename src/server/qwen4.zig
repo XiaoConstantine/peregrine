@@ -106,8 +106,8 @@ fn cacheBudget(available: u64, requested: ?usize, context: usize) !usize {
     return @min(blocks, rows) * snapshot_step;
 }
 
-// Shrink only the implicit batch. An explicit request must either fit
-// alongside the cache or fail before listen, including on a CPU fallback.
+// With GPU lookup, shrink only the implicit batch. An explicit width
+// must fit alongside the cache or fail before listen. CPU lookup is serial.
 fn fitBatch(options: Options, gpu_lookup: bool, working: u64, resident: u64) usize {
     if (!gpu_lookup) return 1;
     const limit = @min(options.max_active_connections, options.batch_limit orelse default_batch);
@@ -257,6 +257,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
             return err;
         };
         disk = .{ .gpa = ctx.gpa, .io = io, .dir = dir, .limit = options.prefix_cache_disk_bytes, .context = @intCast(options.max_total_tokens) };
+        // Returning a borrowed slot on cancellation must not allocate.
+        try disk.?.parked.ensureTotalCapacity(ctx.gpa, batch_limit);
         dir.access(io, ".", .{ .write = true, .execute = true }) catch |err| {
             log.err("--prefix-cache-dir must be writable ({s})", .{@errorName(err)});
             return err;

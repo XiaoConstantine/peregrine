@@ -35,6 +35,8 @@ D, H, KVH, HD, IH, ID, CAP = 2048, 16, 2, 256, 4, 128, 256
 # 3064 keys over 64 rows; a 2048-row chunk after a full one.
 CASES = [(0, 2), (0, 4), (0, 5), (0, 14), (0, 20), (0, 64), (0, 65), (0, 128), (50, 3), (100, 20), (120, 9), (0, 2047), (0, 2048)]
 CASES = [(p, r, CAP) for p, r in CASES] + [(2047, 2, 2304), (2040, 20, 2304), (3000, 64, 3328), (2048, 2048, 4096)]
+# Split the raw key writes at 4096 with a partial block on either side.
+CASES += [(4093, 16, 4352), (4095, 2048, 6144)]
 
 
 class Stream:

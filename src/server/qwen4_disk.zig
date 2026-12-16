@@ -29,14 +29,16 @@ const Entry = struct {
 const Parked = struct {
     ids: []u32,
     state: q.State,
+    rolling: q.Snapshot,
 
     fn deinit(self: *Parked, gpa: std.mem.Allocator) void {
+        self.rolling.deinit(gpa);
         gpa.free(self.ids);
         self.state.deinit();
     }
 };
 
-/// A long prompt can exceed the entire host-copy budget. Its KV rows
+/// A long prompt can exceed its share of the host cache. Its KV rows
 /// already live in a reserved inference slot. Save just the rolling state
 /// at the boundary, then keep that slot in RAM until it is needed again.
 pub const Hold = struct {
@@ -53,12 +55,20 @@ pub const Hold = struct {
     pub fn finish(self: *Hold, state: *q.State) void {
         const d = self.disk;
         state.rewind(@intCast(self.ids.len), &self.rolling);
-        self.rolling.deinit(d.gpa);
-        d.parked.append(d.gpa, .{ .ids = self.ids, .state = state.* }) catch {
-            d.gpa.free(self.ids);
+        // Keep the boundary copy until the next admission succeeds. Its
+        // prefill can change some layers before a disconnect is observed.
+        d.parked.append(d.gpa, .{ .ids = self.ids, .state = state.*, .rolling = self.rolling }) catch {
+            self.cancel();
             state.deinit();
         };
     }
+};
+
+pub const Restored = struct {
+    state: q.State,
+    // A file hit already has a backing copy. An idle hit lends its
+    // original checkpoint to the request until admission commits.
+    original: ?Hold = null,
 };
 
 pub fn deinit(self: *Disk) void {
@@ -73,17 +83,18 @@ pub fn deinit(self: *Disk) void {
 pub fn reserve(context: u32, streams: usize, limit: u64) u64 {
     const per_row = q.State.snapshot_per_token;
     const keys = @min(limit / per_row, @as(u64, max_files) * context);
-    return streams * (q.State.snapshotBytes(0) + @as(u64, context) * 4) + keys * 4;
+    // One admission can stage a replacement key. Its extra rolling
+    // copy fits in the second decode state, allocated only after prefill.
+    return streams * q.State.snapshotBytes(0) + ((streams + 1) * context + keys) * 4;
 }
 
-/// Largest aligned checkpoint that fits on this drive. Keep normal
-/// host-cache behavior for prompts that already fit in RAM.
-pub fn boundary(self: *const Disk, tokens: usize, ram_budget: usize) usize {
-    if (ram_budget < q.snapshot_step) return 0;
+/// Only park a checkpoint if it can extend this session's host prefix.
+pub fn boundary(self: *const Disk, tokens: usize, ram_tail: usize) usize {
+    if (ram_tail < q.snapshot_step) return 0;
     const fixed = q.State.snapshotBytes(0);
     const rows = (self.limit -| fixed) / q.State.snapshot_per_token;
     const pos = @min(tokens -| 1, rows) / q.snapshot_step * q.snapshot_step;
-    return if (pos > ram_budget) pos else 0;
+    return if (pos > ram_tail) pos else 0;
 }
 
 pub fn hold(self: *Disk, ids: []const u32, state: *const q.State) ?Hold {
@@ -150,6 +161,17 @@ fn Transfer(comptime writing: bool, comptime Progress: type) type {
 
 const Source = union(enum) { ram: *const q.Snapshot, slot: *const q.State };
 
+fn publish(self: *Disk, entry: Entry, pin: ?Io.File.Handle) void {
+    // The byte quota applies during I/O. The index limit can wait for
+    // a successful write so a reset alone never costs a file slot.
+    std.debug.assert(self.used <= self.limit - entry.bytes);
+    if (self.files.items.len == max_files) {
+        self.remove(@intFromBool(self.files.items[0].file.handle == pin));
+    }
+    self.files.appendAssumeCapacity(entry);
+    self.used += entry.bytes;
+}
+
 /// This is the only write path. Never spill superseded snapshots or
 /// rewrite a clean disk hit. pin protects an imminent restore on a full SSD.
 fn evict(self: *Disk, ids: []const u32, source: Source, pin: ?Io.File.Handle, progress: anytype) !void {
@@ -168,7 +190,7 @@ fn evict(self: *Disk, ids: []const u32, source: Source, pin: ?Io.File.Handle, pr
         return;
     };
     defer if (!published) file.close(self.io);
-    while (self.files.items.len >= max_files or self.used > self.limit - bytes) {
+    while (self.used > self.limit - bytes) {
         self.remove(@intFromBool(self.files.items[0].file.handle == pin));
     }
     const start = Io.Timestamp.now(self.io, .awake);
@@ -183,7 +205,7 @@ fn evict(self: *Disk, ids: []const u32, source: Source, pin: ?Io.File.Handle, pr
         return;
     };
     if (stream.at != bytes) return;
-    self.files.appendAssumeCapacity(.{
+    self.publish(.{
         .ids = key,
         .history = switch (source) {
             .ram => |s| s.history,
@@ -192,8 +214,7 @@ fn evict(self: *Disk, ids: []const u32, source: Source, pin: ?Io.File.Handle, pr
         .file = file,
         .bytes = bytes,
         .checksum = stream.hash.final(),
-    });
-    self.used += bytes;
+    }, pin);
     published = true;
     log.info("Qwen4 SSD eviction {d} tokens, {d} bytes, {d} ms", .{ ids.len, bytes, start.durationTo(.now(self.io, .awake)).toMilliseconds() });
 }
@@ -213,23 +234,31 @@ fn best(entries: anytype, ids: []const u32, min: usize) ?usize {
     return index;
 }
 
-/// Each admission consumes or displaces an idle slot before allocating
-/// another one. A read failure drops the entire partially restored state.
-pub fn acquire(self: *Disk, model: *const q.Model, device: *metal.Device, ids: []const u32, capacity: u32, ram: usize, progress: anytype) !?q.State {
+/// Idle slots include parked sequences. Startup reserved a full KV for
+/// each slot, so unrelated work can use any remaining space directly.
+pub fn acquire(self: *Disk, model: *const q.Model, device: *metal.Device, ids: []const u32, capacity: u32, ram: usize, idle: usize, progress: anytype) !?Restored {
+    std.debug.assert(idle > 0 and self.parked.items.len <= idle);
     const hit = best(self.files.items, ids, ram);
     const disk_pos = if (hit) |i| self.files.items[i].ids.len else 0;
     const slot = best(self.parked.items, ids, @max(ram, disk_pos -| 1));
-    if (self.parked.items.len != 0) {
-        var old = self.parked.orderedRemove(slot orelse 0);
+    if (slot != null or self.parked.items.len == idle) {
+        const index = slot orelse 0;
+        // Take a value copy. During I/O the worker can retire another
+        // stream and append to parked, invalidating pointers to entries.
+        var old = self.parked.items[index];
         if (slot != null and old.state.capacity >= capacity) {
-            self.gpa.free(old.ids);
-            return old.state;
+            _ = self.parked.orderedRemove(index);
+            return .{
+                .state = old.state,
+                .original = .{ .disk = self, .ids = old.ids, .rolling = old.rolling },
+            };
         }
-        // Displace an unrelated slot or one outgrown by this request
-        // before allocating its replacement. Never hold both KV copies.
-        defer old.deinit(self.gpa);
+        // Leave the original in place if the requesting client cancels
+        // the transfer. Release it before allocating its replacement.
         const pin = if (hit != null and slot == null) self.files.items[hit.?].file.handle else null;
         try self.evict(old.ids, .{ .slot = &old.state }, pin, progress);
+        _ = self.parked.orderedRemove(index);
+        old.deinit(self.gpa);
     }
     // Eviction may have moved the index. The token key is authoritative.
     const i = best(self.files.items, ids, ram) orelse return null;
@@ -253,7 +282,7 @@ pub fn acquire(self: *Disk, model: *const q.Model, device: *metal.Device, ids: [
     state.pos = pos;
     loaded = true;
     log.info("Qwen4 SSD restore {d} tokens, {d} bytes, {d} ms", .{ pos, e.bytes, start.durationTo(.now(self.io, .awake)).toMilliseconds() });
-    return state;
+    return .{ .state = state };
 }
 
 test "Qwen4 SSD bounds oversized checkpoints by the complete aligned payload" {
@@ -272,6 +301,30 @@ test "Qwen4 SSD bounds oversized checkpoints by the complete aligned payload" {
     try std.testing.expectEqual(step * 2, d.boundary(step * 2 + 1, step));
     d.limit = q.State.snapshotBytes(0) - 1;
     try std.testing.expectEqual(0, d.boundary(full, step));
+}
+
+test "Qwen4 SSD file limit preserves a pinned restore and evicts in LRU order" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = std.testing.allocator;
+    var d: Disk = .{ .dir = tmp.dir, .io = std.testing.io, .gpa = gpa, .limit = 1 << 30, .context = 8192 };
+    defer d.deinit();
+    try d.files.ensureTotalCapacity(gpa, max_files);
+    // Use real, unlinked handles but only model the index here. The
+    // snapshot transfer tests cover the actual payload separately.
+    for (0..max_files + 2) |i| {
+        if (i == max_files + 1) {
+            try std.testing.expectEqual(0, d.files.items[0].ids[0]);
+            try std.testing.expectEqual(2, d.files.items[1].ids[0]);
+        }
+        const key = try gpa.dupe(u32, &.{@intCast(i)});
+        errdefer gpa.free(key);
+        const pin = if (i == max_files) d.files.items[0].file.handle else null;
+        d.publish(.{ .ids = key, .history = .{ 0, 0 }, .file = try d.create(), .bytes = 1, .checksum = 0 }, pin);
+    }
+    try std.testing.expectEqual(max_files, d.used);
+    try std.testing.expectEqual(max_files, d.files.items.len);
+    for (d.files.items, 2..) |item, id| try std.testing.expectEqual(id, item.ids[0]);
 }
 
 test "Qwen4 SSD transfers are private, check short reads and propagate cancellation" {

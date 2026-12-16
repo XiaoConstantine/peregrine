@@ -50,6 +50,39 @@ const Sink = struct {
     }
 };
 
+/// Force even the widths a drafter rarely proposes at long positions.
+/// Each round commits its entire span, then a scalar step checks the
+/// resulting state. The widest run also supplies the shorter prefix hashes.
+fn auditWidths(engine: *spec.Spec, pool: *metal.ScratchPool, s: *q.State, checkpoint: *const q.Snapshot, job: Job, ids: []const u32, full: [32]u8) !void {
+    const c = &engine.chain;
+    var expected: [verify.width + 1][32]u8 = undefined;
+    expected[verify.width] = full;
+    var scratch = engine.scratchBytes();
+    var width: usize = verify.width;
+    while (width >= 2) : (width -= 1) {
+        s.rewind(@intCast(job.ids.len - 1), checkpoint);
+        s.capture = engine.capture(s.pos);
+        const result = try c.verify(s, job.ids[job.ids.len - 1], ids[0 .. width - 1], width);
+        s.capture = null;
+        _ = try c.finish(s);
+        scratch = @max(scratch, engine.scratchBytes());
+        if (result.accepted != width or !std.mem.eql(u32, result.next[0..width], ids[0..width])) return error.WideTokenMismatch;
+        var hash = Hash.init(.{});
+        for (0..width) |i| {
+            hash.update(c.rowLogits(i));
+            if (width == verify.width) {
+                var prefix = hash;
+                expected[i] = prefix.finalResult();
+            }
+        }
+        _ = try c.model.step(c.device, c.queue, pool, s, ids[width - 1]);
+        hash.update(s.logits.slice(u8)[0 .. inv.vocab * 2]);
+        if (!std.mem.eql(u8, &hash.finalResult(), &expected[width])) return error.WideLogitMismatch;
+    }
+    print("WIDE,{s},{d},{d}\n", .{ job.label, verify.width, scratch });
+    if (scratch > spec.Spec.scratch_reserve) return error.SpeculativeScratchExceeded;
+}
+
 fn run(gpa: std.mem.Allocator, engine: *spec.Spec, pools: *[2]metal.ScratchPool, job: Job, audit: bool, trace: bool, stop_round: usize, tight: bool) !void {
     if (job.ids.len < 1 or job.ids.len + job.limit > inv.max_context_tokens or job.limit < 2) return error.InvalidJob;
     const c = &engine.chain;
@@ -69,6 +102,14 @@ fn run(gpa: std.mem.Allocator, engine: *spec.Spec, pools: *[2]metal.ScratchPool,
     defer gpa.free(sink.events);
     const t = prg_chain_clock();
     try c.model.prefill(c.device, c.queue, &s, job.ids);
+    // The long goldens have exactly one full verifier width of output.
+    // Actual draft proposals can be much shorter. Keep the rolling state
+    // to audit all widths after generation, without a second KV.
+    var checkpoint = if (audit and !tight and job.limit == verify.width)
+        try s.snapshotRolling(gpa)
+    else
+        null;
+    defer if (checkpoint) |*snap| snap.deinit(gpa);
     const stats = try engine.generate(pools, &s, job.ids, job.limit, &sink);
     if (job.stop_after != 0) {
         // Test a real stop inside a verified span. Continue one token at a
@@ -103,7 +144,9 @@ fn run(gpa: std.mem.Allocator, engine: *spec.Spec, pools: *[2]metal.ScratchPool,
         if (!tight) {
             _ = try c.model.step(c.device, c.queue, &pools[0], &s, sink.ids[sink.n - 1]);
             h.update(s.logits.slice(u8)[0 .. inv.vocab * 2]);
-            print("FULL,{s},{x}\n", .{ job.label, &h.finalResult() });
+            const full = h.finalResult();
+            print("FULL,{s},{x}\n", .{ job.label, &full });
+            if (checkpoint) |*snap| try auditWidths(engine, &pools[0], &s, snap, job, sink.ids, full);
         }
     }
     if (sink.taps) |*h| print("TAPS,{s},{d},{x}\n", .{ job.label, sink.n_taps, &h.finalResult() });
@@ -179,6 +222,8 @@ pub fn main(init: std.process.Init) !void {
         if ((job.stop_after != 0) != (mode == .interrupt)) return error.BadInterrupt;
         try run(gpa, engine, pools, job, audit, trace, stop_round, tight);
     }
-    print("SCRATCH,{d},{d}\n", .{ engine.scratchBytes(), spec.Spec.scratch_reserve });
+    const scratch = engine.scratchBytes();
+    print("SCRATCH,{d},{d}\n", .{ scratch, spec.Spec.scratch_reserve });
+    if (audit and scratch > spec.Spec.scratch_reserve) return error.SpeculativeScratchExceeded;
     print("DONE\n", .{});
 }

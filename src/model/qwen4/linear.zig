@@ -131,15 +131,33 @@ pub const Pipelines = struct {
 /// == 0 with out_dim % 8 == 0 (the K=256 W_up). Other shapes are
 /// unsupported here; MLX uses qmv_quad for in_dim 64 and 128.
 pub fn encode(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, y: metal.Buffer) !void {
+    return encodeFrom(ws, p, q, x, y, 0);
+}
+
+/// Only y[first..] is needed. The aligned kernel can skip whole pairs
+/// of output rows. Other kernels still compute the entire projection.
+pub fn encodeFrom(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, y: metal.Buffer, comptime first: u32) !void {
     const fast = q.in_dim % 512 == 0;
     const slow = q.in_dim % 256 == 0 and q.out_dim % rows_per_threadgroup == 0;
-    if (q.experts != 1 or q.out_dim == 0 or !(fast or slow)) return error.UnsupportedQuantization;
+    if (q.experts != 1 or q.out_dim <= first or !(fast or slow)) return error.UnsupportedQuantization;
     if (x.length < @as(usize, q.in_dim) * 2) return error.InputBufferTooSmall;
     if (y.length < @as(usize, q.out_dim) * 2) return error.OutputBufferTooSmall;
     // The pair kernel uses a 32-bit element offset and has no partial
     // output rows. Avoid clamping and slot arithmetic on dense projections.
     if (fast and q.out_dim % 2 == 0 and @as(u64, q.in_dim) * q.out_dim <= std.math.maxInt(u32)) {
         if (p.native) |native| {
+            if (first != 0 and first % 2 == 0) {
+                // Two Q4 weights per byte and one BF16 scale and bias per 64 weights.
+                const skip = first * q.in_dim;
+                return ws.cmd.dispatchThreadgroups3D(native.aligned, &.{
+                    .{ .index = 0, .buffer = q.weight, .offset = skip / 2 },
+                    .{ .index = 1, .buffer = q.scales, .offset = skip / 32 },
+                    .{ .index = 2, .buffer = q.biases, .offset = skip / 32 },
+                    .{ .index = 3, .buffer = x },
+                    .{ .index = 4, .buffer = y, .offset = first * 2 },
+                    .{ .index = 5, .buffer = try ws.u32buf(q.in_dim) },
+                }, .{ .x = (q.out_dim - first) / 2 }, .{ .x = 32 });
+            }
             return ws.cmd.dispatch1DWithThreadgroup(native.aligned, &.{ q.weight, q.scales, q.biases, x, y, try ws.u32buf(q.in_dim) }, q.out_dim / 2 * 32, 32);
         }
     }

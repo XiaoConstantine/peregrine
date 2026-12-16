@@ -422,7 +422,11 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
         try linear.encodeBatch(ws, p.linear, sa.q_proj, x, count, qg);
         try linear.encodeBatch(ws, p.linear, sa.k_proj, x, count, k);
         try linear.encodeBatch(ws, p.linear, sa.v_proj, x, count, v);
-        try linear.encodeBatch(ws, p.linear, sa.index_qk_proj, x, count, iqk);
+        // Dense attention needs the index key for future blocks, but
+        // none of the four index queries until the first sparse row.
+        if (count == 1 and streams[0].pos < index_budget) {
+            try linear.encodeFrom(ws, p.linear, sa.index_qk_proj, x, iqk, index_heads * index_dim);
+        } else try linear.encodeBatch(ws, p.linear, sa.index_qk_proj, x, count, iqk);
     }
     ws.barrier();
     const Params = extern struct { pos: u32, kv_stride: u32, eps: f32, log2_base: f32 };
@@ -432,14 +436,14 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
         const params = try ws.valueBuf(Params, .{ .pos = s.pos, .kv_stride = c.capacity * head_dim, .eps = eps, .log2_base = log2_theta });
         const groups: u32 = heads + kv_heads + 1 + @as(u32, if (s.pos + rows > index_budget) index_heads else 0);
         const args = [_]metal.Buffer{
-            qg, k,      v,        iqk,          sa.q_norm,      sa.k_norm, sa.index_k_norm, sa.index_q_norm,
-            q,  c.keys, c.values, c.index_keys, c.index_values, iq,        params,          c.blocks,
+            qg, k,      v,        iqk,          sa.q_norm, sa.k_norm, sa.index_k_norm, sa.index_q_norm,
+            q,  c.keys, c.values, c.index_keys, c.blocks,  iq,        params,
         };
         if (chain) {
             try gpu.dispatchRows(ws, p.prepare_decode, &args, groups * 64, 64, rows);
         } else try gpu.dispatchRow(ws, p.prepare_decode, i, &args, &.{
             2 * q_bytes, kv_bytes, kv_bytes, (index_heads + 1) * index_dim * 2, 0, 0,                           0, 0,
-            q_bytes,     0,        0,        0,                                 0, index_heads * index_dim * 2, 0, 0,
+            q_bytes,     0,        0,        0,                                 0, index_heads * index_dim * 2, 0,
         }, groups * 64, 64);
     }
     ws.barrier();
@@ -1227,6 +1231,8 @@ test "attention over several rows matches mlx-lm bit for bit" {
         .{ 2040, 20, 2304, "57e02820c58c6e5f3685a226f8da99713bda6121927956efff1eed5b17a61411" },
         .{ 3000, 64, 3328, "ccd97d251bc29fea7a7067148a1d4db2f67a65518ce5d75993cd2a030db0970e" },
         .{ 2048, 2048, 4096, "da842f91dab49525bf5d50d0da564ad9c2cd05ba8efe978eb3ba1b83ef2f744e" },
+        .{ 4093, 16, 4352, "9f2e65b2a46b3fc03280062665fa98acc82cdd4d0c54d1f270d3e22965328f57" },
+        .{ 4095, 2048, 6144, "b3339187f517b5ba00728db1c4aa3e94529edee3f253294a91a489241aa898fc" },
     } else [_]struct { u32, u32, u32, *const [64]u8 }{
         .{ 0, 2, 256, "341b5e243dbefb4e9b4971530a7ae2fdd21450c74e531d8e862c28594531cabe" },
         .{ 0, 4, 256, "75e7b20583a7fc29f02a0c163541461273268d4760d82ce8c1b486ddb7f117f5" },
@@ -1245,6 +1251,8 @@ test "attention over several rows matches mlx-lm bit for bit" {
         .{ 2040, 20, 2304, "aa867fb48a2c3453d8c7a50578382cc4d577d0977b4c3f4fa6f05140fcf7efa2" },
         .{ 3000, 64, 3328, "5d838a4a37e466077a17fbca818e2ef26b941b4a6c36791b5598dc625e0cf5ee" },
         .{ 2048, 2048, 4096, "09ab9e231bc25cc0a7c2bedb3dc6285831432ca884f4f6f4d458ac09396a057e" },
+        .{ 4093, 16, 4352, "f0efd8d39ebb7ef77e7232add33688aedfab00df693f34aa93f9a5c8532beb58" },
+        .{ 4095, 2048, 6144, "e70d52a975dc6b9f0bdf340683ffe9d5d32e6b619e0e79181af9d5befa8cae7d" },
     };
     var bufs: inputs.Buffers = .{ .device = &device };
     defer bufs.deinit();
@@ -1296,7 +1304,13 @@ test "attention over several rows matches mlx-lm bit for bit" {
         for ([_]metal.Buffer{ cache.keys, cache.values }) |b| {
             for (0..kv_heads) |kv| h.update(b.slice(u8)[(kv * cache.capacity + prefix) * head_dim * 2 ..][0 .. rows * head_dim * 2]);
         }
-        for ([_]metal.Buffer{ cache.index_keys, cache.index_values }) |b| h.update(b.slice(u8)[prefix * index_dim * 2 ..][0 .. rows * index_dim * 2]);
+        // MLX returns logical row order. Only the raw keys split across
+        // the ring end. A wrapping group pools contiguously from zero.
+        const start = prefix % index_window;
+        const n = @min(rows, index_window - start);
+        h.update(cache.index_keys.slice(u8)[start * index_row ..][0 .. n * index_row]);
+        h.update(cache.index_keys.slice(u8)[0 .. (rows - n) * index_row]);
+        h.update(cache.index_values.slice(u8)[pooledStart(prefix, rows) * index_row ..][0 .. rows * index_row]);
         const digest = std.fmt.bytesToHex(h.finalResult(), .lower);
         std.testing.expectEqualStrings(want, &digest) catch |err| {
             std.debug.print("{d} rows after {d} differ from mlx-lm\n", .{ rows, prefix });
@@ -1338,6 +1352,7 @@ fn expectGolden(class: u8, prefix: u32, capacity: u32, golden: []const u8) !void
         .blocks = try bufs.alloc(blockBytes(capacity)),
         .capacity = capacity,
     };
+    @memset(cache.blocks.slice(u8), 0xa5);
     try checkBlockTable(cache, 0, prefix, true);
     // Column 100 of the three raw keys before the prefix cancels in f32:
     // only MLX's summation order keeps the 1 in the first pooled block.
@@ -1370,8 +1385,15 @@ fn expectGolden(class: u8, prefix: u32, capacity: u32, golden: []const u8) !void
         try encode(&ws, p, &sa, cache, prefix + @as(u32, @intCast(t)), x, y);
         try ws.commitAndWait();
         try std.testing.expectEqualSlices(u8, golden[t * hidden * 2 ..][0 .. hidden * 2], std.mem.sliceAsBytes(y.slice(u16)[0..hidden]));
+        // MLX includes every sliding window in the fixture. Decode
+        // publishes only completed blocks, directly into the search table.
+        const pos = prefix + t;
+        const block = cache.blocks.slice(u8)[pos / 4 * index_row ..][0..index_row];
+        if (pos % 4 == 3) {
+            const pooled = golden[golden.len - idx_rows ..];
+            try std.testing.expectEqualSlices(u8, pooled[t * index_row ..][0..index_row], block);
+        } else try std.testing.expectEqualSlices(u8, &([_]u8{0xa5} ** index_row), block);
     }
-    try checkBlockTable(cache, prefix, steps, false);
     var g: []const u8 = golden[steps * hidden * 2 ..];
     for ([_]metal.Buffer{ cache.keys, cache.values }) |b| {
         for (0..kv_heads) |h| {
@@ -1380,18 +1402,16 @@ fn expectGolden(class: u8, prefix: u32, capacity: u32, golden: []const u8) !void
             g = g[steps * head_dim * 2 ..];
         }
     }
-    for ([_]metal.Buffer{ cache.index_keys, cache.index_values }) |b| {
-        try std.testing.expectEqualSlices(u8, g[0..idx_rows], std.mem.sliceAsBytes(b.slice(u16)[prefix * index_dim ..][0 .. steps * index_dim]));
-        g = g[idx_rows..];
-    }
+    try std.testing.expectEqualSlices(u8, g[0..idx_rows], cache.index_keys.slice(u8)[prefix * index_row ..][0..idx_rows]);
 }
 
 // Small independent MLX fixtures include every pooled window. Pack their
 // prompt on the host and check each appended key against the original row.
 fn checkBlockTable(cache: Cache, pos: usize, rows: usize, comptime seed: bool) !void {
+    const start = pooledStart(@intCast(pos), @intCast(rows));
     for (pos / 4..(pos + rows) / 4) |b| {
         const block = cache.blocks.slice(u8)[b * index_row ..][0..index_row];
-        const window = cache.index_values.slice(u8)[(4 * b + 3) * index_row ..][0..index_row];
+        const window = cache.index_values.slice(u8)[(start + 4 * b + 3 - pos) * index_row ..][0..index_row];
         if (seed) @memcpy(block, window) else try std.testing.expectEqualSlices(u8, window, block);
     }
 }

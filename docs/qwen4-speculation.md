@@ -152,6 +152,15 @@ emissions during speculation, remaining ordinary tokens, draft wall and
 GPU times, verifier wall and GPU times, tokens per second and ID hash.
 Times are in nanoseconds. Queued work can overlap host-side processing.
 
+For a 32-token audit, the benchmark saves the rolling state after
+prefill. After normal generation it rewinds and feeds back the verified
+IDs at each width from 2 through 32. Each round must accept every row.
+The benchmark checks all logits through one further ordinary step so a
+bad state update also fails the audit. `WIDE` reports the largest width
+and scratch bytes retained across that sweep. `SCRATCH` reports total
+retained bytes for the three speculative pools and the startup reserve.
+The sweep runs outside the timing interval.
+
 To check a stop inside an accepted block, use the `interrupt` action
 with a `stop_after` token count on each case. Choose a count strictly
 inside a verified span using `DF_TRACE`. The test checks the retained

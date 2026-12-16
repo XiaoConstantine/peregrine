@@ -102,21 +102,29 @@ each SSD eviction or restore.
 * A new or growing prompt stays in memory. Write a host snapshot only
   when evicting it to make room. Skip superseded turns and identical
   snapshots already on disk.
-* A longer prefix can exceed the entire RAM budget. Keep the usual
-  shorter RAM snapshot and save the rolling state at the largest
-  2,048-token boundary the disk quota can hold. KV below that boundary
-  remains unchanged during decode. After decode retires, rewind the
-  rolling state and keep the sequence in its idle inference slot.
-  The next request can reuse that slot directly. If it needs a larger
-  slot or a different prefix, evict the old one before allocating.
+* When the last reusable boundary exceeds a session's share of RAM,
+  keep its usual host snapshot. If the SSD quota allows a deeper
+  checkpoint, save the rolling state at the largest eligible 2,048-token
+  boundary. KV below it stays unchanged. After decode finishes, rewind
+  to that checkpoint and keep the sequence in its idle inference slot.
+* Use a matching idle slot directly. Unrelated work takes a free slot
+  first. Spill the oldest idle checkpoint only when every reserved slot
+  is active or parked. A matching sequence that outgrows its allocation
+  also goes through disk before moving into a larger slot.
+* Keep the original checkpoint until its write or the new prefill
+  finishes. If the requesting client disconnects, stop the write or
+  wait for submitted GPU work and rewind to the original checkpoint.
+  Discard the sequence if any GPU command fails.
 * Choose the longest exact token match. Read directly into a fresh
   sequence in chunks of up to 8 MiB. Check the entire payload before
   use. Drop a failed or corrupt read and start from the best RAM copy
-  or a cold prefill. A failed write drops just that eviction.
+  or a cold prefill. A failed write publishes no partial file. Older
+  files removed to make room within the byte quota are already gone.
 * Files have mode 0600 and are unlinked before writing any prompt
   data. The worker holds the open handles, exact IDs, PLE history and
   checksums in memory. It evicts least recently used files to stay
-  within the quota (32 GiB by default) and 64 handles. Closing the
+  within the quota (32 GiB by default) and 64 entries. A pending
+  restore takes priority over an eviction that would erase it. Closing the
   server releases all files. The tier does not persist across restarts.
 
 ## Studio replay at 65,536 tokens

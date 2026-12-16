@@ -34,20 +34,32 @@ def read_cases(files):
     return cases, expected
 
 
-def check(log, expected):
+def check(log, expected, cases):
     rows = {}
     done = False
+    widths = {job["label"] for job in cases if job["limit"] == 32}
+    scratch = None
     for line in log.splitlines():
         row = line.split(",")
         if row[0] == "DONE":
             done = True
+        if row[0] == "WIDE":
+            if row[1] not in widths or int(row[2]) != 32:
+                raise ValueError(f"Unexpected verifier sweep {line}")
+            widths.remove(row[1])
+            print(f"Verified widths 2–32 for {expected[row[1]][0]}, scratch {row[3]} bytes")
+        if row[0] == "SCRATCH":
+            scratch = int(row[1])
+            if scratch > int(row[2]):
+                raise ValueError("Speculative scratch exceeded its reservation")
+            print(f"Speculative scratch retained {row[1]} of {row[2]} reserved bytes")
         if row[0] not in ("SPEC", "FULL") or row[1] == "warm":
             continue
         key = (row[0], row[1])
         if key in rows or row[1] not in expected:
             raise ValueError(f"Unexpected result {key}")
         rows[key] = row[-1]
-    if not done:
+    if not done or widths or scratch is None:
         raise ValueError("Incomplete audit")
     for label, (name, greedy, logits) in expected.items():
         for kind, value in (("SPEC", greedy), ("FULL", logits)):
@@ -75,7 +87,7 @@ def main():
         )
         if result.returncode:
             raise SystemExit(result.stdout or f"Audit exited with {result.returncode}")
-        check(result.stdout, expected)
+        check(result.stdout, expected, cases)
     print(f"Matched greedy IDs and BF16 logits for {len(cases)} cases.")
 
 
