@@ -36,16 +36,20 @@ const msFromNs = runtime_time.msFromNs;
 const log = std.log.scoped(.peregrine_serve);
 pub const Options = struct {
     max_total_tokens: ?usize = null,
+    qwen35_default_total_tokens: usize = 8192,
     default_new_tokens: u32 = 512,
     max_new_tokens: u32 = 512,
     /// Null selects the checkpoint's default. Qwen4 sizes the cache after loading.
     prefix_cache_tokens: ?usize = null,
+    /// Qwen4 only. Setting a directory opts in to private SSD spill files.
+    prefix_cache_dir: ?[]const u8 = null,
+    prefix_cache_disk_gib: ?u32 = null,
     qwen35_default_prefix_cache_tokens: usize = 8192,
     prefill_chunk_tokens: usize = model_mod.DEFAULT_BATCHED_PREFILL_CHUNK_TOKENS,
     prefill_chunk_group_size: usize = model_mod.DEFAULT_BATCHED_PREFILL_CHUNK_GROUP_SIZE,
     max_active_connections: usize = 32,
-    /// Qwen4 decode streams per GPU submission. CPU lookup stays serial.
-    qwen4_max_batch: usize = 8,
+    /// Null fits up to eight streams to memory. CPU lookup stays serial.
+    qwen4_max_batch: ?usize = null,
     dflash_dir: ?[]const u8 = null,
     socket_timeout_seconds: u32 = 30,
     prewarm_prompt_file: ?[]const u8 = null,
@@ -62,8 +66,8 @@ pub const Options = struct {
 
     pub fn contextTokens(self: Options, kind: config.ModelKind) usize {
         return self.max_total_tokens orelse switch (kind) {
-            .qwen35_9b => 8192,
-            .qwen4_35b_a3b => model_mod.MAX_CONTEXT_TOKENS,
+            .qwen35_9b => self.qwen35_default_total_tokens,
+            .qwen4_35b_a3b => qwen4_server.default_context_tokens,
         };
     }
 
@@ -72,12 +76,16 @@ pub const Options = struct {
     }
 
     pub fn validate(self: Options) !void {
-        const total = self.max_total_tokens orelse model_mod.MAX_CONTEXT_TOKENS;
+        const total = self.max_total_tokens orelse qwen4_server.default_context_tokens;
+        const batch = self.qwen4_max_batch orelse qwen4_server.default_batch;
         if (total == 0 or
-            total > model_mod.MAX_CONTEXT_TOKENS or
+            total > qwen4_server.max_context_tokens or
             self.default_new_tokens == 0 or
             self.max_new_tokens == 0 or
             self.qwen35PrefixTokens() == 0 or
+            self.prefix_cache_disk_gib == 0 or
+            (self.prefix_cache_disk_gib != null and self.prefix_cache_dir == null) or
+            (self.prefix_cache_dir != null and self.prefix_cache_dir.?.len == 0) or
             self.prefill_chunk_tokens == 0 or
             self.prefill_chunk_tokens > model_mod.MAX_BATCHED_PREFILL_CHUNK_TOKENS or
             self.prefill_chunk_group_size == 0 or
@@ -85,8 +93,8 @@ pub const Options = struct {
             self.default_new_tokens > self.max_new_tokens or
             self.max_new_tokens > total or
             self.max_active_connections == 0 or
-            self.qwen4_max_batch == 0 or
-            self.qwen4_max_batch > qwen4_server.max_batch or
+            batch == 0 or
+            batch > qwen4_server.max_batch or
             self.socket_timeout_seconds == 0 or
             self.socket_timeout_seconds > MAX_SOCKET_TIMEOUT_SECONDS)
         {
@@ -148,6 +156,14 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     const kind = try config.detect(gpa, io, model_dir);
     const max_total = options.contextTokens(kind);
     if (options.max_new_tokens > max_total) return error.InvalidServerOptions;
+    if (kind == .qwen35_9b and max_total > model_mod.MAX_CONTEXT_TOKENS) {
+        log.err("Qwen3.5 supports at most {d} total tokens", .{model_mod.MAX_CONTEXT_TOKENS});
+        return error.InvalidServerOptions;
+    }
+    if (options.prefix_cache_dir != null and kind != .qwen4_35b_a3b) {
+        log.err("--prefix-cache-dir requires Qwen4", .{});
+        return error.InvalidServerOptions;
+    }
     if (options.dflash_dir) |path| {
         if (kind != .qwen4_35b_a3b or options.mtp_dir != null) return error.IncompatibleDraftModel;
         if (!std.fs.path.isAbsolute(path)) return error.DraftRequiresAbsolutePath;
@@ -160,6 +176,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .default_new_tokens = options.default_new_tokens,
         .max_new_tokens = options.max_new_tokens,
         .prefix_cache_tokens = options.prefix_cache_tokens,
+        .prefix_cache_dir = options.prefix_cache_dir,
+        .prefix_cache_disk_bytes = @as(u64, options.prefix_cache_disk_gib orelse 32) << 30,
         .max_active_connections = options.max_active_connections,
         .batch_limit = options.qwen4_max_batch,
         .dflash_dir = options.dflash_dir,

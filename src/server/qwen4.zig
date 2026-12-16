@@ -26,28 +26,44 @@ const stop_sequences = @import("../stop_sequences.zig");
 const qwen4_chat = @import("../qwen4_chat.zig");
 
 const batch = @import("qwen4_batch.zig");
+const Disk = @import("qwen4_disk.zig");
 const Spec = @import("../model/qwen4/spec.zig").Spec;
 pub const Sink = batch.Sink;
 pub const Sequence = batch.Sequence;
 
 const log = std.log.scoped(.peregrine_serve);
 
-const max_body = 1 << 20;
+pub const max_context_tokens = inventory.max_context_tokens;
+pub const default_context_tokens = 128 * 1024;
+pub const default_batch = 8;
 const health_body = "peregrine ok (qwen4-35b-a3b) - GET /health, /v1/models, /v1/models/{id}; POST /v1/chat/completions\n";
 const health_headers = api_error.cors_headers ++ [_]http.Header{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }};
 
 pub const max_batch = qwen4.max_batch;
 
 pub const Options = struct {
-    batch_limit: usize,
+    batch_limit: ?usize = null,
     dflash_dir: ?[]const u8 = null,
     max_total_tokens: usize,
     default_new_tokens: u32,
     max_new_tokens: u32,
     /// Total snapshot tokens. Null chooses a budget after weight upload.
     prefix_cache_tokens: ?usize = null,
+    prefix_cache_dir: ?[]const u8 = null,
+    prefix_cache_disk_bytes: u64 = 32 << 30,
     max_active_connections: usize,
     socket_timeout_seconds: u32,
+
+    fn usesDisk(self: Options) bool {
+        return self.prefix_cache_dir != null and self.max_total_tokens > snapshot_step + 1 and
+            (self.prefix_cache_tokens orelse snapshot_step) >= snapshot_step;
+    }
+
+    fn batchBytes(self: Options, width: usize) u64 {
+        const n: u32 = @intCast(self.max_total_tokens);
+        const disk = if (self.usesDisk()) Disk.reserve(n, width, self.prefix_cache_disk_bytes) else 0;
+        return qwen4.Model.batchBytes(n, width) + disk;
+    }
 };
 
 const Context = struct {
@@ -67,7 +83,7 @@ const Context = struct {
 // tokens incur the fixed recurrent state as well as KV and the ID key.
 // Round up for allocator pages and entry metadata.
 const snapshot_step = qwen4.snapshot_step;
-const step_bytes = std.mem.alignForward(u64, qwen4.State.snapshotBytes(snapshot_step) + snapshot_step * @sizeOf(u32), 64 << 10);
+const step_bytes = batch.cache_fixed + snapshot_step * batch.cache_per_token;
 
 fn ceilMiB(bytes: u64) u64 {
     return std.mem.alignForward(u64, bytes, 1 << 20) >> 20;
@@ -81,8 +97,48 @@ fn cacheBudget(available: u64, requested: ?usize, context: usize) !usize {
     }
     if (context <= snapshot_step + 1) return 0;
     if (blocks == 0) return error.PrefixCacheTooLarge;
-    // Leave half the spare working set for other users of unified memory.
-    return @max(1, blocks / 2) * snapshot_step;
+    // Give the automatic cache half the spare bytes. Plan for four
+    // private tails plus a shared header and enforce the actual cost on
+    // insertion. Never advertise more than an explicit override can use.
+    const entries = batch.protected_sessions + 1;
+    if (blocks / 2 < entries) return @max(1, blocks / 2) * snapshot_step;
+    const rows = (available / 2 - entries * batch.cache_fixed) / (snapshot_step * batch.cache_per_token);
+    return @min(blocks, rows) * snapshot_step;
+}
+
+// Shrink only the implicit batch. An explicit request must either fit
+// alongside the cache or fail before listen, including on a CPU fallback.
+fn fitBatch(options: Options, gpu_lookup: bool, working: u64, resident: u64) usize {
+    if (!gpu_lookup) return 1;
+    const limit = @min(options.max_active_connections, options.batch_limit orelse default_batch);
+    if (options.batch_limit != null) return limit;
+    var width = limit;
+    while (width > 1) : (width -= 1) {
+        const bytes = resident + options.batchBytes(width);
+        if (bytes > working) continue;
+        _ = cacheBudget(working - bytes, options.prefix_cache_tokens, options.max_total_tokens) catch continue;
+        break;
+    }
+    return width;
+}
+
+test "longer Qwen4 contexts trade automatic batch width for KV space" {
+    var opt: Options = .{ .max_total_tokens = 128 * 1024, .default_new_tokens = 512, .max_new_tokens = 4096, .max_active_connections = 32, .socket_timeout_seconds = 30 };
+    const working = 83_494_174_720;
+    const resident = 29 * (1 << 30) + (116 << 20);
+    for ([_]usize{ 8, 8, 4, 2 }) |width| {
+        try std.testing.expectEqual(width, fitBatch(opt, true, working, resident));
+        opt.max_total_tokens *= 2;
+    }
+    opt.max_total_tokens = 256 * 1024;
+    try std.testing.expectEqual(1, fitBatch(opt, true, working / 2, resident));
+    try std.testing.expectEqual(1, fitBatch(opt, false, working, resident));
+    opt.prefix_cache_tokens = 128 * 1024;
+    try std.testing.expectEqual(7, fitBatch(opt, true, working, resident));
+    opt.batch_limit = 8;
+    try std.testing.expectEqual(8, fitBatch(opt, true, working, resident));
+    opt.max_active_connections = 2;
+    try std.testing.expectEqual(2, fitBatch(opt, true, working, resident));
 }
 
 test "Qwen4 sizes even the shortest cache entries and checks overrides before multiplication" {
@@ -99,6 +155,7 @@ test "Qwen4 sizes even the shortest cache entries and checks overrides before mu
 
 /// Serves the checkpoint in `repo` until the process exits.
 pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const safetensors.Repository, host: []const u8, port: u16, options: Options) !void {
+    if (options.max_total_tokens > max_context_tokens) return error.ContextTooLarge;
     try inventory.validate(repo);
     var device = try metal.Device.create();
     defer device.destroy();
@@ -154,12 +211,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         @as(f64, @floatFromInt(device.memory.current)) / (1 << 30),
     });
 
-    const batch_limit = if (model.resident == null) 1 else @min(options.batch_limit, options.max_active_connections);
     // The live buffer counter already includes the uploaded lookup tables
     // and DFlash2 allocations. Only the speculator's scratch is still due.
     const working = device.recommendedWorkingSet();
-    const required = device.memory.current + qwen4.Model.batchBytes(@intCast(options.max_total_tokens), batch_limit) +
-        @as(u64, if (spec != null) Spec.scratch_reserve else 0);
+    const resident = device.memory.current + @as(u64, if (spec != null) Spec.scratch_reserve else 0);
+    const batch_limit = fitBatch(options, model.resident != null, working, resident);
+    const required = resident + options.batchBytes(batch_limit);
     if (required > working) {
         log.err("Qwen4 needs {d} MiB for weights, scratch and {d} streams of {d} tokens. Metal allows {d} MiB. Reduce --qwen4-max-batch or --max-total-tokens.", .{
             ceilMiB(required), batch_limit, options.max_total_tokens, working >> 20,
@@ -173,8 +230,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         });
         return err;
     };
+    const worst = budget / snapshot_step * step_bytes;
+    const byte_limit = if (options.prefix_cache_tokens != null) worst else @min(worst, @max(step_bytes, spare / 2));
     log.info("Qwen4 prefix cache: {d} tokens, up to {d} MiB. Reserved {d} of {d} MiB for inference.", .{
-        budget, ceilMiB(budget / snapshot_step * step_bytes), ceilMiB(required), working >> 20,
+        budget, ceilMiB(byte_limit), ceilMiB(required), working >> 20,
     });
     var ctx: Context = .{
         .io = io,
@@ -185,7 +244,26 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .connection_slots = .{ .permits = options.max_active_connections },
     };
 
+    ctx.engine.cache.byte_limit = byte_limit;
     ctx.engine.spec = spec;
+    var disk: ?Disk = null;
+    defer if (disk) |*d| {
+        d.deinit();
+        d.dir.close(io);
+    };
+    if (options.usesDisk()) {
+        const dir = Io.Dir.cwd().openDir(io, options.prefix_cache_dir.?, .{}) catch |err| {
+            log.err("Cannot open --prefix-cache-dir ({s}). Choose an existing writable directory.", .{@errorName(err)});
+            return err;
+        };
+        disk = .{ .gpa = ctx.gpa, .io = io, .dir = dir, .limit = options.prefix_cache_disk_bytes, .context = @intCast(options.max_total_tokens) };
+        dir.access(io, ".", .{ .write = true, .execute = true }) catch |err| {
+            log.err("--prefix-cache-dir must be writable ({s})", .{@errorName(err)});
+            return err;
+        };
+        ctx.engine.cache.disk = &disk.?;
+        log.info("Qwen4 SSD prefix cache enabled, up to {d} GiB of evictions", .{options.prefix_cache_disk_bytes >> 30});
+    }
     const address = try net.IpAddress.parse(host, port);
     var server = try address.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
@@ -267,6 +345,8 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
         return errors.respondNotFound(gpa, req);
     }
     if (req.head.method != .POST) return errors.respondMethodNotAllowed(gpa, req);
+    // A full 1M-token chat routinely exceeds 1 MiB of UTF-8 and JSON.
+    const max_body = @max(1 << 20, 16 * ctx.options.max_total_tokens);
     if (req.head.content_length) |cl| if (cl > max_body) return errors.respondRequestBodyTooLarge(gpa, req);
     var body_buf: [64 * 1024]u8 = undefined;
     const reader = try req.readerExpectContinue(&body_buf);

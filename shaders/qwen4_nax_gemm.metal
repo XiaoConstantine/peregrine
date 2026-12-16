@@ -83,7 +83,7 @@ kernel void qwen4_pv_nax(
 }
 
 // Four queries, each of four heads, by 32 complete four-token blocks.
-// Block b's pooled key lives at position 4*b+3. Preserve the FP32 head
+// Keys are packed in block order. Preserve the FP32 head
 // reduction order used to break ties in MLX's top-512 selection.
 kernel void qwen4_index_scores_nax(
     const device bfloat *q [[buffer(0)]],
@@ -96,7 +96,7 @@ kernel void qwen4_index_scores_nax(
     const uint row = tile.y * 4, block = tile.x * 32;
     const short rm = short(min(rows - row, 4u)), rn = short(min(n - block, 32u));
     auto d = gemm_loop<bfloat, 16, 32, 32, 128, false, true, false, false, true>(
-        q + row * 512, keys + block * 512 + 384, 128, 512, 128, 1, rm * 4, rn);
+        q + row * 512, keys + block * 128, 128, 128, 128, 1, rm * 4, rn);
     threadgroup float dots[16 * 32];
     d.store<float, 32, 1>(dots);
     simdgroup_barrier(mem_flags::mem_threadgroup);

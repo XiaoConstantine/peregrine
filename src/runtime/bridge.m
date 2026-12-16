@@ -39,6 +39,29 @@ uint64_t prg_device_recommended_working_set(PrgDevice *device) {
     return [(id<MTLDevice>)device recommendedMaxWorkingSetSize];
 }
 
+PrgResidency *prg_residency_request(PrgDevice *device, PrgBuffer *const *buffers, size_t count) {
+    if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
+        desc.initialCapacity = count;
+        id<MTLResidencySet> set = [(id<MTLDevice>)device newResidencySetWithDescriptor:desc error:NULL];
+        [desc release];
+        if (set == nil) return NULL;
+        for (size_t i = 0; i < count; ++i) [set addAllocation:(id<MTLAllocation>)buffers[i]];
+        [set commit];
+        [set requestResidency];
+        return (PrgResidency *)set;
+    }
+    return NULL;
+}
+
+void prg_residency_end(PrgResidency *request) {
+    if (@available(macOS 15.0, *)) {
+        id<MTLResidencySet> set = (id<MTLResidencySet>)request;
+        [set endResidency];
+        [set release];
+    }
+}
+
 PrgQueue *prg_queue_create(PrgDevice *device) {
     id<MTLCommandQueue> queue = [(id<MTLDevice>)device newCommandQueue];
     return (PrgQueue *)queue;

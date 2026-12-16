@@ -1,4 +1,4 @@
-//! peregrine CLI: serve the Qwen3.5-9B q4 checkpoint.
+//! Serve Qwen3.5 and Qwen4 checkpoints.
 
 const std = @import("std");
 const Io = std.Io;
@@ -8,8 +8,12 @@ pub const std_options: std.Options = .{ .log_level = .info };
 
 const USAGE =
     \\usage:
-    \\  peregrine serve <dir> [--host H] [--port P] [--agent-optimized] [--max-total-tokens N] [--default-new-tokens N] [--max-new-tokens N] [--prefix-cache-tokens N] [--prefill-chunk-tokens N] [--prefill-chunk-group N] [--max-active-connections N] [--qwen4-max-batch N] [--socket-timeout-s N] [--prewarm-prompt-file FILE] [--prewarm-request-file FILE] [--prefix-state-file FILE] [--no-prefix-state] [--mtp-dir DIR] [--dflash-dir DIR]
+    \\  peregrine serve <dir> [--host H] [--port P] [--agent-optimized] [--max-total-tokens N] [--default-new-tokens N] [--max-new-tokens N] [--prefix-cache-tokens N] [--prefix-cache-dir DIR] [--prefix-cache-disk-gib N] [--prefill-chunk-tokens N] [--prefill-chunk-group N] [--max-active-connections N] [--qwen4-max-batch N] [--socket-timeout-s N] [--prewarm-prompt-file FILE] [--prewarm-request-file FILE] [--prefix-state-file FILE] [--no-prefix-state] [--mtp-dir DIR] [--dflash-dir DIR]
     \\  peregrine mtp-bench <target-dir> <mtp-dir> [--prompt TEXT|--prompt-file FILE] [--tokens N]
+    \\
+    \\  Qwen4 supports up to 1048576 total tokens including output (default 131072).
+    \\  The GPU batch limit fits memory automatically unless --qwen4-max-batch is set.
+    \\  Use --prefix-cache-dir with an existing writable directory for SSD spill (default quota 32 GiB).
     \\
 ;
 
@@ -43,7 +47,7 @@ const AgentOptimizedOverrides = struct {
     prefill_chunk_group_size: ?usize = null,
 
     fn apply(self: AgentOptimizedOverrides, options: *peregrine.server.Options) void {
-        if (options.max_total_tokens == null) options.max_total_tokens = agent_optimized_total_tokens;
+        options.qwen35_default_total_tokens = agent_optimized_total_tokens;
         if (self.default_new_tokens == null) options.default_new_tokens = agent_optimized_default_new_tokens;
         if (self.max_new_tokens == null) options.max_new_tokens = agent_optimized_max_new_tokens;
         options.qwen35_default_prefix_cache_tokens = 24 * 1024;
@@ -86,6 +90,10 @@ fn parseServe(argv: []const []const u8) error{ Usage, BadNumber }!ServeArgs {
             overrides.max_new_tokens = out.options.max_new_tokens;
         } else if (std.mem.eql(u8, argv[i], "--prefix-cache-tokens")) {
             out.options.prefix_cache_tokens = try nextInt(usize, argv, &i);
+        } else if (std.mem.eql(u8, argv[i], "--prefix-cache-dir")) {
+            out.options.prefix_cache_dir = try nextArg(argv, &i);
+        } else if (std.mem.eql(u8, argv[i], "--prefix-cache-disk-gib")) {
+            out.options.prefix_cache_disk_gib = try nextInt(u32, argv, &i);
         } else if (std.mem.eql(u8, argv[i], "--prefill-chunk-tokens")) {
             out.options.prefill_chunk_tokens = try nextInt(usize, argv, &i);
             overrides.prefill_chunk_tokens = out.options.prefill_chunk_tokens;
@@ -153,7 +161,8 @@ test "serve args parse agent optimized defaults" {
     const parsed = try parseServe(&args);
 
     try std.testing.expectEqualStrings("/tmp/qwen3.5-9b-q4", parsed.model_dir);
-    try std.testing.expectEqual(@as(usize, peregrine.model.MAX_CONTEXT_TOKENS), parsed.options.max_total_tokens);
+    try std.testing.expectEqual(peregrine.model.MAX_CONTEXT_TOKENS, parsed.options.contextTokens(.qwen35_9b));
+    try std.testing.expectEqual(131_072, parsed.options.contextTokens(.qwen4_35b_a3b));
     try std.testing.expectEqual(@as(u32, agent_optimized_default_new_tokens), parsed.options.default_new_tokens);
     try std.testing.expectEqual(@as(u32, agent_optimized_max_new_tokens), parsed.options.max_new_tokens);
     try std.testing.expectEqual(null, parsed.options.prefix_cache_tokens);
@@ -165,14 +174,23 @@ test "serve args parse agent optimized defaults" {
 test "serve resolves Qwen4 defaults by model and keeps explicit cache budgets" {
     const args = [_][]const u8{ "peregrine", "serve", "/tmp/model" };
     const plain = (try parseServe(&args)).options;
-    try std.testing.expectEqual(65536, plain.contextTokens(.qwen4_35b_a3b));
+    try std.testing.expectEqual(131_072, plain.contextTokens(.qwen4_35b_a3b));
+    try std.testing.expectEqual(null, plain.qwen4_max_batch);
     try std.testing.expectEqual(8192, plain.contextTokens(.qwen35_9b));
     try std.testing.expectEqual(8192, plain.qwen35PrefixTokens());
     try std.testing.expectEqual(null, plain.prefix_cache_tokens);
     const override = (try parseServe(&(args ++ .{ "--prefix-cache-tokens", "1", "--agent-optimized" }))).options;
     try std.testing.expectEqual(1, override.prefix_cache_tokens.?);
     try std.testing.expectEqual(1, override.qwen35PrefixTokens());
+    const full = (try parseServe(&(args ++ .{ "--max-total-tokens", "1048576", "--agent-optimized" }))).options;
+    try std.testing.expectEqual(1 << 20, full.contextTokens(.qwen4_35b_a3b));
+    try std.testing.expectError(error.Usage, parseServe(&(args ++ .{ "--max-total-tokens", "1048577" })));
     try std.testing.expectError(error.Usage, parseServe(&(args ++ .{ "--prefix-cache-tokens", "0" })));
+    const disk = (try parseServe(&(args ++ .{ "--prefix-cache-dir", "/tmp", "--prefix-cache-disk-gib", "32" }))).options;
+    try std.testing.expectEqualStrings("/tmp", disk.prefix_cache_dir.?);
+    try std.testing.expectEqual(32, disk.prefix_cache_disk_gib.?);
+    try std.testing.expectError(error.Usage, parseServe(&(args ++ .{ "--prefix-cache-disk-gib", "8" })));
+    try std.testing.expectError(error.Usage, parseServe(&(args ++ .{ "--prefix-cache-dir", "/tmp", "--prefix-cache-disk-gib", "0" })));
 }
 
 test "serve args keep explicit overrides and validate Qwen4 batch limits" {
@@ -202,7 +220,7 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expectEqual(@as(usize, 8_192), parsed.options.prefix_cache_tokens);
     try std.testing.expectEqual(@as(usize, 800), parsed.options.prefill_chunk_tokens);
     try std.testing.expectEqual(@as(usize, 4), parsed.options.prefill_chunk_group_size);
-    try std.testing.expectEqual(@as(usize, 8), parsed.options.qwen4_max_batch);
+    try std.testing.expectEqual(null, parsed.options.qwen4_max_batch);
     try std.testing.expect(parsed.options.dflash_dir == null);
     const draft = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--dflash-dir" };
     try std.testing.expectError(error.Usage, parseServe(&draft));

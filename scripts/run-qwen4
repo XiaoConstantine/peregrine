@@ -27,16 +27,19 @@ Setup, each step only when needed:
 Defaults:
   host:              127.0.0.1
   port:              8080
-  serve total tokens: 65536
+  serve total tokens: 131072 including output (maximum 1048576)
   serve default out: 512
   serve max output:  4096
   prefix cache:      sized at startup from the remaining Metal working set
 
-Other flags, such as --max-total-tokens N or --prefix-cache-tokens N, are
-passed to 'peregrine serve' and override the defaults.
+Serve flags pass through to 'peregrine serve'. Longer --max-total-tokens
+settings reduce the automatic batch limit to fit the GPU working set.
+Use --prefix-cache-tokens N to set the RAM budget (1 disables caching).
+To spill evicted prefixes to SSD, set --prefix-cache-dir DIR to an existing
+writable directory. --prefix-cache-disk-gib N sets its quota (default 32 GiB).
 
 On M5 Ultra the server batches up to eight streams by default when the input
-tables fit on the GPU. Use --qwen4-max-batch N (1 to 32) to change this limit.
+tables fit on the GPU. Use --qwen4-max-batch N (1 to 32) for a fixed limit.
 Larger batches can serve more tokens per second while slowing each stream.
 Set PEREGRINE_QWEN4_CPU_LOOKUP=1 for serial CPU lookup.
 For single-stream speculation on the native M5 Ultra GPU path, add

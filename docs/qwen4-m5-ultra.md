@@ -69,10 +69,11 @@ contributes 128 durations and 127 gaps. The gap excludes the delay before
 the first command starts. This is why GPU time plus gap can be lower than
 the wall time per round.
 
-The server defaults to eight concurrent decode streams with GPU lookup.
+The server defaults to up to eight decode streams with GPU lookup.
 Set `--qwen4-max-batch N` on `./scripts/run-qwen4` or `peregrine serve` to
-choose a limit from 1 to 32. The connection limit and available GPU memory
-may further restrict admission. For an interactive server, choose a limit
+choose a fixed limit from 1 to 32. The connection limit caps the batch.
+Startup refuses a fixed batch that would exceed the working set.
+For an interactive server, choose a limit
 based on the slowest per-stream rate your clients can tolerate. A larger
 limit helps only when that many clients are generating at once.
 
@@ -387,12 +388,15 @@ would require 8.45 ms. These runs reached 187.8 ms.
 - Sparse attention selects blocks in batches of queries. Each batch uses
   at most 64 MiB of score storage, which fits the largest temporary buffer
   already used by the experts. At 65,407 benchmark rows this reduced peak
-  temporary storage from 1,723 to 283 MiB. The Qwen4 server defaults to
-  65,536 tokens including output. It reserves room for the full batch
-  before [sizing the prefix cache](qwen4-prefix-cache.md#memory-budget).
-- The last prefill layer writes the key, value and two index caches and
-  stops there. Its attention output and expert output have no later
-  consumer. The final prompt token still takes the full decode path.
+  temporary storage from 1,723 to 283 MiB. The server defaults to
+  131,072 tokens including output and supports
+  [up to 1,048,576](qwen4-long-context.md). It reserves room for the
+  full batch before [sizing the prefix cache](qwen4-prefix-cache.md#memory-budget).
+- The indexer retains one rotated search key per complete four-token
+  block. Its raw and pooled working windows are bounded at 4,096 rows.
+  The last prefill layer writes KV and the indexer caches and stops
+  there. Its attention output and expert output have no later consumer.
+  The final prompt token still takes the full decode path.
 
 The NAX headers under `shaders/mlx` come from
 [MLX v0.32.5](https://github.com/ml-explore/mlx/tree/v0.32.5/mlx/backend/metal/kernels).

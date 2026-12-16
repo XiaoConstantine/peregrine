@@ -1,6 +1,6 @@
 # Qwen4 prefix caching
 
-`peregrine serve` and `scripts/run-qwen4` default to 65,536 tokens of
+`peregrine serve` and `scripts/run-qwen4` default to 131,072 tokens of
 context for Qwen4, including output. The server chooses the cache budget
 after loading the checkpoint. The same rule applies with
 `--agent-optimized`. To override it, set `--prefix-cache-tokens N` for
@@ -13,29 +13,42 @@ requests. Snapshots live in the server process and disappear on restart.
 
 ## Memory budget
 
-From Metal's recommended working set, subtract live GPU allocations,
-including resident lookup and DFlash2 tables. Reserve the full context's
-KV and both copies of rolling state per stream. Use the smaller of
-`--qwen4-max-batch` and `--max-active-connections`, or one stream for
-CPU lookup. Allow 512 MiB for prefill and 256 MiB for decode scratch and
-headroom across the worker. DFlash2 adds another 256 MiB for scratch.
+Start with Metal's recommended working set. Subtract live GPU allocations,
+including resident lookup and DFlash2 tables. Reserve KV for the full
+context and two copies of rolling state per stream. Allow 512 MiB for
+prefill and 256 MiB for decode scratch and headroom across the worker.
+DFlash2 adds another 256 MiB for scratch. With SSD caching, also reserve
+the exact disk keys and a boundary copy of the rolling state and IDs
+for each stream.
 
-A snapshot holds 61.546875 MiB of recurrent state plus 25 KiB per token.
-The cache also stores the exact token IDs. The worst case is a cache full
-of separate 2,048-token entries, each with its own recurrent state.
-Charging each block that full cost and rounding up to 64 KiB gives
-111.5625 MiB per block. Longer snapshots need less memory per token.
+The automatic batch limit starts at eight streams and shrinks to fit.
+Use `--qwen4-max-batch` for a fixed GPU limit. In either case
+`--max-active-connections` caps the number of streams and CPU lookup
+stays serial. The server rejects combinations that cannot fit before
+opening a socket.
 
-By default the cache gets half the blocks that fit, rounded down, with
-a minimum of one when a prompt can use it. Snapshots allocate on demand.
-On a 96 GiB M5 Ultra with eight 65,536-token streams and GPU lookup,
-Metal reported 77.76 GiB. Inference reserved 43.33 GiB, including
-29.11 GiB of weights. Of the 315 remaining blocks, the cache got 157,
-or **321,536 tokens**. Even a cache full of short entries fits within
-17.11 GiB, leaving another 17.32 GiB in the working set. An explicit
-budget can use all 315 blocks (645,120 tokens) on this configuration.
-Loading DFlash2 reduced the automatic budget to 315,392 tokens.
-The server rejects configurations that cannot fit before opening a socket.
+A snapshot holds 61.546875 MiB of recurrent state plus 20.625 KiB per
+token. The cache also stores the exact token IDs. Each 2,048-token block
+costs 41.25 MiB of KV and packed block keys, plus 8 KiB of IDs. Charge
+the recurrent state once per snapshot, rounded up for allocator pages
+and metadata.
+
+The automatic cache uses at most half the spare bytes, with a minimum
+of one block when the context permits reuse. Size the token budget for
+four private tails and one shared header. Use the worst case for very
+small budgets and cap the token count at what could fit as single-block
+entries in all spare memory. Check the actual bytes at each insertion.
+This keeps many small entries within the same memory limit as a few
+long ones. An explicit budget can use all spare memory and must fit
+even if every block is a separate snapshot.
+
+See [long-context measurements](qwen4-long-context.md) for the Studio's
+batch and cache budgets. The replay below used the previous 65,536-token
+default in `06b1f1d`, which used 25 KiB per token and budgeted for
+separate single-block entries.
+On a 96 GiB M5 Ultra, inference reserved 43.33 GiB of Metal's 77.76 GiB
+for eight streams and GPU lookup. Half the 315 remaining blocks gave
+321,536 tokens. With DFlash2 loaded the budget was 315,392 tokens.
 
 To check the full batch, we sent a 64,576-token prompt with a 960-token
 output limit, then repeated it on eight concurrent connections. All
@@ -72,10 +85,44 @@ The three-peer rule protects recent entries in a shared cache. It gives
 no per-client reservation. If the budget can hold only one snapshot, a
 new prompt can still evict the previous one.
 
-## Studio replay
+## Optional SSD tier
 
-On a 96 GiB M5 Ultra running macOS 27.2, compare `0daf733` with this
-change. Both servers ran ReleaseFast with native kernels, GPU lookup,
+```sh
+mkdir -p "$HOME/.cache/peregrine/prefixes"
+./scripts/run-qwen4 --max-total-tokens 262144 --prefix-cache-tokens 24576 \
+    --prefix-cache-dir "$HOME/.cache/peregrine/prefixes" --prefix-cache-disk-gib 32
+```
+
+The directory must exist and be writable. Without `--prefix-cache-dir`
+the server does no SSD caching. A token budget below 2,048 disables
+both tiers. On a hit, `cached_tokens` includes tokens restored from
+either tier. The log gives the length, byte count and elapsed time for
+each SSD eviction or restore.
+
+* A new or growing prompt stays in memory. Write a host snapshot only
+  when evicting it to make room. Skip superseded turns and identical
+  snapshots already on disk.
+* A longer prefix can exceed the entire RAM budget. Keep the usual
+  shorter RAM snapshot and save the rolling state at the largest
+  2,048-token boundary the disk quota can hold. KV below that boundary
+  remains unchanged during decode. After decode retires, rewind the
+  rolling state and keep the sequence in its idle inference slot.
+  The next request can reuse that slot directly. If it needs a larger
+  slot or a different prefix, evict the old one before allocating.
+* Choose the longest exact token match. Read directly into a fresh
+  sequence in chunks of up to 8 MiB. Check the entire payload before
+  use. Drop a failed or corrupt read and start from the best RAM copy
+  or a cold prefill. A failed write drops just that eviction.
+* Files have mode 0600 and are unlinked before writing any prompt
+  data. The worker holds the open handles, exact IDs, PLE history and
+  checksums in memory. It evicts least recently used files to stay
+  within the quota (32 GiB by default) and 64 handles. Closing the
+  server releases all files. The tier does not persist across restarts.
+
+## Studio replay at 65,536 tokens
+
+On a 96 GiB M5 Ultra running macOS 27.2, compare `0daf733` with
+`06b1f1d`. Both servers ran ReleaseFast with native kernels, GPU lookup,
 `--agent-optimized`, 65,536 tokens of context and eight decode slots.
 Each run used a fresh process with one warm-up request. The main replay
 used ordinary greedy decode. DFlash2 was checked separately.

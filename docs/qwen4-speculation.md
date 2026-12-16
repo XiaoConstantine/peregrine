@@ -123,7 +123,9 @@ The HTTP server additionally handles EOS and text stops.
 `bench-qwen4` continues to measure ordinary prefill and decode. For the
 speculative engine, create `inputs.json` with an array of independent
 pretokenized prompts. Each case needs at least one input and a limit of
-at least two. The total must fit in 32,768 tokens.
+at least two. Each input plus its output limit must fit in
+[1,048,576 tokens](qwen4-long-context.md) and the GPU working set.
+The benchmark accepts up to 32 MiB of JSON.
 
 ```json
 {"cases":[{"label":"example","ids":[151,775,1432,52],"limit":256}]}

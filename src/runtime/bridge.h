@@ -13,6 +13,7 @@ extern "C" {
 // (the bridge is compiled without ARC), so every create/new pairs with a
 // matching destroy.
 typedef struct PrgDevice PrgDevice;
+typedef struct PrgResidency PrgResidency;
 typedef struct PrgQueue PrgQueue;
 typedef struct PrgBuffer PrgBuffer;
 typedef struct PrgHeap PrgHeap;
@@ -27,6 +28,10 @@ void prg_device_destroy(PrgDevice *device);
 size_t prg_device_architecture(PrgDevice *device, char *out, size_t capacity);
 // MTLDevice recommendedMaxWorkingSetSize, in bytes.
 uint64_t prg_device_recommended_working_set(PrgDevice *device);
+
+// Optional request for existing buffers. Release it before their owner.
+PrgResidency *prg_residency_request(PrgDevice *device, PrgBuffer *const *buffers, size_t count);
+void prg_residency_end(PrgResidency *request);
 
 PrgQueue *prg_queue_create(PrgDevice *device);
 void prg_queue_destroy(PrgQueue *queue);

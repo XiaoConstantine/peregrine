@@ -51,7 +51,7 @@ const Sink = struct {
 };
 
 fn run(gpa: std.mem.Allocator, engine: *spec.Spec, pools: *[2]metal.ScratchPool, job: Job, audit: bool, trace: bool, stop_round: usize, tight: bool) !void {
-    if (job.ids.len < 1 or job.ids.len + job.limit > 32768 or job.limit < 2 or job.limit > 32768) return error.InvalidJob;
+    if (job.ids.len < 1 or job.ids.len + job.limit > inv.max_context_tokens or job.limit < 2) return error.InvalidJob;
     const c = &engine.chain;
     var s = try c.model.initState(c.device, @intCast(job.ids.len + job.limit - @as(usize, @intFromBool(tight))));
     defer s.deinit();
@@ -124,8 +124,20 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(a);
     if (args.len < 5 or args.len > 6) return error.NeedTargetDraftSuiteAction;
     const gpa = init.gpa;
-    const data = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], a, .limited(8 << 20));
+    const data = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], a, .limited(32 << 20));
     const suite = try std.json.parseFromSliceLeaky(Suite, a, data, .{ .ignore_unknown_fields = true });
+    if (suite.cases.len == 0) return error.EmptySuite;
+    var capacity: usize = 0;
+    for (suite.cases) |job| capacity = @max(capacity, job.ids.len + job.limit);
+    if (capacity > inv.max_context_tokens) return error.InvalidJob;
+    // A full long prefill can take minutes. Warm the same kernels on a
+    // short prefix and reserve the actual context for the measured pass.
+    var warm = suite.cases[0];
+    warm.label = "warm";
+    warm.stop_after = 0;
+    warm.ids = warm.ids[0..@min(warm.ids.len, 2049)];
+    warm.limit = 80;
+    capacity = @max(capacity, warm.ids.len + warm.limit);
     const Action = enum { time, audit, tight, handoff, interrupt, neural };
     const mode = std.meta.stringToEnum(Action, args[4]) orelse return error.InvalidAction;
     const tight = mode == .tight;
@@ -144,25 +156,23 @@ pub fn main(init: std.process.Init) !void {
     defer lib.destroy();
     var w = try weights.Weights.upload(gpa, &d, &queue, &repo);
     defer w.deinit(gpa);
-    var m = try q.Model.init(&d, lib, &w, &repo, 32768);
+    var m = try q.Model.init(&d, lib, &w, &repo, @intCast(capacity));
     defer m.deinit();
     const pools = try a.create([2]metal.ScratchPool);
     for (pools) |*p| p.* = .{};
     defer for (pools) |*p| p.deinit();
     var tok = try @import("model/tokenizer.zig").Tokenizer.load(gpa, init.io, args[1]);
     defer tok.deinit();
+    const before = d.memory.current;
     const engine = try spec.Spec.create(gpa, init.io, &m, &d, &queue, lib, args[2], tok.id_to_token);
     defer engine.destroy();
+    m.speculative_bytes = d.memory.current - before + spec.Spec.scratch_reserve;
+    if (capacity > m.maxCapacity(&d)) return error.ContextTooLarge;
     engine.local_proposals = mode != .neural;
     // No second set of tuning defaults. Audit exactly what serve loads.
     print("MODE,{s},server,method={s},short_columns={d},lead=1,rate={d:.2},copy={d},handoff={d}\n", .{
         args[4], if (engine.local_proposals) "mixed" else "dflash", df.short_vocab, spec.Spec.target_per_ms, if (engine.local_proposals) verify.width else @as(usize, 0), stop_round,
     });
-    if (suite.cases.len == 0) return error.EmptySuite;
-    var warm = suite.cases[0];
-    warm.label = "warm";
-    warm.stop_after = 0;
-    warm.limit = @intCast(@min(80, 32768 -| @min(warm.ids.len, 32768)));
     try run(gpa, engine, pools, warm, false, false, 0, false);
     const trace = std.c.getenv("DF_TRACE") != null;
     for (suite.cases) |job| {

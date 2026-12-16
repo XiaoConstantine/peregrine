@@ -112,6 +112,15 @@ pub const MemoryUsage = struct {
     }
 };
 
+/// A best-effort residency request for buffers owned by the caller.
+pub const Residency = struct {
+    handle: *ffi.Residency,
+
+    pub fn end(self: Residency) void {
+        ffi.prg_residency_end(self.handle);
+    }
+};
+
 /// The Metal device. Buffers carry a `*Device` back-pointer for memory
 /// accounting, so a `Device` value must stay pinned for as long as any buffer
 /// it allocated is alive — do not copy or relocate it (hold it via pointer).
@@ -141,6 +150,16 @@ pub const Device = struct {
     /// resident.
     pub fn recommendedWorkingSet(self: *const Device) u64 {
         return ffi.prg_device_recommended_working_set(self.handle);
+    }
+
+    pub fn requestResidency(self: *Device, comptime count: usize, buffers: *const [count]Buffer) ?Residency {
+        var handles: [count]*ffi.Buffer = undefined;
+        for (buffers, &handles) |b, *h| {
+            std.debug.assert(b.device == self);
+            h.* = b.handle;
+        }
+        const request = ffi.prg_residency_request(self.handle, &handles, count) orelse return null;
+        return .{ .handle = request };
     }
 
     pub fn createQueue(self: *Device) Error!Queue {

@@ -7,6 +7,10 @@ const std = @import("std");
 const safetensors = @import("../safetensors.zig");
 const DType = safetensors.DType;
 
+/// text_config.max_position_embeddings for the pinned Qwen4 checkpoint.
+/// Counts prompt and generated tokens together. Qwen3.5 has its own limit.
+pub const max_context_tokens = 1 << 20;
+
 pub const hidden = 2048;
 pub const num_layers = 40;
 pub const vocab = 248320;
@@ -193,6 +197,16 @@ const FixtureRepo = struct {
 };
 
 const real_tensors = @embedFile("testdata/qwen4-35b-a3b-4bit-text-tensors.txt");
+
+test "Qwen4 context limit matches the pinned plain RoPE checkpoint" {
+    const json = @embedFile("../testdata/qwen4-35b-a3b-4bit-text-config.json");
+    var config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer config.deinit();
+    const text = config.value.object.get("text_config").?.object;
+    try std.testing.expectEqual(max_context_tokens, text.get("max_position_embeddings").?.integer);
+    const rope = text.get("rope_parameters").?.object;
+    try std.testing.expectEqualStrings("default", rope.get("rope_type").?.string);
+}
 
 test "inventory matches the real 4bit-text checkpoint exactly" {
     var repo = try FixtureRepo.init(std.testing.allocator, real_tensors);

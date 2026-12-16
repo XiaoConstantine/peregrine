@@ -11,7 +11,7 @@ const Tokenizer = @import("model/tokenizer.zig").Tokenizer;
 const Stream = @import("model/qwen4/test_inputs.zig").Stream;
 const Timestamp = std.Io.Timestamp;
 const print = std.debug.print;
-const max_tokens = @import("model/state.zig").MAX_CONTEXT_TOKENS;
+const max_tokens = inventory.max_context_tokens;
 const decode_tokens = 128;
 
 // Use GPU timestamps for both intervals. Host time also includes submission
@@ -69,6 +69,19 @@ pub fn main(init: std.process.Init) !void {
         if (ids.len < 2) return error.PromptTooShort;
         break :blk ids;
     } else null;
+    // Decide whether lookup tables fit using the largest requested job.
+    // A short benchmark should not have to reserve the full 1M context.
+    const inputs = args[if (batch == 0) @as(usize, 3) else 5..];
+    var longest: usize = 0;
+    if (prompt) |ids| {
+        longest = ids.len;
+    } else for (inputs) |arg| {
+        const rows = try std.fmt.parseInt(u32, arg, 10);
+        if (rows == 0 or rows >= max_tokens - decode_tokens) return error.InvalidRows;
+        longest = @max(longest, rows + 1);
+    }
+    if (longest > max_tokens - decode_tokens) return error.InvalidRows;
+    const capacity: u32 = @intCast(longest + decode_tokens);
     var repo = try safetensors.Repository.open(gpa, init.io, args[1]);
     defer repo.deinit();
     try inventory.validate(&repo);
@@ -80,7 +93,7 @@ pub fn main(init: std.process.Init) !void {
     defer library.destroy();
     var w = try weights.Weights.upload(gpa, &device, &queue, &repo);
     defer w.deinit(gpa);
-    var model = try qwen4.Model.init(&device, library, &w, &repo, max_tokens);
+    var model = try qwen4.Model.init(&device, library, &w, &repo, capacity);
     defer model.deinit();
     print("Qwen4 decode lookup: {s}\n", .{if (model.resident != null) "GPU" else "CPU"});
     const pool = try arena.create(metal.ScratchPool);
@@ -92,17 +105,15 @@ pub fn main(init: std.process.Init) !void {
     var arch: [64]u8 = undefined;
     const f = model.pipelines.linear.family;
     print("GPU {s}, dispatch generation {d} class {c}, {d} runs after warmup\n", .{ device.architecture(&arch), f.gen, f.class, runs });
-    // Reserve room for decode and check the row count before computing
-    // rows + 1 or allocating the synthetic prompt.
-    const max_prompt = @min(model.maxCapacity(&device), max_tokens) -| decode_tokens;
+    if (capacity > model.maxCapacity(&device)) return error.ContextTooLarge;
     if (prompt) |ids| {
-        if (ids.len > max_prompt) return error.InvalidRows;
         return measure(init.io, &device, &queue, pool, pools, &model, ids, times);
     }
     if (batch != 0 and model.resident == null) return error.BatchRequiresGpuLookup;
-    for (args[if (batch == 0) @as(usize, 3) else 5..]) |arg| {
+    if (batch != 0 and device.memory.current + qwen4.Model.batchBytes(capacity, batch) > device.recommendedWorkingSet())
+        return error.ContextTooLarge;
+    for (inputs) |arg| {
         const rows = try std.fmt.parseInt(u32, arg, 10);
-        if (rows == 0 or rows >= max_prompt) return error.InvalidRows;
         if (batch != 0) {
             try measureBatch(gpa, init.io, &device, &queue, pool, pools, &model, rows, batch, times);
             continue;

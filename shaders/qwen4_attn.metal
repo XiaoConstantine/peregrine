@@ -108,13 +108,18 @@ kernel void qwen4_copy_rows_bf16(
     dst[dst_offset + r * dst_stride + c] = src[src_offset + r * src_stride + c];
 }
 
+// A raw key can only participate in its own four-token block. Keep
+// enough rows for a prefill of 2048 plus the previous three, including
+// across a wrap. Matches attention.index_window in Zig.
+constant constexpr uint qwen4_window_mask = 4095;
+
 // Decode has the newest raw key in registers. Prefill has it in cache.
 // MLX col_reduce_small adds each row to zero, then sums in order.
 static inline bfloat qwen4_pool_key(device const bfloat *keys, int pos, uint d, bfloat last) {
     float rows[4];
     for (int j = 0; j < 3; j++) {
         const int t = pos - 3 + j;
-        const float v = t >= 0 ? static_cast<float>(keys[t * 128 + d]) : 0.0f;
+        const float v = t >= 0 ? static_cast<float>(keys[(uint(t) & qwen4_window_mask) * 128 + d]) : 0.0f;
         rows[j] = v + 0.0f;
     }
     rows[3] = float(last) + 0.0f;
@@ -136,7 +141,7 @@ kernel void qwen4_index_pool_bf16(
     const uint r = tid / 128;
     if (r >= n_rows) return;
     const int pos = first + int(r);
-    pooled[r * 128 + d] = qwen4_pool_key(keys, pos, d, keys[pos * 128 + d]);
+    pooled[r * 128 + d] = qwen4_pool_key(keys, pos, d, keys[(uint(pos) & qwen4_window_mask) * 128 + d]);
 }
 
 struct Qwen4DecodeParams {
@@ -165,6 +170,7 @@ kernel void qwen4_prepare_decode(
     device bfloat *index_values [[buffer(12)]],
     device bfloat *iq [[buffer(13)]],
     constant Qwen4DecodeParams &start [[buffer(14)]],
+    device bfloat *blocks [[buffer(15)]],
     uint2 grid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -203,12 +209,12 @@ kernel void qwen4_prepare_decode(
         }
     } else if (head == 18) {
         w = ik_norm;
-        dst = index_values + p.pos * 128;
+        dst = index_values + (p.pos & qwen4_window_mask) * 128;
         pos -= 3; // single-position RoPE keeps the window start signed
         if (d < width) {
             for (uint i = 0; i < 4; ++i) {
                 const bfloat last = iqk[4 * 128 + d + i];
-                index_keys[p.pos * 128 + d + i] = last;
+                index_keys[(p.pos & qwen4_window_mask) * 128 + d + i] = last;
                 // Rows in this dispatch share KV. Read any earlier raw keys of
                 // this round from the completed projection, never a concurrent
                 // cache append, even when this row closes a selection block.
@@ -218,7 +224,7 @@ kernel void qwen4_prepare_decode(
                     const int t = int(p.pos) - 3 + j;
                     float val = 0;
                     if (t >= first) val = float(block[(t - first) * 640 + 512 + d + i]);
-                    else if (t >= 0) val = float(index_keys[t * 128 + d + i]);
+                    else if (t >= 0) val = float(index_keys[(uint(t) & qwen4_window_mask) * 128 + d + i]);
                     taps[j] = val + 0.0f;
                 }
                 taps[3] = float(last) + 0.0f;
@@ -244,12 +250,18 @@ kernel void qwen4_prepare_decode(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = metal::precise::rsqrt(simd_sum(lane < 2 ? sums[lane] : 0.0f) / width + p.eps);
 
+    // Only the window ending at 4*b + 3 becomes a searchable key.
+    // Write the same rounded values to the compact block table.
+    const bool complete = head == 18 && p.pos % 4 == 3;
     threadgroup bfloat rotated[64];
     if (d < width) {
         for (uint i = 0; i < 4; ++i) {
             const bfloat normed = w[d + i] * bfloat(x[i] * inv);
             if (d < 64) rotated[d + i] = normed;
-            else dst[d + i] = normed;
+            else {
+                dst[d + i] = normed;
+                if (complete) blocks[(p.pos / 4) * 128 + d + i] = normed;
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -257,6 +269,10 @@ kernel void qwen4_prepare_decode(
         const bfloat2 pair = qwen4_rotate(rotated[tid], rotated[tid + 32], tid, float(pos), p.log2_base);
         dst[tid] = pair.x;
         dst[tid + 32] = pair.y;
+        if (complete) {
+            blocks[(p.pos / 4) * 128 + tid] = pair.x;
+            blocks[(p.pos / 4) * 128 + tid + 32] = pair.y;
+        }
     }
 }
 
@@ -530,7 +546,7 @@ kernel void qwen4_sdpa_2pass_2_bf16(
 // q [4 * rows, 128] @ keys^T as a steel GEMM (8x8 simdgroup MMAs over k in
 // order, from 0), then maximum, a 4-row col_reduce_small and a divide.
 // Row r's q is [4, 128] at q + 512 r, its scores [n] at scores + n r. Block
-// b's key is row 4b + 3 of `keys`. 4 SIMD groups of 8 blocks per
+// b's key is packed in row b of `keys`. 4 SIMD groups of 8 blocks per
 // threadgroup, (n + 31) / 32 threadgroups per row.
 kernel void qwen4_index_scores(
     device const bfloat *q [[buffer(0)]],
@@ -553,7 +569,7 @@ kernel void qwen4_index_scores(
     const uint first = tg % tiles * 32 + simd_gid * 8;
     for (uint i = simd_lid; i < 8 * 128; i += 32) {
         const uint b = first + i / 128;
-        kt[simd_gid][i] = b < n ? static_cast<float>(keys[(4 * b + 3) * 128 + i % 128]) : 0.0f;
+        kt[simd_gid][i] = b < n ? static_cast<float>(keys[b * 128 + i % 128]) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -641,9 +657,9 @@ static inline ulong qwen4_sort_blocks(
     return v;
 }
 
-// Up to 1024 blocks, sort the entire row directly. For longer contexts
-// select the best 512 with a byte-wise radix search, then sort them. Block
-// numbers break score ties, including ties on the last selected score.
+// Sort small rows directly. For long rows try to gather the top 512
+// with two linear passes. Radix selection covers intermediate sizes and
+// any overflowing gather. Every path breaks ties by block number.
 // Each 2304-entry result ends with the query's own partial block and padding.
 kernel void qwen4_index_select(
     device const float *scores [[buffer(0)]],
@@ -668,10 +684,40 @@ kernel void qwen4_index_select(
     threadgroup uint found_digit, found_want, found_count;
     threadgroup atomic_uint count;
 
+    threadgroup ulong threshold[1];
     ulong v = 0;
-    if (n <= threads) {
+    bool direct = n <= threads;
+    if (direct) {
         if (tid < n) v = qwen4_index_key(scores, tid, complete);
-    } else {
+    } else if (n > 16384) {
+        // The 512th largest of a subset is a lower bound on the full
+        // row's cutoff. Take one maximum per thread. Rotate each stripe
+        // by an odd stride to spread peaks in periodically repeated text.
+        ulong winner = 0;
+        for (uint base = 0; base < n; base += threads) {
+            const uint i = base + (tid + (base / threads) * 391) % threads;
+            if (i < n) winner = max(winner, qwen4_index_key(scores, i, complete));
+        }
+        const ulong candidate = qwen4_sort_blocks(winner, tid, threads, picked);
+        if (tid == k - 1) threshold[0] = candidate;
+        if (tid == 0) atomic_store_explicit(&count, 0, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const ulong lower = threshold[0];
+        for (uint i = tid; i < n; i += threads) {
+            const ulong key = qwen4_index_key(scores, i, complete);
+            if (key >= lower) {
+                const uint at = atomic_fetch_add_explicit(&count, 1, memory_order_relaxed);
+                if (at < threads) picked[at] = key;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Use the list only when every candidate fit, regardless of
+        // atomic ordering. Otherwise redo selection on the original row.
+        const uint got = atomic_load_explicit(&count, memory_order_relaxed);
+        direct = got <= threads;
+        if (direct && tid < got) v = picked[tid];
+    }
+    if (!direct) {
         ulong prefix = 0, mask = 0;
         uint want = k;
         for (int shift = 56; shift >= 0; shift -= 8) {
@@ -723,7 +769,7 @@ kernel void qwen4_index_select(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < k) v = picked[tid];
     }
-    v = qwen4_sort_blocks(v, tid, n <= threads ? threads : 512, picked);
+    v = qwen4_sort_blocks(v, tid, direct ? threads : 512, picked);
     if (tid < k) {
         const uint block = ~uint(v);
         for (uint c = 0; c < 4; c++) rows[tid * 4 + c] = v >> 32 == 0 ? ~0u : block * 4 + c;

@@ -25,6 +25,7 @@ const weights = @import("weights.zig");
 const linear = @import("linear.zig");
 const Inputs = @import("prepared.zig").Inputs;
 const gpu = @import("gpu.zig");
+const inv = @import("inventory.zig");
 const inputs = @import("test_inputs.zig");
 
 const hidden = 2048;
@@ -32,6 +33,14 @@ const heads = 16;
 const kv_heads = 2;
 const head_dim = 256;
 pub const index_dim = 128;
+/// The last three raw keys can be read by the next group. A complete
+/// prefill or speculative round must fit without overwriting them.
+pub const index_window = 4096;
+pub const index_row: usize = index_dim * @sizeOf(u16);
+
+pub fn blockBytes(capacity: u64) u64 {
+    return ((capacity + 3) / 4) * index_row;
+}
 const index_heads = 4;
 pub const index_budget = 2048;
 /// The keys sparse attention reads: the picked blocks and the own block.
@@ -42,14 +51,23 @@ const sparse_stride = 2304;
 const eps: f32 = 1e-6;
 const log2_theta: f32 = @floatCast(std.math.log2(@as(f64, 1e7)));
 
-/// One layer's caches: keys and values BF16 [2, capacity, 256], the indexer's
-/// raw keys and block keys BF16 [capacity, 128]. Row t holds position t.
+/// Full attention KV, short windows for the raw and pooled keys, and
+/// exactly one persistent search key for each complete four-token block.
 pub const Cache = struct {
     keys: metal.Buffer,
     values: metal.Buffer,
     index_keys: metal.Buffer,
     index_values: metal.Buffer,
+    blocks: metal.Buffer,
     capacity: u32,
+
+    fn fits(self: Cache) bool {
+        const kv = @as(usize, self.capacity) * kv_heads * head_dim * 2;
+        const window = @min(self.capacity, index_window) * index_row;
+        return self.keys.length >= kv and self.values.length >= kv and
+            self.index_keys.length >= window and self.index_values.length >= window and
+            self.blocks.length >= blockBytes(self.capacity);
+    }
 };
 
 const Native = struct {
@@ -381,9 +399,7 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
         const cache = s.cache;
         if (s.pos >= cache.capacity) return error.ContextFull;
         if (route(p, s.pos) == null) return error.AttentionRouteNotPorted;
-        if (cache.keys.length < cache.capacity * kv_bytes or cache.values.length < cache.capacity * kv_bytes or
-            cache.index_keys.length < cache.capacity * index_dim * 2 or cache.index_values.length < cache.capacity * index_dim * 2)
-            return error.InputBufferTooSmall;
+        if (!cache.fits()) return error.InputBufferTooSmall;
     }
     if (streams.len == 0 or streams.len > gpu.max_batch) return error.InvalidBatch;
     const count: u32 = @intCast(streams.len);
@@ -417,13 +433,13 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
         const groups: u32 = heads + kv_heads + 1 + @as(u32, if (s.pos + rows > index_budget) index_heads else 0);
         const args = [_]metal.Buffer{
             qg, k,      v,        iqk,          sa.q_norm,      sa.k_norm, sa.index_k_norm, sa.index_q_norm,
-            q,  c.keys, c.values, c.index_keys, c.index_values, iq,        params,
+            q,  c.keys, c.values, c.index_keys, c.index_values, iq,        params,          c.blocks,
         };
         if (chain) {
             try gpu.dispatchRows(ws, p.prepare_decode, &args, groups * 64, 64, rows);
         } else try gpu.dispatchRow(ws, p.prepare_decode, i, &args, &.{
             2 * q_bytes, kv_bytes, kv_bytes, (index_heads + 1) * index_dim * 2, 0, 0,                           0, 0,
-            q_bytes,     0,        0,        0,                                 0, index_heads * index_dim * 2, 0,
+            q_bytes,     0,        0,        0,                                 0, index_heads * index_dim * 2, 0, 0,
         }, groups * 64, 64);
     }
     ws.barrier();
@@ -469,7 +485,7 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
         const n = (s.pos + 1) / 4;
         scores[i] = try ws.scratch(n * 4);
         picked[i] = try ws.scratch(sparse_stride * 4);
-        try scoreBlocks(ws, p, iq, s.cache.index_values, scores[i].?, n, @intCast(i), 1);
+        try scoreBlocks(ws, p, iq, s.cache.blocks, scores[i].?, n, @intCast(i), 1);
         sparse = true;
     }
     if (sparse) {
@@ -589,6 +605,12 @@ fn selectBlocks(ws: *metal.Workspace, p: Pipelines, scores: metal.Buffer, picked
     }, .{ .x = count }, .{ .x = 1024 });
 }
 
+// The untiled matrix reaches 2 GiB at 1M. Tile by query, keeping all
+// blocks for each query so selection (including the tie break) is exact.
+fn scoreBytes(rows: u32, blocks: u32) usize {
+    return @min(@as(usize, rows) * blocks * @sizeOf(f32), 64 << 20);
+}
+
 fn pickBlocks(ws: *metal.Workspace, p: Pipelines, iq: metal.Buffer, keys: metal.Buffer, scores: metal.Buffer, picked: metal.Buffer, n: u32, pos: u32, rows: u32) !void {
     // Each query is independent. Reuse the score matrix after selection.
     const batch: u32 = @intCast(scores.length / (n * @sizeOf(f32)));
@@ -677,12 +699,28 @@ pub fn checkRows(p: Pipelines, sa: *const weights.SparseAttention, pos: u32, row
     for ([_]weights.Q4{ sa.q_proj, sa.k_proj, sa.v_proj, sa.index_qk_proj, sa.o_proj }) |q| try linear.checkRows(p.linear, q, rows);
 }
 
-/// The last layer of a prefill needs only the attention caches. Include
-/// all four buffers so decode and prefix restore see identical block keys.
+/// Pooled keys are only live until this group's completed blocks have
+/// been packed. Keep a wrapping group contiguous for RMSNorm and RoPE.
+fn pooledStart(pos: u32, rows: u32) u32 {
+    const start = pos % index_window;
+    return if (start + rows > index_window) 0 else start;
+}
+
+fn finishBlocks(ws: *metal.Workspace, p: Pipelines, cache: Cache, pos: u32, rows: u32) !void {
+    const start = pooledStart(pos, rows);
+    try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, start * index_dim, rows, 1);
+    const first = pos / 4;
+    const count = (pos + rows) / 4 - first;
+    if (count == 0) return;
+    ws.barrier();
+    try copyRows(ws, p, cache.index_values, cache.blocks, index_dim, count, (start + 3 - pos % 4) * index_dim, 4 * index_dim, index_dim, first * index_dim);
+}
+
+/// The final prefill layer also needs the completed block keys.
 pub fn encodeCacheRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, rows: u32, x: metal.Buffer) !void {
     _ = try prepareRows(ws, p, sa, cache, pos, rows, x, null);
     ws.barrier();
-    try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
+    try finishBlocks(ws, p, cache, pos, rows);
 }
 
 /// The cache writes are identical with or without the parallel queries.
@@ -692,9 +730,7 @@ fn prepareRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtte
         sa.index_qk_proj.out_dim != (index_heads + 1) * index_dim or sa.o_proj.in_dim != heads * head_dim)
         return error.InvalidAttention;
     if (pos + rows > cache.capacity) return error.ContextFull;
-    if (cache.keys.length < kv_heads * cache.capacity * head_dim * 2 or cache.values.length < kv_heads * cache.capacity * head_dim * 2 or
-        cache.index_keys.length < cache.capacity * index_dim * 2 or cache.index_values.length < cache.capacity * index_dim * 2)
-        return error.InputBufferTooSmall;
+    if (!cache.fits() or rows > index_window - 3) return error.InputBufferTooSmall;
 
     const kv_stride = cache.capacity * head_dim;
     const k = try ws.scratch(rows * kv_heads * head_dim * 2);
@@ -714,14 +750,18 @@ fn prepareRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtte
         try rmsRows(ws, p, k, sa.k_norm, cache.keys, head_dim, rows, kv_heads * head_dim, head_dim, g * kv_stride + pos * head_dim, g * head_dim);
         try copyRows(ws, p, v, cache.values, head_dim, rows, g * head_dim, kv_heads * head_dim, head_dim, g * kv_stride + pos * head_dim);
     }
-    try copyRows(ws, p, iqk, cache.index_keys, index_dim, rows, index_heads * index_dim, (index_heads + 1) * index_dim, index_dim, pos * index_dim);
+    const start = pos % index_window;
+    const n = @min(rows, index_window - start);
+    const stride = (index_heads + 1) * index_dim;
+    try copyRows(ws, p, iqk, cache.index_keys, index_dim, n, index_heads * index_dim, stride, index_dim, start * index_dim);
+    if (n < rows) try copyRows(ws, p, iqk, cache.index_keys, index_dim, rows - n, n * stride + index_heads * index_dim, stride, index_dim, 0);
     ws.barrier();
     if (queries) |b| try ropeRows(ws, p, b.q, @intCast(pos), head_dim, 0, rows * heads, heads);
     for (0..kv_heads) |g| try ropeRows(ws, p, cache.keys, @intCast(pos), head_dim, @as(u32, @intCast(g)) * kv_stride + pos * head_dim, rows, 1);
     try ws.cmd.dispatch1D(p.pool, &.{ cache.index_keys, pooled, try ws.valueBuf(i32, @intCast(pos)), try ws.u32buf(rows) }, rows * index_dim);
     ws.barrier();
     // Block keys: the window ending at each row, roped at its first token.
-    try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, rows, index_dim, index_dim, pos * index_dim, 0);
+    try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, rows, index_dim, index_dim, pooledStart(pos, rows) * index_dim, 0);
     return iqk;
 }
 
@@ -749,17 +789,17 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
             // The largest reusable MoE buffer holds 64 MiB for a full chunk.
             // Cap scores there so later chunks do not each retain a larger
             // matrix as the number of cached key blocks grows.
-            const scores = try ws.scratch(@min(rows * n_blocks * @sizeOf(f32), 64 << 20));
+            const scores = try ws.scratch(scoreBytes(rows, n_blocks));
             const picked = try ws.scratch(rows * sparse_stride * 4);
             for (0..index_heads) |h| {
                 const off: u32 = @intCast(h * index_dim);
                 try rmsRows(ws, p, iqk, sa.index_q_norm, iq, index_dim, rows, (index_heads + 1) * index_dim, index_heads * index_dim, off, off);
             }
             ws.barrier();
-            try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
             try ropeRows(ws, p, iq, @intCast(pos), index_dim, 0, rows * index_heads, index_heads);
+            try finishBlocks(ws, p, cache, pos, rows);
             ws.barrier();
-            try pickBlocks(ws, p, iq, cache.index_values, scores, picked, n_blocks, pos, rows);
+            try pickBlocks(ws, p, iq, cache.blocks, scores, picked, n_blocks, pos, rows);
             const bindings = [_]metal.IndexedBuffer{
                 .{ .index = 0, .buffer = q },
                 .{ .index = 1, .buffer = cache.keys },
@@ -858,7 +898,7 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseA
     if (kind != .vector) {
         try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ attn, qg, gated, try ws.u32buf(rows * width) }, rows * width, 256);
     }
-    if (kind != .sparse) try ropeRows(ws, p, cache.index_values, @as(i32, @intCast(pos)) - 3, index_dim, pos * index_dim, rows, 1);
+    if (kind != .sparse) try finishBlocks(ws, p, cache, pos, rows);
     ws.barrier();
     try linear.encodeRows(ws, p.linear, sa.o_proj, gated, rows, y);
 }
@@ -911,7 +951,7 @@ test "the indexer picks blocks as MLX sums and orders their scores" {
     // Blocks 0..510 score 2; 511 scores 1; 512 has dims 1, 2^-24, 2^-24,
     // which MLX's head sum (1 + 2^-24) + 2^-24 rounds to 1, a tie that 511
     // wins; any other order gives 512 the higher score. The rest score 0.
-    // Other rows of the cache are NaN, which the scores must not read.
+    // Padding after the packed table is NaN. A strided read would hit it.
     const n = 520;
     // Three queries fit the score buffer. The two remaining queries start
     // at a new key block and ignore head 0, making block 512 rank first.
@@ -930,7 +970,7 @@ test "the indexer picks blocks as MLX sums and orders their scores" {
     const keys = try bufs.alloc(n * 4 * index_dim * 2);
     @memset(keys.slice(u16)[0 .. n * 4 * index_dim], 0x7fc0);
     for (0..n) |b| {
-        const row = keys.slice(u16)[(4 * b + 3) * index_dim ..][0..index_dim];
+        const row = keys.slice(u16)[b * index_dim ..][0..index_dim];
         @memset(row, 0);
         if (b < 511) row[0] = 0x4000 else if (b == 511) row[0] = 0x3f80 else if (b == 512) {
             row[0] = 0x3f80;
@@ -983,9 +1023,10 @@ test "sparse top-k preserves increasing block order across radix and tie boundar
             return scores[a] > scores[b] or (scores[a] == scores[b] and a < b);
         }
     }.better;
-    for ([_]u32{ 513, 514, 1023, 1024, 1025, 2048, 2049, 4097, 8192 }) |n| {
-        // An all-zero cutoff, ties across SIMD groups, and a unique cutoff.
-        const queries = 3;
+    for ([_]u32{ 513, 514, 1023, 1024, 1025, 2048, 2049, 4097, 8192, 65537, inv.max_context_tokens / 4 }) |n| {
+        // An all-zero cutoff, ties across SIMD groups, a unique cutoff
+        // and an overflowing set of candidates for the long selector.
+        const queries = 4;
         const pos = n * 4 - queries;
         var scores = try device.createSharedBuffer(queries * n * 4);
         defer scores.destroy();
@@ -995,6 +1036,9 @@ test "sparse top-k preserves increasing block order across radix and tie boundar
             scores.slice(f32)[i] = 0;
             scores.slice(f32)[n + i] = @floatFromInt((i * 71) % 13);
             scores.slice(f32)[2 * n + i] = @floatFromInt((i * 53) % n);
+            // Concentrate the best blocks in 128 of the 1024 stripes.
+            const lane = (i + 1024 - (i / 1024 * 391) % 1024) % 1024;
+            scores.slice(f32)[3 * n + i] = if (lane < 128) 2 else 1;
         }
         // The last block is still incomplete for the second query.
         scores.slice(f32)[2 * n - 1] = 9999;
@@ -1003,9 +1047,10 @@ test "sparse top-k preserves increasing block order across radix and tie boundar
         try ws.commitAndWait();
         for (0..queries) |r| {
             const complete = (pos + r + 1) / 4;
-            var indices: [8192]u32 = undefined;
-            for (indices[0..complete], 0..) |*idx, i| idx.* = @intCast(i);
-            std.mem.sort(u32, indices[0..complete], scores.slice(f32)[r * n ..][0..n], order);
+            const indices = try std.testing.allocator.alloc(u32, complete);
+            defer std.testing.allocator.free(indices);
+            for (indices, 0..) |*idx, i| idx.* = @intCast(i);
+            std.mem.sort(u32, indices, scores.slice(f32)[r * n ..][0..n], order);
             const result = picked.slice(u32)[r * sparse_stride ..][0..sparse_stride];
             if (complete <= 2048) {
                 // A decode scores just the complete blocks of this query.
@@ -1125,7 +1170,7 @@ test "attention over several rows takes MLX's route" {
     // one-token tail goes through decode, as does the last prompt token.
     p.sparse_limits = full;
     var pos: u32 = 0;
-    while (pos < 32768) : (pos += 2048) {
+    while (pos < inv.max_context_tokens) : (pos += 2048) {
         try std.testing.expect(route(p, pos) != null);
         var rows: u32 = 2;
         while (rows <= 2048) : (rows += 1) {
@@ -1217,17 +1262,20 @@ test "attention over several rows matches mlx-lm bit for bit" {
             .values = try case_bufs.bf16(&rng, kv_heads * capacity * head_dim, 125, 4, null),
             .index_keys = try case_bufs.bf16(&rng, capacity * index_dim, 105, 40, null),
             .index_values = try case_bufs.bf16(&rng, capacity * index_dim, 125, 4, null),
+            .blocks = try case_bufs.alloc(blockBytes(capacity)),
             .capacity = capacity,
         } else .{
             .keys = try case_bufs.alloc(kv_heads * fresh * head_dim * 2),
             .values = try case_bufs.alloc(kv_heads * fresh * head_dim * 2),
             .index_keys = try case_bufs.alloc(fresh * index_dim * 2),
             .index_values = try case_bufs.alloc(fresh * index_dim * 2),
+            .blocks = try case_bufs.alloc(blockBytes(fresh)),
             .capacity = fresh,
         };
+        try checkBlockTable(cache, 0, prefix, true);
         // Start both routes from the same prefix and independent buffers.
         var last = cache;
-        inline for (.{ "keys", "values", "index_keys", "index_values" }) |field| {
+        inline for (.{ "keys", "values", "index_keys", "index_values", "blocks" }) |field| {
             const src = @field(cache, field);
             @field(last, field) = try case_bufs.alloc(src.length);
             @memcpy(@field(last, field).slice(u8), src.slice(u8));
@@ -1238,7 +1286,8 @@ test "attention over several rows matches mlx-lm bit for bit" {
         var cache_ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
         try encodeCacheRows(&cache_ws, p, &sa, last, prefix, rows, x);
         try cache_ws.commitAndWait();
-        inline for (.{ "keys", "values", "index_keys", "index_values" }) |field| {
+        try checkBlockTable(cache, prefix, rows, false);
+        inline for (.{ "keys", "values", "index_keys", "index_values", "blocks" }) |field| {
             try std.testing.expectEqualSlices(u8, @field(cache, field).slice(u8), @field(last, field).slice(u8));
         }
 
@@ -1286,8 +1335,10 @@ fn expectGolden(class: u8, prefix: u32, capacity: u32, golden: []const u8) !void
         // its order counts.
         .index_keys = try bufs.bf16(&rng, capacity * index_dim, 105, 40, null),
         .index_values = try bufs.bf16(&rng, capacity * index_dim, 125, 4, null),
+        .blocks = try bufs.alloc(blockBytes(capacity)),
         .capacity = capacity,
     };
+    try checkBlockTable(cache, 0, prefix, true);
     // Column 100 of the three raw keys before the prefix cancels in f32:
     // only MLX's summation order keeps the 1 in the first pooled block.
     for ([_]u16{ 0x5380, 0xd380, 0x3f80 }, prefix - 3..) |v, t| cache.index_keys.slice(u16)[t * index_dim + 100] = v; // 2^40, -2^40, 1
@@ -1320,6 +1371,7 @@ fn expectGolden(class: u8, prefix: u32, capacity: u32, golden: []const u8) !void
         try ws.commitAndWait();
         try std.testing.expectEqualSlices(u8, golden[t * hidden * 2 ..][0 .. hidden * 2], std.mem.sliceAsBytes(y.slice(u16)[0..hidden]));
     }
+    try checkBlockTable(cache, prefix, steps, false);
     var g: []const u8 = golden[steps * hidden * 2 ..];
     for ([_]metal.Buffer{ cache.keys, cache.values }) |b| {
         for (0..kv_heads) |h| {
@@ -1331,6 +1383,16 @@ fn expectGolden(class: u8, prefix: u32, capacity: u32, golden: []const u8) !void
     for ([_]metal.Buffer{ cache.index_keys, cache.index_values }) |b| {
         try std.testing.expectEqualSlices(u8, g[0..idx_rows], std.mem.sliceAsBytes(b.slice(u16)[prefix * index_dim ..][0 .. steps * index_dim]));
         g = g[idx_rows..];
+    }
+}
+
+// Small independent MLX fixtures include every pooled window. Pack their
+// prompt on the host and check each appended key against the original row.
+fn checkBlockTable(cache: Cache, pos: usize, rows: usize, comptime seed: bool) !void {
+    for (pos / 4..(pos + rows) / 4) |b| {
+        const block = cache.blocks.slice(u8)[b * index_row ..][0..index_row];
+        const window = cache.index_values.slice(u8)[(4 * b + 3) * index_row ..][0..index_row];
+        if (seed) @memcpy(block, window) else try std.testing.expectEqualSlices(u8, window, block);
     }
 }
 

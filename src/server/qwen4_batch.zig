@@ -7,6 +7,7 @@ const Io = std.Io;
 const metal = @import("../runtime/metal.zig");
 const inventory = @import("../model/qwen4/inventory.zig");
 const qwen4 = @import("../model/qwen4/model.zig");
+const Disk = @import("qwen4_disk.zig");
 const Spec = @import("../model/qwen4/spec.zig").Spec;
 const stop_sequences = @import("../stop_sequences.zig");
 
@@ -21,11 +22,19 @@ pub const Sink = struct {
     stopped: *const fn (context: *anyopaque) bool,
 };
 
+/// Charge recurrent state once per snapshot. Allow for allocation
+/// granularity and the key's metadata, including for the smallest entries.
+pub const cache_fixed = std.mem.alignForward(u64, qwen4.State.snapshotBytes(0) + 128, 64 << 10);
+pub const cache_per_token = qwen4.State.snapshot_per_token + @sizeOf(u32);
+pub const protected_sessions = 4;
+
 /// Snapshots of recent prompts at prefill boundaries, keyed by the tokens
 /// before them, least recently used first; up to `budget` snapshot tokens
 /// in all.
 const PrefixCache = struct {
     budget: usize,
+    byte_limit: u64 = std.math.maxInt(u64),
+    disk: ?*Disk = null,
     entries: std.ArrayList(Entry) = .empty,
     tokens: usize = 0,
 
@@ -65,7 +74,7 @@ const PrefixCache = struct {
     /// free space and displace stale entries in LRU order.
     fn plan(self: *const PrefixCache, ids: []const u32, cached: usize) Plan {
         const step = qwen4.snapshot_step;
-        const sessions = 4;
+        const sessions = protected_sessions;
         // The final token belongs to decode. Only complete prefill chunks
         // have exactly the same state as an uninterrupted cold prefill.
         const wanted = @min(ids.len - 1, self.budget) / step * step;
@@ -106,10 +115,21 @@ const PrefixCache = struct {
 
     /// Drop the superseded turn first. lookup moved it to the back and
     /// the worker never admits another prompt during an interleaved prefill.
-    fn makeRoom(self: *PrefixCache, gpa: std.mem.Allocator, incoming: usize, replace: bool) void {
+    fn makeRoom(self: *PrefixCache, gpa: std.mem.Allocator, pos: usize, staged: usize, replace: bool, progress: anytype) !void {
+        const incoming = pos + staged;
+        const copies = 1 + @as(usize, @intFromBool(staged != 0));
         std.debug.assert(incoming <= self.budget);
+        std.debug.assert(incoming * cache_per_token + copies * cache_fixed <= self.byte_limit);
         if (replace) self.remove(gpa, self.entries.items.len - 1);
-        while (self.tokens > self.budget - incoming) self.remove(gpa, 0);
+        // Many short entries can hit the byte bound before the token
+        // bound. Include both copies when a shared header is staged.
+        while (self.tokens > self.budget - incoming or
+            (self.tokens + incoming) * cache_per_token + (self.entries.items.len + copies) * cache_fixed > self.byte_limit)
+        {
+            const victim = &self.entries.items[0];
+            if (self.disk) |disk| try disk.evictRam(victim.ids, &victim.snap, progress);
+            self.remove(gpa, 0);
+        }
     }
 
     fn remove(self: *PrefixCache, gpa: std.mem.Allocator, i: usize) void {
@@ -134,6 +154,7 @@ const PrefixCache = struct {
 pub const Sequence = struct {
     state: qwen4.State,
     last: u32,
+    hold: ?Disk.Hold = null,
     /// Prompt tokens restored from the cache.
     cached: u32 = 0,
 
@@ -151,9 +172,19 @@ pub const Sequence = struct {
     fn startInterleaved(gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, scratch: *metal.ScratchPool, cache: *PrefixCache, ids: []const u32, max_new: u32, capture: ?qwen4.Capture, progress: anytype) !Sequence {
         if (ids.len == 0) return error.EmptyInput;
         if (ids[ids.len - 1] >= inventory.vocab) return error.InvalidToken;
-        var state = try model.initState(device, std.math.cast(u32, ids.len + max_new) orelse return error.SequenceTooLong);
+        const need = std.math.cast(u32, ids.len + max_new) orelse return error.SequenceTooLong;
+        const ram = cache.lookup(ids);
+        const ram_pos = if (ram) |snap| snap.pos else 0;
+        const boundary = if (cache.disk) |disk| disk.boundary(ids.len, cache.budget) else 0;
+        if (need > inventory.max_context_tokens) return error.ContextTooLarge;
+        // Leave room for growth without allocating the full 1M KV at the first
+        // turn that crosses a small host budget on a 1M server.
+        const capacity = if (boundary == 0) need else @min(cache.disk.?.context, std.math.ceilPowerOfTwoAssert(u32, need));
+        if (capacity < need) return error.ContextTooLarge;
+        const restored = if (cache.disk) |disk| try disk.acquire(model, device, ids, capacity, ram_pos, progress) else null;
+        var state = restored orelse try model.initState(device, capacity);
         errdefer state.deinit();
-        if (cache.lookup(ids)) |snap| try state.restoreInterleaved(snap, progress);
+        if (restored == null and ram != null) try state.restoreInterleaved(ram.?, progress);
         const cached = state.pos;
         // Snapshots contain the exact target state. A drafter can start
         // with only the suffix we prefill now. Keep the absolute RoPE
@@ -164,7 +195,8 @@ pub const Sequence = struct {
         }
         // Check the entire prompt before computing or caching part of it.
         try model.checkPrefill(&state, ids[state.pos..]);
-        const plan = cache.plan(ids, cached);
+        // Only a RAM hit has a most-recent host copy to replace.
+        const plan = cache.plan(ids, ram_pos);
         // Stage both copies until the entire prefill succeeds. A reset or
         // a failed later chunk must not publish a partial request.
         var staged: [2]?qwen4.Snapshot = .{ null, null };
@@ -173,9 +205,11 @@ pub const Sequence = struct {
         };
         var reserved: usize = 0;
         for ([_]usize{ plan.shared, plan.tail }, &staged) |pos, *item| {
-            if (pos == 0) continue;
+            // A disk hit exactly at a planned boundary can return to
+            // the host LRU. Never roll back to save a shorter prefix.
+            if (pos == 0 or pos < cached) continue;
             try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos .. pos + 1], progress);
-            cache.makeRoom(gpa, pos + reserved, plan.replace);
+            try cache.makeRoom(gpa, pos, reserved, plan.replace, progress);
             item.* = state.snapshotInterleaved(gpa, progress) catch |err| {
                 // A cache allocation is optional. A disconnect still cancels admission.
                 if (err != error.OutOfMemory) return err;
@@ -183,13 +217,19 @@ pub const Sequence = struct {
             };
             reserved += pos;
         }
+        var hold: ?Disk.Hold = null;
+        errdefer if (hold) |*h| h.cancel();
+        if (boundary != 0) {
+            try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos .. boundary + 1], progress);
+            hold = cache.disk.?.hold(ids[0..boundary], &state);
+        }
         try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos..], progress);
         for (staged) |item| if (item) |snap| cache.insert(gpa, ids[0..snap.pos], snap);
-        return .{ .state = state, .last = ids[ids.len - 1], .cached = cached };
+        return .{ .state = state, .last = ids[ids.len - 1], .cached = cached, .hold = hold };
     }
 
     pub fn deinit(self: *Sequence) void {
-        self.state.deinit();
+        if (self.hold) |*h| h.finish(&self.state) else self.state.deinit();
     }
 
     /// Greedy tokens into `out` until an EOS (not kept), `out` is full, or a
@@ -406,6 +446,10 @@ const Slot = struct {
             std.debug.assert(stream.pending == 0);
             stream.deinit();
         }
+        if (self.failure != null) {
+            if (self.seq.hold) |*h| h.cancel();
+            self.seq.hold = null;
+        }
         self.seq.deinit();
         self.job.finish(self.failure);
     }
@@ -483,8 +527,7 @@ const Admission = struct {
         try self.job.checkConnection();
     }
 
-    /// At 64k one attention layer holds 160 MiB. A single KV head
-    /// (32 MiB) already takes about one decode round to copy on the CPU.
+    /// Copies and SSD transfers yield even within a single long KV head.
     pub fn afterCacheCopy(self: Admission, before: usize, after: usize) !void {
         try self.job.checkConnection();
         const interval = 32 << 20;
@@ -553,7 +596,7 @@ pub const Engine = struct {
                 job.finishLocked(err);
                 continue;
             };
-            return self.model.canCoexist(self.device, @intCast(job.ids.len + job.out.len));
+            return self.canAdmit(@intCast(job.ids.len + job.out.len));
         }
         return false;
     }
@@ -572,6 +615,12 @@ pub const Engine = struct {
         for (&self.pools) |*pool| pool.deinit();
     }
 
+    fn canAdmit(self: *const Engine, capacity: u32) bool {
+        // An idle slot is consumed or released by the next admission.
+        if (self.cache.disk) |disk| if (disk.parked.items.len != 0) return true;
+        return self.model.canCoexist(self.device, capacity);
+    }
+
     /// Leave the oldest request queued if it fits alone but needs a running
     /// sequence to release memory. Only an idle worker waits here.
     fn take(self: *Engine, busy: bool, scratch: *metal.ScratchPool) ?*Request {
@@ -580,11 +629,11 @@ pub const Engine = struct {
         while (self.head == null and !busy and !self.stopping) self.ready.waitUncancelable(self.io, &self.mutex);
         const job = self.head orelse return null;
         const capacity: u32 = @intCast(job.ids.len + job.out.len);
-        if (self.model.resident != null and !self.model.canCoexist(self.device, capacity)) {
+        if (self.model.resident != null and !self.canAdmit(capacity)) {
             // Cached scratch must never delay a request or reduce the
             // capacity of an otherwise idle server.
             scratch.deinit();
-            if (busy and capacity <= self.model.maxCapacity(self.device) and !self.model.canCoexist(self.device, capacity)) return null;
+            if (busy and capacity <= self.model.maxCapacity(self.device) and !self.canAdmit(capacity)) return null;
         }
         self.head = job.next;
         if (self.head == null) self.tail = null;
@@ -670,7 +719,7 @@ pub const Engine = struct {
 };
 
 fn putTestSnapshot(c: *PrefixCache, ids: []const u32, replace: bool) !void {
-    c.makeRoom(std.testing.allocator, ids.len, replace);
+    try c.makeRoom(std.testing.allocator, ids.len, 0, replace, {});
     c.insert(std.testing.allocator, ids, .{ .pos = @intCast(ids.len), .history = .{ 0, 0 }, .bytes = try std.testing.allocator.alloc(u8, 1) });
 }
 
@@ -697,6 +746,22 @@ test "PrefixCache returns the longest continued prefix and evicts the least rece
     try std.testing.expectEqual(@as(u32, 2), cache.lookup(&.{ 1, 2, 3 }).?.pos);
     try std.testing.expect(cache.lookup(&.{ 5, 6, 7, 9 }) == null);
     try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+}
+
+test "Qwen4 cache charges each recurrent copy and the staged shared header" {
+    const step = qwen4.snapshot_step;
+    var ids = [_]u32{0} ** (step + 1);
+    var c: PrefixCache = .{ .budget = 16 * step, .byte_limit = 5 * (cache_fixed + step * cache_per_token) };
+    defer c.deinit(std.testing.allocator);
+    for (0..6) |i| {
+        ids[0] = @intCast(i);
+        try putTestSnapshot(&c, ids[0..step], false);
+    }
+    try std.testing.expectEqual(5 * step, c.tokens);
+    ids[0] = 0;
+    try std.testing.expect(c.lookup(&ids) == null);
+    try c.makeRoom(std.testing.allocator, step, step, false, {});
+    try std.testing.expectEqual(3 * step, c.tokens);
 }
 
 test "Qwen4 cache plans complete chunks up to the last prefill token or budget" {
@@ -823,4 +888,120 @@ test "Qwen4 follow-up past 26,625 tokens resumes at the budget and matches cold 
         try std.testing.expectEqualSlices(u8, cold.logits.slice(u8), warm.state.logits.slice(u8));
     }
     std.debug.print("Qwen4 long follow-up: {d} cached, {d} tokens and all logits match cold\n", .{ warm.cached, steps });
+}
+
+test "Qwen4 SSD uses an evicted checkpoint beyond the RAM budget and restores every logit" {
+    const dir = std.mem.span(std.c.getenv("PEREGRINE_QWEN4_DIR") orelse return error.SkipZigTest);
+    const size = std.c.getenv("PEREGRINE_QWEN4_SSD_TOKENS");
+    const capacity = if (size) |n| try std.fmt.parseInt(u32, std.mem.span(n), 10) else 8192;
+    if (capacity < 8192 or capacity > inventory.max_context_tokens) return error.InvalidContextLength;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var repo = try @import("../model/safetensors.zig").Repository.open(gpa, io, dir);
+    defer repo.deinit();
+    try inventory.validate(&repo);
+    var device = try metal.Device.create();
+    defer device.destroy();
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var w = try @import("../model/qwen4/weights.zig").Weights.upload(gpa, &device, &queue, &repo);
+    defer w.deinit(gpa);
+    var model = try qwen4.Model.init(&device, library, &w, &repo, capacity);
+    defer model.deinit();
+    if (!model.pipelines.linear.family.m5Ultra()) return error.SkipZigTest;
+
+    const step = qwen4.snapshot_step;
+    const steps = 32;
+    const ids = try gpa.alloc(u32, capacity - steps);
+    defer gpa.free(ids);
+    var input: @import("../model/qwen4/test_inputs.zig").Stream = .{ .s = 42 };
+    for (ids) |*id| id.* = @intCast(input.next() % 32000);
+    const pos: u32 = @intCast((ids.len - 1) / step * step);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var disk = Disk{ .gpa = gpa, .io = io, .dir = tmp.dir, .limit = qwen4.State.snapshotBytes(pos), .context = capacity };
+    defer disk.deinit();
+    var cache: PrefixCache = .{ .budget = step, .disk = &disk };
+    defer cache.deinit(gpa);
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+    const row = inventory.vocab * 2;
+    const reference = try gpa.alloc(u8, (steps + 1) * row);
+    defer gpa.free(reference);
+    var greedy: [steps + 1]u32 = undefined;
+
+    // Cold, reused while idle, then restored after displacement by another
+    // request. On the small fixture also corrupt the last byte, then
+    // force an idle slot to grow beyond its original KV head stride.
+    if (capacity == 8192) {
+        // Ordinary host copies below the budget also spill only on
+        // pressure. Alternate two independent prompts in a one-entry LRU.
+        var small = Disk{ .gpa = gpa, .io = io, .dir = tmp.dir, .limit = qwen4.State.snapshotBytes(step), .context = capacity };
+        defer small.deinit();
+        var one: PrefixCache = .{ .budget = step, .disk = &small };
+        defer one.deinit(gpa);
+        const first = ids[0];
+        for ([_]u32{ first, first, first + 1, first, first }, 0..) |id, i| {
+            ids[0] = id;
+            var seq = try Sequence.start(gpa, &model, &device, &queue, &one, ids[0 .. step + 1], @intCast(steps + i));
+            defer seq.deinit();
+            try std.testing.expectEqual(if (i == 0 or i == 2) @as(u32, 0) else step, seq.cached);
+            try std.testing.expectEqual(id, one.entries.items[0].ids[0]); // promote an SSD hit
+            if (i >= 3) try std.testing.expectEqual(first + 1, small.files.items[0].ids[0]);
+            try std.testing.expectEqual(@intFromBool(i >= 2), small.files.items.len);
+            _ = try model.step(&device, &queue, &pool, &seq.state, seq.last);
+            const logits = seq.state.logits.slice(u8)[0..row];
+            if (i == 0) @memcpy(reference[0..row], logits);
+            if (seq.cached > 0) try std.testing.expectEqualSlices(u8, reference[0..row], logits);
+        }
+    }
+    const trials: usize = if (capacity == 8192) 5 else 3;
+    for (0..trials) |trial| {
+        if (trial == 2 or trial == 3) {
+            var other = try Sequence.start(gpa, &model, &device, &queue, &cache, &.{1}, 1);
+            defer other.deinit();
+            try std.testing.expectEqual(1, disk.files.items.len);
+            try std.testing.expectEqual(disk.limit, disk.used);
+            var it = tmp.dir.iterate();
+            try std.testing.expect(try it.next(io) == null);
+            if (trial == 3) {
+                const file = disk.files.items[0].file;
+                var byte: [1]u8 = undefined;
+                try std.testing.expectEqual(1, try file.readPositionalAll(io, &byte, disk.used - 1));
+                byte[0] ^= 1;
+                try file.writePositionalAll(io, &byte, disk.used - 1);
+            }
+        }
+        const grow = trial == 4;
+        if (grow) disk.context = 2 * capacity;
+        const start = Io.Timestamp.now(io, .awake);
+        var seq = try Sequence.start(gpa, &model, &device, &queue, &cache, ids, steps + @as(u32, @intFromBool(grow)));
+        defer seq.deinit();
+        const elapsed = start.durationTo(.now(io, .awake)).toMilliseconds();
+        try std.testing.expectEqual(switch (trial) {
+            0 => 0,
+            3 => step,
+            else => pos,
+        }, seq.cached);
+        try std.testing.expectEqual(@intFromBool(trial == 2 or grow), disk.files.items.len);
+        if (grow) try std.testing.expectEqual(2 * capacity, seq.state.capacity);
+        var token = seq.last;
+        for (0..steps + 1) |i| {
+            token = try model.step(&device, &queue, &pool, &seq.state, token);
+            const actual = seq.state.logits.slice(u8)[0..row];
+            const expected = reference[i * row ..][0..row];
+            if (trial == 0) {
+                greedy[i] = token;
+                @memcpy(expected, actual);
+            } else {
+                try std.testing.expectEqual(greedy[i], token);
+                try std.testing.expectEqualSlices(u8, expected, actual);
+            }
+        }
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(reference, &digest, .{});
+        std.debug.print("Qwen4 SSD trial {d}, context {d}, cached {d}, {d} ms, 33 logit rows {x}\n", .{ trial, capacity, seq.cached, elapsed, &digest });
+    }
 }

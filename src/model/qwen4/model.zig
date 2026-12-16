@@ -144,14 +144,37 @@ pub const State = struct {
         return .{ id, self.ple.history[1], self.ple.history[0] };
     }
 
-    /// Bytes each token of capacity takes: keys and values of the 10
-    /// attention layers, and their indexer raw and block keys.
-    const per_token = inv.num_layers / 4 * (2 * inv.num_kv_heads * inv.head_dim * 2 + 2 * attention.index_dim * 2);
+    const sparse_layers = inv.num_layers / 4;
 
-    /// Bytes `init` allocates for `capacity` tokens.
+    // At 1M, rotating through the layers can repeatedly compress and
+    // fault back the same 20 GiB of KV between 2048-token chunks. Ask
+    // Metal for these existing buffers together for the prefill only.
+    fn prefillResidency(self: *const State, device: *metal.Device) ?metal.Residency {
+        if (self.capacity <= 512 * 1024) return null;
+        var buffers: [3 * sparse_layers]metal.Buffer = undefined;
+        var n: usize = 0;
+        for (&self.layers) |*layer| switch (layer.*) {
+            .linear => {},
+            .sparse => |c| {
+                buffers[n..][0..3].* = .{ c.keys, c.values, c.blocks };
+                n += 3;
+            },
+        };
+        std.debug.assert(n == buffers.len);
+        return device.requestResidency(buffers.len, &buffers);
+    }
+
+    const kv_per_token = sparse_layers * (2 * inv.num_kv_heads * inv.head_dim * 2);
+    /// Exact marginal cost at a complete four-token block boundary.
+    pub const snapshot_per_token = kv_per_token + sparse_layers * attention.index_row / 4;
+
+    /// Bytes `init` allocates, including bounded indexer windows. The
+    /// block table rounds the capacity up to a whole row of 128 BF16s.
     fn sizeFor(capacity: u64) u64 {
         const fixed = (inv.hc_dim + 2 * inv.hidden + inv.hc_count) * 2;
-        return fixed + rolling_bytes + capacity * per_token;
+        const windows = 2 * attention.index_row * @min(capacity, attention.index_window);
+        return fixed + rolling_bytes + capacity * kv_per_token +
+            sparse_layers * (windows + attention.blockBytes(capacity));
     }
 
     // State replaced on each token: logits, LSE, token/history, PLE and GDN.
@@ -195,7 +218,7 @@ pub const State = struct {
         self.next = try shared(&owned, device, 3 * @sizeOf(u32));
         self.ple = .{ .conv = try shared(&owned, device, ple.conv_state_bytes) };
         const kv_bytes = @as(usize, inv.num_kv_heads) * capacity * inv.head_dim * 2;
-        const index_bytes = @as(usize, capacity) * attention.index_dim * 2;
+        const index_bytes = @min(capacity, attention.index_window) * attention.index_row;
         for (&self.layers, 0..) |*layer, i| {
             if (share != null and !inv.isLinear(i)) continue;
             layer.* = if (inv.isLinear(i)) .{ .linear = .{
@@ -206,6 +229,7 @@ pub const State = struct {
                 .values = try shared(&owned, device, kv_bytes),
                 .index_keys = try shared(&owned, device, index_bytes),
                 .index_values = try shared(&owned, device, index_bytes),
+                .blocks = try shared(&owned, device, attention.blockBytes(capacity)),
                 .capacity = capacity,
             } };
         }
@@ -215,7 +239,9 @@ pub const State = struct {
     /// The bytes a snapshot at `pos` holds.
     pub fn snapshotBytes(pos: u32) usize {
         const linear_layers = inv.num_layers / 4 * 3;
-        return ple.conv_state_bytes + linear_layers * (gdn.conv_state_bytes + gdn.recurrent_state_bytes) + @as(usize, pos) * per_token;
+        const block_rows = pos / 4 + pos % 4;
+        return ple.conv_state_bytes + linear_layers * (gdn.conv_state_bytes + gdn.recurrent_state_bytes) +
+            @as(usize, pos) * kv_per_token + block_rows * attention.index_row * sparse_layers;
     }
 
     /// A host copy of what carries over between calls at the current
@@ -232,9 +258,7 @@ pub const State = struct {
     pub fn snapshotInterleaved(self: *const State, gpa: std.mem.Allocator, progress: anytype) !Snapshot {
         const bytes = try gpa.alloc(u8, snapshotBytes(self.pos));
         errdefer gpa.free(bytes);
-        var w: usize = 0;
-        try self.copyPersistent(bytes, &w, .save, progress);
-        std.debug.assert(w == bytes.len);
+        try self.copyPersistent(bytes, .save, progress);
         return .{ .pos = self.pos, .history = self.ple.history, .bytes = bytes };
     }
 
@@ -247,36 +271,81 @@ pub const State = struct {
     pub fn restoreInterleaved(self: *State, snap: *const Snapshot, progress: anytype) !void {
         if (self.pos != 0) return error.StateNotFresh;
         if (snap.pos > self.capacity) return error.ContextFull;
+        if (snap.bytes.len != snapshotBytes(snap.pos)) return error.InvalidSnapshot;
         self.pos = snap.pos;
         self.ple.history = snap.history;
-        var r: usize = 0;
-        try self.copyPersistent(snap.bytes, &r, .load, progress);
-        std.debug.assert(r == snap.bytes.len);
+        try self.copyPersistent(snap.bytes, .load, progress);
     }
 
-    fn copyPersistent(self: *const State, bytes: []u8, at: *usize, dir: enum { save, load }, progress: anytype) !void {
-        const move = struct {
-            fn f(host: []u8, i: *usize, buf: []u8, d: @TypeOf(dir), hook: @TypeOf(progress)) !void {
-                const before = i.*;
-                const h = host[before..][0..buf.len];
-                if (d == .save) @memcpy(h, buf) else @memcpy(buf, h);
-                i.* += buf.len;
-                if (@TypeOf(hook) != void) try hook.afterCacheCopy(before, i.*);
+    /// Keep the mutable part of a checkpoint while this sequence appends
+    /// KV rows. At a complete block boundary all earlier keys are immutable.
+    pub fn snapshotRolling(self: *const State, gpa: std.mem.Allocator) !Snapshot {
+        var rolling = self.*;
+        rolling.pos = 0;
+        return rolling.snapshot(gpa);
+    }
+
+    /// Only for a rolling snapshot of this same sequence, after the last
+    /// decode command retires. If the checkpoint is inside a four-row
+    /// block, its unpooled keys must still be in the indexer's window.
+    pub fn rewind(self: *State, pos: u32, rolling: *const Snapshot) void {
+        std.debug.assert(rolling.pos == 0 and pos <= self.pos);
+        std.debug.assert(pos % 4 == 0 or self.pos - pos + pos % 4 <= attention.index_window);
+        self.capture = null;
+        self.pos = 0;
+        self.restore(rolling) catch unreachable;
+        self.pos = pos;
+    }
+
+    fn copyPersistent(self: *const State, bytes: []u8, dir: enum { save, load }, progress: anytype) !void {
+        var copy = struct {
+            host: []u8,
+            direction: @TypeOf(dir),
+            hook: @TypeOf(progress),
+            at: usize = 0,
+
+            pub fn transfer(c: *@This(), buffer: []u8) !void {
+                var rest = buffer;
+                while (rest.len != 0) {
+                    const before = c.at;
+                    // At 1M even a single KV head spans 512 MiB.
+                    const n = @min(rest.len, 32 << 20);
+                    const h = c.host[before..][0..n];
+                    if (c.direction == .save) @memcpy(h, rest[0..n]) else @memcpy(rest[0..n], h);
+                    c.at += n;
+                    rest = rest[n..];
+                    if (@TypeOf(c.hook) != void) try c.hook.afterCacheCopy(before, c.at);
+                }
             }
-        }.f;
-        try move(bytes, at, self.ple.conv.slice(u8)[0..ple.conv_state_bytes], dir, progress);
+        }{ .host = bytes, .direction = dir, .hook = progress };
+        try self.transferSnapshot(self.pos, &copy);
+        std.debug.assert(copy.at == bytes.len);
+    }
+
+    /// Walk the persistent bytes in one order for both host copies and
+    /// file I/O. No backing buffer needs to be as large as the snapshot.
+    pub fn transferSnapshot(self: *const State, pos: u32, stream: anytype) !void {
+        std.debug.assert(pos <= self.capacity);
+        try stream.transfer(self.ple.conv.slice(u8)[0..ple.conv_state_bytes]);
         const row = inv.head_dim * 2;
         for (&self.layers) |*layer| switch (layer.*) {
             .linear => |s| {
-                try move(bytes, at, s.conv.slice(u8)[0..gdn.conv_state_bytes], dir, progress);
-                try move(bytes, at, s.recurrent.slice(u8)[0..gdn.recurrent_state_bytes], dir, progress);
+                try stream.transfer(s.conv.slice(u8)[0..gdn.conv_state_bytes]);
+                try stream.transfer(s.recurrent.slice(u8)[0..gdn.recurrent_state_bytes]);
             },
             // Keys and values are [kv_heads, capacity, head_dim].
             .sparse => |c| {
+                if (pos == 0) continue;
                 for ([_]metal.Buffer{ c.keys, c.values }) |b| for (0..inv.num_kv_heads) |h| {
-                    try move(bytes, at, b.slice(u8)[h * c.capacity * row ..][0 .. self.pos * row], dir, progress);
+                    try stream.transfer(b.slice(u8)[h * c.capacity * row ..][0 .. pos * row]);
                 };
-                for ([_]metal.Buffer{ c.index_keys, c.index_values }) |b| try move(bytes, at, b.slice(u8)[0 .. self.pos * attention.index_dim * 2], dir, progress);
+                // Completed blocks never need their raw projections again.
+                // At most three unpooled rows can carry into a later step.
+                if (pos >= 4) try stream.transfer(c.blocks.slice(u8)[0 .. pos / 4 * attention.index_row]);
+                if (pos % 4 != 0) {
+                    const first = (pos - pos % 4) % attention.index_window;
+                    try stream.transfer(c.index_keys.slice(u8)[first * attention.index_row ..][0 .. pos % 4 * attention.index_row]);
+                }
             },
         };
     }
@@ -302,6 +371,7 @@ pub const State = struct {
                 c.values.destroy();
                 c.index_keys.destroy();
                 c.index_values.destroy();
+                c.blocks.destroy();
             },
         };
     }
@@ -424,7 +494,7 @@ pub const Model = struct {
     /// Additional streams also need to fit alongside every live cache,
     /// both versions of their rolling state and a prefill's temporary buffers.
     pub fn canCoexist(self: *const Model, device: *const metal.Device, capacity: u32) bool {
-        if (self.resident == null) return false;
+        if (self.resident == null or capacity > inv.max_context_tokens) return false;
         return device.memory.current + batchBytes(capacity, 1) <= device.recommendedWorkingSet();
     }
 
@@ -440,8 +510,16 @@ pub const Model = struct {
         var resident: u64 = self.speculative_bytes;
         for (self.weights.owned.items) |b| resident += b.length;
         if (self.resident != null) resident += lookup.bytes + State.rolling_bytes + prefill_reserve;
-        const used = resident + State.sizeFor(0) + decode_reserve;
-        return (device.recommendedWorkingSet() -| used) / State.per_token;
+        const space = device.recommendedWorkingSet() -| (resident + decode_reserve);
+        // Window allocations saturate and the last block rounds up.
+        // Use the same function as batch admission at all capacities.
+        var lo: u32 = 0;
+        var hi: u32 = inv.max_context_tokens;
+        while (lo < hi) {
+            const mid = lo + (hi - lo + 1) / 2;
+            if (State.sizeFor(mid) <= space) lo = mid else hi = mid - 1;
+        }
+        return lo;
     }
 
     /// Feeds all of `ids` but the last as generate_step does: calls of up to
@@ -462,6 +540,8 @@ pub const Model = struct {
     pub fn prefillInterleaved(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32, progress: anytype) !void {
         try self.checkPrefill(s, ids);
         if (ids.len <= 1) return;
+        const residency = s.prefillResidency(device);
+        defer if (residency) |r| r.end();
         var rest = ids;
         while (rest.len > 1) {
             const n: u32 = @intCast(@min(prefill_step, rest.len - 1));
@@ -1158,6 +1238,7 @@ fn checkGoldenBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
             c.state.deinit();
         };
         while (n < cases.len) {
+            const cursor = it;
             const entry = it.next() orelse break;
             if (entry.key_ptr.*[0] == '_') continue;
             const obj = entry.value_ptr.object;
@@ -1169,13 +1250,18 @@ fn checkGoldenBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
             c.expected = obj.get("greedy").?.array.items;
             c.digest = obj.get("logits_sha256").?.string;
             c.sha = .init(.{});
-            c.state = try model.initState(device, @intCast(ids.len + c.expected.len));
+            const capacity: u32 = @intCast(ids.len + c.expected.len);
+            if (n != 0 and !model.canCoexist(device, capacity)) {
+                it = cursor;
+                break;
+            }
+            c.state = try model.initState(device, capacity);
             errdefer c.state.deinit();
             try model.prefill(device, queue, &c.state, ids);
             c.stream = try DecodeStream.init(device, &c.state, ids[ids.len - 1]);
             n += 1;
         }
-        if (n < 2) break;
+        if (n == 0) break;
         var step: usize = 0;
         while (true) : (step += 1) {
             var batch: [max_batch]*DecodeStream = undefined;
@@ -1226,7 +1312,19 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     defer library.destroy();
     var w = try weights.Weights.upload(gpa, &device, &queue, &repo);
     defer w.deinit(gpa);
-    var model = try Model.init(&device, library, &w, &repo, @import("../state.zig").MAX_CONTEXT_TOKENS);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, parity_path, gpa, .limited(32 << 20));
+    defer gpa.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    var largest: usize = 0;
+    for (root.keys(), root.values()) |key, value| {
+        if (key[0] == '_') continue;
+        const size = value.object.get("prompt_ids").?.array.items.len + value.object.get("greedy").?.array.items.len;
+        largest = @max(largest, size);
+    }
+    try std.testing.expect(largest <= inv.max_context_tokens);
+    var model = try Model.init(&device, library, &w, &repo, @intCast(largest));
     defer model.deinit();
     std.debug.print("Qwen4 decode lookup: {s}\n", .{if (model.resident != null) "GPU" else "CPU"});
     var pool: metal.ScratchPool = .{};
@@ -1252,11 +1350,6 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     try std.testing.expect(device.memory.current < before_stops + State.rolling_bytes);
 
     try checkDecodeBatches(gpa, &model, &device, &queue, &pool, pools);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, parity_path, gpa, .limited(16 << 20));
-    defer gpa.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
-    defer parsed.deinit();
-    const root = parsed.value.object;
     const schedule = root.get("_pins").?.object.get("schedule").?.string;
     const batched = std.mem.startsWith(u8, schedule, "generate_step(prefill_step_size=2048,");
     try std.testing.expect(batched or std.mem.startsWith(u8, schedule, "every token alone (T=1)"));
@@ -1273,13 +1366,24 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
         const ids = try gpa.alloc(u32, prompt.len);
         defer gpa.free(ids);
         for (ids, prompt) |*id, t| id.* = @intCast(t.integer);
-        // 4096 spare tokens: decode must fit the reserved caches, not just
-        // the ones used.
-        var s = try model.initState(&device, @intCast(prompt.len + expected.len + 4096));
+        // Exercise spare capacity except where the golden fills the context.
+        const used = prompt.len + expected.len;
+        var s = try model.initState(&device, @intCast(@min(model.maxCapacity(&device), used + 4096)));
         defer s.deinit();
         var sha: std.crypto.hash.sha2.Sha256 = .init(.{});
         var next: u32 = undefined;
-        if (batched) try model.prefill(&device, &queue, &s, ids);
+        const b = (ids.len - 1) / snapshot_step * snapshot_step;
+        var snap: ?Snapshot = null;
+        defer if (snap) |*saved| saved.deinit(gpa);
+        if (batched) {
+            if (b != 0) {
+                try model.prefill(&device, &queue, &s, ids[0 .. b + 1]);
+                // A 1M checkpoint exceeds 20 GiB. Exercise the idle-slot
+                // path for long cases without allocating duplicate KV.
+                snap = if (b > 64 * 1024) try s.snapshotRolling(gpa) else try s.snapshot(gpa);
+            }
+            try model.prefill(&device, &queue, &s, ids[b..]);
+        }
         for (ids[if (batched) ids.len - 1 else 0 .. ids.len - 1]) |t| {
             next = try model.step(&device, &queue, &pool, &s, t);
             sha.update(s.logits.slice(u8)[0 .. inv.vocab * 2]);
@@ -1314,27 +1418,25 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
         if (logits_match) std.debug.print("{s}: {d} tokens and all logits match\n", .{ case.key_ptr.*, expected.len });
         failed = failed or !logits_match;
 
-        // Resumed from a snapshot at the prefill's last 2048-token boundary,
-        // in a fresh state of another capacity, the request gives the same
-        // logits as the cold run.
-        const b = (ids.len - 1) / snapshot_step * snapshot_step;
-        if (!batched or b == 0 or !logits_match) continue;
-        var snap = blk: {
-            var a = try model.initState(&device, @intCast(ids.len + expected.len + 4096));
-            defer a.deinit();
-            try model.prefill(&device, &queue, &a, ids[0 .. b + 1]);
-            break :blk try a.snapshot(gpa);
+        // Resume at the last 2048 boundary. For full host snapshots
+        // restore into a fresh state with different head strides.
+        if (snap == null or !logits_match) continue;
+        var fresh: ?State = null;
+        defer if (fresh) |*state| state.deinit();
+        const r = if (snap.?.pos == 0) blk: {
+            s.rewind(@intCast(b), &snap.?);
+            break :blk &s;
+        } else blk: {
+            fresh = try model.initState(&device, @intCast(@min(model.maxCapacity(&device), used + 7)));
+            try fresh.?.restore(&snap.?);
+            break :blk &fresh.?;
         };
-        defer snap.deinit(gpa);
-        var r = try model.initState(&device, @intCast(ids.len + expected.len + 7));
-        defer r.deinit();
-        try r.restore(&snap);
-        try model.prefill(&device, &queue, &r, ids[b..]);
+        try model.prefill(&device, &queue, r, ids[b..]);
         var rsha: std.crypto.hash.sha2.Sha256 = .init(.{});
-        next = try model.step(&device, &queue, &pool, &r, ids[ids.len - 1]);
+        next = try model.step(&device, &queue, &pool, r, ids[ids.len - 1]);
         rsha.update(r.logits.slice(u8)[0 .. inv.vocab * 2]);
         for (expected) |_| {
-            next = try model.step(&device, &queue, &pool, &r, next);
+            next = try model.step(&device, &queue, &pool, r, next);
             rsha.update(r.logits.slice(u8)[0 .. inv.vocab * 2]);
         }
         const rhex = std.fmt.bytesToHex(rsha.finalResult(), .lower);
@@ -1352,10 +1454,10 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     // fresh decode pools and with the warm ones; one token more is refused
     // before any cache is allocated. Only where that capacity stays small.
     const max = model.maxCapacity(&device);
+    const before_refusal = device.memory.current;
+    try std.testing.expectError(error.ContextTooLarge, model.initState(&device, @intCast(max + 1)));
+    try std.testing.expectEqual(before_refusal, device.memory.current);
     if (max <= 1 << 17) {
-        const before_refusal = device.memory.current;
-        try std.testing.expectError(error.ContextTooLarge, model.initState(&device, @intCast(max + 1)));
-        try std.testing.expectEqual(before_refusal, device.memory.current);
         const fresh = try gpa.create([2]metal.ScratchPool);
         fresh.* = .{ .{}, .{} };
         defer {
@@ -1400,11 +1502,14 @@ test "State.sizeFor counts what State.init allocates" {
         else => return err,
     };
     defer device.destroy();
-    for ([_]u32{ 1, 300 }) |capacity| {
+    for ([_]u32{ 1, 300, attention.index_window + 3 }) |capacity| {
         const before = device.memory.current;
         var s = try State.init(&device, capacity);
         defer s.deinit();
         try std.testing.expectEqual(State.sizeFor(capacity), device.memory.current - before);
     }
-    try std.testing.expectEqual(@as(u64, 25_600), State.per_token);
+    try std.testing.expectEqual(21_120, State.snapshot_per_token);
+    const n = inv.max_context_tokens;
+    try std.testing.expectEqual(State.snapshot_per_token * n, State.snapshotBytes(n) - State.snapshotBytes(0));
+    try std.testing.expectEqual(State.snapshot_per_token * snapshot_step, State.sizeFor(n) - State.sizeFor(n - snapshot_step));
 }

@@ -3,6 +3,7 @@
 //! boundary; `metal.zig` wraps it in a checked, lifetime-tracked facade.
 
 pub const Device = opaque {};
+pub const Residency = opaque {};
 pub const Queue = opaque {};
 pub const Buffer = opaque {};
 pub const Heap = opaque {};
@@ -14,6 +15,8 @@ pub extern fn prg_device_create() ?*Device;
 pub extern fn prg_device_destroy(device: *Device) void;
 pub extern fn prg_device_architecture(device: *Device, out: [*]u8, capacity: usize) usize;
 pub extern fn prg_device_recommended_working_set(device: *Device) u64;
+pub extern fn prg_residency_request(device: *Device, buffers: [*]const *Buffer, count: usize) ?*Residency;
+pub extern fn prg_residency_end(request: *Residency) void;
 
 pub extern fn prg_queue_create(device: *Device) ?*Queue;
 pub extern fn prg_queue_destroy(queue: *Queue) void;
