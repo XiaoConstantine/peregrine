@@ -1513,6 +1513,7 @@ fn checkScores(model: *const Model, device: *metal.Device, queue: *metal.Queue, 
     isolated.resident = null;
     var steps: metal.ScratchPool = .{};
     defer steps.deinit();
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
     const Case = struct { prefix: u32, suffix: u32, fork: bool = false };
     const cases = [_][]const Case{
         &.{.{ .prefix = 17, .suffix = 31 }},
@@ -1580,12 +1581,14 @@ fn checkScores(model: *const Model, device: *metal.Device, queue: *metal.Queue, 
             _ = try isolated.step(device, queue, &steps, &ref, ids[ids.len - 1]);
             try std.testing.expectEqual(ref.pos, states[i].pos);
             for (labels[i], values[i]) |id, value| {
-                const expected: f32 = @bitCast(@as(u32, ref.logits.slice(u16)[id]) << 16);
+                const bits = ref.logits.slice(u16)[id];
+                digest.update(std.mem.asBytes(&bits));
+                const expected: f32 = @bitCast(@as(u32, bits) << 16);
                 try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, expected))), @as(u64, @bitCast(value)));
             }
         }
     }
-    std.debug.print("System One: all 960 label logits match independent full-vocabulary steps\n", .{});
+    std.debug.print("System One: all 960 label logits match independent full-vocabulary steps {s}\n", .{std.fmt.bytesToHex(digest.finalResult(), .lower)});
 }
 
 // Change rows, remove and readmit streams, and keep two commands in flight.

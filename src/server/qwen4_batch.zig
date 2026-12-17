@@ -815,6 +815,20 @@ const Admission = struct {
     /// of prefill work. Submit the next group before waiting on each round.
     pub fn afterPrefillGroup(self: Admission, rows: u32, done: usize, groups: usize) !void {
         if (!self.joint) try self.job.checkConnection();
+        // A packed decision used to yield when each saved question was
+        // copied back. Schedule explicitly now that forks stay on the GPU.
+        // Short vector expert reductions take about four times as long
+        // per row as a large matrix prefill. Bound work per layer group.
+        if (self.job.decision != null) {
+            if (!self.rounds.hasStreams()) return self.rounds.drain();
+            const quantum: usize = if (rows >= 1024) 128 else 32;
+            const turns = @min(16, (rows + quantum - 1) / quantum);
+            const before = ((done - 1) * turns + groups / 2) / groups;
+            const after = (done * turns + groups / 2) / groups;
+            if (before == after) return self.rounds.drain();
+            for (before..after) |_| self.rounds.step();
+            return;
+        }
         // Give active streams a turn while the CPU prepares the next
         // chunk, including any prefix snapshot.
         if (done == groups and rows == qwen4.snapshot_step) return self.rounds.step();
