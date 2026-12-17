@@ -92,6 +92,12 @@ def mixed(max_options):
     yield document
     yield document
     yield {**document, "questions": questions(3)}
+    # Reuse a document past the last chat-cache boundary with both a
+    # shorter and a longer continuation. Then change just one prefix ID.
+    for word, n in (("paid", 101), ("paid", 102), ("sent", 103), ("paid", 104)):
+        q = questions(n)["urgent"]
+        q["instructions"] += " Check." * (n % 3 * 32)
+        yield dict(state=" order" * 2700 + " " + word, questions={"new": q})
 
 
 def burst(i, width):

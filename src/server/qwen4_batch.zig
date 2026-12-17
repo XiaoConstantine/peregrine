@@ -415,7 +415,12 @@ pub const Decision = struct {
         const first = try std.mem.concat(gpa, u32, &.{ self.prefix, self.suffixes[0][0..1] });
         defer gpa.free(first);
         const rest: u32 = @intCast(self.capacity() - first.len);
-        var seq: ?Sequence = try Sequence.startInterleaved(gpa, model, device, queue, scratch, cache, first, rest, null, progress);
+        var seq: ?Sequence = null;
+        if (@TypeOf(progress) != void and self.rewind) {
+            const engine = progress.rounds.engine;
+            seq = try engine.decision_states.document.start(engine, first, rest, scratch, progress);
+        }
+        if (seq == null) seq = try Sequence.startInterleaved(gpa, model, device, queue, scratch, cache, first, rest, null, progress);
         defer if (seq) |*s| s.deinit();
         errdefer if (seq) |*s| s.cancelHold();
         const cached = seq.?.cached;
@@ -854,6 +859,50 @@ const Admission = struct {
     }
 };
 
+/// Keep the last long decision's exact state when the next question
+/// changes. The chat cache stops at complete chunks. Replaying its tail
+/// can cost much more than copying this state, even for a 2K document.
+/// The worker owns one immutable fork. Never borrow a parked disk slot.
+const DecisionDocument = struct {
+    const Entry = struct { ids: []u32, state: qwen4.State };
+    entry: ?Entry = null,
+    limit: u32 = 0,
+
+    fn clear(self: *DecisionDocument, gpa: std.mem.Allocator) void {
+        if (self.entry) |*e| {
+            gpa.free(e.ids);
+            e.state.deinit();
+            self.entry = null;
+        }
+    }
+
+    fn start(self: *DecisionDocument, e: *Engine, first: []const u32, rest: u32, scratch: *metal.ScratchPool, progress: Admission) !?Sequence {
+        const ids = first[0 .. first.len - 1];
+        if (ids.len <= qwen4.max_segment or rest > qwen4.max_segment or first.len + rest > self.limit or e.cache.disk != null) return null;
+        // Give different question lengths the same capacity so they can
+        // fork directly. Only the prefix IDs belong to the key.
+        const capacity: u32 = @intCast(@min(self.limit, first.len + qwen4.max_segment));
+        if (self.entry) |*doc| {
+            if (std.mem.eql(u32, ids, doc.ids) and e.model.canCoexist(e.device, capacity)) {
+                var one = [1]qwen4.State{e.model.initState(e.device, capacity) catch return null};
+                errdefer one[0].deinit();
+                try e.model.forkStates(e.queue, &doc.state, &one);
+                return .{ .state = one[0], .last = first[ids.len], .cached = one[0].pos };
+            }
+            self.clear(e.gpa);
+        }
+        if (e.device.memory.current + qwen4.Model.batchBytes(capacity, 2) > e.device.recommendedWorkingSet()) return null;
+        const extra: u32 = @intCast(capacity - first.len);
+        var seq = try Sequence.startInterleaved(e.gpa, e.model, e.device, e.queue, scratch, &e.cache, first, extra, null, progress);
+        errdefer seq.deinit();
+        var saved = [1]qwen4.State{e.model.initState(e.device, capacity) catch return seq};
+        defer if (self.entry == null) saved[0].deinit();
+        try e.model.forkStates(e.queue, &seq.state, &saved);
+        self.entry = .{ .ids = e.gpa.dupe(u32, ids) catch return seq, .state = saved[0] };
+        return seq;
+    }
+};
+
 /// Short decision prefixes are off the chat model's 2048-token boundaries.
 /// Only the worker holds these states. They never enter the chat cache or
 /// go to disk. A match requires the complete prefix length as well as the
@@ -866,6 +915,7 @@ const DecisionStates = struct {
         state: qwen4.State,
     };
 
+    document: DecisionDocument = .{},
     entries: [4]?Header = @splat(null),
     limit: usize = 0,
     next: usize = 0,
@@ -874,7 +924,23 @@ const DecisionStates = struct {
     shared_rows: usize = 0,
     streak: usize = 0,
 
-    fn clear(self: *DecisionStates) void {
+    /// Called once at startup. Allow for page rounding of individual
+    /// allocations, including the key retained alongside a document.
+    fn reserve(self: *DecisionStates, spare: u64, budget: usize, context: usize) u64 {
+        if (budget < qwen4.snapshot_step) return 0;
+        const bytes = std.mem.alignForward(u64, qwen4.State.sizeFor(capacity), 8 << 20);
+        self.limit = @min(self.entries.len, spare / bytes);
+        const reserved = self.limit * bytes;
+        const positions: u32 = @intCast(@min(context, budget, 24 * 1024));
+        if (positions <= qwen4.max_segment) return reserved;
+        const extra = std.mem.alignForward(u64, qwen4.State.sizeFor(positions) + @sizeOf(u32) * positions, 8 << 20);
+        if (extra > spare - reserved) return reserved;
+        self.document.limit = positions;
+        return reserved + extra;
+    }
+
+    fn clear(self: *DecisionStates, gpa: std.mem.Allocator) void {
+        self.document.clear(gpa);
         for (&self.entries) |*entry| if (entry.*) |*h| {
             h.state.deinit();
             entry.* = null;
@@ -977,13 +1043,9 @@ pub const Engine = struct {
     }
 
     /// Only memory left after sizing chat, scratch and the answer cache.
-    /// Allow for Metal rounding individual allocations to page boundaries.
-    pub fn reserveDecisionStates(self: *Engine, spare: u64) usize {
-        const bytes = std.mem.alignForward(u64, qwen4.State.sizeFor(DecisionStates.capacity), 8 << 20);
-        if (self.cache.budget < qwen4.snapshot_step or self.model.segmentLimit(17) == 0) return 0;
-        const states = &self.decision_states;
-        states.limit = @min(states.entries.len, spare / bytes);
-        return states.limit * bytes;
+    pub fn reserveDecisionStates(self: *Engine, spare: u64, document_limit: usize) usize {
+        if (self.model.segmentLimit(17) == 0) return 0;
+        return self.decision_states.reserve(spare, self.cache.budget, document_limit);
     }
 
     pub fn limit(self: *const Engine) usize {
@@ -1040,7 +1102,7 @@ pub const Engine = struct {
             // Cached scratch must never delay a request or reduce the
             // capacity of an otherwise idle server.
             scratch.deinit();
-            self.decision_states.clear();
+            self.decision_states.clear(self.gpa);
             if (busy and capacity <= self.model.maxCapacity(self.device) and !self.canAdmit(capacity)) return null;
         }
         self.head = job.next;
@@ -1294,7 +1356,7 @@ pub const Engine = struct {
         // prefill can reuse these buffers, after the last group completes.
         var scratch: metal.ScratchPool = .{};
         defer scratch.deinit();
-        defer self.decision_states.clear();
+        defer self.decision_states.clear(self.gpa);
         // The single steps that end decision questions.
         var steps: metal.ScratchPool = .{};
         defer steps.deinit();
@@ -1481,6 +1543,30 @@ test "PrefixCache returns the longest continued prefix and evicts the least rece
     try std.testing.expectEqual(@as(u32, 2), cache.lookup(&.{ 1, 2, 3 }).?.pos);
     try std.testing.expect(cache.lookup(&.{ 5, 6, 7, 9 }) == null);
     try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+}
+
+test "System One retains only states that fit after all other reservations" {
+    const plenty = 2 << 30;
+    var off: DecisionStates = .{};
+    try std.testing.expectEqual(0, off.reserve(plenty, 1, 65536));
+    try std.testing.expectEqual(0, off.reserve(1, 65536, 65536));
+    try std.testing.expectEqual(0, off.limit);
+    try std.testing.expectEqual(0, off.document.limit);
+
+    var full: DecisionStates = .{};
+    const total = full.reserve(plenty, 65536, 65536);
+    try std.testing.expectEqual(full.entries.len, full.limit);
+    try std.testing.expectEqual(24 * 1024, full.document.limit);
+    var short: DecisionStates = .{};
+    const headers = short.reserve(total - 1, 65536, 65536);
+    try std.testing.expectEqual(0, short.document.limit);
+    try std.testing.expect(total >= headers + qwen4.State.sizeFor(full.document.limit));
+    var disk: DecisionStates = .{};
+    try std.testing.expectEqual(headers, disk.reserve(plenty, 65536, 0));
+    try std.testing.expectEqual(0, disk.document.limit);
+    var small: DecisionStates = .{};
+    try std.testing.expect(small.reserve(total, 4096, 8192) <= total);
+    try std.testing.expectEqual(4096, small.document.limit);
 }
 
 test "Qwen4 cache charges each recurrent copy and the staged shared header" {
