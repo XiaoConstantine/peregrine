@@ -1259,35 +1259,21 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
         ws.finishStage();
         if (mode != .batch) if (s.capture) |tap| try tap.collect(ws, i, x, s.pos, rows);
         if (mode == .prefill and lengths.len != 0 and !inv.isLinear(i)) {
-            // Every segment keeps its own RoPE offset, causal attention
-            // history and MLX projection route.
-            var offset: u32 = 0;
+            // Shared projections, but never share a cache, RoPE offset
+            // or attention reduction between unrelated prompts.
+            var streams: [2 * max_segments]attention.Stream = undefined;
             var index: usize = 0;
             var consumed: u32 = 0;
-            for (lengths) |part| {
-                const n = part.rows;
+            for (lengths, 0..) |part, j| {
                 const lane = lanes[index];
-                const pos = lane.src.pos + consumed;
-                const cache = lane.src.layers[i].sparse;
-                const input = try ws.scratch(n * inv.hidden * 2);
-                try attention.copyRows(ws, p.attention, x, input, inv.hidden, n, offset, inv.hidden, inv.hidden, 0);
-                ws.barrier();
-                if (i == last) {
-                    try attention.encodeCacheSegment(ws, p.attention, &layer.mixer.sparse, cache, pos, part, input);
-                } else {
-                    const out = try ws.scratch(n * inv.hidden * 2);
-                    try attention.encodeSegment(ws, p.attention, &layer.mixer.sparse, cache, pos, part, input, out);
-                    ws.barrier();
-                    try attention.copyRows(ws, p.attention, out, y, inv.hidden, n, 0, inv.hidden, inv.hidden, offset);
-                }
-                ws.finishStage();
-                offset += n * inv.hidden;
-                consumed += n;
+                streams[j] = .{ .cache = lane.src.layers[i].sparse, .pos = lane.src.pos + consumed };
+                consumed += part.rows;
                 if (consumed == lane.rows) {
                     consumed = 0;
                     index += 1;
                 }
             }
+            try attention.encodeSegments(ws, p.attention, &layer.mixer.sparse, streams[0..lengths.len], lengths, rows, x, if (i == last) null else y);
             if (i == last) return;
         } else if (mode == .prefill and i == last) {
             // The next step consumes only the caches. The last attention

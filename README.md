@@ -137,6 +137,42 @@ directly, without the stock one, which you can delete from the Hugging Face
 cache to free 31 GB if you only serve yev3. Other flags go to
 `scripts/run-qwen4`.
 
+The server groups compatible questions and queued requests into idle GPU
+slots on M5 Ultra. Each keeps its own attention history, projection
+reductions, option order and calibration. The input token count always
+charges the state once and every question, including repeats.
+
+With spare memory, the server keeps up to 128 answers in RAM (up to 256 KiB
+of rendered text per answer). A hit requires the same rendered state,
+question, label IDs and temperature. Renaming a question can reuse its
+answer. Changing one question recomputes just that question. On M5 Ultra,
+the worker can also keep four short prefix states and one document state up
+to 24,576 tokens, including room for the question. It skips the document
+state when the SSD tier is active. These decision states stay separate from
+chat checkpoints. Use `--prefix-cache-tokens 1` to disable cross-request
+reuse. The server sizes these caches from memory left after reserving room
+for inference and chat snapshots.
+
+To check the endpoint, start a separate reference server with
+`PEREGRINE_QWEN4_CPU_LOOKUP=1`, `--qwen4-max-batch 1` and
+`--prefix-cache-tokens 1`. Run `scripts/check-systemone --record /tmp/answers.json`.
+Restart with the same model and normal options and run
+`scripts/check-systemone --reference /tmp/answers.json`. Add `--plain`
+to both checks for the stock model. Use `--port` to select a local port.
+
+For throughput, record a separate reference on the serial server with
+`scripts/check-systemone --throughput fresh --record /tmp/tickets.json`.
+On a fresh server for **each** measurement, run one of the commands below.
+The test warms 16 tickets and times three rounds of 128 HTTP requests per
+mix, with 16 clients. It counts only byte-identical responses and fails on
+any error. `fresh` sends new tickets throughout. `reuse` varies the number
+drawn from the warm set.
+
+```sh
+scripts/check-systemone --throughput fresh --reference /tmp/tickets.json
+scripts/check-systemone --throughput reuse --reference /tmp/tickets.json
+```
+
 ## Model Download
 
 Peregrine does not download model files itself. Use the Hugging Face CLI once,

@@ -355,11 +355,6 @@ pub const Segment = struct {
     pub fn whole(rows: u32) Segment {
         return .{ .rows = rows, .original = rows };
     }
-
-    pub fn project(self: Segment, ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, y: metal.Buffer) !void {
-        if (self.rows == self.original) return encodeRows(ws, p, q, x, self.rows, y);
-        return encodeSegments(ws, p, q, x, self.rows, y, &.{self});
-    }
 };
 
 /// Each independent prompt must use its own MLX split-K reduction. Merge

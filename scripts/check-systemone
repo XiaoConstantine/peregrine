@@ -4,10 +4,12 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 import json
 from math import isclose
 from pathlib import Path
+from random import Random
+from statistics import median
 import socket
 import struct
 from threading import Barrier
@@ -106,16 +108,90 @@ def burst(i, width):
             for n in range(width)]
 
 
+def ticket(i):
+    """One of 400 distinct, reproducible support tickets."""
+    group, item = divmod(i - 16, 128) if i >= 16 else (999, i)
+    key = f"{group:03}-{item:03}"
+    rng = Random(f"decision-1217-{key}")
+    words = ("order refund charged twice shipping delayed login failed app invoice customer account "
+             "payment card support ticket update error warehouse tracking number address").split()
+    state = f"case {key}: " + " ".join(rng.choice(words) for _ in range(60))
+    question = {"type": "choice", "instructions": "Which team should handle ticket aspect 0?",
+                "criteria": {"billing": "Payments and refunds", "shipping": "Delivery", "technical": "App and login"}}
+    return {"state": state, "questions": {"q0": question}}
+
+
+def throughput(args):
+    """Use fresh HTTP connections, 16 clients and three rounds of eight waves."""
+    bodies = [ticket(i) for i in range(400)]
+    if args.record:
+        digests = [post(args.port, b) for b in bodies]
+        args.record.write_text(json.dumps(digests, indent=2) + "\n")
+        print("Recorded 400 serial decisions")
+        return
+    expected = json.loads(args.reference.read_text())
+    if not isinstance(expected, list) or len(expected) != len(bodies):
+        raise RuntimeError("expected a 400-ticket throughput reference")
+
+    def wave_series(ids):
+        barrier = Barrier(16, timeout=180)
+
+        def client(indices):
+            results = []
+            for i in indices:
+                barrier.wait()
+                start = perf_counter()
+                try:
+                    digest = post(args.port, bodies[i])
+                except (RuntimeError, OSError, ValueError, KeyError, HTTPException) as exc:
+                    print(f"ticket {i} failed with {exc}")
+                    digest = None
+                results.append((start, perf_counter(), digest == expected[i]))
+            return results
+
+        with ThreadPoolExecutor(16) as pool:
+            observations = [r for client_results in pool.map(client, [ids[i::16] for i in range(16)])
+                            for r in client_results]
+        wall = max(b for _, b, _ in observations) - min(a for a, _, _ in observations)
+        good = sum(ok for _, _, ok in observations)
+        return good / wall, len(ids) - good
+
+    warm = list(range(16))
+    _, failures = wave_series(warm)
+    fresh = iter(range(16, 400))
+    for count in ((128,) if args.throughput == "fresh" else (64, 13, 1, 0)):
+        rates = []
+        for turn in range(3):
+            new = set(Random(f"absolute-128-{count}-{turn}").sample(range(128), count))
+            ids = [next(fresh) if i in new else warm[i % 16] for i in range(128)]
+            rate, errors = wave_series(ids)
+            rates.append(rate)
+            failures += errors
+        runs = ", ".join(f"{x:.2f}" for x in rates)
+        print(f"{count:3} fresh and {128 - count:3} repeated per 128, "
+              f"median {median(rates):.2f} verified requests/s ({runs})")
+    if failures:
+        raise RuntimeError(f"{failures} failed or mismatched HTTP responses")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--width", type=int, default=8)
+    p.add_argument("--throughput", choices=["fresh", "reuse"],
+                   help="measure 16 concurrent clients with a separate 400-ticket reference")
+    p.add_argument("--width", type=int, help="concurrent clients for correctness cases (default 8)")
     p.add_argument("--plain", action="store_true", help="exercise all 52 plain-format choice labels")
     p.add_argument("--stress", type=int, default=0, help="extra unique requests with 1–16 questions")
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--record", type=Path, help="serial reference file for this model")
     mode.add_argument("--reference", type=Path, help="compare with a recorded serial run")
     args = p.parse_args()
+    if args.throughput:
+        if args.stress or args.width is not None or args.plain:
+            p.error("--throughput has fixed cases, omit --width, --plain and --stress")
+        return throughput(args)
+    if args.width is None:
+        args.width = 8
     if not 2 <= args.width <= 32 or args.stress < 0:
         p.error("use a width of 2–32 and a nonnegative stress count")
     start = perf_counter()

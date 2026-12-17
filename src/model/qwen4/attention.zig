@@ -722,66 +722,95 @@ fn finishBlocks(ws: *metal.Workspace, p: Pipelines, cache: Cache, pos: u32, rows
 
 /// The final prefill layer also needs the completed block keys.
 pub fn encodeCacheRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, rows: u32, x: metal.Buffer) !void {
-    return encodeCacheSegment(ws, p, sa, cache, pos, .whole(rows), x);
+    return encodeSegments(ws, p, sa, &.{.{ .cache = cache, .pos = pos }}, &.{}, rows, x, null);
 }
 
-pub fn encodeCacheSegment(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, part: linear.Segment, x: metal.Buffer) !void {
-    const rows = part.rows;
-    _ = try prepareRows(ws, p, sa, cache, pos, part, x, null);
-    ws.barrier();
-    try finishBlocks(ws, p, cache, pos, rows);
+pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, rows: u32, x: metal.Buffer, y: metal.Buffer) !void {
+    if (rows == 1) return encode(ws, p, sa, cache, pos, x, y);
+    return encodeSegments(ws, p, sa, &.{.{ .cache = cache, .pos = pos }}, &.{}, rows, x, y);
 }
 
-/// The cache writes are identical with or without the parallel queries.
-/// The caller finishes RoPE on the pooled keys after a barrier.
-fn prepareRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, part: linear.Segment, x: metal.Buffer, queries: ?struct { qg: metal.Buffer, q: metal.Buffer }) !metal.Buffer {
-    const rows = part.rows;
+const Projections = struct {
+    qg: ?metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    iqk: metal.Buffer,
+};
+
+/// Merge only projections that agree on the original MLX kernel and
+/// split-K count. Each segment attends separately in the original order.
+/// In particular a suffix sees the keys written by its own prefix.
+pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, streams: []const Stream, parts: []const linear.Segment, rows: u32, x: metal.Buffer, y: ?metal.Buffer) !void {
+    if (streams.len != @max(1, parts.len)) return error.InvalidBatch;
     if (sa.q_proj.out_dim != heads * head_dim * 2 or sa.k_proj.out_dim != kv_heads * head_dim or
         sa.index_qk_proj.out_dim != (index_heads + 1) * index_dim or sa.o_proj.in_dim != heads * head_dim)
         return error.InvalidAttention;
+    const qg = if (y != null) try ws.scratch(rows * heads * head_dim * 4) else null;
+    const projections: Projections = .{
+        .qg = qg,
+        .k = try ws.scratch(rows * kv_heads * head_dim * 2),
+        .v = try ws.scratch(rows * kv_heads * head_dim * 2),
+        .iqk = try ws.scratch(rows * (index_heads + 1) * index_dim * 2),
+    };
+    if (qg) |q| try linear.encodeSegments(ws, p.linear, sa.q_proj, x, rows, q, parts);
+    try linear.encodeSegments(ws, p.linear, sa.k_proj, x, rows, projections.k, parts);
+    try linear.encodeSegments(ws, p.linear, sa.v_proj, x, rows, projections.v, parts);
+    try linear.encodeSegments(ws, p.linear, sa.index_qk_proj, x, rows, projections.iqk, parts);
+    ws.barrier();
+    const combined = if (streams.len > 1 and y != null) try ws.scratch(rows * heads * head_dim * 2) else null;
+    var gated: metal.Buffer = undefined;
+    var start: u32 = 0;
+    for (streams, 0..) |stream, j| {
+        const part: linear.Segment = if (parts.len == 0) .whole(rows) else parts[j];
+        if (y != null) {
+            gated = try attendSegment(ws, p, sa, stream.cache, stream.pos, part, projections, start, combined);
+        } else {
+            try prepareRows(ws, p, sa, stream.cache, stream.pos, part.rows, projections, start, null);
+            ws.barrier();
+            try finishBlocks(ws, p, stream.cache, stream.pos, part.rows);
+            ws.barrier();
+        }
+        start += part.rows;
+    }
+    if (y) |out| try linear.encodeSegments(ws, p.linear, sa.o_proj, gated, rows, out, parts);
+}
+
+/// Prepare one stream's rotated keys and optional queries. Offsets into
+/// the projections are relative to the group, offsets into KV are local.
+fn prepareRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, rows: u32, proj: Projections, offset: u32, queries: ?metal.Buffer) !void {
     if (pos + rows > cache.capacity) return error.ContextFull;
     if (!cache.fits() or rows > index_window - 3) return error.InputBufferTooSmall;
 
     const kv_stride = cache.capacity * head_dim;
-    const k = try ws.scratch(rows * kv_heads * head_dim * 2);
-    const v = try ws.scratch(rows * kv_heads * head_dim * 2);
-    const iqk = try ws.scratch(rows * (index_heads + 1) * index_dim * 2);
+    const k = proj.k;
+    const v = proj.v;
+    const iqk = proj.iqk;
     const pooled = try ws.scratch(rows * index_dim * 2);
-
-    if (queries) |b| try part.project(ws, p.linear, sa.q_proj, x, b.qg);
-    try part.project(ws, p.linear, sa.k_proj, x, k);
-    try part.project(ws, p.linear, sa.v_proj, x, v);
-    try part.project(ws, p.linear, sa.index_qk_proj, x, iqk);
-    ws.barrier();
-    if (queries) |b| try rmsRows(ws, p, b.qg, sa.q_norm, b.q, head_dim, rows * heads, 2 * head_dim, head_dim, 0, 0);
+    const kv_base = offset * kv_heads * head_dim;
+    const index_base = offset * (index_heads + 1) * index_dim;
+    if (queries) |b| try rmsRows(ws, p, proj.qg.?, sa.q_norm, b, head_dim, rows * heads, 2 * head_dim, head_dim, 0, offset * heads * 2 * head_dim);
     for (0..kv_heads) |h| {
         // KV head h of each row into the cache rows pos.. of head h.
         const g: u32 = @intCast(h);
-        try rmsRows(ws, p, k, sa.k_norm, cache.keys, head_dim, rows, kv_heads * head_dim, head_dim, g * kv_stride + pos * head_dim, g * head_dim);
-        try copyRows(ws, p, v, cache.values, head_dim, rows, g * head_dim, kv_heads * head_dim, head_dim, g * kv_stride + pos * head_dim);
+        try rmsRows(ws, p, k, sa.k_norm, cache.keys, head_dim, rows, kv_heads * head_dim, head_dim, g * kv_stride + pos * head_dim, kv_base + g * head_dim);
+        try copyRows(ws, p, v, cache.values, head_dim, rows, kv_base + g * head_dim, kv_heads * head_dim, head_dim, g * kv_stride + pos * head_dim);
     }
     const start = pos % index_window;
     const n = @min(rows, index_window - start);
     const stride = (index_heads + 1) * index_dim;
-    try copyRows(ws, p, iqk, cache.index_keys, index_dim, n, index_heads * index_dim, stride, index_dim, start * index_dim);
-    if (n < rows) try copyRows(ws, p, iqk, cache.index_keys, index_dim, rows - n, n * stride + index_heads * index_dim, stride, index_dim, 0);
+    try copyRows(ws, p, iqk, cache.index_keys, index_dim, n, index_base + index_heads * index_dim, stride, index_dim, start * index_dim);
+    if (n < rows) try copyRows(ws, p, iqk, cache.index_keys, index_dim, rows - n, index_base + n * stride + index_heads * index_dim, stride, index_dim, 0);
     ws.barrier();
-    if (queries) |b| try ropeRows(ws, p, b.q, @intCast(pos), head_dim, 0, rows * heads, heads);
+    if (queries) |b| try ropeRows(ws, p, b, @intCast(pos), head_dim, 0, rows * heads, heads);
     for (0..kv_heads) |g| try ropeRows(ws, p, cache.keys, @intCast(pos), head_dim, @as(u32, @intCast(g)) * kv_stride + pos * head_dim, rows, 1);
     try ws.cmd.dispatch1D(p.pool, &.{ cache.index_keys, pooled, try ws.valueBuf(i32, @intCast(pos)), try ws.u32buf(rows) }, rows * index_dim);
     ws.barrier();
     // Block keys: the window ending at each row, roped at its first token.
     try rmsRows(ws, p, pooled, sa.index_k_norm, cache.index_values, index_dim, rows, index_dim, index_dim, pooledStart(pos, rows) * index_dim, 0);
-    return iqk;
 }
 
-pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, rows: u32, x: metal.Buffer, y: metal.Buffer) !void {
-    return encodeSegment(ws, p, sa, cache, pos, .whole(rows), x, y);
-}
-
-pub fn encodeSegment(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, part: linear.Segment, x: metal.Buffer, y: metal.Buffer) !void {
+fn attendSegment(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, part: linear.Segment, proj: Projections, start: u32, combined: ?metal.Buffer) !metal.Buffer {
     const rows = part.rows;
-    if (rows == 1) return encode(ws, p, sa, cache, pos, x, y);
     const kind = rowsRoute(p, pos, rows) orelse return error.AttentionRouteNotPorted;
     // Keep the complete softmax and V reduction widths when building a
     // reusable header. The uncomputed future rows are zero and masked.
@@ -790,13 +819,12 @@ pub fn encodeSegment(ws: *metal.Workspace, p: Pipelines, sa: *const weights.Spar
     if (keys > pos + rows and kind != .unfused) return error.InvalidBatch;
     const kv_stride = cache.capacity * head_dim;
     const width = heads * head_dim;
-    const qg = try ws.scratch(rows * width * 2 * 2);
+    const qg = proj.qg.?;
     const q = try ws.scratch(rows * width * 2);
-    const iqk = try prepareRows(ws, p, sa, cache, pos, part, x, .{ .qg = qg, .q = q });
+    try prepareRows(ws, p, sa, cache, pos, rows, proj, start, q);
+    const iqk = proj.iqk;
     const attn = try ws.scratch(rows * width * 2);
-    // SDPA vector includes the gate. Elsewhere q is dead after attention
-    // and its storage holds the gated result.
-    const gated = if (kind == .vector) attn else q;
+    const gated = combined orelse if (kind == .vector) attn else q;
     switch (kind) {
         .sparse => {
             // MLX's indexer for every row, as decode's: the query normed
@@ -812,7 +840,7 @@ pub fn encodeSegment(ws: *metal.Workspace, p: Pipelines, sa: *const weights.Spar
             const picked = try ws.scratch(rows * sparse_stride * 4);
             for (0..index_heads) |h| {
                 const off: u32 = @intCast(h * index_dim);
-                try rmsRows(ws, p, iqk, sa.index_q_norm, iq, index_dim, rows, (index_heads + 1) * index_dim, index_heads * index_dim, off, off);
+                try rmsRows(ws, p, iqk, sa.index_q_norm, iq, index_dim, rows, (index_heads + 1) * index_dim, index_heads * index_dim, off, start * (index_heads + 1) * index_dim + off);
             }
             ws.barrier();
             try ropeRows(ws, p, iq, @intCast(pos), index_dim, 0, rows * index_heads, index_heads);
@@ -860,11 +888,11 @@ pub fn encodeSegment(ws: *metal.Workspace, p: Pipelines, sa: *const weights.Spar
             };
             try ws.cmd.dispatchThreadgroups3D(pipeline, &bindings, .{ .x = @intCast(params.nq), .y = heads, .z = 1 }, .{ .x = 32, .y = 4, .z = 2 });
         },
-        .vector => try ws.cmd.dispatch1DWithThreadgroup(p.sdpa, &.{
-            q,                                      cache.keys,                           cache.values,             attn,
+        .vector => try gpu.dispatchRow(ws, p.sdpa, start, &.{
+            q,                                      cache.keys,                           cache.values,             gated,
             try ws.valueBuf(i32, heads / kv_heads), try ws.valueBuf(i32, @intCast(keys)), try ws.u32buf(kv_stride), try ws.f32buf(1.0 / 16.0),
             qg,
-        }, rows * heads * 1024, 1024),
+        }, &.{ 0, 0, 0, width * 2, 0, 0, 0, 0, width * 4 }, rows * heads * 1024, 1024),
         .unfused => {
             // scores [16, rows, keys] = (q / 16) kᵀ; causal mask; softmax
             // over keys; attn [rows, 16, 256] = probs v.
@@ -915,11 +943,11 @@ pub fn encodeSegment(ws: *metal.Workspace, p: Pipelines, sa: *const weights.Spar
     // depends on the normalization at the end of prepareRows.
     ws.barrier();
     if (kind != .vector) {
-        try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ attn, qg, gated, try ws.u32buf(rows * width) }, rows * width, 256);
+        try gpu.dispatchRow(ws, p.gate, start, &.{ attn, qg, gated, try ws.u32buf(rows * width) }, &.{ 0, width * 4, width * 2, 0 }, rows * width, 256);
     }
     if (kind != .sparse) try finishBlocks(ws, p, cache, pos, rows);
     ws.barrier();
-    try part.project(ws, p.linear, sa.o_proj, gated, y);
+    return gated;
 }
 
 test "decode attention takes MLX's route for each GPU class" {
