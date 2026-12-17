@@ -373,15 +373,15 @@ pub fn copyRows(ws: *metal.Workspace, p: Pipelines, src: metal.Buffer, dst: meta
 /// y[2048] = attention(x[2048]) for the token at position `pos`, which the
 /// caches hold `pos` tokens before. Writes row `pos` of every cache.
 pub fn encode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, x: metal.Buffer, y: metal.Buffer) !void {
-    return encodeBatch(ws, p, sa, &.{.{ .cache = cache, .pos = pos }}, x, y);
+    return encodeBatch(ws, p, sa, &.{.{ .cache = cache, .pos = pos }}, x, y, null);
 }
 
 pub const Stream = struct { cache: Cache, pos: u32 };
 
 /// Share the five dense projections. Every stream still gets the exact
 /// attention route (including sparse selection) for its own prefix.
-pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer) !void {
-    return encodeDecode(ws, p, sa, streams, x, y, false, null);
+pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer, prep: ?*const Inputs) !void {
+    return encodeDecode(ws, p, sa, streams, x, y, false, prep);
 }
 
 pub fn encodeChain(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, count: u32, x: metal.Buffer, y: metal.Buffer, prep: ?*const Inputs) !void {

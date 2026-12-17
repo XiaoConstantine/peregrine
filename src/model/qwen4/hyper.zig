@@ -4,6 +4,7 @@
 //! `encodeInject` adds the block output back to every stream. Over several
 //! rows MLX computes each row as for one, except the two projections.
 
+const Inputs = @import("prepared.zig").Inputs;
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
 const weights = @import("weights.zig");
@@ -88,16 +89,17 @@ pub fn encodeMix(
     inject: ?metal.Buffer,
     previous: ?Residual,
 ) !void {
-    return encodeMixImpl(ws, p, hc, rows, hyper, mixed, inject, previous, rows == 1);
+    return encode(ws, p, hc, rows, hyper, mixed, inject, previous, .sequence);
 }
 
 /// Independent sequences follow the one-token mixer's QMV reductions.
 pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, hc: *const weights.HyperConnection, rows: u32, hyper: metal.Buffer, mixed: metal.Buffer, inject: ?metal.Buffer, previous: ?Residual) !void {
-    if (rows > gpu.max_batch) return error.InvalidBatch;
-    return encodeMixImpl(ws, p, hc, rows, hyper, mixed, inject, previous, true);
+    return encode(ws, p, hc, rows, hyper, mixed, inject, previous, .{ .batch = null });
 }
 
-fn encodeMixImpl(
+pub const Mode = union(enum) { sequence, batch: ?*const Inputs };
+
+pub fn encode(
     ws: *metal.Workspace,
     p: Pipelines,
     hc: *const weights.HyperConnection,
@@ -106,8 +108,10 @@ fn encodeMixImpl(
     mixed: metal.Buffer,
     inject: ?metal.Buffer,
     previous: ?Residual,
-    decode: bool,
+    mode: Mode,
 ) !void {
+    if (mode == .batch and rows > gpu.max_batch) return error.InvalidBatch;
+    const decode = mode == .batch or rows == 1;
     const inject_rows: u32 = if (inject != null) streams else 0;
     if (hc.down.out_dim != rank + inject_rows or rows == 0) return error.InvalidHyperConnection;
     if (hyper.length < rows * width * 2) return error.InputBufferTooSmall;
@@ -127,10 +131,21 @@ fn encodeMixImpl(
         u.in_dim == rank and u.out_dim == width and d.experts == 1 and u.experts == 1)
     {
         const act = try ws.scratch(rows * rank * 2);
-        // Share the input across more outputs once there are enough
-        // tokens to occupy the GPU. Both 256 and 260 divide by four.
-        const shift: u2 = if (rows == 1) 0 else if (rows <= 4) 1 else 2;
-        try gpu.dispatchRows(ws, p.down[shift], &.{ d.weight, d.scales, d.biases, normed, act, inject orelse act }, (d.out_dim >> shift) * 512, 512, rows);
+        if (mode == .batch and mode.batch != null and rows >= 64) {
+            // Share each 8192-wide input across the 256 or 260 outputs.
+            const prep = mode.batch.?;
+            const down = try ws.scratch(rows * d.out_dim * 2);
+            const packed_x = try prep.prepareDense(ws, normed, rows, width);
+            ws.barrier();
+            try prep.project(ws, d, packed_x, rows, down, false);
+            ws.barrier();
+            try applyGate(ws, p, d.out_dim, down, act, inject, rows);
+        } else {
+            // Share the input across more outputs once there are enough
+            // tokens to occupy the GPU. Both 256 and 260 divide by four.
+            const shift: u2 = if (rows == 1) 0 else if (rows <= 4) 1 else 2;
+            try gpu.dispatchRows(ws, p.down[shift], &.{ d.weight, d.scales, d.biases, normed, act, inject orelse act }, (d.out_dim >> shift) * 512, 512, rows);
+        }
         ws.barrier();
         // Mix at most four tokens so all gates fit in one SIMD group.
         const tile = if (rows >= 4) @min(4, (rows + 1) / 2) else 1;
@@ -144,12 +159,16 @@ fn encodeMixImpl(
     const up = try ws.scratch(rows * width * 2);
     try linear.encodeRows(ws, p.linear, hc.down, normed, rows, down);
     ws.barrier();
-    // Without inject rows no gate thread writes buffer 2; `act` fills the slot.
-    try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ down, act, inject orelse act, try ws.u32buf(hc.down.out_dim), try ws.u32buf(rows * hc.down.out_dim) }, rows * hc.down.out_dim, 256);
+    try applyGate(ws, p, d.out_dim, down, act, inject, rows);
     ws.barrier();
     try linear.encodeRows(ws, p.linear, hc.up, act, rows, up);
     ws.barrier();
     try ws.cmd.dispatch1DWithThreadgroup(p.mix, &.{ up, normed, mixed, try ws.u32buf(rows * hidden) }, rows * hidden, 256);
+}
+
+fn applyGate(ws: *metal.Workspace, p: Pipelines, cols: u32, down: metal.Buffer, act: metal.Buffer, inject: ?metal.Buffer, rows: u32) !void {
+    // Without inject rows no gate thread writes buffer 2.
+    try ws.cmd.dispatch1DWithThreadgroup(p.gate, &.{ down, act, inject orelse act, try ws.u32buf(cols), try ws.u32buf(rows * cols) }, rows * cols, 256);
 }
 
 /// hyper[r, s, :] += inject[r, s] * y[r, :].
@@ -219,11 +238,13 @@ test "hyper-connection mix and inject match mlx-lm bit for bit" {
         @memcpy(want_mix[i * hidden ..][0..hidden], mixed.slice(u16));
         @memcpy(want_gate[i * streams ..][0..streams], inject.slice(u16));
     }
+    var prepared = try Inputs.init(&device, library, &queue);
+    defer prepared.deinit();
     for (2..gpu.max_batch + 1) |n| {
         @memset(mixes.slice(u16), 0x7fff);
         @memset(gates.slice(u16), 0x7fff);
         var parallel = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-        try encodeBatch(&parallel, p, &hc, @intCast(n), batch, mixes, gates, null);
+        try encode(&parallel, p, &hc, @intCast(n), batch, mixes, gates, null, .{ .batch = &prepared });
         try parallel.commitAndWait();
         try std.testing.expectEqualSlices(u16, want_mix[0 .. n * hidden], mixes.slice(u16)[0 .. n * hidden]);
         try std.testing.expectEqualSlices(u16, want_gate[0 .. n * streams], gates.slice(u16)[0 .. n * streams]);

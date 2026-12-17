@@ -39,8 +39,9 @@ To spill evicted prefixes to SSD, set --prefix-cache-dir DIR to an existing
 writable directory. --prefix-cache-disk-gib N sets its quota (default 32 GiB).
 
 On M5 Ultra the server batches up to eight streams by default when the input
-tables fit on the GPU. Use --qwen4-max-batch N (1 to 32) for a fixed limit.
-Larger batches can serve more tokens per second while slowing each stream.
+tables fit on the GPU. Use --qwen4-max-batch N (1 to 128) for a fixed limit.
+Above 32 streams, also raise --max-active-connections. Larger batches can
+serve more tokens per second while slowing each stream.
 Set PEREGRINE_QWEN4_CPU_LOOKUP=1 for serial CPU lookup.
 For single-stream speculation on the native M5 Ultra GPU path, add
 --dflash-dir /absolute/path/to/the/Inco/DFlash2/snapshot.
@@ -51,7 +52,7 @@ one warmup per length, followed by RUNS timed samples (default 5 at 128,
 512, 2048 and 8192 rows). The final prompt token starts a separate
 128-token decode benchmark, run both step by step and pipelined.
 Use --prompt-file to tokenize a local UTF-8 file without a chat template.
-With --batch N, measure 1 to 32 independent GPU decode streams with distinct
+With --batch N, measure 1 to 128 independent GPU decode streams with distinct
 synthetic prompts and check their tokens and final logits against serial runs.
 EOF
 }
@@ -155,7 +156,7 @@ main() {
         ;;
       --batch)
         [[ "$action" == bench ]] || die "--batch applies only to bench"
-        [[ $# -ge 2 && "$2" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || die "--batch expects a width from 1 to 32"
+        [[ $# -ge 2 && "$2" =~ ^([1-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$ ]] || die "--batch expects a width from 1 to 128"
         batch="$2"
         shift 2
         ;;

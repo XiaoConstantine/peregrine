@@ -44,16 +44,17 @@ kernel void verify_prepare_wide(
     device VerifyInput *dst [[buffer(1)]],
     constant uint &width [[buffer(2)]],
     constant uint &count [[buffer(3)]],
-    uint slot [[threadgroup_position_in_grid]],
+    uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
+    const uint slot = group.x, token = group.y * 32 + lane;
     // Duplicate a valid row for padding. No padded output is stored.
-    x += min(lane, count - 1) * width + slot * 16;
-    dst += slot;
+    x += min(token, count - 1) * width + slot * 16;
+    dst += slot + group.y * (width / 16);
     float v[16];
     dst->block.sum[lane] = qwen4_load_x<16>(x, v);
     for (uint j = 0; j < 4; ++j)
         dst->block.x[j][lane] = bfloat4(float4(v[4*j], v[4*j+1], v[4*j+2], v[4*j+3]));
-    const uint mask = simd_sum((lane >= count || exact_lane(x)) ? 0u : (1u << lane));
+    const uint mask = simd_sum((token >= count || exact_lane(x)) ? 0u : (1u << lane));
     if (lane == 0) dst->repair = mask;
 }
 
@@ -145,11 +146,14 @@ kernel void verify_project_wide(
     constant uint &k [[buffer(5)]],
     constant uint &n [[buffer(6)]],
     constant uint &count [[buffer(7)]],
-    uint tile [[threadgroup_position_in_grid]],
+    uint2 tile [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     const short2 coord = mlx::steel::BaseNAXFrag::get_coord();
-    const uint col = tile * 16;
+    // The hyper gate has 260 columns. Shift a partial tile back to
+    // read only valid weights and suppress its overlapping stores.
+    const uint col = min(tile.x * 16, n - 16);
+    x += tile.y * (k / 16);
     float v[16] = {};
     #pragma clang loop unroll(disable)
     for (uint j = 0; j < k / 512; ++j) {
@@ -183,9 +187,9 @@ kernel void verify_project_wide(
         for (uint i = 0; i < 2; ++i) {
             const float4 reduced = simd_sum(part[i][sg][lane ^ sg]);
             const uint row = ((sg >> 1) & 3) + ((sg >> 2) & 4) + i * 8;
-            const uint first = t * 16 + (((sg >> 2) & 2) | (sg & 1)) * 4;
+            const uint first = tile.y * 32 + t * 16 + (((sg >> 2) & 2) | (sg & 1)) * 4;
             for (uint j = 0; j < 4; ++j) {
-                if (lane == 0 && first + j < count)
+                if (lane == 0 && first + j < count && col + row >= tile.x * 16)
                     y[(first + j) * n + col + row] = bfloat(reduced[j]);
             }
         }

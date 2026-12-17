@@ -604,6 +604,18 @@ const Rounds = struct {
     engine: *Engine,
     active: []?Slot,
     pending: ?Flight = null,
+    joined: usize = 0,
+    prompt_tokens: usize = 0,
+
+    // Only an explicitly wide server with a real backlog can defer a
+    // decode round. Never wait for another request to arrive. Bound the
+    // work even if a steady stream of short prompts keeps arriving.
+    fn groupShortPrompt(self: *Rounds, tokens: usize) bool {
+        if (self.active.len <= 32 or tokens > 512) return false;
+        self.joined += 1;
+        self.prompt_tokens += tokens;
+        return self.joined < 4 and self.prompt_tokens < 512 and self.engine.queued();
+    }
 
     fn hasStreams(self: *const Rounds) bool {
         for (self.active) |*entry| {
@@ -625,6 +637,8 @@ const Rounds = struct {
     }
 
     fn step(self: *Rounds) void {
+        self.joined = 0;
+        self.prompt_tokens = 0;
         // Commit N+1 before waiting for N.
         const next = self.engine.submitRound(self.active);
         self.drain();
@@ -635,6 +649,7 @@ const Rounds = struct {
 const Admission = struct {
     rounds: *Rounds,
     job: *const Request,
+    group_short: bool,
 
     fn idleSlots(self: Admission) usize {
         var idle: usize = 0;
@@ -661,7 +676,7 @@ const Admission = struct {
         // Give active streams a turn while the CPU prepares the next
         // chunk, including any prefix snapshot.
         if (done == groups and rows == qwen4.snapshot_step) return self.rounds.step();
-        if (done == groups or rows < 128) return self.rounds.drain();
+        if (done == groups or rows < 128 or self.group_short) return self.rounds.drain();
         const rounds = 1 + rows / 512;
         const end = done * rounds + groups / 2;
         if (end / groups != (end - rounds) / groups) self.rounds.step() else self.rounds.drain();
@@ -777,8 +792,8 @@ pub const Engine = struct {
                 } else if (empty == null) empty = entry;
             }
 
-            // Admit one prompt in FIFO order. Existing streams keep running
-            // between groups of prefill layers, using separate scratch.
+            // Keep admissions FIFO. Existing streams can decode between
+            // groups of prefill layers, using separate scratch.
             if (empty) |entry| {
                 if (self.take(busy, &scratch)) |job| {
                     job.checkConnection() catch |err| {
@@ -787,7 +802,12 @@ pub const Engine = struct {
                         continue;
                     };
                     rounds.drain();
-                    const admission = Admission{ .rounds = &rounds, .job = job };
+                    const admission = Admission{
+                        .rounds = &rounds,
+                        .job = job,
+                        // A decision generates nothing, so it never joins a group.
+                        .group_short = job.decision == null and rounds.groupShortPrompt(job.ids.len),
+                    };
                     // A decision holds no slot: it answers between rounds,
                     // which keep running through its prefills.
                     if (job.decision) |d| {
@@ -821,6 +841,7 @@ pub const Engine = struct {
                     };
                     const slot = &entry.*.?;
                     slot.activate(&rounds) catch |err| slot.fail(err);
+                    if (admission.group_short and !slot.closed) continue;
                 } else if (!busy) return;
             }
             rounds.step();

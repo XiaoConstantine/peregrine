@@ -226,8 +226,8 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expectError(error.Usage, parseServe(&draft));
     try std.testing.expectEqualStrings("/tmp/draft", (try parseServe(&(draft ++ .{"/tmp/draft"}))).options.dflash_dir.?);
     const batch = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--qwen4-max-batch" };
-    try std.testing.expectEqual(@as(usize, 32), (try parseServe(&(batch ++ .{"32"}))).options.qwen4_max_batch);
-    for ([_][]const u8{ "0", "33" }) |width|
+    try std.testing.expectEqual(@as(usize, 128), (try parseServe(&(batch ++ .{"128"}))).options.qwen4_max_batch);
+    for ([_][]const u8{ "0", "129" }) |width|
         try std.testing.expectError(error.Usage, parseServe(&(batch ++ .{width})));
 }
 

@@ -311,6 +311,8 @@ pub const Groups = struct {
     router: metal.Pipeline,
     route: metal.Pipeline,
     wide: metal.Pipeline,
+    compact: ?metal.Pipeline = null,
+    prepared_down: ?metal.Pipeline = null,
     pair: metal.Pipeline,
     down: [3]metal.Pipeline,
     tile: u32 = 4,
@@ -342,14 +344,38 @@ pub const Groups = struct {
         }
         return .{ .router = router, .route = route, .wide = wide, .pair = pair, .down = down };
     }
+
+    // Same-sequence verification never needs slots above 255. Keep the
+    // extra pipeline and its threadgroup requirement local to batching.
+    pub fn initBatch(device: *metal.Device, lib: metal.Library) !Groups {
+        var groups = try init(device, lib);
+        errdefer groups.deinit();
+        groups.adaptive = true;
+        groups.tile = 3;
+        groups.prepared_down = try device.createPipeline(lib, "batch_down_prepared");
+        groups.compact = try device.createPipeline(lib, "batch_compact");
+        if (groups.compact.?.maxThreads() < 1024) return error.UnsupportedVerifier;
+        return groups;
+    }
+
     pub fn deinit(self: *Groups) void {
         self.router.destroy();
         self.route.destroy();
         self.wide.destroy();
+        if (self.compact) |*c| c.destroy();
+        if (self.prepared_down) |*d| d.destroy();
         self.pair.destroy();
         for (&self.down) |*d| d.destroy();
     }
 };
+
+fn compactJobs(slots: u32) u32 {
+    return (slots + 3 * 256) / 4;
+}
+
+fn compactThreads(slots: u32) u32 {
+    return if (slots <= 512) 512 else 1024;
+}
 
 pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, count: u32, y: metal.Buffer, group: ?*const Groups, prepared: ?*const Inputs) !void {
     const native = p.native orelse return error.UnsupportedDevice;
@@ -374,27 +400,64 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
     if (group != null and count >= 16 and count % 8 == 0) {
         try gpu.dispatchRows(ws, group.?.router, &.{ moe.router, x, logits }, experts * 32, 128, count / 8);
     } else try gpu.dispatchRows(ws, p.router, &.{ moe.router, x, logits }, experts * 32, 64, count);
-    try gpu.dispatchRows(ws, native.shared_pair, &.{ sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases, x, sh_act }, inter * 32, 64, count);
+    const many = count >= 64 and group != null and prepared != null;
+    const tile_shared = many and prepared.?.wide(count);
+    if (tile_shared) {
+        const prep = prepared.?;
+        const packed_x = try prep.prepareDense(ws, x, count, hidden);
+        const gate_out = try ws.scratch(count * inter * 2);
+        const up_out = try ws.scratch(count * inter * 2);
+        ws.barrier();
+        try prep.project(ws, sg, packed_x, count, gate_out, false);
+        try prep.project(ws, su, packed_x, count, up_out, false);
+        ws.barrier();
+        try ws.cmd.dispatch1DWithThreadgroup(p.swiglu, &.{ gate_out, up_out, sh_act, try ws.u32buf(count * inter) }, count * inter, 256);
+    } else try gpu.dispatchRows(ws, native.shared_pair, &.{ sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases, x, sh_act }, inter * 32, 64, count);
     ws.barrier();
     if (group) |grp| {
         if (prepared == null or count < 2 or count > gpu.max_batch or grp.tile > 4 or grp.tile < 1) return error.BadExpertPlan;
         const slots = count * top_k;
-        // Long proposals revisit enough experts to pay for the extra
+        // Many rows revisit enough experts to pay for the extra
         // write of grouped down projections before the ordered mix.
         const wide = grp.adaptive and count >= 16;
-        const plan = grp.audit_plan orelse try ws.scratch(slots * 8);
-        const threads = count * if (count > 8) @as(u32, 32) else 64;
-        try ws.cmd.dispatch1DWithThreadgroup(if (count > 8) grp.wide else grp.route, &.{
-            logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale, plan, try ws.u32buf(grp.tileFor(count)), try ws.u32buf(count),
-        }, threads, threads);
-        try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
+        const compact = count > 32;
+        // Each expert leaves at most three empty places in its last job.
+        const jobs = if (compact) compactJobs(slots) else slots;
+        const plan = grp.audit_plan orelse try ws.scratch(jobs * 8);
+        if (plan.length < jobs * 8) return error.BadExpertPlan;
+        if (compact) {
+            try ws.cmd.dispatch1DWithThreadgroup(native.route_gate, &.{
+                logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale,
+            }, count * 64, 64);
+            ws.barrier();
+            const n = compactThreads(slots);
+            try ws.cmd.dispatch1DWithThreadgroup(grp.compact orelse return error.BadExpertPlan, &.{ ids, plan, try ws.u32buf(slots), try ws.u32buf(jobs) }, n, n);
+        } else {
+            const threads = count * if (count > 8) @as(u32, 32) else 64;
+            try ws.cmd.dispatch1DWithThreadgroup(if (count > 8) grp.wide else grp.route, &.{
+                logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale, plan, try ws.u32buf(grp.tileFor(count)), try ws.u32buf(count),
+            }, threads, threads);
+        }
+        if (tile_shared) {
+            const prep = prepared.?;
+            const packed_act = try prep.prepareDense(ws, sh_act, count, inter);
+            ws.barrier();
+            try prep.project(ws, moe.shared_down_proj, packed_act, count, shared, false);
+        } else try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
         ws.barrier();
-        try gpu.dispatchRows(ws, grp.pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, scaled, act, plan }, inter * 32, if (count > 16) 128 else grp.pair_size, slots);
+        const pair_threads = if (many) @as(u32, 256) else if (count > 16) 128 else grp.pair_size;
+        try gpu.dispatchRows(ws, grp.pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, scaled, act, plan }, inter * 32, pair_threads, jobs);
         ws.barrier();
         if (!grp.adaptive or wide) {
             const routed = try ws.scratch(slots * hidden * 2);
-            const pipeline = grp.down[@ctz(grp.features) - 1];
-            try gpu.dispatchRows(ws, pipeline, &.{ d.weight, d.scales, d.biases, plan, act, routed }, hidden / grp.features * 32, if (wide) 128 else grp.down_size, slots);
+            if (many) {
+                const packed_act = try prepared.?.prepare(ws, act, slots * inter);
+                ws.barrier();
+                try gpu.dispatchRows(ws, grp.prepared_down.?, &.{ d.weight, d.scales, d.biases, plan, packed_act, routed }, hidden / 4 * 32, 256, jobs);
+            } else {
+                const pipeline = grp.down[@ctz(grp.features) - 1];
+                try gpu.dispatchRows(ws, pipeline, &.{ d.weight, d.scales, d.biases, plan, act, routed }, hidden / grp.features * 32, if (wide) 128 else grp.down_size, jobs);
+            }
             ws.barrier();
             return ws.cmd.dispatch1DWithThreadgroup(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(count * hidden) }, count * hidden, 128);
         }
@@ -593,6 +656,78 @@ pub fn encodeRouterRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.
     try ws.cmd.dispatch1D(p.router_accum, &.{ parts, logits, try ws.valueBuf(i32, @intCast(split)), try ws.valueBuf(i32, @intCast(stride)), try ws.valueBuf(i32, @intCast(experts)) }, stride);
 }
 
+test "wide expert plan covers every slot once, including partial tiles" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    if (!gpu.Family.of(&device).m5Ultra()) return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var compact = try device.createPipeline(library, "batch_compact");
+    defer compact.destroy();
+    try std.testing.expect(compact.maxThreads() >= 1024);
+
+    const max_slots = gpu.max_batch * top_k;
+    comptime std.debug.assert(max_slots <= 1024);
+    var bufs: inputs.Buffers = .{ .device = &device };
+    defer bufs.deinit();
+    const ids = try bufs.alloc(max_slots * 4);
+    const plan = try bufs.alloc((compactJobs(max_slots) + 1) * 8);
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+    for ([_]u32{ 33, 63, 64, 65, 97, 127, 128 }) |width| {
+        const slots = width * top_k;
+        const jobs = compactJobs(slots);
+        const threads = compactThreads(slots);
+        for (0..4) |pattern| {
+            var counts = [_]u32{0} ** 256;
+            for (ids.slice(u32)[0..slots], 0..) |*id, i| {
+                const row = i / top_k;
+                id.* = @intCast(switch (pattern) {
+                    0 => i % top_k, // all streams share the same eight
+                    1 => i % 256,
+                    2 => (row * 31 + (i % top_k) * 7) % 256,
+                    else => if (i < 256) i else ((row - 32) / 4 * top_k + i % top_k) % 256,
+                });
+                counts[id.*] += 1;
+            }
+            const words = plan.slice(u32);
+            @memset(words, 0xffffffff);
+            var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+            try ws.cmd.dispatch1DWithThreadgroup(compact, &.{ ids, plan, try ws.u32buf(slots), try ws.u32buf(jobs) }, threads, threads);
+            try ws.commitAndWait();
+
+            var seen = [_]bool{false} ** max_slots;
+            var used: u32 = 0;
+            for (0..jobs) |i| {
+                const info = words[i * 2];
+                const packed_slots = words[i * 2 + 1];
+                const n = (info >> 8) & 255;
+                if (n == 0) continue;
+                try std.testing.expect(n <= 4);
+                used += 1;
+                for (0..n) |j| {
+                    const lo = (packed_slots >> @intCast(8 * j)) & 255;
+                    const hi = (info >> @intCast(16 + 2 * j)) & 3;
+                    const slot = lo | (hi << 8);
+                    try std.testing.expect(slot < slots and !seen[slot]);
+                    try std.testing.expectEqual(ids.slice(u32)[slot], info & 255);
+                    seen[slot] = true;
+                }
+            }
+            var expected: u32 = 0;
+            for (counts) |n| expected += (n + 3) / 4;
+            try std.testing.expectEqual(expected, used);
+            try std.testing.expect(std.mem.allEqual(bool, seen[0..slots], true));
+            try std.testing.expect(std.mem.allEqual(u32, words[jobs * 2 ..], 0xffffffff));
+        }
+    }
+}
+
 test "router routes follow MLX" {
     const v27 = gpu.Family.parse("air64_v27");
     try std.testing.expectEqual(RouterRoute{ .splitk = 16 }, routerRoute(v27, 2, 256));
@@ -721,6 +856,33 @@ test "sparse MoE matches mlx-lm bit for bit" {
     try ws.cmd.dispatch1DWithThreadgroup(p.combine, &.{ routed, probs, shared, shared_gate, y, try ws.u32buf(hidden), try ws.u32buf(hidden) }, hidden, 256);
     try ws.commitAndWait();
     try std.testing.expectEqual(@as(u16, 0x3100), y.slice(u16)[0]);
+
+    // Exercise the plan consumers as well as the plan itself. The router
+    // tie and independent activations must survive both slot encodings.
+    if (!p.linear.family.m5Ultra()) return;
+    var groups = try Groups.initBatch(&device, library);
+    defer groups.deinit();
+    var prep = try Inputs.init(&device, library, &queue);
+    defer prep.deinit();
+    const batch = try bufs.bf16(&rng, gpu.max_batch * hidden, 125, 4, null);
+    const actual = try bufs.alloc(gpu.max_batch * hidden * 2);
+    const expected = try bufs.alloc(gpu.max_batch * hidden * 2);
+    for (0..gpu.max_batch) |i| {
+        @memcpy(x.slice(u16), batch.slice(u16)[i * hidden ..][0..hidden]);
+        ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encode(&ws, p, &moe, x, y);
+        try ws.commitAndWait();
+        @memcpy(expected.slice(u16)[i * hidden ..][0..hidden], y.slice(u16));
+    }
+    for ([_]u32{ 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 97, 127, 128 }) |count| {
+        @memset(actual.slice(u16), 0x7fc0);
+        ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encodeVerify(&ws, p, &moe, batch, count, actual, &groups, &prep);
+        try ws.commitAndWait();
+        const n = count * hidden;
+        try std.testing.expectEqualSlices(u16, expected.slice(u16)[0..n], actual.slice(u16)[0..n]);
+        try std.testing.expect(std.mem.allEqual(u16, actual.slice(u16)[n..], 0x7fc0));
+    }
 }
 
 test "multi-row router matches mlx-lm bit for bit" {

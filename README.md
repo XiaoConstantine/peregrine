@@ -45,9 +45,10 @@ the M5 Ultra server keeps 29.11 GiB of weights on the GPU and decodes up
 to eight requests together by default. Longer contexts automatically
 reduce this limit so every stream can use the full context. For a busy
 server, `./scripts/run-qwen4 --max-total-tokens 65536 --qwen4-max-batch 16`
-trades context for more streams. A fixed limit from 1 through 32 must
-fit at startup. Each request keeps its own state and can enter or
-leave on any decode round. See [Qwen4 long context](docs/qwen4-long-context.md)
+trades context for more streams. A fixed limit from 1 through 128 must
+fit at startup. To exceed 32 streams, also raise
+`--max-active-connections`. Each request keeps its own state and can enter
+or leave on any decode round. See [Qwen4 long context](docs/qwen4-long-context.md)
 for batch limits, timings and native parity checks.
 
 With less room, the server uses 18.12 GiB of GPU weights and looks up

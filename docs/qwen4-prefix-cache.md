@@ -16,8 +16,10 @@ requests. Snapshots live in the server process and disappear on restart.
 Start with Metal's recommended working set. Subtract live GPU allocations,
 including resident lookup and DFlash2 tables. Reserve KV for the full
 context and two copies of rolling state per stream. Allow 512 MiB for
-prefill and 256 MiB for decode scratch and headroom across the worker.
-DFlash2 adds another 256 MiB for scratch. With SSD caching, also reserve
+prefill and at least 256 MiB for decode scratch across the worker.
+For wide batches the decode allowance grows with stream count and
+context to cover both alternating pools, including two-pass attention
+and sparse scores. DFlash2 adds another 256 MiB for scratch. With SSD caching, also reserve
 the exact disk keys and a boundary copy of the rolling state and IDs
 for each stream.
 

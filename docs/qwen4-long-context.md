@@ -42,7 +42,8 @@ leave more RAM for the cache, or opt in to SSD spill.
 
 The automatic GPU batch limit is the largest width up to eight that
 fits with the chosen context and cache. A fixed GPU limit can go up to
-32, capped by active connections. Startup rejected 18, 10, 5 and 3
+128 for short contexts. The active connection limit defaults to 32 and
+also caps the batch. Startup rejected 18, 10, 5 and 3
 streams respectively at the four lengths above. CPU lookup always
 runs one stream. The memory check uses Metal's recommended working set.
 Other workloads on the same Mac can still cause paging.

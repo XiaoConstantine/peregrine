@@ -21,6 +21,7 @@ const moe = @import("moe.zig");
 const ple = @import("ple.zig");
 const lookup = @import("lookup.zig");
 const gpu = @import("gpu.zig");
+const Inputs = @import("prepared.zig").Inputs;
 
 const head_threads = 1024;
 /// generate_step's prefill_step_size.
@@ -48,7 +49,29 @@ pub const Capture = struct {
     }
 };
 
+// Use the exact verifier's projections and expert grouping for independent
+// decode streams too. Only the matrix rows are shared. Each stream keeps
+// its own attention, recurrence, token selection and next-step history.
+const BatchKernels = struct {
+    prepared: Inputs,
+    groups: moe.Groups,
+
+    fn init(device: *metal.Device, lib: metal.Library) !BatchKernels {
+        var queue = try device.createQueue();
+        defer queue.destroy();
+        var prepared = try Inputs.init(device, lib, &queue);
+        errdefer prepared.deinit();
+        return .{ .prepared = prepared, .groups = try moe.Groups.initBatch(device, lib) };
+    }
+
+    fn deinit(self: *BatchKernels) void {
+        self.groups.deinit();
+        self.prepared.deinit();
+    }
+};
+
 pub const Pipelines = struct {
+    batch: ?BatchKernels = null,
     hyper: hyper.Pipelines,
     gdn: gdn.Pipelines,
     attention: attention.Pipelines,
@@ -100,6 +123,7 @@ pub const Pipelines = struct {
 
     pub fn deinit(self: *Pipelines) void {
         self.hyper.deinit();
+        if (self.batch) |*b| b.deinit();
         self.gdn.deinit();
         self.attention.deinit();
         self.moe.deinit();
@@ -473,6 +497,10 @@ pub const Model = struct {
             error.BufferCreateFailed => return model,
             else => return err,
         };
+        model.pipelines.batch = BatchKernels.init(device, library) catch |err| blk: {
+            std.log.warn("Qwen4 using ordinary batch kernels ({s})", .{@errorName(err)});
+            break :blk null;
+        };
         return model;
     }
 
@@ -501,7 +529,14 @@ pub const Model = struct {
     /// speculator. Each stream has its own KV and double-buffered rolling
     /// state. The worker shares the prefill and decode scratch pools.
     pub fn batchBytes(capacity: u32, streams: usize) u64 {
-        return (State.sizeFor(capacity) + State.rolling_bytes) * streams + decode_reserve + prefill_reserve;
+        // The two alternating decode pools each retain two groups of
+        // layers. Per group allow 1.25 MiB per lane for projections, routed
+        // experts and output, another 1.125 MiB for two-pass SDPA, and
+        // one FP32 score per four tokens past the sparse threshold.
+        const attention_bytes: u64 = if (capacity >= 1024) 1152 << 10 else 0;
+        const score_bytes: u64 = if (capacity > attention.index_budget) capacity else 0;
+        const scratch = 4 * streams * ((1280 << 10) + attention_bytes + score_bytes);
+        return (State.sizeFor(capacity) + State.rolling_bytes) * streams + @max(decode_reserve, scratch) + prefill_reserve;
     }
 
     /// The largest capacity initState admits on `device`.
@@ -772,7 +807,12 @@ pub const Model = struct {
         try encodeLayers(ws, p, self.weights, lanes, .batch, 0, inv.num_layers, count, staged, h, x, y, inject);
         ws.barrier();
         const logits = try ws.scratch(count * inv.vocab * 2);
-        try linear.encodeBatch(ws, p.linear, self.weights.lm_head, x, count, logits);
+        if (p.batch) |*batch| {
+            const prep = &batch.prepared;
+            const packed_x = try prep.prepareDense(ws, x, count, inv.hidden);
+            ws.barrier();
+            try prep.project(ws, self.weights.lm_head, packed_x, count, logits, true);
+        } else try linear.encodeBatch(ws, p.linear, self.weights.lm_head, x, count, logits);
         ws.barrier();
         var heads: [max_batch]Head = undefined;
         for (lanes, 0..) |lane, i| heads[i] = .{ .logits = lane.dst.logits, .lse = lane.dst.lse, .next = lane.dst.next };
@@ -925,8 +965,12 @@ const prefill_reserve = 512 << 20;
 fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, lanes: []const Lane, comptime mode: enum { prefill, decode, batch }, first: usize, end: usize, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
     const s = lanes[0].src;
     const dst = lanes[0].dst;
-    const mix = if (mode == .batch) hyper.encodeBatch else hyper.encodeMix;
-    const experts = if (mode == .batch) moe.encodeBatch else moe.encodeRows;
+    // Packing pays for itself sooner at the vocabulary head than in the
+    // smaller projections. Group experts once there are four rows.
+    const batch: ?*const BatchKernels = if (mode == .batch and p.batch != null) &p.batch.? else null;
+    const prep = if (batch != null and rows >= 3) &batch.?.prepared else null;
+    const groups = if (batch != null and rows >= 4) &batch.?.groups else null;
+    const mix: hyper.Mode = if (mode == .batch) .{ .batch = prep } else .sequence;
     const residual: hyper.Residual = .{ .y = y, .inject = inject };
     const last = inv.num_layers - 1;
     comptime std.debug.assert(inv.ple_layer < 4 and inv.num_layers % 4 == 0 and !inv.isLinear(last));
@@ -945,7 +989,7 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
             ws.finishStage();
         }
         const previous = if (i == 0 or layer.ple != null) null else residual;
-        try mix(ws, p.hyper, &layer.attn_hc, rows, h, x, inject, previous);
+        try hyper.encode(ws, p.hyper, &layer.attn_hc, rows, h, x, inject, previous, mix);
         ws.finishStage();
         if (mode != .batch) if (s.capture) |tap| try tap.collect(ws, i, x, s.pos, rows);
         if (mode == .prefill and i == last) {
@@ -957,18 +1001,20 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
             .linear => |*la| if (mode == .batch) {
                 var streams: [max_batch]gdn.Stream = undefined;
                 for (lanes, 0..) |l, j| streams[j] = .{ .src = l.src.layers[i].linear, .dst = l.dst.layers[i].linear };
-                try gdn.encodeBatch(ws, p.gdn, la, streams[0..rows], x, y);
+                try gdn.encodeBatch(ws, p.gdn, la, streams[0..rows], x, y, prep);
             } else try gdn.encodeInto(ws, p.gdn, la, ls.linear, if (dst == s) null else dst.layers[i].linear, rows, x, y),
             .sparse => |*sa| if (mode == .batch) {
                 var streams: [max_batch]attention.Stream = undefined;
                 for (lanes, 0..) |l, j| streams[j] = .{ .cache = l.src.layers[i].sparse, .pos = l.src.pos };
-                try attention.encodeBatch(ws, p.attention, sa, streams[0..rows], x, y);
+                try attention.encodeBatch(ws, p.attention, sa, streams[0..rows], x, y, prep);
             } else try attention.encodeRows(ws, p.attention, sa, ls.sparse, s.pos, rows, x, y),
         }
         ws.finishStage();
-        try mix(ws, p.hyper, &layer.mlp_hc, rows, h, x, inject, residual);
+        try hyper.encode(ws, p.hyper, &layer.mlp_hc, rows, h, x, inject, residual, mix);
         ws.finishStage();
-        try experts(ws, p.moe, &layer.moe, x, rows, y);
+        if (mode == .batch) {
+            try moe.encodeVerify(ws, p.moe, &layer.moe, x, rows, y, groups, prep);
+        } else try moe.encodeRows(ws, p.moe, &layer.moe, x, rows, y);
         ws.finishStage();
 
         // Decode retains the first group's PLE scratch and reuses the next
@@ -978,7 +1024,7 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
             if (group_mark) |mark| ws.resetReusableScratchTo(mark) else group_mark = ws.scratchMark();
         }
     }
-    if (mode != .prefill) try mix(ws, p.hyper, &w.final_mixer, rows, h, x, null, residual);
+    if (mode != .prefill) try hyper.encode(ws, p.hyper, &w.final_mixer, rows, h, x, null, residual, mix);
 }
 
 /// next = argmax(logits - logsumexp(logits)) over `vocab` BF16 logits.

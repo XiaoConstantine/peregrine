@@ -71,11 +71,44 @@ the wall time per round.
 
 The server defaults to up to eight decode streams with GPU lookup.
 Set `--qwen4-max-batch N` on `./scripts/run-qwen4` or `peregrine serve` to
-choose a fixed limit from 1 to 32. The connection limit caps the batch.
-Startup refuses a fixed batch that would exceed the working set.
+choose a fixed limit from 1 to 128. The connection limit defaults to 32 and
+caps the batch. Startup refuses a batch that would exceed the working set.
+For short concurrent jobs on a 96 GiB M5 Ultra, try
+
+```sh
+./scripts/run-qwen4 --max-total-tokens 8192 --qwen4-max-batch 128 --max-active-connections 128
+```
+
 For an interactive server, choose a limit
 based on the slowest per-stream rate your clients can tolerate. A larger
 limit helps only when that many clients are generating at once.
+
+Above 32 streams, a server with a backlog can admit up to four short
+prompts between decode rounds. It resumes the regular schedule as soon
+as the queue empties, the group reaches 512 prompt tokens or a longer
+prompt arrives. It never waits for a batch to fill. This gets queued
+requests started sooner at the cost of a longer gap between tokens for
+active streams during a burst.
+
+To compare the same requests at every width, generate one MLX reference
+file on the target GPU using the pinned environment below. This example
+uses 128 distinct synthetic prompts and generates 128 tokens per request.
+
+```sh
+python3 src/model/qwen4/testdata/qwen4_golden.py "$MODEL" $(seq 64 191) --steps 128 > /tmp/qwen4-widths.json
+zig build install-bench-qwen4 -Doptimize=ReleaseFast
+./zig-out/bin/qwen4-bench "$MODEL" 3 --goldens /tmp/qwen4-widths.json 1 8 32 64 128
+```
+
+Use a common output length and widths that divide the number of cases.
+Each width starts from fresh states. An untimed pass checks all greedy IDs
+and hashes every BF16 logit row against MLX, including the row after the last
+output. Each timed pass feeds back the model's own tokens and checks every
+ID. The timer sums wall time over the groups, excluding prefill and model
+loading. The `THROUGHPUT` columns give width, run, total generated tokens,
+wall nanoseconds, GPU nanoseconds, GPU gap nanoseconds, peak tracked Metal
+bytes and total tokens per second. Divide the last number by the width
+for the per-stream rate while decoding.
 
 To exercise changing membership, start the server and run
 `./scripts/check-qwen4-batching`. A short request joins a longer stream.
@@ -353,6 +386,12 @@ would require 8.45 ms. These runs reached 187.8 ms.
   four-bit projections share input loads. Hyper-connection gates, expert
   activations, Gated DeltaNet and attention keep the intermediate BF16
   rounding points, including the multiply before adding a residual.
+- On M5 Ultra, independent streams reuse the verifier's exact dense
+  projections. Each 32-row tile retains the vector repair path for dots
+  that can round differently on the Neural Accelerators. Above 32 rows,
+  the router groups up to four requests for the same expert in a job.
+  It scatters each result to its original slot before summing in the
+  original top-eight order. The order of jobs cannot affect a logit.
 - When the working set permits, the M5 Ultra keeps 29.11 GiB of weights
   on the GPU. Prompt chunks upload their token IDs and two predecessors.
   During decode, one command writes the token and its history for the
@@ -362,7 +401,7 @@ would require 8.45 ms. These runs reached 187.8 ms.
   ahead. On a stop or disconnect the worker drains any queued successor
   without accepting its token or recurrent state. KV rows are append-only.
   With GPU lookup, the worker admits one prompt at a time and decodes
-  up to eight streams together. It can change the active set every
+  up to eight streams together by default. It can change the active set every
   round. During long prompts the worker schedules decode between
   groups of four prefill layers and while copying the prefix cache. Each
   request has its own rolling state, KV cache, stop conditions and response.

@@ -11,6 +11,7 @@ const weights = @import("weights.zig");
 const linear = @import("linear.zig");
 const gpu = @import("gpu.zig");
 const inputs = @import("test_inputs.zig");
+const Inputs = @import("prepared.zig").Inputs;
 
 const hidden = 2048;
 const head_dim = 128;
@@ -130,7 +131,7 @@ pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearA
     if (conv_state.length < conv_state_bytes or recurrent_state.length < recurrent_state_bytes) return error.InputBufferTooSmall;
 
     if (p.linear.family.m5Ultra() and rows == 1 and la.in_a.in_dim == hidden and la.in_b.in_dim == hidden) {
-        return encodeBatch(ws, p, la, &.{.{ .src = state, .dst = next }}, x, y);
+        return encodeBatch(ws, p, la, &.{.{ .src = state, .dst = next }}, x, y, null);
     }
     if (next != null) return error.InvalidLinearAttention;
 
@@ -173,7 +174,7 @@ pub const Stream = struct { src: State, dst: ?State };
 
 /// Batch the projections, then address each stream's two independent
 /// states. Neither convolution nor recurrence advances across streams.
-pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer) !void {
+pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer, prep: ?*const Inputs) !void {
     if (streams.len == 0 or streams.len > gpu.max_batch) return error.InvalidBatch;
     const rows: u32 = @intCast(streams.len);
     const qkv = try ws.scratch(rows * conv_dim * 2);
@@ -188,13 +189,19 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, la: *const weights.Linear
         a.weight, a.scales,     a.biases,   b.weight, b.scales, b.biases,
         x,        la.a_log_f32, la.dt_bias, g,        beta,
     }, v_heads * 32, 32, rows);
-    try linear.encodeBatch(ws, p.linear, la.in_qkv, x, rows, qkv);
-
-    // Only an in-place update needs to materialize convolved QKV. For
-    // that path, overlap Z with convolution and Q/K normalization.
     const inplace = rows == 1 and streams[0].dst == null;
-    if (inplace) ws.barrier();
-    try linear.encodeBatch(ws, p.linear, la.in_z, x, rows, z);
+    if (prep) |pr| {
+        const packed_x = try pr.prepareDense(ws, x, rows, hidden);
+        ws.barrier();
+        try pr.project(ws, la.in_qkv, packed_x, rows, qkv, false);
+        try pr.project(ws, la.in_z, packed_x, rows, z, false);
+    } else {
+        try linear.encodeBatch(ws, p.linear, la.in_qkv, x, rows, qkv);
+        // An in-place update materializes convolved QKV. Overlap Z
+        // with convolution and Q/K normalization on that path.
+        if (inplace) ws.barrier();
+        try linear.encodeBatch(ws, p.linear, la.in_z, x, rows, z);
+    }
     const conv = if (inplace) try ws.scratch(conv_dim * 2) else qkv;
     if (inplace) {
         try ws.cmd.dispatch1DWithThreadgroup(p.conv_norm, &.{ qkv, streams[0].src.conv, la.conv_weight, conv, try ws.f32buf(qk_eps) }, conv_dim / 4, 32);
@@ -217,6 +224,11 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, la: *const weights.Linear
         }
     }
     ws.barrier();
+    if (prep) |pr| {
+        const packed_out = try pr.prepareDense(ws, normed, rows, value_dim);
+        ws.barrier();
+        return pr.project(ws, la.out_proj, packed_out, rows, y, false);
+    }
     try linear.encodeBatch(ws, p.linear, la.out_proj, normed, rows, y);
 }
 

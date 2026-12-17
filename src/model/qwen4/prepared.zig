@@ -3,6 +3,7 @@
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
 const Q4 = @import("weights.zig").Q4;
+const gpu = @import("gpu.zig");
 const Wide = @import("wide.zig").Wide;
 const Pipe = metal.Pipeline;
 const Buffer = metal.Buffer;
@@ -62,30 +63,35 @@ pub const Inputs = struct {
         return packed_x;
     }
 
-    // Use the cooperative 32-token tile only for long proposals.
+    // Use cooperative 32-row tiles for long proposals and wide batches.
     // Smaller ones keep their independent 2-8 row vector reductions.
     pub fn wide(self: *const Inputs, count: u32) bool {
         return count >= 16 and self.cooperative != null;
     }
 
+    fn tiles(count: u32) u32 {
+        return (count + 31) / 32;
+    }
+
     pub fn prepareDense(self: *const Inputs, ws: *Workspace, x: Buffer, count: u32, width: u32) !Buffer {
-        if (count < 2 or count > 32 or width % 512 != 0 or width == 0) return error.UnsupportedQuantization;
+        if (count < 2 or count > gpu.max_batch or width % 512 != 0 or width == 0) return error.UnsupportedQuantization;
         if (x.length < @as(usize, count) * width * 2) return error.InputBufferTooSmall;
         if (!self.wide(count)) return self.prepare(ws, x, count * width);
-        const dst = try ws.scratch(Wide.bytes(width));
-        try ws.cmd.dispatch1DWithThreadgroup(self.cooperative.?.pack, &.{ x, dst, try ws.u32buf(width), try ws.u32buf(count) }, width / 16 * 32, 32);
+        const dst = try ws.scratch(Wide.bytes(width) * tiles(count));
+        try gpu.dispatchRows(ws, self.cooperative.?.pack, &.{ x, dst, try ws.u32buf(width), try ws.u32buf(count) }, width / 16 * 32, 32, tiles(count));
         return dst;
     }
 
     pub fn project(self: *const Inputs, ws: *Workspace, q: Q4, x: Buffer, count: u32, y: Buffer, vocab: bool) !void {
-        if (q.experts != 1 or count < 2 or count > 32 or q.in_dim % 512 != 0 or q.out_dim % 4 != 0 or
+        const tiled = self.wide(count);
+        if (q.experts != 1 or count < 2 or count > gpu.max_batch or q.in_dim % 512 != 0 or q.out_dim % 4 != 0 or
             @as(u64, q.in_dim) * q.out_dim > std.math.maxInt(u32)) return error.UnsupportedQuantization;
-        if (x.length < (if (self.wide(count)) Wide.bytes(q.in_dim) else bytes(count * q.in_dim))) return error.InputBufferTooSmall;
+        if (x.length < (if (tiled) Wide.bytes(q.in_dim) * tiles(count) else bytes(count * q.in_dim))) return error.InputBufferTooSmall;
         if (y.length < count * q.out_dim * 2) return error.OutputBufferTooSmall;
         const args = [_]Buffer{ q.weight, q.scales, q.biases, x, y, try ws.u32buf(q.in_dim), try ws.u32buf(q.out_dim), try ws.u32buf(count) };
-        if (self.wide(count)) {
-            if (q.out_dim % 16 != 0) return error.UnsupportedQuantization;
-            return ws.cmd.dispatch1DWithThreadgroup(self.cooperative.?.project, &args, q.out_dim / 16 * 1024, 1024);
+        if (tiled) {
+            if (q.out_dim < 16) return error.UnsupportedQuantization;
+            return gpu.dispatchRows(ws, self.cooperative.?.project, &args, ((q.out_dim + 15) / 16) * 1024, 1024, tiles(count));
         }
         const head_tile = vocab and count >= 4;
         const cap: u32 = if (head_tile) 8 else 4;
@@ -94,6 +100,51 @@ pub const Inputs = struct {
         const features: u32 = if (head_tile) 4 else 2;
         const pipeline = if (head_tile) self.head[tile - 4] else self.dense[tile - 2];
         const threads: u32 = if (head_tile) 32 else 64;
-        return @import("gpu.zig").dispatchRows(ws, pipeline, &args, q.out_dim / features * 32, threads, groups);
+        return gpu.dispatchRows(ws, pipeline, &args, q.out_dim / features * 32, threads, groups);
     }
 };
+
+test "multiple cooperative tiles and their partial tails match the vector projection" {
+    const inputs = @import("test_inputs.zig");
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    if (!gpu.Family.of(&device).m5Ultra()) return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var tiled = try Inputs.init(&device, library, &queue);
+    defer tiled.deinit();
+    try std.testing.expect(tiled.wide(32));
+    var vector = tiled;
+    vector.cooperative = null;
+
+    const k = 2048;
+    const n = 260; // Hyper rank plus the four injection gates.
+    var bufs: inputs.Buffers = .{ .device = &device };
+    defer bufs.deinit();
+    var rng: inputs.Stream = .{ .s = 0x54494c45 };
+    const x = try bufs.bf16(&rng, gpu.max_batch * k, 123, 6, null);
+    // Vary the repair mask across both tokens and tiles.
+    for (0..gpu.max_batch) |i| x.slice(u16)[i * k + (i * 53) % k] = 0x2380;
+    const weights = try bufs.q4(&rng, 1, n, k);
+    const actual = try bufs.alloc((gpu.max_batch + 1) * n * 2);
+    const expected = try bufs.alloc(gpu.max_batch * n * 2);
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+    for ([_]u32{ 16, 31, 32, 33, 63, 64, 65, 95, 97, 127, 128 }) |count| {
+        @memset(actual.slice(u16), 0x7fc0);
+        var ws = try Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        const a = try tiled.prepareDense(&ws, x, count, k);
+        const b = try vector.prepareDense(&ws, x, count, k);
+        ws.barrier();
+        try tiled.project(&ws, weights, a, count, actual, false);
+        try vector.project(&ws, weights, b, count, expected, false);
+        try ws.commitAndWait();
+        try std.testing.expectEqualSlices(u16, expected.slice(u16)[0 .. count * n], actual.slice(u16)[0 .. count * n]);
+        try std.testing.expect(std.mem.allEqual(u16, actual.slice(u16)[count * n ..], 0x7fc0));
+    }
+}

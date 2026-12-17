@@ -148,6 +148,19 @@ test "longer Qwen4 contexts trade automatic batch width for KV space" {
     try std.testing.expectEqual(2, fitBatch(opt, true, working, resident));
 }
 
+test "wide Qwen4 batches require short contexts and enough connections" {
+    var opt: Options = .{ .max_total_tokens = 8192, .default_new_tokens = 512, .max_new_tokens = 4096, .max_active_connections = 32, .socket_timeout_seconds = 30, .batch_limit = 128 };
+    const working = 83_494_174_720;
+    const resident = 29 * (1 << 30) + (116 << 20);
+    try std.testing.expectEqual(32, fitBatch(opt, true, working, resident));
+    opt.max_active_connections = 128;
+    try std.testing.expectEqual(128, fitBatch(opt, true, working, resident));
+    try std.testing.expect(resident + opt.batchBytes(128) < working);
+    opt.max_total_tokens = 16384;
+    try std.testing.expect(resident + opt.batchBytes(128) > working);
+    try std.testing.expectEqual(1, fitBatch(opt, false, working, resident));
+}
+
 test "Qwen4 sizes even the shortest cache entries and checks overrides before multiplication" {
     const room = 8 * step_bytes;
     try std.testing.expectEqual(4 * snapshot_step, try cacheBudget(room, null, 65536));

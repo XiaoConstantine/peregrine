@@ -452,10 +452,67 @@ kernel void verify_route_plan(device const float *logits [[buffer(0)]], device u
 template [[host_name("verify_route")]] kernel decltype(verify_route_plan<false>) verify_route_plan<false>;
 template [[host_name("verify_route_wide")]] kernel decltype(verify_route_plan<true>) verify_route_plan<true>;
 
+// A wide batch has 33..128 rows, each with eight distinct experts.
+// Group slots first by expert, then four per job. Atomic rank can vary:
+// each result is scattered to its original slot before the ordered mix.
+kernel void batch_compact(device const uint *ids [[buffer(0)]],
+                          device uint2 *plan [[buffer(1)]],
+                          constant uint &slots [[buffer(2)]],
+                          constant uint &jobs [[buffer(3)]],
+                          uint i [[thread_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup atomic_uint counts[256];
+    threadgroup uint2 totals[8];
+    // Each range holds the first slot and the exclusive job end.
+    threadgroup uint2 ranges[256];
+    threadgroup ushort order[1024];
+    if (i < 256) atomic_store_explicit(counts + i, 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint e = i < slots ? ids[i] : 0;
+    const uint rank = i < slots ? atomic_fetch_add_explicit(counts + e, 1, memory_order_relaxed) : 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Scan both the slot counts and the job counts for all 256 experts.
+    const uint n = i < 256 ? atomic_load_explicit(counts + i, memory_order_relaxed) : 0;
+    const uint2 size(n, (n + 3) / 4);
+    uint2 offset = simd_prefix_exclusive_sum(size);
+    const uint2 total = simd_sum(size);
+    if (lane == 0 && sg < 8) totals[sg] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < 256) {
+        for (uint j = 0; j < sg; ++j) offset += totals[j];
+        ranges[i] = uint2(offset.x, offset.y + size.y);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < slots) order[ranges[e].x + rank] = ushort(i);
+    if (i >= ranges[255].y && i < jobs) plan[i] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i >= 256) return;
+    for (uint j = 0; j < size.y; ++j) {
+        const uint batch = min(n - 4 * j, 4u);
+        uint2 data(i | (batch << 8), 0);
+        for (uint r = 0; r < batch; ++r) {
+            const uint slot = order[offset.x + 4 * j + r];
+            data.x |= (slot >> 8) << (16 + 2 * r);
+            data.y |= (slot & 255) << (8 * r);
+        }
+        plan[offset.y + j] = data;
+    }
+}
+
+// Slots 0..255 retain their original byte encoding. The spare high
+// bits above the expert and count hold two extra bits per slot.
+METAL_FUNC ushort4 verify_slots(uint2 info) {
+    const ushort4 lo = ushort4(as_type<uchar4>(info.y));
+    const ushort4 hi = ushort4(info.x >> 16) >> ushort4(0, 2, 4, 6);
+    return lo | ((hi & 3) << 8);
+}
+
 template <uint B>
 METAL_FUNC void verify_pair_tile(device const ushort4 *gw, device const bfloat *gs, device const bfloat *gb,
                                  device const ushort4 *uw, device const bfloat *us, device const bfloat *ub,
-                                 device const Qwen4Prepared *x, device bfloat *y, uint packed, uint e, uint col,
+                                 device const Qwen4Prepared *x, device bfloat *y, ushort4 packed, uint e, uint col,
                                  uint lane) {
     const uint row = e * 512 + col;
     float gate[B] = {}, up[B] = {};
@@ -465,7 +522,7 @@ METAL_FUNC void verify_pair_tile(device const ushort4 *gw, device const bfloat *
         const float sg = gs[off / 64], bg = gb[off / 64], su = us[off / 64], bu = ub[off / 64];
 #pragma clang loop unroll(full)
         for (uint j = 0; j < B; ++j) {
-            const uint slot = (packed >> (8 * j)) & 255;
+            const uint slot = packed[j];
             float xv[16];
             const float sum = qwen4_read_prepared(x, (slot / 8) * 2048 + k, xv);
             gate[j] += qwen4_qdot_words<16>(g, xv, sg, bg, sum);
@@ -474,7 +531,7 @@ METAL_FUNC void verify_pair_tile(device const ushort4 *gw, device const bfloat *
     }
     for (uint j = 0; j < B; ++j) {
         const bfloat g = bfloat(simd_sum(gate[j])), u = bfloat(simd_sum(up[j]));
-        const uint slot = (packed >> (8 * j)) & 255;
+        const uint slot = packed[j];
         if (lane == 0)
             y[slot * 512 + col] = qwen4_silu(g) * u;
     }
@@ -488,15 +545,16 @@ kernel void verify_pair(device const ushort4 *gw [[buffer(0)]], device const bfl
                         uint sg [[simdgroup_index_in_threadgroup]], uint simds [[simdgroups_per_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
     const uint2 info = plan[tg.y];
-    const uint n = info.x >> 8, e = info.x & 255, col = tg.x * simds + sg;
+    const ushort4 packed = verify_slots(info);
+    const uint n = (info.x >> 8) & 255, e = info.x & 255, col = tg.x * simds + sg;
     if (n == 1)
-        verify_pair_tile<1>(gw, gs, gb, uw, us, ub, x, y, info.y, e, col, lane);
+        verify_pair_tile<1>(gw, gs, gb, uw, us, ub, x, y, packed, e, col, lane);
     else if (n == 2)
-        verify_pair_tile<2>(gw, gs, gb, uw, us, ub, x, y, info.y, e, col, lane);
+        verify_pair_tile<2>(gw, gs, gb, uw, us, ub, x, y, packed, e, col, lane);
     else if (n == 3)
-        verify_pair_tile<3>(gw, gs, gb, uw, us, ub, x, y, info.y, e, col, lane);
+        verify_pair_tile<3>(gw, gs, gb, uw, us, ub, x, y, packed, e, col, lane);
     else if (n == 4)
-        verify_pair_tile<4>(gw, gs, gb, uw, us, ub, x, y, info.y, e, col, lane);
+        verify_pair_tile<4>(gw, gs, gb, uw, us, ub, x, y, packed, e, col, lane);
 }
 
 kernel void verify_routed_pair(device const ushort4 *gw [[buffer(0)]], device const bfloat *gs [[buffer(1)]],
@@ -508,12 +566,12 @@ kernel void verify_routed_pair(device const ushort4 *gw [[buffer(0)]], device co
                         uint lane [[thread_index_in_simdgroup]]) {
     const uint out = tg.x * simds + sg;
     const uint slot = tg.y * 8 + out / 512;
-    verify_pair_tile<1>(gw, gs, gb, uw, us, ub, x, y, slot, ids[slot], out % 512, lane);
+    verify_pair_tile<1>(gw, gs, gb, uw, us, ub, x, y, ushort4(slot), ids[slot], out % 512, lane);
 }
 
-template <uint B, uint R>
+template <uint B, uint R, bool Prepared>
 METAL_FUNC void verify_down_tile(device const ushort4 *w, device const bfloat *scales, device const bfloat *biases,
-                                 device const bfloat *act, device bfloat *y, uint packed, uint e, uint col,
+                                 device const bfloat *act, device bfloat *y, ushort4 packed, uint e, uint col,
                                  uint lane) {
     const uint first = e * 2048 + col;
     ushort4 bits[R];
@@ -526,9 +584,13 @@ METAL_FUNC void verify_down_tile(device const ushort4 *w, device const bfloat *s
     }
 #pragma clang loop unroll(full)
     for (uint j = 0; j < B; ++j) {
-        const uint slot = (packed >> (8 * j)) & 255;
+        const uint slot = packed[j];
         float xv[16];
-        const float sum = qwen4_load_x<16>(act + slot * 512 + lane * 16, xv);
+        float sum;
+        if constexpr (Prepared)
+            sum = qwen4_read_prepared((device const Qwen4Prepared *)act, slot * 512 + lane * 16, xv);
+        else
+            sum = qwen4_load_x<16>(act + slot * 512 + lane * 16, xv);
         for (uint i = 0; i < R; ++i) {
             const float v = qwen4_qdot_words<16>(bits[i], xv, scale[i], bias[i], sum);
             const bfloat out = bfloat(simd_sum(v));
@@ -538,23 +600,25 @@ METAL_FUNC void verify_down_tile(device const ushort4 *w, device const bfloat *s
     }
 }
 
-template <uint R>
+template <uint R, bool Prepared = false>
 kernel void verify_down(device const ushort4 *w [[buffer(0)]], device const bfloat *scales [[buffer(1)]],
                         device const bfloat *biases [[buffer(2)]], device const uint2 *plan [[buffer(3)]],
                         device const bfloat *act [[buffer(4)]], device bfloat *y [[buffer(5)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                         uint simds [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint2 info = plan[tg.y];
-    const uint n = info.x >> 8, e = info.x & 255, col = (tg.x * simds + sg) * R;
+    const ushort4 packed = verify_slots(info);
+    const uint n = (info.x >> 8) & 255, e = info.x & 255, col = (tg.x * simds + sg) * R;
     if (n == 1)
-        verify_down_tile<1, R>(w, scales, biases, act, y, info.y, e, col, lane);
+        verify_down_tile<1, R, Prepared>(w, scales, biases, act, y, packed, e, col, lane);
     else if (n == 2)
-        verify_down_tile<2, R>(w, scales, biases, act, y, info.y, e, col, lane);
+        verify_down_tile<2, R, Prepared>(w, scales, biases, act, y, packed, e, col, lane);
     else if (n == 3)
-        verify_down_tile<3, R>(w, scales, biases, act, y, info.y, e, col, lane);
+        verify_down_tile<3, R, Prepared>(w, scales, biases, act, y, packed, e, col, lane);
     else if (n == 4)
-        verify_down_tile<4, R>(w, scales, biases, act, y, info.y, e, col, lane);
+        verify_down_tile<4, R, Prepared>(w, scales, biases, act, y, packed, e, col, lane);
 }
 template [[host_name("verify_down_2")]] kernel decltype(verify_down<2>) verify_down<2>;
 template [[host_name("verify_down_4")]] kernel decltype(verify_down<4>) verify_down<4>;
 template [[host_name("verify_down_8")]] kernel decltype(verify_down<8>) verify_down<8>;
+template [[host_name("batch_down_prepared")]] kernel decltype(verify_down<4, true>) verify_down<4, true>;
