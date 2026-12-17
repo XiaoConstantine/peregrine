@@ -94,4 +94,89 @@ kernel void qwen4_experts_nax(
             uint3(tile.x, 0, 0), sg, lane);
     }
 }
+
+// With only a few rows per expert, let each SIMD group own the whole
+// 16x32 matrix product. Keeping the Q4 tile in registers avoids staging
+// it for three other SIMD groups that often have no rows. The two halves
+// of a gathered product give 16 gate and 16 up columns for the same rows.
+kernel void qwen4_experts_small_nax(
+    const device bfloat *x [[buffer(0)]],
+    const device uint *w [[buffer(1)]],
+    const device bfloat *scales [[buffer(2)]],
+    const device bfloat *biases [[buffer(3)]],
+    const device uint4 *tiles [[buffer(4)]],
+    device bfloat *y [[buffer(5)]],
+    constant int &n [[buffer(7)]],
+    constant int &k [[buffer(8)]],
+    const device uint *tokens [[buffer(10), function_constant(gather_tokens)]],
+    const device uint *up_w [[buffer(11), function_constant(gather_tokens)]],
+    const device bfloat *up_s [[buffer(12), function_constant(gather_tokens)]],
+    const device bfloat *up_b [[buffer(13), function_constant(gather_tokens)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint simds [[simdgroups_per_threadgroup]]) {
+    if (tile.y >= tiles[0].x) return;
+    const uint4 desc = tiles[tile.y + 1];
+    const uint expert = desc.x, row = desc.y, count = desc.z;
+    using F = mlx::steel::BaseNAXFrag;
+    using Frag = F::dtype_frag_t<bfloat>;
+    const short2 coord = F::get_coord();
+    const uint col = (tile.x * simds + sg) * (gather_tokens ? 16 : 32);
+    const uint r0 = row + min(uint(coord.y), count - 1);
+    const uint r1 = row + min(uint(coord.y) + 8, count - 1);
+    device const bfloat *x0 = x + (gather_tokens ? tokens[r0] : r0) * k + coord.x;
+    device const bfloat *x1 = x + (gather_tokens ? tokens[r1] : r1) * k + coord.x;
+    NAXTile<float, 1, 2> acc;
+    acc.clear();
+    #pragma clang loop unroll(disable)
+    for (uint start = 0; start < uint(k); start += 64) {
+        // Each lane contributes two rows to each 16x16 weight fragment.
+        // Use the same low/high nibble arithmetic as MLX's dequantize.
+        bfloat2 affine[2][2];
+        for (uint i = 0; i < 2; ++i) {
+            const bool up = gather_tokens && i == 1;
+            for (uint h = 0; h < 2; ++h) {
+                const uint channel = expert * n + col + (gather_tokens ? 0 : i * 16) + coord.y + 8 * h;
+                const uint idx = (channel * k + start) / 64;
+                affine[i][h] = bfloat2((up ? up_s : scales)[idx], (up ? up_b : biases)[idx]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 4; ++j) {
+            const uint first = start + 16 * j;
+            Frag a, b[2];
+            const bfloat4 v0 = *(device const bfloat4 *)(x0 + first);
+            const bfloat4 v1 = *(device const bfloat4 *)(x1 + first);
+            for (uint l = 0; l < 4; ++l) {
+                a[l] = v0[l];
+                a[l + 4] = v1[l];
+            }
+            for (uint i = 0; i < 2; ++i) {
+                device const ushort *words = (device const ushort *)(gather_tokens && i == 1 ? up_w : w);
+                for (uint h = 0; h < 2; ++h) {
+                    const uint channel = expert * n + col + (gather_tokens ? 0 : i * 16) + coord.y + 8 * h;
+                    const ushort bits = words[(channel * k + first + coord.x) / 4];
+                    const float scale = affine[i][h].x, bias = affine[i][h].y;
+                    for (uint l = 0; l < 4; ++l) {
+                        const ushort byte = bits >> (8 * (l / 2));
+                        const float sc = (l & 1) ? scale / 16.0f : scale;
+                        b[i][4 * h + l] = bfloat(sc * float(half(byte & ((l & 1) ? 0xf0 : 0x0f))) + bias);
+                    }
+                }
+            }
+            F::mma(acc.frag_at(0, 0), acc.frag_at(0, 1), a, metal::bool_constant<false>{},
+                   b[0], b[1], metal::bool_constant<true>{});
+        }
+    }
+    y += row * n + col;
+    if (gather_tokens) {
+        NAXTile<bfloat, 1, 1> act;
+        for (uint j = 0; j < 8; ++j) {
+            const bfloat gate = bfloat(acc.val_frags[0][j]);
+            const bfloat up = bfloat(acc.val_frags[1][j]);
+            act.val_frags[0][j] = qwen4_silu(gate) * up;
+        }
+        act.store_rows(y, n, count);
+    } else acc.store_rows(y, n, count);
+}
 #endif

@@ -18,6 +18,8 @@ const Native = struct {
     router: metal.Pipeline,
     experts: metal.Pipeline,
     gather: metal.Pipeline,
+    small_experts: metal.Pipeline,
+    small_gather: metal.Pipeline,
     grouped_qmv: metal.Pipeline,
     route_gate: metal.Pipeline,
     shared_pair: metal.Pipeline,
@@ -32,6 +34,10 @@ const Native = struct {
         errdefer experts.destroy();
         var gather = try device.createPipelineWithBoolConstants(library, "qwen4_experts_nax", &.{.{ .index = 203, .value = true }});
         errdefer gather.destroy();
+        var small_experts = try device.createPipelineWithBoolConstants(library, "qwen4_experts_small_nax", &.{.{ .index = 203, .value = false }});
+        errdefer small_experts.destroy();
+        var small_gather = try device.createPipelineWithBoolConstants(library, "qwen4_experts_small_nax", &.{.{ .index = 203, .value = true }});
+        errdefer small_gather.destroy();
         var grouped_qmv = try device.createPipeline(library, "qwen4_grouped_qmv");
         errdefer grouped_qmv.destroy();
         var route_gate = try device.createPipeline(library, "qwen4_moe_route_gate");
@@ -46,6 +52,8 @@ const Native = struct {
             .router = router,
             .experts = experts,
             .gather = gather,
+            .small_gather = small_gather,
+            .small_experts = small_experts,
             .grouped_qmv = grouped_qmv,
             .route_gate = route_gate,
             .shared_pair = shared_pair,
@@ -59,6 +67,8 @@ const Native = struct {
         self.router.destroy();
         self.experts.destroy();
         self.gather.destroy();
+        self.small_gather.destroy();
+        self.small_experts.destroy();
         self.grouped_qmv.destroy();
         self.route_gate.destroy();
         self.shared_pair.destroy();
@@ -299,7 +309,7 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Mo
     if (sorted) {
         const order = try ws.scratch(slots * 4);
         inv = try ws.scratch(slots * 4);
-        const tile_rows: u32 = if (p.native == null) 0 else if (rhs) 64 else 3;
+        const tile_rows: u32 = if (p.native == null) 0 else if (rhs) expertRows(slots, experts) else 3;
         groups = try ws.scratch(if (tile_rows == 0) experts * 4 else (1 + expertTiles(slots, experts, tile_rows)) * 16);
         try ws.cmd.dispatch1DWithThreadgroup(p.sort, &.{ ids, order, inv.?, groups, try ws.u32buf(slots), try ws.u32buf(tile_rows) }, experts, experts);
         ws.barrier();
@@ -528,6 +538,12 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
     }, hidden / features * 32, 64, count);
 }
 
+// In the sparse end of the native QMM range a single SIMD group can
+// handle a tile. Sort and dispatch must use the same descriptor height.
+fn expertRows(slots: u32, experts: u32) u32 {
+    return if (slots <= experts * 16) 16 else 64;
+}
+
 // Rounding each expert up can add at most one tile per boundary.
 fn expertTiles(slots: u32, experts: u32, tile_rows: u32) u32 {
     return @min(slots, (slots + tile_rows - 1) / tile_rows + experts - 1);
@@ -553,7 +569,8 @@ fn encodeExpertsSorted(ws: *metal.Workspace, p: Pipelines, use_matrix: bool, q: 
         if (!use_matrix) {
             return ws.cmd.dispatchThreadgroups3D(native.grouped_qmv, &bindings, .{ .x = n / 16, .y = expertTiles(slots, q.experts, 3), .z = 1 }, .{ .x = 64, .y = 1, .z = 1 });
         }
-        const tiles = expertTiles(slots, q.experts, 64);
+        const height = expertRows(slots, q.experts);
+        const tiles = expertTiles(slots, q.experts, height);
         if (pair) |v| {
             const gathered = bindings ++ [_]metal.IndexedBuffer{
                 .{ .index = 10, .buffer = v.order },
@@ -561,8 +578,10 @@ fn encodeExpertsSorted(ws: *metal.Workspace, p: Pipelines, use_matrix: bool, q: 
                 .{ .index = 12, .buffer = v.up.scales },
                 .{ .index = 13, .buffer = v.up.biases },
             };
+            if (height == 16) return ws.cmd.dispatchThreadgroups3D(native.small_gather, &gathered, .{ .x = n / 64, .y = tiles }, .{ .x = 128 });
             return ws.cmd.dispatchThreadgroups3D(native.gather, &gathered, .{ .x = n / 32, .y = tiles, .z = 1 }, .{ .x = 128, .y = 1, .z = 1 });
         }
+        if (height == 16) return ws.cmd.dispatchThreadgroups3D(native.small_experts, &bindings, .{ .x = n / 64, .y = tiles }, .{ .x = 64 });
         return ws.cmd.dispatchThreadgroups3D(native.experts, &bindings, .{ .x = n / 64, .y = tiles, .z = 1 }, .{ .x = 128, .y = 1, .z = 1 });
     }
     // A tile row per 16 sorted slots, plus one per expert boundary at most.
