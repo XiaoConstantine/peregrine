@@ -25,6 +25,7 @@ const generation_limits = @import("generation_limits.zig");
 const stop_sequences = @import("../stop_sequences.zig");
 const qwen4_chat = @import("../qwen4_chat.zig");
 const systemone = @import("../systemone.zig");
+const DecisionCache = @import("decision_cache.zig");
 
 const batch = @import("qwen4_batch.zig");
 const Disk = @import("qwen4_disk.zig");
@@ -78,6 +79,7 @@ const Context = struct {
     label_ids: [systemone.label_texts.len]u32,
     /// How decision questions are rendered and read, from decisionFormat.
     decision_format: systemone.Format = .plain,
+    decisions: DecisionCache = .{},
     options: Options,
     connection_slots: Io.Semaphore,
 
@@ -274,6 +276,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .yev => |t| log.info("/v1/systemone uses the yev prompt (calibration.json): temperatures choice {d:.4}, noul {d:.4}, score {d:.4}", .{ t.get(.choice), t.get(.noul), t.get(.score) }),
     }
 
+    // A disabled prefix cache also disables cross-request decision reuse.
+    // Charge against unreserved memory only. Never displace a KV snapshot.
+    if (budget >= snapshot_step and spare -| byte_limit >= DecisionCache.bytes) {
+        ctx.decisions = DecisionCache.init(ctx.gpa) catch .{};
+    }
+    defer ctx.decisions.deinit(ctx.gpa);
     ctx.engine.cache.byte_limit = byte_limit;
     ctx.engine.spec = spec;
     var disk: ?Disk = null;
@@ -707,42 +715,66 @@ fn answer(ctx: *Context, request: *const systemone.Request, socket: std.posix.fd
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const prefix = try ctx.tok.encode(a, request.prefix);
-    const suffixes = try a.alloc([]const u32, request.questions.len);
-    const labels = try a.alloc([]const u32, request.questions.len);
     var option_count: usize = 0;
-    var input_tokens = prefix.len;
-    for (request.questions, suffixes, labels) |q, *s, *l| {
-        s.* = try ctx.tok.encode(a, q.suffix);
-        input_tokens += s.len;
-        const ids = try a.alloc(u32, q.options.len);
-        for (ids, q.options) |*id, o| id.* = ctx.label_ids[systemone.labelIndex(o.label)];
-        l.* = ids;
-        option_count += q.options.len;
-    }
-    var out: Answers = .{ .flat = try gpa.alloc(f64, option_count), .probabilities = undefined, .input_tokens = input_tokens };
+    for (request.questions) |q| option_count += q.options.len;
+    var out: Answers = .{ .flat = try gpa.alloc(f64, option_count), .probabilities = undefined, .input_tokens = 0 };
     errdefer gpa.free(out.flat);
     out.probabilities = try gpa.alloc([]const f64, request.questions.len);
     errdefer gpa.free(out.probabilities);
 
-    const decision: batch.Decision = .{ .prefix = prefix, .suffixes = suffixes, .labels = labels, .logits = out.flat };
-    // A question prefills all of its suffix but the last token, which a
-    // step feeds: prefix.len + suffix.len positions.
-    if (decision.capacity() > ctx.options.max_total_tokens) return error.DecisionTooLong;
-    var job: batch.Request = .{ .engine = &ctx.engine, .socket = socket, .ids = prefix, .out = &.{}, .stop_tokens = &.{}, .decision = &decision };
-    _ = job.submit() catch |e| return switch (e) {
-        error.ContextTooLarge => error.DecisionTooLong,
-        else => e,
-    };
-    job.close();
+    // The worker sees only misses. Each carries its own output destination,
+    // so clients can reorder or rename questions and reuse individual ones.
+    const Miss = struct { key: DecisionCache.Key, dest: []f64 };
+    var misses: [systemone.max_questions]Miss = undefined;
+    var suffixes: [systemone.max_questions][]const u32 = undefined;
+    var labels: [systemone.max_questions][]const u32 = undefined;
+    var count: usize = 0;
     var at: usize = 0;
+    var prefix_tokens: usize = 0;
+    var missing_values: usize = 0;
     for (request.questions, out.probabilities) |q, *probabilities| {
-        const p = out.flat[at..][0..q.options.len];
-        systemone.normalize(p, q.temperature);
-        for (p) |v| if (std.math.isNan(v)) return error.InvalidModelOutput;
-        probabilities.* = p;
-        at += q.options.len;
+        const ids = try a.alloc(u32, q.options.len);
+        for (ids, q.options) |*id, o| id.* = ctx.label_ids[systemone.labelIndex(o.label)];
+        const key = DecisionCache.Key{ .prefix = request.prefix, .suffix = q.suffix, .labels = ids, .temperature = q.temperature };
+        const dest = out.flat[at..][0..ids.len];
+        at += ids.len;
+        probabilities.* = dest;
+        if (ctx.decisions.get(ctx.io, key, dest)) |usage| {
+            prefix_tokens = usage.prefix;
+            out.input_tokens += usage.suffix;
+            continue;
+        }
+        suffixes[count] = try ctx.tok.encode(a, q.suffix);
+        out.input_tokens += suffixes[count].len;
+        labels[count] = ids;
+        misses[count] = .{ .key = key, .dest = dest };
+        missing_values += ids.len;
+        count += 1;
     }
+    if (count != 0) {
+        const prefix = try ctx.tok.encode(a, request.prefix);
+        prefix_tokens = prefix.len;
+        const all = count == request.questions.len;
+        const logits = if (all) out.flat else try a.alloc(f64, missing_values);
+        const decision: batch.Decision = .{ .prefix = prefix, .suffixes = suffixes[0..count], .labels = labels[0..count], .logits = logits };
+        if (decision.capacity() > ctx.options.max_total_tokens) return error.DecisionTooLong;
+        var job: batch.Request = .{ .engine = &ctx.engine, .socket = socket, .ids = prefix, .out = &.{}, .stop_tokens = &.{}, .decision = &decision };
+        _ = job.submit() catch |e| return switch (e) {
+            error.ContextTooLarge => error.DecisionTooLong,
+            else => e,
+        };
+        job.close();
+        at = 0;
+        for (misses[0..count]) |m| {
+            if (!all) @memcpy(m.dest, logits[at..][0..m.dest.len]);
+            at += m.dest.len;
+            systemone.normalize(m.dest, m.key.temperature);
+            for (m.dest) |v| if (std.math.isNan(v)) return error.InvalidModelOutput;
+        }
+        for (misses[0..count], suffixes[0..count]) |m, suffix|
+            ctx.decisions.put(ctx.io, m.key, m.dest, .{ .prefix = prefix_tokens, .suffix = suffix.len });
+    }
+    out.input_tokens += prefix_tokens;
     return out;
 }
 
