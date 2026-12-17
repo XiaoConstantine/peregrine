@@ -37,6 +37,7 @@ pub const Pipelines = struct {
     recurrence: metal.Pipeline,
     recurrence_norm: metal.Pipeline,
     recurrence_norm_next: metal.Pipeline,
+    recurrence_norm_shared: metal.Pipeline,
     norm: metal.Pipeline,
     linear: linear.Pipelines,
 
@@ -53,17 +54,21 @@ pub const Pipelines = struct {
         errdefer project_gates.destroy();
         const name = if (gpu.Family.of(device).m5Ultra()) "qwen4_gdn_recurrence_8_bf16" else "qwen4_gdn_recurrence_bf16";
         var recurrence = try device.createPipelineWithBoolConstants(library, name, &.{
-            .{ .index = 4, .value = false }, .{ .index = 5, .value = false },
+            .{ .index = 4, .value = false }, .{ .index = 5, .value = false }, .{ .index = 7, .value = false },
         });
         errdefer recurrence.destroy();
         var recurrence_norm = try device.createPipelineWithBoolConstants(library, "qwen4_gdn_recurrence_8_bf16", &.{
-            .{ .index = 4, .value = true }, .{ .index = 5, .value = false },
+            .{ .index = 4, .value = true }, .{ .index = 5, .value = false }, .{ .index = 7, .value = false },
         });
         errdefer recurrence_norm.destroy();
         var recurrence_norm_next = try device.createPipelineWithBoolConstants(library, "qwen4_gdn_recurrence_8_bf16", &.{
-            .{ .index = 4, .value = true }, .{ .index = 5, .value = true },
+            .{ .index = 4, .value = true }, .{ .index = 5, .value = true }, .{ .index = 7, .value = true },
         });
         errdefer recurrence_norm_next.destroy();
+        var recurrence_norm_shared = try device.createPipelineWithBoolConstants(library, "qwen4_gdn_recurrence_8_bf16", &.{
+            .{ .index = 4, .value = true }, .{ .index = 5, .value = true }, .{ .index = 7, .value = false },
+        });
+        errdefer recurrence_norm_shared.destroy();
         var norm = try device.createPipeline(library, "qwen4_gdn_norm_bf16");
         errdefer norm.destroy();
         return .{
@@ -75,6 +80,7 @@ pub const Pipelines = struct {
             .recurrence = recurrence,
             .recurrence_norm = recurrence_norm,
             .recurrence_norm_next = recurrence_norm_next,
+            .recurrence_norm_shared = recurrence_norm_shared,
             .norm = norm,
             .linear = try linear.Pipelines.init(device, library),
         };
@@ -89,6 +95,7 @@ pub const Pipelines = struct {
         self.recurrence.destroy();
         self.recurrence_norm.destroy();
         self.recurrence_norm_next.destroy();
+        self.recurrence_norm_shared.destroy();
         self.norm.destroy();
         self.linear.deinit();
     }
@@ -232,11 +239,14 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, la: *const weights.Linear
         } else {
             const dst = stream.dst orelse return error.InvalidLinearAttention;
             if (dst.conv.length < conv_state_bytes or dst.recurrent.length < recurrent_state_bytes) return error.OutputBufferTooSmall;
-            const state = [_]metal.Buffer{ dst.recurrent, stream.src.conv, la.conv_weight, dst.conv, try ws.f32buf(qk_eps) };
-            try gpu.dispatchRow(ws, p.recurrence_norm_next, i, &(args ++ state), &.{
-                conv_dim * 2, v_heads * 4, v_heads * 2, 0, value_dim * 2, 0, value_dim * 2,
-                0,            0,           0,           0, 0,             0, 0,
-            }, v_heads * threads, threads);
+            // Never bind a shared matrix twice. The in-place variant has
+            // separate convolution histories but no second state argument.
+            const shared = stream.src.recurrent.handle == dst.recurrent.handle;
+            const buffers = args ++ [_]metal.Buffer{ stream.src.conv, la.conv_weight, dst.conv, try ws.f32buf(qk_eps), dst.recurrent };
+            const strides = [_]usize{ conv_dim * 2, v_heads * 4, v_heads * 2, 0, value_dim * 2, 0, value_dim * 2, 0, 0, 0, 0, 0, 0, 0 };
+            const n = buffers.len - @as(usize, @intFromBool(shared));
+            const pipeline = if (shared) p.recurrence_norm_shared else p.recurrence_norm_next;
+            try gpu.dispatchRow(ws, pipeline, i, buffers[0..n], strides[0..n], v_heads * threads, threads);
         }
     }
     ws.barrier();

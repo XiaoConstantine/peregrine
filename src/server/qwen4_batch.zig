@@ -530,7 +530,12 @@ const Slot = struct {
                 };
             } else self.seq.state.capture = null;
         }
-        const stream = qwen4.DecodeStream.init(e.device, &self.seq.state, self.seq.last) catch |err| switch (err) {
+        // A parked prefix can be reused after a stop. Keep its complete
+        // rolling state, as well as the normal path at smaller widths.
+        const stream = (if (self.seq.hold == null)
+            qwen4.DecodeStream.initTerminal(e.device, &self.seq.state, self.seq.last, e.limit())
+        else
+            qwen4.DecodeStream.init(e.device, &self.seq.state, self.seq.last)) catch |err| switch (err) {
             error.BufferCreateFailed => {
                 // A serial fallback owns the worker until it finishes. Keep
                 // this prompt prefilled and out of the batch while older
@@ -1178,7 +1183,88 @@ test "Qwen4 cache admits a long newcomer without evicting every other entry" {
     try std.testing.expectEqual(11 * step, cache.lookup(&ids).?.pos);
 }
 
-test "Qwen4 follow-up past 26,625 tokens resumes at the budget and matches cold logits" {
+// Use the native model already loaded for the follow-up test. A burst over
+// HTTP alone cannot distinguish a packed admission from a serial retry.
+fn checkShortAdmission(model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, ids: []u32) !void {
+    if (!model.canPack(33)) return;
+    const gpa = std.testing.allocator;
+    const engine = try gpa.create(Engine);
+    defer gpa.destroy(engine);
+    engine.* = Engine.init(std.testing.io, gpa, device, queue, model, 0, 33);
+    defer for (&engine.pools) |*pool| pool.deinit();
+    const slots = try gpa.alloc(?Slot, engine.limit());
+    defer gpa.free(slots);
+    @memset(slots, null);
+    var rounds: Rounds = .{ .engine = engine, .active = slots };
+    var scratch: metal.ScratchPool = .{};
+    defer scratch.deinit();
+    var requests: [6]Request = undefined;
+    var replies: [requests.len][3]u32 = undefined;
+    defer {
+        rounds.drain();
+        for (slots) |*entry| if (entry.*) |*slot| slot.release();
+    }
+    for (&requests, &replies, [_]usize{ 33, 74, 128, 65, 100, 34 }, 0..) |*job, *out, n, i| {
+        job.* = .{
+            .engine = engine,
+            .socket = -1,
+            .ids = ids[i * 128 ..][0..n],
+            .out = out,
+            .stop_tokens = &.{},
+            .next = if (i + 1 < requests.len) &requests[i + 1] else null,
+        };
+    }
+    engine.head = &requests[0];
+    engine.tail = &requests[requests.len - 1];
+    // Fail after allocating two states. No request may have been admitted.
+    const first = engine.take(false, &scratch).?;
+    try std.testing.expect(rounds.groupShortPrompt(first.ids.len));
+    const before = device.memory.current;
+    const bad = &ids[3 * 128 - 1];
+    const saved = bad.*;
+    bad.* = inventory.vocab;
+    const result = engine.admitShort(first, &rounds, &scratch);
+    bad.* = saved;
+    try std.testing.expect(result == null);
+    try std.testing.expectEqual(before, device.memory.current);
+    for (&requests) |*job| try std.testing.expect(job.cached == null and !job.done);
+    try std.testing.expect(engine.head == &requests[1] and requests[1].next == &requests[2] and
+        requests[2].next == &requests[3] and requests[3].next == &requests[4]);
+    engine.putBack(&.{first});
+    rounds.step();
+    // Admit four, then two while the first four have a decode in flight.
+    for ([_]usize{ 0, 4 }) |i| {
+        const job = engine.take(i != 0, &scratch).?;
+        try std.testing.expect(job == &requests[i] and rounds.groupShortPrompt(job.ids.len));
+        try std.testing.expectEqual(@as(?bool, false), engine.admitShort(job, &rounds, &scratch));
+        try std.testing.expect(rounds.pending == null);
+        const end = @min(i + qwen4.max_prompts, requests.len);
+        for (requests[i..end]) |r| try std.testing.expect(r.cached == 0 and r.produced == 0);
+        rounds.step();
+        try std.testing.expect(rounds.pending != null);
+    }
+    try std.testing.expect(engine.head == null and engine.tail == null);
+    for (0..replies[0].len) |_| rounds.step();
+    try std.testing.expect(!rounds.hasStreams() and rounds.pending == null);
+    for (&requests) |*job| {
+        try std.testing.expect(job.done and job.failure == null);
+        var state = try model.initState(device, @intCast(job.ids.len + job.out.len));
+        defer state.deinit();
+        try model.prefill(device, queue, &state, job.ids);
+        var token = job.ids[job.ids.len - 1];
+        var n: usize = 0;
+        while (n < job.out.len) : (n += 1) {
+            token = try model.step(device, queue, &scratch, &state, token);
+            if (std.mem.indexOfScalar(u32, &eos, token) != null) break;
+            try std.testing.expect(n < job.produced);
+            try std.testing.expectEqual(token, job.out[n]);
+        }
+        try std.testing.expectEqual(n, job.produced);
+    }
+    std.debug.print("Qwen4 packed admission: FIFO rollback, overlapping groups and six isolated replies verified\n", .{});
+}
+
+test "Qwen4 packed admission and follow-up past 26,625 tokens match isolated execution" {
     const dir = std.mem.span(std.c.getenv("PEREGRINE_QWEN4_DIR") orelse return error.SkipZigTest);
     const gpa = std.testing.allocator;
     var repo = try @import("../model/safetensors.zig").Repository.open(gpa, std.testing.io, dir);
@@ -1200,6 +1286,7 @@ test "Qwen4 follow-up past 26,625 tokens resumes at the budget and matches cold 
     defer gpa.free(ids);
     var input: @import("../model/qwen4/test_inputs.zig").Stream = .{ .s = 42 };
     for (ids) |*id| id.* = @intCast(input.next() % 32000);
+    try checkShortAdmission(&model, &device, &queue, ids);
     const steps = 16;
     var cache: PrefixCache = .{ .budget = 24 * 1024 };
     defer cache.deinit(gpa);

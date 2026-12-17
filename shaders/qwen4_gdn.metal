@@ -140,6 +140,7 @@ kernel void qwen4_gdn_qk_norm_bf16(
 // A command queued ahead of its consumer writes a separate state. If the
 // consumer stops early the completed input state is still usable.
 constant bool qwen4_gdn_next [[function_constant(5)]];
+constant bool qwen4_gdn_separate [[function_constant(7)]];
 
 // Each lane convolves the four consecutive channels it will contribute
 // to the RMS reduction. Keep the rounded SiLU and both BF16 norm steps.
@@ -219,11 +220,11 @@ kernel void qwen4_gdn_recurrence(
     device const bfloat *z [[buffer(6), function_constant(qwen4_fuse_norm)]],
     device const bfloat *weight [[buffer(7), function_constant(qwen4_fuse_norm)]],
     constant float &eps [[buffer(8), function_constant(qwen4_fuse_norm)]],
-    device float *next [[buffer(9), function_constant(qwen4_gdn_next)]],
-    device const bfloat *history [[buffer(10), function_constant(qwen4_gdn_next)]],
-    device const bfloat4 *taps [[buffer(11), function_constant(qwen4_gdn_next)]],
-    device bfloat *updated [[buffer(12), function_constant(qwen4_gdn_next)]],
-    constant float &qk_eps [[buffer(13), function_constant(qwen4_gdn_next)]],
+    device const bfloat *history [[buffer(9), function_constant(qwen4_gdn_next)]],
+    device const bfloat4 *taps [[buffer(10), function_constant(qwen4_gdn_next)]],
+    device bfloat *updated [[buffer(11), function_constant(qwen4_gdn_next)]],
+    constant float &qk_eps [[buffer(12), function_constant(qwen4_gdn_next)]],
+    device float *next [[buffer(13), function_constant(qwen4_gdn_separate)]],
     uint tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simds [[simdgroups_per_threadgroup]],
@@ -249,7 +250,9 @@ kernel void qwen4_gdn_recurrence(
     device const bfloat *v_ = conv + 2 * QWEN4_GDN_KEY_DIM + hv_idx * QWEN4_GDN_HEAD_DIM;
     const uint offset = (hv_idx * QWEN4_GDN_HEAD_DIM + dv_idx) * QWEN4_GDN_HEAD_DIM + lane_in_row * values_per_lane;
     device float *s_ = state + offset;
-    device float *dst = qwen4_gdn_next ? next + offset : s_;
+    // Each thread owns its state slice. Only a resumable stream needs
+    // the old matrix after a successor has run ahead of the CPU.
+    device float *dst = qwen4_gdn_separate ? next + offset : s_;
 
     // Queued decode has separate input and output histories. Three SIMD
     // groups can prepare Q, K and V locally while the others load state.

@@ -270,7 +270,7 @@ fn measureBatch(gpa: std.mem.Allocator, io: std.Io, device: *metal.Device, queue
             c.state = try model.initState(device, capacity);
             errdefer c.state.deinit();
             try model.prefill(device, queue, &c.state, c.ids);
-            c.stream = try qwen4.DecodeStream.init(device, &c.state, c.ids[rows]);
+            c.stream = try qwen4.DecodeStream.initTerminal(device, &c.state, c.ids[rows], width);
             streams[i] = &c.stream;
             initialized += 1;
         }
@@ -384,7 +384,7 @@ const Suite = struct {
                     while (prepared < initialized) : (prepared += 1) {
                         const l = &lanes[prepared];
                         const ids = jobs[prepared].prompt_ids;
-                        l.stream = try qwen4.DecodeStream.init(device, &l.state, ids[ids.len - 1]);
+                        l.stream = try qwen4.DecodeStream.initTerminal(device, &l.state, ids[ids.len - 1], width);
                         streams[prepared] = &l.stream;
                         l.sha = Hash.init(.{});
                     }

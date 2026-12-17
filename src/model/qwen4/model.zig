@@ -206,13 +206,14 @@ pub const State = struct {
 
     /// Allocates without admission; sequences take Model.initState.
     fn init(device: *metal.Device, capacity: u32) !State {
-        return allocate(device, capacity, null);
+        return allocate(device, capacity, null, .separate);
     }
 
-    // A queued step shares the working activations and append-only KV
-    // cache, but writes its own rolling state. On cancellation only the
-    // rows below the accepted position are visible to future steps.
-    fn allocate(device: *metal.Device, capacity: u32, share: ?*const State) !State {
+    const Recurrence = enum { separate, shared };
+
+    // A queued step shares working activations and append-only KV.
+    // Logits, convolution and token history always have their own buffers.
+    fn allocate(device: *metal.Device, capacity: u32, share: ?*const State, recurrence: Recurrence) !State {
         var self: State = if (share) |s| s.* else undefined;
         // Allocate initializes fields individually. Never inherit a tap
         // through a rolling state or leave it unset on a fresh request.
@@ -246,7 +247,7 @@ pub const State = struct {
             if (share != null and !inv.isLinear(i)) continue;
             layer.* = if (inv.isLinear(i)) .{ .linear = .{
                 .conv = try shared(&owned, device, gdn.conv_state_bytes),
-                .recurrent = try shared(&owned, device, gdn.recurrent_state_bytes),
+                .recurrent = if (recurrence == .shared) share.?.layers[i].linear.recurrent else try shared(&owned, device, gdn.recurrent_state_bytes),
             } } else .{ .sparse = .{
                 .keys = try shared(&owned, device, kv_bytes),
                 .values = try shared(&owned, device, kv_bytes),
@@ -373,19 +374,19 @@ pub const State = struct {
         };
     }
 
-    fn destroyRolling(self: *State) void {
+    fn destroyRolling(self: *State, recurrence: Recurrence) void {
         for ([_]*metal.Buffer{ &self.logits, &self.lse, &self.next, &self.ple.conv }) |b| b.destroy();
         for (&self.layers) |*layer| switch (layer.*) {
             .linear => |*s| {
                 s.conv.destroy();
-                s.recurrent.destroy();
+                if (recurrence == .separate) s.recurrent.destroy();
             },
             .sparse => {},
         };
     }
 
     pub fn deinit(self: *State) void {
-        self.destroyRolling();
+        self.destroyRolling(.separate);
         for ([_]*metal.Buffer{ &self.hyper, &self.x, &self.y, &self.inject }) |b| b.destroy();
         for (&self.layers) |*layer| switch (layer.*) {
             .linear => {},
@@ -439,15 +440,33 @@ pub const DecodeStream = struct {
     other: State,
     first: ?u32,
     pending: u8 = 0,
+    recurrence: State.Recurrence,
 
     pub fn init(device: *metal.Device, state: *State, first: u32) !DecodeStream {
+        return create(device, state, first, .separate);
+    }
+
+    /// Use only for a request whose state will be discarded after decode.
+    /// Consecutive commands update the same tracked GDN matrices in order.
+    /// The CPU can still consume the previous token and logits, but a queued
+    /// successor makes the state unsuitable for resuming after an early stop.
+    pub fn initTerminal(device: *metal.Device, state: *State, first: u32, width: usize) !DecodeStream {
+        return create(device, state, first, if (width > 32) .shared else .separate);
+    }
+
+    fn create(device: *metal.Device, state: *State, first: u32, recurrence: State.Recurrence) !DecodeStream {
         if (first >= inv.vocab) return error.InvalidToken;
         if (state.pos >= state.capacity) return error.ContextFull;
-        return .{ .state = state, .other = try State.allocate(device, state.capacity, state), .first = first };
+        return .{
+            .state = state,
+            .other = try State.allocate(device, state.capacity, state, recurrence),
+            .first = first,
+            .recurrence = recurrence,
+        };
     }
 
     pub fn deinit(self: *DecodeStream) void {
-        self.other.destroyRolling();
+        self.other.destroyRolling(self.recurrence);
     }
 
     fn lane(self: *DecodeStream) !Lane {
@@ -530,8 +549,9 @@ pub const Model = struct {
     }
 
     /// Peak state for a full batch, in addition to the weights and any
-    /// speculator. Each stream has its own KV and double-buffered rolling
-    /// state. The worker shares the prefill and decode scratch pools.
+    /// speculator. Reserve double-buffered rolling state even for wide
+    /// workers, since any slot could hold a resumable disk checkpoint.
+    /// The worker shares the prefill and decode scratch pools.
     pub fn batchBytes(capacity: u32, streams: usize) u64 {
         return (State.sizeFor(capacity) + State.rolling_bytes) * streams + 2 * decodePoolBytes(capacity, streams) + prefill_reserve;
     }
@@ -1338,7 +1358,14 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
         try cpu.prefill(device, queue, &c.serial, prompt);
         try std.testing.expectEqual(c.serial.ple.history, c.state.ple.history);
         c.token = prompt[pos];
-        c.stream = try DecodeStream.init(device, &c.state, c.token);
+        // A wide worker can mix disposable streams with resumable ones.
+        // Verify the allocation saving as well as the final state below.
+        const before = device.memory.current;
+        const terminal = i % 2 == 1;
+        c.stream = if (terminal) try DecodeStream.initTerminal(device, &c.state, c.token, max_batch) else try DecodeStream.init(device, &c.state, c.token);
+        errdefer c.stream.deinit();
+        const saved: usize = if (terminal) (inv.num_layers * 3 / 4) * gdn.recurrent_state_bytes else 0;
+        try std.testing.expectEqual(State.rolling_bytes - saved, device.memory.current - before);
         initialized += 1;
     }
     try std.testing.expect(pools[0].retainedBytes() > 0);
@@ -1385,7 +1412,8 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
         defer b.deinit(gpa);
         try std.testing.expectEqualSlices(u8, a.bytes, b.bytes);
 
-        // Continue in place after retiring the last batched command.
+        // Every queued row was accepted, so both variants have valid
+        // state here. Continue after retiring the last batched command.
         // Compare both sides of an EOS against the CPU gather path.
         for ([_]u32{ ple.eos, c.token }) |id| {
             const want = try cpu.step(device, queue, pool, &c.serial, id);
@@ -1437,7 +1465,7 @@ fn checkGoldenBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
             c.state = try model.initState(device, capacity);
             errdefer c.state.deinit();
             try model.prefill(device, queue, &c.state, ids);
-            c.stream = try DecodeStream.init(device, &c.state, ids[ids.len - 1]);
+            c.stream = try DecodeStream.initTerminal(device, &c.state, ids[ids.len - 1], @min(max_batch, root.count() -| 1));
             n += 1;
         }
         if (n == 0) break;
