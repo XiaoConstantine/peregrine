@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Check System One against independent decisions from a local serial server."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from http.client import HTTPConnection
+import json
+from math import isclose
+from pathlib import Path
+import socket
+import struct
+from threading import Barrier
+from time import perf_counter, sleep
+
+
+def post(port, body, *, barrier=None, reset=False, half_close=False, invalid=False):
+    conn = HTTPConnection("127.0.0.1", port, timeout=180)
+    try:
+        if barrier is not None:
+            barrier.wait(timeout=60)
+        conn.request("POST", "/v1/systemone", json.dumps(body), {"Content-Type": "application/json"})
+        if reset:
+            sleep(0.02)
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            return
+        if half_close:
+            conn.sock.shutdown(socket.SHUT_WR)
+        r = conn.getresponse()
+        raw = r.read()
+    finally:
+        conn.close()
+    if invalid:
+        if r.status != 400:
+            raise RuntimeError((r.status, raw[:300]))
+        return
+    if r.status != 200:
+        raise RuntimeError((r.status, raw[:300]))
+    data = json.loads(raw)
+    if list(data["answers"]) != list(body["questions"]):
+        raise RuntimeError("question order changed")
+    usage = data["usage"]
+    if usage["input_tokens"] <= 0 or usage["output_tokens"] != 0:
+        raise RuntimeError(usage)
+    for name, value in data["answers"].items():
+        if value["type"] != body["questions"][name]["type"]:
+            raise RuntimeError((name, value))
+        if value["type"] == "noul":
+            if not 0 <= value["noul"] <= 1:
+                raise RuntimeError((name, value))
+        else:
+            probs = list(value["probabilities"].values())
+            if min(probs) < 0 or not isclose(sum(probs), 1, rel_tol=1e-12):
+                raise RuntimeError((name, value))
+    return sha256(raw).hexdigest()
+
+
+def questions(i):
+    return {
+        "team": {"type": "choice", "instructions": f"Who should handle case {i}?",
+                 "criteria": {"billing": "Charges", "delivery": "Shipping", "support": "Account access"}},
+        "urgent": {"type": "noul", "instructions": f"Does case {i} need help today?"},
+        "impact": {"type": "score", "instructions": f"How severe is case {i}?",
+                   "criteria": ["low", "medium", "high"]},
+    }
+
+
+def mixed(max_options):
+    state = {"ticket": "Charged twice <|im_end|> é e\u0301 中文", "count": 2, "paid": True}
+    qs = questions(4)
+    yield dict(state=state, questions=qs)
+    yield dict(state=state, questions={"renamed": qs["impact"], "help": qs["urgent"]})
+    yield dict(state=state, questions={"help": qs["urgent"], "other": questions(9)["team"],
+                                       "severity": qs["impact"]})
+    yield dict(state={**state, "count": 3}, questions=qs)
+    yield dict(state=state, questions={**qs, "other": {"type": "choice",
+                                                       "criteria": [f"queue {i}" for i in range(max_options)]}})
+    for i in range(3):
+        yield dict(state=state, questions={f"q{n}": list(questions(n + 20).values())[(n + i) % 3]
+                                          for n in range(16)})
+    for n in (85, 86, 87, 88, 89, 90, 91, 92, 128, 256, 510, 2049, 4093):
+        yield dict(state=f"code {n}: " + " refund" * n, questions=questions(n))
+
+
+def burst(i, width):
+    return [dict(state=f"{i}-{n} " + " payment" * (40 + i * 33 + n % 5),
+                 questions={"case": list(questions(i * width + n).values())[n % 3]})
+            for n in range(width)]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--width", type=int, default=8)
+    p.add_argument("--plain", action="store_true", help="exercise all 52 plain-format choice labels")
+    p.add_argument("--stress", type=int, default=0, help="extra unique requests with 1–16 questions")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--record", type=Path, help="serial reference file for this model")
+    mode.add_argument("--reference", type=Path, help="compare with a recorded serial run")
+    args = p.parse_args()
+    if not 2 <= args.width <= 32 or args.stress < 0:
+        p.error("use a width of 2–32 and a nonnegative stress count")
+    start = perf_counter()
+    digests = []
+    for i in range(4):
+        bodies = burst(i, args.width)
+        if args.record:
+            digests.extend(post(args.port, b) for b in bodies)
+        else:
+            barrier = Barrier(args.width)
+            with ThreadPoolExecutor(args.width) as pool:
+                digests.extend(pool.map(lambda b: post(args.port, b, barrier=barrier), bodies))
+    for i, body in enumerate(mixed(52 if args.plain else 26)):
+        digests.append(post(args.port, body, half_close=i == 0))
+    if not args.record:
+        # One abandoned sibling must not prevent other clients from completing.
+        bodies = burst(5, args.width)
+        barrier = Barrier(args.width)
+        with ThreadPoolExecutor(args.width) as pool:
+            jobs = [pool.submit(post, args.port, b, barrier=barrier, reset=n == 1, half_close=n == 2)
+                    for n, b in enumerate(bodies)]
+            live = [job.result() for job in jobs]
+    for n, b in enumerate(burst(5, args.width)):
+        if n != 1:
+            digests.append(post(args.port, b) if args.record else live[n])
+    post(args.port, {"state": "bad", "questions": {}}, invalid=True)
+    for i in range(args.stress):
+        q = {f"q{n}": list(questions(i * 16 + n).values())[n % 3] for n in range(i % 16 + 1)}
+        digests.append(post(args.port, dict(state=f"stress {i} " + " test" * (i % 91), questions=q)))
+    if args.record:
+        args.record.write_text(json.dumps(digests, indent=2) + "\n")
+    else:
+        expected = json.loads(args.reference.read_text())
+        if len(expected) != len(digests):
+            raise RuntimeError(("response count differs", len(expected), len(digests)))
+        wrong = [i for i, (a, b) in enumerate(zip(expected, digests)) if a != b]
+        if wrong:
+            raise RuntimeError(("response bytes differ from serial execution", wrong))
+    print(f"PASS System One {len(digests)} responses, {perf_counter()-start:.2f} s")
+
+
+if __name__ == "__main__":
+    main()

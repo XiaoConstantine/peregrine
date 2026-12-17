@@ -702,7 +702,9 @@ pub const Model = struct {
     /// Below 17 rows MLX can select a different NAX vector kernel.
     pub fn segmentLimit(self: *const Model, rows: usize) usize {
         if (self.resident == null or self.pipelines.batch == null or rows < 17 or rows > max_segment) return 0;
-        return if (rows < 128) 512 else 1024;
+        // The native router switches from two 1024-column reductions
+        // to one 2048-column reduction at exactly 1024 rows.
+        return if (rows < 128) 512 else 1023;
     }
 
     /// Each continuation starts at its own absolute position. Validate
@@ -1516,6 +1518,7 @@ fn checkScores(model: *const Model, device: *metal.Device, queue: *metal.Queue, 
         &.{.{ .prefix = 17, .suffix = 31 }},
         &.{ .{ .prefix = 31, .suffix = 17 }, .{ .prefix = 32, .suffix = 65 }, .{ .prefix = 65, .suffix = 32 }, .{ .prefix = 64, .suffix = 127 } },
         &.{ .{ .prefix = 128, .suffix = 129 }, .{ .prefix = 257, .suffix = 128 } },
+        &.{ .{ .prefix = 256, .suffix = 256 }, .{ .prefix = 256, .suffix = 255 } },
         &.{ .{ .prefix = 131, .suffix = 79 }, .{ .prefix = 128, .suffix = 38 }, .{ .prefix = 150, .suffix = 64 } },
         &.{ .{ .prefix = 127, .suffix = 31, .fork = true }, .{ .prefix = 127, .suffix = 64, .fork = true }, .{ .prefix = 127, .suffix = 73, .fork = true } },
     };
@@ -1532,7 +1535,7 @@ fn checkScores(model: *const Model, device: *metal.Device, queue: *metal.Queue, 
         const joined = !fork and model.segmentLimit(batch[0].prefix) == model.segmentLimit(batch[0].suffix);
         for (batch, 0..) |c, i| {
             const len = c.prefix + c.suffix + 1;
-            states[i] = try model.initState(device, if (fork) 256 else len);
+            states[i] = try model.initState(device, if (fork) 256 else len + 1);
             n += 1;
             const ids = inputs[i][0..len];
             for (ids, 0..) |*id, j| id.* = @intCast((i * 4099 + 317 * j + 42) % 32000);
@@ -1545,6 +1548,16 @@ fn checkScores(model: *const Model, device: *metal.Device, queue: *metal.Queue, 
             scores[i] = .{ .state = &states[i], .id = ids[len - 1], .labels = &labels[i], .logits = &values[i] };
         }
         try std.testing.expectError(error.DuplicateStream, model.score(device, queue, &steps, &.{ scores[0], scores[0] }));
+        if (batch[0].prefix == 256) {
+            // Adding the last spare row must split this batch. The model
+            // rejects it before changing either state.
+            const saved_ids = prompts[1].ids;
+            inputs[1][512] = 17;
+            prompts[1].ids = &inputs[1];
+            try std.testing.expectError(error.InvalidBatch, model.prefillSegments(device, queue, pool, prompts[0..n], {}));
+            try std.testing.expectEqual(0, states[0].pos);
+            prompts[1].ids = saved_ids;
+        }
         const saved = labels[n - 1][3];
         labels[n - 1][3] = inv.vocab;
         try std.testing.expectError(error.InvalidToken, model.score(device, queue, &steps, scores[0..n]));
@@ -1572,7 +1585,7 @@ fn checkScores(model: *const Model, device: *metal.Device, queue: *metal.Queue, 
             }
         }
     }
-    std.debug.print("System One: all 832 label logits match independent full-vocabulary steps\n", .{});
+    std.debug.print("System One: all 960 label logits match independent full-vocabulary steps\n", .{});
 }
 
 // Change rows, remove and readmit streams, and keep two commands in flight.

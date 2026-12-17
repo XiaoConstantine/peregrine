@@ -161,7 +161,7 @@ pub fn build(b: *std.Build) void {
     const script_check_step = b.step("script-check", "Syntax-check shell and Python helper scripts");
     script_check_step.dependOn(&shell_check.step);
     script_check_step.dependOn(&shell_check_qwen4.step);
-    for ([_][]const u8{ "scripts/check-qwen4-spec", "scripts/check-qwen4-batching", "scripts/check-qwen4-wide" }) |path| {
+    for ([_][]const u8{ "scripts/check-qwen4-spec", "scripts/check-qwen4-batching", "scripts/check-qwen4-wide", "scripts/check-systemone" }) |path| {
         const check = b.addSystemCommand(&.{ "python3", "-IB", "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())" });
         check.addFileArg(b.path(path));
         script_check_step.dependOn(&check.step);

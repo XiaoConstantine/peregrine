@@ -240,7 +240,7 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Mo
     // 12-bit slots. The sorted matrix route accepts a larger batch.
     const first = if (lengths.len == 0) rows else lengths[0];
     const rhs = first * top_k / experts >= 4;
-    if (lengths.len != 0 and (kernels == null or rows > 1024 or (!rhs and slots > 4096))) return error.InvalidBatch;
+    if (lengths.len != 0 and (kernels == null or rows >= 1024 or (!rhs and slots > 4096))) return error.InvalidBatch;
     for (lengths) |n| if (n < 17 or (n * top_k / experts >= 4) != rhs) return error.InvalidBatch;
     if (rhs) try checkExpertShape(p, inter);
     if (x.length < rows * hidden * 2) return error.InputBufferTooSmall;
