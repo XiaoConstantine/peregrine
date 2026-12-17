@@ -309,12 +309,16 @@ pub const State = struct {
         return rolling.snapshot(gpa);
     }
 
+    /// Whether a sequence that has advanced to `end` can rewind to `pos`.
+    pub fn canRewind(pos: usize, end: usize) bool {
+        return pos <= end and (pos % 4 == 0 or end - pos + pos % 4 <= attention.index_window);
+    }
+
     /// Only for a rolling snapshot of this same sequence, after the last
     /// decode command retires. If the checkpoint is inside a four-row
     /// block, its unpooled keys must still be in the indexer's window.
     pub fn rewind(self: *State, pos: u32, rolling: *const Snapshot) void {
-        std.debug.assert(rolling.pos == 0 and pos <= self.pos);
-        std.debug.assert(pos % 4 == 0 or self.pos - pos + pos % 4 <= attention.index_window);
+        std.debug.assert(rolling.pos == 0 and canRewind(pos, self.pos));
         self.capture = null;
         self.pos = 0;
         self.restore(rolling) catch unreachable;
@@ -1704,6 +1708,17 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     try std.testing.expectError(error.AttentionRouteNotPorted, model.prefill(&device, &queue, &s, long));
     try std.testing.expectEqual(before, s.ple.history);
     try std.testing.expectEqual(@as(u32, 0), s.pos);
+}
+
+test "a rolling rewind keeps every unpooled key at the snapshot boundary" {
+    for (0..4) |tail| {
+        const boundary = 2 * attention.index_window;
+        const base = boundary + tail;
+        try std.testing.expect(!State.canRewind(base, base - 1));
+        try std.testing.expect(State.canRewind(base, base));
+        try std.testing.expect(State.canRewind(base, boundary + attention.index_window));
+        try std.testing.expectEqual(tail == 0, State.canRewind(base, boundary + attention.index_window + 1));
+    }
 }
 
 test "State.sizeFor counts what State.init allocates" {

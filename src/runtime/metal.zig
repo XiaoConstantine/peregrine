@@ -534,7 +534,10 @@ pub const ScratchPool = struct {
             if (best == null or buf.length < self.buffers[best.?].?.length) best = i;
             if (buf.length == length) break;
         }
-        const chosen = best orelse return error.TooManyBuffers;
+        // A long-lived pool can fill up with buffers smaller than this
+        // request. The slot at index is idle. Grow it just as for an
+        // indexed allocation, keeping the live prefix and its handles.
+        const chosen = best orelse return self.getScratch(device, index, length);
         if (chosen != index) std.mem.swap(?Buffer, &self.buffers[index], &self.buffers[chosen]);
         var view = self.buffers[index].?;
         view.length = length;
@@ -820,6 +823,29 @@ test "a stage recycles private buffers by capacity and keeps CPU constants alive
         try std.testing.expect(pool.buffers[3] == null);
     }
     try std.testing.expectEqual(before, device.memory.current);
+}
+
+test "a full scratch pool can still grow the last idle buffer" {
+    var device = Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    const before = device.memory.current;
+    var pool: ScratchPool = .{};
+    defer pool.deinit();
+    // Only the last slot is free. Simulate the preceding live prefix
+    // without allocating thousands of buffers in the test.
+    const last = pool.buffers.len - 1;
+    const live = try pool.getScratch(&device, last - 1, 8192);
+    _ = try pool.getScratch(&device, last, 1024);
+    const grown = try pool.getBySize(&device, last, 4096);
+    try std.testing.expectEqual(live.handle, pool.buffers[last - 1].?.handle);
+    try std.testing.expectEqual(@as(usize, 4096), grown.length);
+    try std.testing.expectEqual(@as(usize, 8192 + 4096), pool.retainedBytes());
+    try std.testing.expectEqual(device.memory.current - before, pool.retainedBytes());
+    try std.testing.expectEqual(grown.handle, (try pool.getBySize(&device, last, 512)).handle);
+    try std.testing.expectError(error.TooManyBuffers, pool.getBySize(&device, last + 1, 512));
 }
 
 test "changing scratch shapes stay within budget even during slot replacement" {

@@ -291,6 +291,9 @@ pub const Decision = struct {
     labels: []const []const u32,
     /// Receives each label's logit, in question and option order.
     logits: []f64,
+    /// Tests turn this off to cover the paths taken when a state cannot
+    /// rewind to the prefix end.
+    rewind: bool = true,
 
     /// Positions the largest question needs: the prefix and its suffix.
     pub fn capacity(self: *const Decision) usize {
@@ -304,7 +307,11 @@ pub const Decision = struct {
     /// suffix's prefill starts at the prefix end, not at a 2048-token
     /// boundary, so answers match mlx-lm on the same prompt only up to
     /// rounding. Returns the prompt tokens restored from the cache.
-    pub fn run(self: *const Decision, gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, scratch: *metal.ScratchPool, cache: *PrefixCache, progress: anytype) !u32 {
+    ///
+    /// `scratch` serves the prefills and `steps` the single decode steps.
+    /// A prefill reuses buffers by size and a step by position, so sharing
+    /// one pool strands a few buffers per question until its slots run out.
+    pub fn run(self: *const Decision, gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, scratch: *metal.ScratchPool, steps: *metal.ScratchPool, cache: *PrefixCache, progress: anytype) !u32 {
         // The prefix and one more token, so the sequence prefills exactly
         // the prefix and admits the rest of the longest suffix.
         const first = try std.mem.concat(gpa, u32, &.{ self.prefix, self.suffixes[0][0..1] });
@@ -317,13 +324,21 @@ pub const Decision = struct {
         const state_capacity = seq.?.state.capacity;
         // Refuse a suffix route this GPU lacks before any question runs.
         for (self.suffixes) |suffix| try model.checkPrefill(&seq.?.state, suffix);
-        // The worker admits nothing else while a decision runs, so a host
-        // copy of the prefix state for later questions only needs room in
-        // the cache while it lives. Without room, each later question
-        // prefills the prefix again. It is not cached: off a 2048-token
-        // boundary, chat prompts restored from it would no longer match a
-        // cold prefill.
-        var shared: ?qwen4.Snapshot = if (self.suffixes.len > 1 and try cache.reserve(gpa, self.prefix.len, progress)) try seq.?.state.snapshotInterleaved(gpa, progress) else null;
+        // A question only appends to the prefix state, so a later question
+        // can rewind it: restore what a prefill overwrites (about 60 MiB,
+        // whatever the prefix length) and reuse the prefix's KV rows in
+        // place. That needs no second state and no room in the cache.
+        const base = seq.?.state.pos;
+        const several = self.suffixes.len > 1;
+        var rolling: ?qwen4.Snapshot = if (several and self.rewind and qwen4.State.canRewind(base, self.capacity())) try seq.?.state.snapshotRolling(gpa) else null;
+        defer if (rolling) |*r| r.deinit(gpa);
+        // Otherwise the worker admits nothing else while a decision runs,
+        // so a host copy of the prefix state for later questions only needs
+        // room in the cache while it lives. Without room, each later
+        // question prefills the prefix again. It is not cached: off a
+        // 2048-token boundary, chat prompts restored from it would no
+        // longer match a cold prefill.
+        var shared: ?qwen4.Snapshot = if (several and rolling == null and try cache.reserve(gpa, self.prefix.len, progress)) try seq.?.state.snapshotInterleaved(gpa, progress) else null;
         defer if (shared) |*s| s.deinit(gpa);
         // Admission counts one state, so only one may be alive at a time.
         var fresh: ?qwen4.State = null;
@@ -331,21 +346,26 @@ pub const Decision = struct {
         var at: usize = 0;
         for (self.suffixes, self.labels, 0..) |suffix, labels, i| {
             if (i > 0) {
-                if (seq) |*s| s.deinit();
-                seq = null;
-                if (fresh) |*f| f.deinit();
-                fresh = null;
-                if (shared) |*snap| {
-                    fresh = try model.initState(device, state_capacity);
-                    try fresh.?.restoreInterleaved(snap, progress);
-                } else seq = try Sequence.startInterleaved(gpa, model, device, queue, scratch, cache, first, rest, null, progress);
+                if (rolling) |*r| {
+                    seq.?.state.rewind(base, r);
+                } else {
+                    if (seq) |*s| s.deinit();
+                    seq = null;
+                    if (fresh) |*f| f.deinit();
+                    fresh = null;
+                    if (shared) |*snap| {
+                        fresh = try model.initState(device, state_capacity);
+                        try fresh.?.restoreInterleaved(snap, progress);
+                    } else seq = try Sequence.startInterleaved(gpa, model, device, queue, scratch, cache, first, rest, null, progress);
+                }
             }
             const state = if (seq) |*s| &s.state else &fresh.?;
             try model.prefillInterleaved(device, queue, scratch, state, suffix, progress);
-            _ = try model.step(device, queue, scratch, state, suffix[suffix.len - 1]);
+            _ = try model.step(device, queue, steps, state, suffix[suffix.len - 1]);
             const logits = state.logits.slice(u16);
             for (self.logits[at..][0..labels.len], labels) |*v, id| v.* = @as(f32, @bitCast(@as(u32, logits[id]) << 16));
             at += labels.len;
+            if (@TypeOf(progress) != void) try progress.afterDecisionQuestion();
         }
         return cached;
     }
@@ -685,6 +705,13 @@ const Admission = struct {
         try self.job.checkConnection();
     }
 
+    /// A short suffix prefill only retires the previous round. Give active
+    /// streams one round per question, about as often as a long prefill does.
+    pub fn afterDecisionQuestion(self: Admission) !void {
+        try self.job.checkConnection();
+        self.rounds.step();
+    }
+
     /// Copies and SSD transfers yield even within a single long KV head.
     pub fn afterCacheCopy(self: Admission, before: usize, after: usize) !void {
         try self.job.checkConnection();
@@ -908,6 +935,9 @@ pub const Engine = struct {
         // prefill can reuse these buffers, after the last group completes.
         var scratch: metal.ScratchPool = .{};
         defer scratch.deinit();
+        // The single steps that end decision questions.
+        var steps: metal.ScratchPool = .{};
+        defer steps.deinit();
         var slots: [qwen4.max_batch]?Slot = @splat(null);
         const active = slots[0..self.limit()];
         var rounds: Rounds = .{ .engine = self, .active = active };
@@ -946,7 +976,7 @@ pub const Engine = struct {
                     // A decision holds no slot: it answers between rounds,
                     // which keep running through its prefills.
                     if (job.decision) |d| {
-                        const cached = d.run(self.gpa, self.model, self.device, self.queue, &scratch, &self.cache, admission) catch |err| {
+                        const cached = d.run(self.gpa, self.model, self.device, self.queue, &scratch, &steps, &self.cache, admission) catch |err| {
                             scratch.deinit();
                             job.finish(err);
                             rounds.step();
