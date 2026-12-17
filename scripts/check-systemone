@@ -114,14 +114,25 @@ def main():
         p.error("use a width of 2–32 and a nonnegative stress count")
     start = perf_counter()
     digests = []
-    for i in range(4):
-        bodies = burst(i, args.width)
+
+    def check_group(bodies):
         if args.record:
             digests.extend(post(args.port, b) for b in bodies)
         else:
             barrier = Barrier(args.width)
             with ThreadPoolExecutor(args.width) as pool:
                 digests.extend(pool.map(lambda b: post(args.port, b, barrier=barrier), bodies))
+
+    for i in range(4):
+        bodies = burst(i, args.width)
+        check_group(bodies)
+    # Same-length prefixes, mixed question counts and fresh state text.
+    # The second round changes only the questions.
+    for turn in range(2):
+        bodies = [dict(state=f"queue {i:03}: " + " shipping" * 54,
+                       questions=dict(list(questions(i + turn * 100).items())[:1 + i % 3]))
+                  for i in range(args.width)]
+        check_group(bodies)
     for i, body in enumerate(mixed(52 if args.plain else 26)):
         digests.append(post(args.port, body, half_close=i == 0))
     if not args.record:

@@ -302,8 +302,19 @@ pub const Decision = struct {
         return self.prefix.len + longest;
     }
 
-    fn short(self: *const Decision, model: *const qwen4.Model) bool {
-        return self.suffixes.len == 1 and model.segmentLimit(self.prefix.len) != 0 and model.segmentLimit(self.suffixes[0].len -| 1) != 0;
+    /// Zero if this request needs more than one suffix pass. A large
+    /// request still groups its own questions in runQuestions.
+    fn groupRows(self: *const Decision, model: *const qwen4.Model) usize {
+        if (model.segmentLimit(self.prefix.len) == 0) return 0;
+        const limit = model.segmentLimit(self.suffixes[0].len -| 1);
+        var rows: usize = 0;
+        for (self.suffixes) |ids| {
+            const n = ids.len -| 1;
+            if (model.segmentLimit(n) != limit) return 0;
+            rows += n;
+            if (rows > limit) return 0;
+        }
+        return rows;
     }
 
     const Question = struct {
@@ -322,23 +333,25 @@ pub const Decision = struct {
         return .{ .state = state, .id = ids[ids.len - 1], .labels = labels, .logits = self.logits[at..][0..labels.len] };
     }
 
-    /// Fork a short prefix into otherwise idle slots. Never evict chat
-    /// checkpoints or oversubscribe the worker to score more questions.
+    /// Fork a prefix into otherwise idle slots. Bound the per-branch KV
+    /// copy to 24K positions. Longer states use the rolling rewind path.
     fn runQuestions(self: *const Decision, gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, scratch: *metal.ScratchPool, steps: *metal.ScratchPool, first: *qwen4.State, room: usize, progress: anytype) !bool {
-        if (room < 2 or self.suffixes.len < 2 or first.capacity > 8192 or !qwen4.State.canRewind(first.pos, self.capacity())) return false;
+        if (room < 2 or self.suffixes.len < 2 or first.capacity > 24 * 1024 or !qwen4.State.canRewind(first.pos, self.capacity())) return false;
         if (self.suffixes.len > qwen4.max_segments) return false;
         var order: [qwen4.max_segments]Question = undefined;
         // Adjacent projections can merge when their routes agree. Keep
         // output slices in the original question order.
         var at: usize = 0;
+        var packable: usize = 0;
         for (self.suffixes, self.labels, 0..) |ids, labels, i| {
             const n = ids.len -| 1;
-            if (model.segmentLimit(n) == 0) return false;
+            if (model.segmentLimit(n) != 0) packable += 1;
             order[i] = .{ .index = i, .at = at, .rows = n };
             at += labels.len;
         }
+        if (packable < 2) return false;
         std.mem.sortUnstable(Question, order[0..self.suffixes.len], {}, Question.shorter);
-        var width = @min(room, self.suffixes.len, qwen4.max_segments);
+        var width = @min(room, packable, qwen4.max_segments);
         while (width > 1 and device.memory.current + qwen4.Model.batchBytes(first.capacity, width - 1) > device.recommendedWorkingSet()) width -= 1;
         if (width < 2) return false;
         var states: [qwen4.max_segments - 1]qwen4.State = undefined;
@@ -362,7 +375,9 @@ pub const Decision = struct {
                 const q = order[start + count];
                 const ids = self.suffixes[q.index];
                 rows += q.rows;
-                if (rows > limit or model.segmentLimit(q.rows) != limit) break;
+                // An unusually long or short question runs alone, without
+                // forcing all the other questions down the serial path.
+                if (count != 0 and (limit == 0 or rows > limit or model.segmentLimit(q.rows) != limit)) break;
                 const state = if (count == 0) first else &states[count - 1];
                 prompts[count] = .{ .state = state, .ids = ids };
                 scores[count] = self.scoreAt(state, q.index, q.at);
@@ -856,6 +871,8 @@ const DecisionStates = struct {
     next: usize = 0,
     previous: [capacity]u32 = undefined,
     previous_len: usize = 0,
+    shared_rows: usize = 0,
+    streak: usize = 0,
 
     fn clear(self: *DecisionStates) void {
         for (&self.entries) |*entry| if (entry.*) |*h| {
@@ -863,9 +880,10 @@ const DecisionStates = struct {
             entry.* = null;
         };
         self.previous_len = 0;
+        self.streak = 0;
     }
 
-    fn shared(self: *DecisionStates, e: *Engine, jobs: []const *Request, scratch: *metal.ScratchPool, progress: Admission) !?*const Header {
+    fn shared(self: *DecisionStates, e: *Engine, jobs: []const *Request, width: usize, scratch: *metal.ScratchPool, progress: Admission) !?*const Header {
         if (self.limit == 0) return null;
         if (e.cache.disk) |disk| if (disk.parked.items.len != 0) return null;
         const first = jobs[0].decision.?;
@@ -875,8 +893,15 @@ const DecisionStates = struct {
             if (job.capacity() > capacity or job.ids.len != ids.len) return null;
             common = std.mem.findDiff(u32, ids[0..common], job.ids[0..common]) orelse common;
         }
-        if (e.device.memory.current + qwen4.Model.batchBytes(capacity, jobs.len) > e.device.recommendedWorkingSet()) return null;
-        const repeated = self.previous_len == ids.len and std.mem.eql(u32, self.previous[0..ids.len], ids);
+        if (e.device.memory.current + qwen4.Model.batchBytes(capacity, width) > e.device.recommendedWorkingSet()) return null;
+        // For serial traffic, learn a header only after seeing three
+        // successive requests of the same shape. Avoid an extra prefill
+        // on single-use lengths.
+        const same = self.previous_len == ids.len;
+        const overlap = if (same) std.mem.findDiff(u32, self.previous[0..ids.len], ids) orelse ids.len else 0;
+        const repeated = overlap == ids.len;
+        self.streak = if (same) @min(3, self.streak + 1) else 1;
+        self.shared_rows = if (same) @min(self.shared_rows, overlap, common) else common;
         self.previous_len = ids.len;
         @memcpy(self.previous[0..ids.len], ids);
         const complete = common == ids.len and (jobs.len > 1 or repeated);
@@ -886,11 +911,15 @@ const DecisionStates = struct {
             if (h.rows == ids.len and n <= common and (best == null or n > best.?.state.pos) and std.mem.eql(u32, h.ids[0..n], ids[0..n])) best = h;
         };
         if (best) |h| if (!complete or h.state.pos == ids.len) return h;
-        // A one-off split pays for an extra prefill and fork. Build a
-        // header only for an actual group, or a repeated complete state.
+        // A split pays for an extra prefill and fork. Require observed
+        // reuse, and leave enough tail rows for the original kernels.
+        if (jobs.len < 3 and !complete) {
+            if (self.streak < 3) return null;
+            common = self.shared_rows;
+        }
         const n = if (complete) ids.len else @min(common, ids.len -| 17);
-        if (!complete and (jobs.len < 3 or n < 24)) return null;
-        if (e.device.memory.current + qwen4.Model.batchBytes(capacity, jobs.len + 1) > e.device.recommendedWorkingSet()) return best;
+        if (!complete and n < 24) return null;
+        if (e.device.memory.current + qwen4.Model.batchBytes(capacity, width + 1) > e.device.recommendedWorkingSet()) return best;
 
         const entry = &self.entries[self.next];
         if (entry.*) |*old| {
@@ -1113,29 +1142,37 @@ pub const Engine = struct {
         return may_defer and self.queued();
     }
 
-    /// Take only adjacent short one-question requests. Both prefill passes
-    /// must fit the expert plan. Never wait for another request to arrive.
+    /// Group adjacent requests when all states and all questions fit one
+    /// pass apiece. Charge one slot per question. Never wait to fill a group.
     fn takeDecisions(self: *Engine, first: *Request, jobs: []*Request) usize {
         jobs[0] = first;
         var count: usize = 1;
         var prefixes = first.ids.len;
-        var suffixes = first.decision.?.suffixes[0].len - 1;
+        const front = first.decision.?;
+        var width = front.suffixes.len;
+        if (width > jobs.len) return 0;
+        var suffixes = front.groupRows(self.model);
+        if (suffixes == 0) return 0;
         const prefix_limit = self.model.segmentLimit(prefixes);
-        const suffix_limit = self.model.segmentLimit(suffixes);
+        const suffix_limit = self.model.segmentLimit(front.suffixes[0].len - 1);
         var capacity: u32 = @intCast(first.capacity());
+        if (width > 1 and self.device.memory.current + qwen4.Model.batchBytes(capacity, width) > self.device.recommendedWorkingSet()) return 0;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         while (count < jobs.len) : (count += 1) {
             const next = self.head orelse break;
             const d = next.decision orelse break;
-            if (!d.short(self.model)) break;
+            width += d.suffixes.len;
+            if (width > jobs.len) break;
+            const n = d.groupRows(self.model);
+            if (n == 0) break;
             if (self.model.segmentLimit(d.prefix.len) != prefix_limit or self.model.segmentLimit(d.suffixes[0].len - 1) != suffix_limit) break;
             prefixes += d.prefix.len;
-            suffixes += d.suffixes[0].len - 1;
+            suffixes += n;
             if (prefixes > prefix_limit or suffixes > suffix_limit) break;
             next.checkConnection() catch break;
             capacity = @max(capacity, @as(u32, @intCast(d.capacity())));
-            if (self.device.memory.current + qwen4.Model.batchBytes(capacity, count + 1) > self.device.recommendedWorkingSet()) break;
+            if (self.device.memory.current + qwen4.Model.batchBytes(capacity, width) > self.device.recommendedWorkingSet()) break;
             self.head = next.next;
             if (self.head == null) self.tail = null;
             jobs[count] = next;
@@ -1148,12 +1185,14 @@ pub const Engine = struct {
         var inputs: [qwen4.max_segments][2 * qwen4.max_segment + 1]u32 = undefined;
         const first = jobs[0].decision.?;
         const row_limit = self.model.segmentLimit(first.prefix.len);
-        const cached = try self.decision_states.shared(self, jobs, scratch, progress);
+        var width: usize = 0;
+        for (jobs) |job| width += job.decision.?.suffixes.len;
+        const cached = try self.decision_states.shared(self, jobs, width, scratch, progress);
         const skip = if (cached) |h| h.state.pos else 0;
         const complete = skip == first.prefix.len;
         var total: usize = 0;
         for (jobs) |job| total += job.capacity() - 1 - skip;
-        const together = complete or (self.model.segmentLimit(first.suffixes[0].len - 1) == row_limit and total <= row_limit);
+        const together = !complete and width == jobs.len and self.model.segmentLimit(first.suffixes[0].len - 1) == row_limit and total <= row_limit;
         var prompts: [qwen4.max_segments]qwen4.Prompt = undefined;
         var scores: [qwen4.max_segments]qwen4.Score = undefined;
         var initialized: usize = 0;
@@ -1162,6 +1201,8 @@ pub const Engine = struct {
             const d = job.decision.?;
             states[i] = try self.model.initState(self.device, if (cached != null) DecisionStates.capacity else @intCast(d.capacity()));
             initialized += 1;
+            scores[i] = d.scoreAt(&states[i], 0, 0);
+            if (complete) continue;
             const suffix = if (together) d.suffixes[0] else d.suffixes[0][0..1];
             const prefix = d.prefix[skip..];
             const ids = inputs[i][0 .. prefix.len + suffix.len];
@@ -1173,29 +1214,56 @@ pub const Engine = struct {
                 .split = if (together) @intCast(prefix.len) else 0,
                 .prefix_rows = if (skip != 0 and !complete) @intCast(d.prefix.len) else 0,
             };
-            scores[i] = d.scoreAt(&states[i], 0, 0);
         }
-        if (cached) |h| try self.model.forkStates(self.queue, &h.state, states[0..jobs.len]);
-        try self.model.prefillSegments(self.device, self.queue, scratch, prompts[0..jobs.len], progress);
-        if (!together) {
-            for (jobs, 0..) |job, i| prompts[i] = .{ .state = &states[i], .ids = job.decision.?.suffixes[0] };
+        if (!complete) {
+            if (cached) |h| try self.model.forkStates(self.queue, &h.state, states[0..jobs.len]);
             try self.model.prefillSegments(self.device, self.queue, scratch, prompts[0..jobs.len], progress);
         }
-        try self.model.score(self.device, self.queue, steps, scores[0..jobs.len]);
+        if (!together) {
+            for (jobs, 0..) |job, i| {
+                const d = job.decision.?;
+                prompts[i] = .{ .state = &states[i], .ids = d.suffixes[0] };
+                const branch_start = initialized;
+                var at = d.labels[0].len;
+                for (d.suffixes[1..], 1..) |ids, j| {
+                    const branch = &states[initialized];
+                    branch.* = try self.model.initState(self.device, states[i].capacity);
+                    prompts[initialized] = .{ .state = branch, .ids = ids };
+                    scores[initialized] = d.scoreAt(branch, j, at);
+                    initialized += 1;
+                    at += d.labels[j].len;
+                }
+                if (!complete and initialized > branch_start) try self.model.forkStates(self.queue, &states[i], states[branch_start..initialized]);
+            }
+            if (complete) try self.model.forkStates(self.queue, &cached.?.state, states[0..width]);
+            // Only move prompts. The score destinations still point to
+            // the original state and client for each question.
+            std.mem.sortUnstable(qwen4.Prompt, prompts[0..width], {}, struct {
+                fn before(_: void, a: qwen4.Prompt, b: qwen4.Prompt) bool {
+                    return a.ids.len < b.ids.len;
+                }
+            }.before);
+            try self.model.prefillSegments(self.device, self.queue, scratch, prompts[0..width], progress);
+        }
+        try self.model.score(self.device, self.queue, steps, scores[0..width]);
     }
 
     fn admitDecisions(self: *Engine, admission: Admission, scratch: *metal.ScratchPool, steps: *metal.ScratchPool, first: *Request) bool {
-        if (!first.decision.?.short(self.model)) return false;
         const room = admission.decisionRoom(&self.cache);
         var jobs: [qwen4.max_segments]*Request = undefined;
         const count = self.takeDecisions(first, jobs[0..room]);
+        if (count == 0) return false;
         var joint = admission;
         joint.joint = count > 1;
         self.scoreDecisions(jobs[0..count], scratch, steps, joint) catch |err| {
-            std.log.warn("System One batch failed ({s}), retrying separately", .{@errorName(err)});
             scratch.deinit();
             steps.deinit();
             if (count > 1) self.putBack(jobs[1..count]);
+            if (err == error.ConnectionResetByPeer) {
+                first.finish(err);
+                return true;
+            }
+            std.log.warn("System One batch failed ({s}), retrying separately", .{@errorName(err)});
             return false;
         };
         if (scratch.retainedBytes() > 256 << 20) scratch.deinit();
