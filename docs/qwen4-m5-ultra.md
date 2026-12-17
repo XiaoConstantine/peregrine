@@ -82,6 +82,11 @@ For short concurrent jobs on a 96 GiB M5 Ultra, try
 For an interactive server, choose a limit
 based on the slowest per-stream rate your clients can tolerate. A larger
 limit helps only when that many clients are generating at once.
+It also leaves less space for prefix reuse. With an 8,192-token context,
+the 96 GiB Studio reserves up to 19,553 MiB for 778,240 cached tokens
+at width 32 and 4,261 MiB for 167,936 tokens at width 128. These are
+automatic budgets without a drafter or SSD tier. A batch that fits
+Metal's recommended working set can still cause macOS to page.
 
 Above 32 streams, a server with a backlog can admit up to four short
 prompts between decode rounds. It resumes the regular schedule as soon
@@ -89,6 +94,16 @@ as the queue empties, the group reaches 512 prompt tokens or a longer
 prompt arrives. It never waits for a batch to fill. This gets queued
 requests started sooner at the cost of a longer gap between tokens for
 active streams during a burst.
+
+Consecutive queued prompts of 33 to 128 tokens can share one prefill on
+the Ultra. The final token belongs to decode, leaving 32 to 127 prefill
+rows per prompt. Each projection combines adjacent spans only when MLX
+chooses the same kernel and split-K count. The routed experts keep the
+vector reduction even when the combined row count exceeds 127. Each
+prompt has its own n-gram history, convolution, recurrent state, attention
+and RoPE positions. The worker falls back to individual admission if a
+group cannot be prepared. Disk checkpoints parked in idle slots keep
+their normal admission path.
 
 To compare the same requests at every width, generate one MLX reference
 file on the target GPU using the pinned environment below. This example
@@ -110,11 +125,44 @@ wall nanoseconds, GPU nanoseconds, GPU gap nanoseconds, peak tracked Metal
 bytes and total tokens per second. Divide the last number by the width
 for the per-stream rate while decoding.
 
+Use `--packed-goldens` in place of `--goldens` to measure eligible
+consecutive prompts together. `PACKED` reports the width and how many
+prompts were grouped out of the total. `PREFILL_AND_SETUP` reports the
+width, run and nanoseconds for state allocation, prefill and stream
+initialization. `SCRATCH` reports the width, first case index, largest
+capacity, retained bytes in each alternating pool and the limit per pool.
+The decoder reclaims idle slots before growing a pool beyond this limit.
+For `--batch`, the IDs and final-logit hashes cover all streams in seed
+order, so different builds can compare more than the first stream.
+
+For a pressure check on an otherwise idle Studio, use the pinned MLX
+environment below. These commands generate local goldens on first use.
+The default suite runs 128 distinct synthetic prompts of 8,064 tokens,
+then checks 128 generated tokens and the continuation logits per prompt.
+The transition suite repeats four distinct prompts per route across
+independent states. The short suite covers every eligible prefill length.
+
+```sh
+./scripts/check-qwen4-wide "$MODEL" /tmp/qwen4-short.json --short
+./scripts/check-qwen4-wide "$MODEL" /tmp/qwen4-transitions.json --transitions
+./scripts/check-qwen4-wide "$MODEL" /tmp/qwen4-8192.json
+./scripts/check-qwen4-wide "$MODEL" /tmp/qwen4-8192.json --width 64
+```
+
+The pressure check samples `vm_stat` once a second. It fails if system-wide
+pageouts or swapouts increase between process launch and exit. These
+counters include other processes. The benchmark holds all states for
+each group until every prompt has been processed. The server instead
+interleaves admission and decode, so live memory use depends on arrivals
+and response lengths.
+
 To exercise changing membership, start the server and run
 `./scripts/check-qwen4-batching`. A short request joins a longer stream.
 The check compares JSON, streaming chunks and token usage with isolated
 requests and covers prefix reuse, cancellation and text stops. Add
-`--serial` for a server using CPU lookup.
+`--serial` for a server using CPU lookup. Use `--wide` with a batch limit
+above 32 and at least 49 connections to exercise a live stream alongside
+48 new requests, including seven connection resets.
 
 ## Measurements
 

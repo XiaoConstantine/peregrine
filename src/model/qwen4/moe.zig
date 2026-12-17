@@ -203,6 +203,31 @@ fn checkExpertShape(p: Pipelines, inter: u32) !void {
 /// unchanged; from 128 rows (MLX's B / E >= 4) MLX runs the sorted slots
 /// through gather_qmm_rhs instead.
 pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, rows: u32, y: metal.Buffer) !void {
+    return encodeSegments(ws, p, moe, x, rows, y, &.{}, null);
+}
+
+pub const PreparedExperts = struct {
+    groups: *const Groups,
+    prepared: *const Inputs,
+
+    /// Both wide decode and short prefills use the same vector reductions.
+    /// Each slot returns to its original position before the ordered mix.
+    fn project(self: PreparedExperts, ws: *metal.Workspace, moe: *const weights.Moe, plan: metal.Buffer, slots: u32, scaled: metal.Buffer, act: metal.Buffer, routed: metal.Buffer) !void {
+        const g = moe.gate_proj;
+        const u = moe.up_proj;
+        const d = moe.down_proj;
+        const jobs = compactJobs(slots);
+        if (g.in_dim != hidden or g.out_dim != 512 or u.in_dim != hidden or u.out_dim != 512 or d.in_dim != 512 or d.out_dim != hidden or g.experts != 256) return error.InvalidMoe;
+        try gpu.dispatchRows(ws, self.groups.pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, scaled, act, plan }, 512 * 32, 256, jobs);
+        ws.barrier();
+        const packed_act = try self.prepared.prepare(ws, act, slots * 512);
+        ws.barrier();
+        try gpu.dispatchRows(ws, self.groups.prepared_down.?, &.{ d.weight, d.scales, d.biases, plan, packed_act, routed }, hidden / 4 * 32, 256, jobs);
+        ws.barrier();
+    }
+};
+
+pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, rows: u32, y: metal.Buffer, lengths: []const u32, kernels: ?PreparedExperts) !void {
     const experts = moe.gate_proj.experts;
     const inter = moe.gate_proj.out_dim;
     const shared_inter = moe.shared_gate_proj.out_dim;
@@ -211,7 +236,11 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
     // the top-k kernel tracks at most 32 experts per lane.
     if (moe.gate_proj.in_dim != hidden or experts <= hidden / 16 or experts > 1024 or experts % 4 != 0 or rows == 0) return error.InvalidMoe;
     const slots = rows * top_k;
-    const rhs = slots / experts >= 4;
+    // The expert reduction changes at 128 rows per prompt. Concatenating
+    // shorter prompts must keep the grouped vector kernel.
+    if (lengths.len != 0 and (kernels == null or rows > 512)) return error.InvalidBatch;
+    for (lengths) |n| if (n < 32 or n * top_k / experts >= 4) return error.InvalidBatch;
+    const rhs = lengths.len == 0 and slots / experts >= 4;
     if (rhs) try checkExpertShape(p, inter);
     if (x.length < rows * hidden * 2) return error.InputBufferTooSmall;
     if (y.length < rows * hidden * 2) return error.OutputBufferTooSmall;
@@ -240,14 +269,25 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x
     } else {
         try encodeRouterRows(ws, p, moe, x, rows, logits);
     }
-    try linear.encodeRows(ws, p.linear, moe.shared_gate_proj, x, rows, sh_gate);
-    try linear.encodeRows(ws, p.linear, moe.shared_up_proj, x, rows, sh_up);
-    try linear.encodeRows(ws, p.linear, moe.shared_expert_gate, x, rows, sh_scale);
+    try linear.encodeSegments(ws, p.linear, moe.shared_gate_proj, x, rows, sh_gate, lengths);
+    try linear.encodeSegments(ws, p.linear, moe.shared_up_proj, x, rows, sh_up, lengths);
+    try linear.encodeSegments(ws, p.linear, moe.shared_expert_gate, x, rows, sh_scale, lengths);
     ws.barrier();
     try ws.cmd.dispatch1DWithThreadgroup(p.topk, &.{ logits, ids, probs, try ws.u32buf(experts) }, rows * 32, 32);
     try ws.cmd.dispatch1DWithThreadgroup(p.swiglu, &.{ sh_gate, sh_up, sh_act, try ws.u32buf(rows * shared_inter) }, rows * shared_inter, 256);
     ws.barrier();
-    try linear.encodeRows(ws, p.linear, moe.shared_down_proj, sh_act, rows, shared);
+    try linear.encodeSegments(ws, p.linear, moe.shared_down_proj, sh_act, rows, shared, lengths);
+    // Keep MLX's multi-row router and shared projections. Short prompts
+    // still use vector reductions for the routed experts, so they can
+    // share the exact decoder's fused gate/up pair and prepared down pass.
+    if (!rhs and rows >= 32 and rows <= 512 and kernels != null) {
+        const plan = try ws.scratch(compactJobs(slots) * 8);
+        try kernels.?.groups.planSlots(ws, ids, slots, plan);
+        const scaled = try kernels.?.prepared.prepare(ws, x, rows * hidden);
+        ws.barrier();
+        try kernels.?.project(ws, moe, plan, slots, scaled, act, routed);
+        return ws.cmd.dispatch1DWithThreadgroup(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(rows * hidden) }, rows * hidden, 128);
+    }
     // Grouping QMV slots keeps a repeated expert's weights hot. For QMM
     // the sorted groups are required, including on the fallback route.
     const sorted = rhs or (p.native != null and rows >= 8 and inter % 512 == 0);
@@ -312,6 +352,7 @@ pub const Groups = struct {
     route: metal.Pipeline,
     wide: metal.Pipeline,
     compact: ?metal.Pipeline = null,
+    prefill_compact: ?metal.Pipeline = null,
     prepared_down: ?metal.Pipeline = null,
     pair: metal.Pipeline,
     down: [3]metal.Pipeline,
@@ -354,8 +395,16 @@ pub const Groups = struct {
         groups.tile = 3;
         groups.prepared_down = try device.createPipeline(lib, "batch_down_prepared");
         groups.compact = try device.createPipeline(lib, "batch_compact");
-        if (groups.compact.?.maxThreads() < 1024) return error.UnsupportedVerifier;
+        groups.prefill_compact = try device.createPipeline(lib, "prefill_compact");
+        if (groups.compact.?.maxThreads() < 1024 or groups.prefill_compact.?.maxThreads() < 1024) return error.UnsupportedVerifier;
         return groups;
+    }
+
+    fn planSlots(self: *const Groups, ws: *metal.Workspace, ids: metal.Buffer, slots: u32, plan: metal.Buffer) !void {
+        if (slots > 4096) return error.BadExpertPlan;
+        const compact = if (slots > 1024) self.prefill_compact else self.compact;
+        const n = compactThreads(slots);
+        try ws.cmd.dispatch1DWithThreadgroup(compact orelse return error.BadExpertPlan, &.{ ids, plan, try ws.u32buf(slots), try ws.u32buf(compactJobs(slots)) }, n, n);
     }
 
     pub fn deinit(self: *Groups) void {
@@ -363,6 +412,7 @@ pub const Groups = struct {
         self.route.destroy();
         self.wide.destroy();
         if (self.compact) |*c| c.destroy();
+        if (self.prefill_compact) |*c| c.destroy();
         if (self.prepared_down) |*d| d.destroy();
         self.pair.destroy();
         for (&self.down) |*d| d.destroy();
@@ -430,8 +480,7 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
                 logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale,
             }, count * 64, 64);
             ws.barrier();
-            const n = compactThreads(slots);
-            try ws.cmd.dispatch1DWithThreadgroup(grp.compact orelse return error.BadExpertPlan, &.{ ids, plan, try ws.u32buf(slots), try ws.u32buf(jobs) }, n, n);
+            try grp.planSlots(ws, ids, slots, plan);
         } else {
             const threads = count * if (count > 8) @as(u32, 32) else 64;
             try ws.cmd.dispatch1DWithThreadgroup(if (count > 8) grp.wide else grp.route, &.{
@@ -445,19 +494,19 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
             try prep.project(ws, moe.shared_down_proj, packed_act, count, shared, false);
         } else try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
         ws.barrier();
-        const pair_threads = if (many) @as(u32, 256) else if (count > 16) 128 else grp.pair_size;
+        if (many) {
+            const routed = try ws.scratch(slots * hidden * 2);
+            const kernels: PreparedExperts = .{ .groups = grp, .prepared = prepared.? };
+            try kernels.project(ws, moe, plan, slots, scaled, act, routed);
+            return ws.cmd.dispatch1DWithThreadgroup(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(count * hidden) }, count * hidden, 128);
+        }
+        const pair_threads = if (count > 16) @as(u32, 128) else grp.pair_size;
         try gpu.dispatchRows(ws, grp.pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, scaled, act, plan }, inter * 32, pair_threads, jobs);
         ws.barrier();
         if (!grp.adaptive or wide) {
             const routed = try ws.scratch(slots * hidden * 2);
-            if (many) {
-                const packed_act = try prepared.?.prepare(ws, act, slots * inter);
-                ws.barrier();
-                try gpu.dispatchRows(ws, grp.prepared_down.?, &.{ d.weight, d.scales, d.biases, plan, packed_act, routed }, hidden / 4 * 32, 256, jobs);
-            } else {
-                const pipeline = grp.down[@ctz(grp.features) - 1];
-                try gpu.dispatchRows(ws, pipeline, &.{ d.weight, d.scales, d.biases, plan, act, routed }, hidden / grp.features * 32, if (wide) 128 else grp.down_size, jobs);
-            }
+            const pipeline = grp.down[@ctz(grp.features) - 1];
+            try gpu.dispatchRows(ws, pipeline, &.{ d.weight, d.scales, d.biases, plan, act, routed }, hidden / grp.features * 32, if (wide) 128 else grp.down_size, jobs);
             ws.barrier();
             return ws.cmd.dispatch1DWithThreadgroup(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(count * hidden) }, count * hidden, 128);
         }
@@ -670,16 +719,19 @@ test "wide expert plan covers every slot once, including partial tiles" {
     var compact = try device.createPipeline(library, "batch_compact");
     defer compact.destroy();
     try std.testing.expect(compact.maxThreads() >= 1024);
+    var prefill = try device.createPipeline(library, "prefill_compact");
+    defer prefill.destroy();
+    try std.testing.expect(prefill.maxThreads() >= 1024);
 
-    const max_slots = gpu.max_batch * top_k;
-    comptime std.debug.assert(max_slots <= 1024);
+    const max_slots = 512 * top_k;
+    comptime std.debug.assert(max_slots <= 4096);
     var bufs: inputs.Buffers = .{ .device = &device };
     defer bufs.deinit();
     const ids = try bufs.alloc(max_slots * 4);
     const plan = try bufs.alloc((compactJobs(max_slots) + 1) * 8);
     var pool: metal.ScratchPool = .{};
     defer pool.deinit();
-    for ([_]u32{ 33, 63, 64, 65, 97, 127, 128 }) |width| {
+    for ([_]u32{ 32, 33, 63, 64, 65, 97, 127, 128, 129, 255, 257, 387, 508, 512 }) |width| {
         const slots = width * top_k;
         const jobs = compactJobs(slots);
         const threads = compactThreads(slots);
@@ -698,7 +750,7 @@ test "wide expert plan covers every slot once, including partial tiles" {
             const words = plan.slice(u32);
             @memset(words, 0xffffffff);
             var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-            try ws.cmd.dispatch1DWithThreadgroup(compact, &.{ ids, plan, try ws.u32buf(slots), try ws.u32buf(jobs) }, threads, threads);
+            try ws.cmd.dispatch1DWithThreadgroup(if (slots > 1024) prefill else compact, &.{ ids, plan, try ws.u32buf(slots), try ws.u32buf(jobs) }, threads, threads);
             try ws.commitAndWait();
 
             var seen = [_]bool{false} ** max_slots;
@@ -712,7 +764,7 @@ test "wide expert plan covers every slot once, including partial tiles" {
                 used += 1;
                 for (0..n) |j| {
                     const lo = (packed_slots >> @intCast(8 * j)) & 255;
-                    const hi = (info >> @intCast(16 + 2 * j)) & 3;
+                    const hi = (info >> @intCast(16 + 4 * j)) & 15;
                     const slot = lo | (hi << 8);
                     try std.testing.expect(slot < slots and !seen[slot]);
                     try std.testing.expectEqual(ids.slice(u32)[slot], info & 255);

@@ -1,26 +1,37 @@
 #!/usr/bin/env python3
-"""Audit 128 independent Qwen4 decoders at 8K or through attention route changes on macOS."""
+"""Audit Qwen4 batch parity and system paging under load on macOS."""
 
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import re
 import subprocess
 import sys
-import time
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "src/model/qwen4/testdata"
-WIDTH = 128
+CASES = 128
 
 
-def prompts(transitions):
+def prompts(transitions, short):
     original = json.loads((DATA / "throughput-m5u.json").read_text())
     pins = original.pop("_pins")
     jobs = {}
+    if short:
+        # Every packable length, followed by full groups and route changes.
+        lengths = list(range(32, 128))
+        random.Random(492621).shuffle(lengths)
+        lengths += [127] * 4 + [32] * 4 + [31, 32, 127, 128, 129, 511, 512, 513]
+        lengths += [32, 64, 65, 127, 127, 65, 64, 32, 33, 96, 97, 126, 66, 98, 63, 125]
+        for i, rows in enumerate(lengths):
+            rng = random.Random(7346 + i)
+            jobs[f"{i}-{rows}"] = [rng.randrange(32000) for _ in range(rows + 1)]
+        return pins, jobs
     for length in ([2050, 1025, 64] if transitions else [8064]):
         for i, (name, job) in enumerate(original.items()):
             if transitions and i == 4:
@@ -32,15 +43,15 @@ def prompts(transitions):
     return pins, jobs
 
 
-def reference(model, path, transitions, generate):
-    pins, jobs = prompts(transitions)
-    steps = 4 if transitions else 128
-    if generate:
+def reference(args, pins, jobs):
+    path = args.goldens
+    steps = 4 if args.transitions else 8 if args.short else 128
+    if args.generate_only:
         sys.path.insert(0, str(DATA))
         from qwen4_golden import case, load_model, mx
         if mx.__version__ != pins["mlx"] or mx.device_info()["architecture"] != pins["architecture"]:
             raise RuntimeError("generate on the pinned GPU and MLX version")
-        net, _ = load_model(model)
+        net, _ = load_model(args.model)
         data = {"_pins": pins}
         for name, ids in jobs.items():
             data[name] = case(net, ids, steps)
@@ -67,9 +78,9 @@ def sample():
     return {k: fields[k] for k in ("Pageouts", "Swapouts", "Pages wired down", "Pages occupied by compressor")}
 
 
-def audit(command, transitions):
+def audit(command):
     before = sample()
-    print("START", before, flush=True)
+    print("START", before, "page bytes", os.sysconf("SC_PAGE_SIZE"), flush=True)
     subprocess.run(["sysctl", "vm.swapusage"], check=True)
     peak = dict(before)
     start = time.monotonic()
@@ -83,6 +94,7 @@ def audit(command, transitions):
                 peak = {k: max(v, reading[k]) for k, v in peak.items()}
                 print("VM", round(time.monotonic() - start, 2), reading, flush=True)
     end = sample()
+    peak = {k: max(v, end[k]) for k, v in peak.items()}
     print("END", end, "PEAK", peak, flush=True)
     subprocess.run(["sysctl", "vm.swapusage"], check=True)
     if code:
@@ -91,40 +103,48 @@ def audit(command, transitions):
     print("System-wide deltas", deltas)
     if any(deltas.values()):
         raise SystemExit("paging observed during benchmark, repeat on an idle machine")
-    print("PASS", "sparse to two-pass to single-pass" if transitions else "128 x 8192", "without paging")
+    print("PASS", command[3], "at width", command[-1], "without paging")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("goldens", type=Path, help="local MLX reference file, generated if absent")
-    parser.add_argument("--transitions", action="store_true", help="repeat four distinct references per route across 128 states")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--transitions", action="store_true", help="repeat four distinct references per attention route")
+    mode.add_argument("--short", action="store_true", help="exercise packed prefill at all eligible lengths")
+    parser.add_argument("--width", type=int, choices=[8, 16, 32, 64, 128], default=128)
     parser.add_argument("--generate-only", action="store_true", help="only create the reference in a new file")
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--bench", type=Path, default=ROOT / "zig-out/bin/qwen4-bench")
     args = parser.parse_args()
-    pins, _ = prompts(args.transitions)
+    pins, jobs = prompts(args.transitions, args.short)
+    if args.runs < 1:
+        parser.error("--runs must be positive")
+    if not args.transitions and len(jobs) != CASES:
+        parser.error("expected 128 independent prompts")
     if hashlib.sha256((args.model / "config.json").read_bytes()).hexdigest() != pins["config_sha256"]:
         parser.error("model config does not match throughput-m5u.json")
     if args.generate_only:
         if args.goldens.exists():
             parser.error("golden file already exists")
-        return reference(args.model, args.goldens, args.transitions, True)
+        return reference(args, pins, jobs)
     if not args.goldens.exists():
         # This process owns no MLX allocations when the benchmark starts.
         subprocess.run([sys.executable, "-I", __file__, *sys.argv[1:], "--generate-only"], check=True)
-    cases = reference(args.model, args.goldens, args.transitions, False)
+    cases = reference(args, pins, jobs)
     with tempfile.TemporaryDirectory() as temp:
         path = args.goldens
         if args.transitions:
             expanded = {"_pins": pins}
             for length in (2050, 1025, 64):
                 jobs = [v for k, v in cases.items() if k.startswith(f"{length}-")]
-                for i in range(WIDTH):
+                for i in range(args.width):
                     expanded[f"{length}-{i}"] = jobs[i % len(jobs)]
             path = Path(temp) / "expanded.json"
             path.write_text(json.dumps(expanded))
-        audit([args.bench, args.model, str(args.runs), "--goldens", path, str(WIDTH)], args.transitions)
+        option = "--packed-goldens" if args.short else "--goldens"
+        audit([args.bench, args.model, str(args.runs), option, path, str(args.width)])
 
 
 if __name__ == "__main__":

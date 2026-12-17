@@ -601,7 +601,7 @@ const Flight = struct {
 /// At most three deferrals before active decoders get another turn.
 /// The last prompt in a group always runs with normal interleaving.
 const ShortGroup = struct {
-    const max_prompts = 4;
+    const max_prompts = qwen4.max_prompts;
     const max_tokens = 512;
     joined: usize = 0,
     tokens: usize = 0,
@@ -634,6 +634,13 @@ const Rounds = struct {
             if (entry.*) |*slot| if (slot.stream != null) return true;
         }
         return false;
+    }
+
+    // The worker can prepare a short prefill while the preceding decode
+    // is running. Publish that decode once the first group is queued.
+    // Each packed connection is checked separately after GPU completion.
+    pub fn afterPrefillGroup(self: *Rounds, _: u32, done: usize, _: usize) !void {
+        if (done == 1) self.drain();
     }
 
     fn drain(self: *Rounds) void {
@@ -786,6 +793,111 @@ pub const Engine = struct {
         return job;
     }
 
+    /// Consume a contiguous prefix only. The worker is the sole reader
+    /// of the queue. Connection threads can still append while we prefill.
+    fn takeShort(self: *Engine, first: *Request, group: ShortGroup, jobs: []*Request) usize {
+        jobs[0] = first;
+        var n: usize = 1;
+        var tokens = group.tokens;
+        var capacity: u32 = @intCast(first.ids.len + first.out.len);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (n < jobs.len) {
+            const next = self.head orelse break;
+            // A decision's prefix is not a prompt to decode.
+            if (next.decision != null or !self.model.canPack(next.ids.len) or tokens + next.ids.len > ShortGroup.max_tokens) break;
+            next.checkConnection() catch break;
+            capacity = @max(capacity, @as(u32, @intCast(next.ids.len + next.out.len)));
+            if (self.device.memory.current + qwen4.Model.batchBytes(capacity, n + 1) > self.device.recommendedWorkingSet()) break;
+            self.head = next.next;
+            if (self.head == null) self.tail = null;
+            jobs[n] = next;
+            tokens += next.ids.len;
+            n += 1;
+        }
+        return n;
+    }
+
+    // Jobs from the queue still link to each other. The last job's
+    // successor may have changed while the queue was empty.
+    fn putBack(self: *Engine, jobs: []const *Request) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const last = jobs[jobs.len - 1];
+        last.next = self.head;
+        if (self.tail == null) self.tail = last;
+        self.head = jobs[0];
+    }
+
+    /// No prompt here reaches a cache boundary or needs speculative
+    /// capture. Publish nothing until all commands have retired.
+    fn prefillShort(self: *Engine, scratch: *metal.ScratchPool, jobs: []const *Request, states: []qwen4.State, rounds: *Rounds) !void {
+        var prompts: [qwen4.max_prompts]qwen4.Prompt = undefined;
+        var initialized: usize = 0;
+        errdefer for (states[0..initialized]) |*state| state.deinit();
+        for (jobs, states, 0..) |job, *state, i| {
+            if (job.ids[job.ids.len - 1] >= inventory.vocab) return error.InvalidToken;
+            state.* = try self.model.initState(self.device, @intCast(job.ids.len + job.out.len));
+            initialized += 1;
+            prompts[i] = .{ .state = state, .ids = job.ids };
+        }
+        try self.model.prefillTogether(self.device, self.queue, scratch, prompts[0..jobs.len], rounds);
+    }
+
+    // null falls back to the original single-prompt admission. Otherwise
+    // the result says whether another admission can precede the next round.
+    fn admitShort(self: *Engine, first: *Request, rounds: *Rounds, scratch: *metal.ScratchPool) ?bool {
+        if (!self.model.canPack(first.ids.len)) return null;
+        // A parked checkpoint occupies a slot even without an active job.
+        if (self.cache.disk) |disk| if (disk.parked.items.len != 0) return null;
+        std.debug.assert(rounds.short.joined > 0 and rounds.short.joined < qwen4.max_prompts);
+        var empty: [qwen4.max_prompts]*?Slot = undefined;
+        var room: usize = 0;
+        for (rounds.active) |*entry| {
+            if (entry.* != null) continue;
+            empty[room] = entry;
+            room += 1;
+            if (room == 1 + qwen4.max_prompts - rounds.short.joined) break;
+        }
+        if (room < 2) return null;
+        var jobs: [qwen4.max_prompts]*Request = undefined;
+        const count = self.takeShort(first, rounds.short, jobs[0..room]);
+        if (count == 1) return null;
+        var states: [qwen4.max_prompts]qwen4.State = undefined;
+        self.prefillShort(scratch, jobs[0..count], states[0..count], rounds) catch {
+            // Discard partially updated states. Retry the first job alone
+            // and return the others ahead of any clients that just arrived.
+            scratch.deinit();
+            self.putBack(jobs[1..count]);
+            return null;
+        };
+        if (scratch.retainedBytes() > 256 << 20) scratch.deinit();
+        var may_defer = true;
+        for (jobs[1..count]) |job| may_defer = rounds.short.admit(rounds.active.len, job.ids.len);
+        for (jobs[0..count], empty[0..count], states[0..count]) |job, entry, *state| {
+            job.checkConnection() catch |err| {
+                state.deinit();
+                job.finish(err);
+                may_defer = false;
+                continue;
+            };
+            const seq: Sequence = .{ .state = state.*, .last = job.ids[job.ids.len - 1] };
+            if (!self.activate(entry, job, seq, rounds)) may_defer = false;
+        }
+        return may_defer and self.queued();
+    }
+
+    fn activate(self: *Engine, entry: *?Slot, job: *Request, seq: Sequence, rounds: *Rounds) bool {
+        entry.* = .{
+            .job = job,
+            .seq = seq,
+            .gen = .{ .out = job.out, .stop_tokens = job.stop_tokens, .sink = job.sinkForWorker(), .scheduler = self },
+        };
+        const slot = &entry.*.?;
+        slot.activate(rounds) catch |err| slot.fail(err);
+        return !slot.closed;
+    }
+
     fn run(self: *Engine) void {
         // Prefill and decode can be in flight together. Only the next
         // prefill can reuse these buffers, after the last group completes.
@@ -812,7 +924,14 @@ pub const Engine = struct {
                         rounds.step();
                         continue;
                     };
-                    rounds.drain();
+                    // A short prompt cannot own a prefix snapshot. Its private
+                    // state and scratch can be set up alongside a pending
+                    // decode. Longer and disk-backed admissions can reuse
+                    // parked states, so retire the old round first.
+                    // A decision restores and snapshots its prefix, so
+                    // it too starts from a retired round.
+                    if (active.len <= 32 or job.ids.len > ShortGroup.max_tokens or self.cache.disk != null or job.decision != null)
+                        rounds.drain();
                     const admission = Admission{
                         .rounds = &rounds,
                         .job = job,
@@ -834,6 +953,12 @@ pub const Engine = struct {
                         rounds.step();
                         continue;
                     }
+                    if (admission.group_short) {
+                        if (self.admitShort(job, &rounds, &scratch)) |may_defer| {
+                            if (!may_defer) rounds.step();
+                            continue;
+                        }
+                    }
                     const tap = if (self.spec != null and !busy and job.out.len >= 8) self.spec.?.promptCapture(job.ids.len) else null;
                     const seq = Sequence.startInterleaved(self.gpa, self.model, self.device, self.queue, &scratch, &self.cache, job.ids, @intCast(job.out.len), tap, admission) catch |err| {
                         scratch.deinit();
@@ -845,14 +970,7 @@ pub const Engine = struct {
                     // Give them back on the smaller CPU-lookup working set.
                     if (self.model.resident == null or scratch.retainedBytes() > 256 << 20) scratch.deinit();
                     rounds.drain();
-                    entry.* = .{
-                        .job = job,
-                        .seq = seq,
-                        .gen = .{ .out = job.out, .stop_tokens = job.stop_tokens, .sink = job.sinkForWorker(), .scheduler = self },
-                    };
-                    const slot = &entry.*.?;
-                    slot.activate(&rounds) catch |err| slot.fail(err);
-                    if (admission.group_short and !slot.closed) continue;
+                    if (self.activate(entry, job, seq, &rounds) and admission.group_short) continue;
                 } else if (!busy) return;
             }
             rounds.step();
@@ -915,6 +1033,25 @@ test "a wide server never waits to fill a group and resets it after interrupted 
     // The disconnect and failed-prefill paths both call step.
     rounds.step();
     try std.testing.expect(rounds.short.admit(slots.len, 400));
+}
+
+test "failed grouped prefill restores FIFO order even if the queue was empty" {
+    const engine = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(engine);
+    engine.* = Engine.init(std.testing.io, std.testing.allocator, undefined, undefined, undefined, 0, 33);
+    var requests: [3]Request = undefined;
+    for (&requests) |*job| job.* = .{ .engine = engine, .socket = -1, .ids = &.{1}, .out = &.{}, .stop_tokens = &.{} };
+    const first = &requests[0];
+    const second = &requests[1];
+    const late = &requests[2];
+    first.next = second;
+    engine.putBack(&.{ first, second });
+    try std.testing.expect(engine.head == first and engine.tail == second and second.next == null);
+    engine.head = late;
+    engine.tail = late;
+    engine.putBack(&.{ first, second });
+    try std.testing.expect(engine.head == first and first.next == second and second.next == late);
+    try std.testing.expect(engine.tail == late and late.next == null);
 }
 
 fn putTestSnapshot(c: *PrefixCache, ids: []const u32, replace: bool) !void {

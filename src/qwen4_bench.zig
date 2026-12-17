@@ -45,7 +45,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 4) {
-        print("usage: zig build bench-qwen4 -Doptimize=ReleaseFast -- DIR RUNS ([--batch N] ROWS [ROWS ...] | --prompt-file FILE | --goldens FILE WIDTH [WIDTH ...])\n", .{});
+        print("usage: zig build bench-qwen4 -Doptimize=ReleaseFast -- DIR RUNS ([--batch N] ROWS [ROWS ...] | --prompt-file FILE | (--goldens | --packed-goldens) FILE WIDTH [WIDTH ...])\n", .{});
         return error.Usage;
     }
     const runs = try std.fmt.parseInt(u16, args[2], 10);
@@ -58,7 +58,8 @@ pub fn main(init: std.process.Init) !void {
         break :blk n;
     } else 0;
     const gpa = init.gpa;
-    const suite = if (std.mem.eql(u8, args[3], "--goldens")) blk: {
+    const pack = std.mem.eql(u8, args[3], "--packed-goldens");
+    const suite = if (pack or std.mem.eql(u8, args[3], "--goldens")) blk: {
         if (args.len < 6) return error.Usage;
         break :blk try Suite.read(arena, init.io, args[4]);
     } else null;
@@ -119,7 +120,7 @@ pub fn main(init: std.process.Init) !void {
             const width = try std.fmt.parseInt(usize, arg, 10);
             if (width == 0 or width > qwen4.max_batch or s.jobs.len % width != 0) return error.InvalidBatch;
             if (device.memory.current + qwen4.Model.batchBytes(capacity, width) > device.recommendedWorkingSet()) return error.ContextTooLarge;
-            try s.measureWidth(arena, init.io, &device, &queue, pool, pools, &model, width, runs);
+            try s.measureWidth(arena, init.io, &device, &queue, pool, pools, &model, width, runs, pack);
         }
         return;
     }
@@ -342,7 +343,7 @@ const Suite = struct {
         return .{ .jobs = jobs.items, .steps = jobs.items[0].greedy.len, .capacity = capacity };
     }
 
-    fn measureWidth(s: Suite, arena: std.mem.Allocator, io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool, model: *const qwen4.Model, width: usize, runs: usize) !void {
+    fn measureWidth(s: Suite, arena: std.mem.Allocator, io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool, model: *const qwen4.Model, width: usize, runs: usize, pack: bool) !void {
         const lanes = try arena.alloc(Lane, width);
         const streams = try arena.alloc(*qwen4.DecodeStream, width);
         const total = s.steps * s.jobs.len;
@@ -350,6 +351,7 @@ const Suite = struct {
             var timing: Timing = .{};
             var elapsed: u64 = 0;
             var prefill_ns: u64 = 0;
+            var packed_prompts: usize = 0;
             var first: usize = 0;
             device.memory.peak = device.memory.current;
             const rows = s.steps + @as(usize, @intFromBool(run == 0));
@@ -357,21 +359,35 @@ const Suite = struct {
                 const jobs = s.jobs[first..][0..width];
                 var capacity: u32 = 0;
                 var initialized: usize = 0;
-                defer for (lanes[0..initialized]) |*l| {
-                    l.stream.deinit();
-                    l.state.deinit();
-                };
+                var prepared: usize = 0;
+                defer {
+                    for (lanes[0..prepared]) |*l| l.stream.deinit();
+                    for (lanes[0..initialized]) |*l| l.state.deinit();
+                }
                 const before = Timestamp.now(io, .awake);
-                for (jobs, lanes, streams) |job, *l, *stream| {
-                    const ids = job.prompt_ids;
-                    l.state = try model.initState(device, @intCast(ids.len + s.steps));
-                    capacity = @max(capacity, l.state.capacity);
-                    errdefer l.state.deinit();
-                    try model.prefillInterleaved(device, queue, pool, &l.state, ids, {});
-                    l.stream = try qwen4.DecodeStream.init(device, &l.state, ids[ids.len - 1]);
-                    stream.* = &l.stream;
-                    l.sha = Hash.init(.{});
-                    initialized += 1;
+                while (initialized < width) {
+                    const begin = initialized;
+                    const end = if (pack) @min(width, begin + qwen4.max_prompts) else begin + 1;
+                    var group: [qwen4.max_prompts]qwen4.Prompt = undefined;
+                    while (initialized < end) : (initialized += 1) {
+                        const ids = jobs[initialized].prompt_ids;
+                        if (initialized != begin and (!model.canPack(jobs[begin].prompt_ids.len) or !model.canPack(ids.len))) break;
+                        const l = &lanes[initialized];
+                        l.state = try model.initState(device, @intCast(ids.len + s.steps));
+                        capacity = @max(capacity, l.state.capacity);
+                        group[initialized - begin] = .{ .state = &l.state, .ids = ids };
+                    }
+                    if (initialized - begin > 1) {
+                        try model.prefillTogether(device, queue, pool, group[0 .. initialized - begin], {});
+                        packed_prompts += initialized - begin;
+                    } else try model.prefillInterleaved(device, queue, pool, group[0].state, group[0].ids, {});
+                    while (prepared < initialized) : (prepared += 1) {
+                        const l = &lanes[prepared];
+                        const ids = jobs[prepared].prompt_ids;
+                        l.stream = try qwen4.DecodeStream.init(device, &l.state, ids[ids.len - 1]);
+                        streams[prepared] = &l.stream;
+                        l.sha = Hash.init(.{});
+                    }
                 }
                 timing.last_end = 0;
                 const start = Timestamp.now(io, .awake);
@@ -412,6 +428,10 @@ const Suite = struct {
                 };
             }
             if (run == 0) {
+                if (pack) {
+                    print("PACKED,{d},{d},{d}\n", .{ width, packed_prompts, s.jobs.len });
+                    if (packed_prompts == 0) return error.NoPackedPrompts;
+                }
                 print("AUDIT,{d},{d},{d},all IDs and logits match\n", .{ width, total, total + s.jobs.len });
             } else {
                 const rate = @as(f64, @floatFromInt(total)) * 1e9 / @as(f64, @floatFromInt(elapsed));

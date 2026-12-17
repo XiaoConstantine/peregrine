@@ -416,6 +416,10 @@ pub const Snapshot = struct {
 pub const snapshot_step = prefill_step;
 
 pub const max_batch = gpu.max_batch;
+pub const max_prompts = 4;
+
+/// A fresh short prompt, including the last token reserved for decode.
+pub const Prompt = struct { state: *State, ids: []const u32 };
 
 const Lane = struct {
     src: *State,
@@ -582,7 +586,7 @@ pub const Model = struct {
         var rest = ids;
         while (rest.len > 1) {
             const n: u32 = @intCast(@min(prefill_step, rest.len - 1));
-            try self.prefillChunk(device, queue, pool, s, rest[0..n], progress);
+            try self.prefillChunk(device, queue, pool, &.{.{ .state = s, .ids = rest[0 .. n + 1] }}, progress);
             if (@TypeOf(progress) != void) try progress.afterPrefillChunk();
             rest = rest[n..];
         }
@@ -630,12 +634,37 @@ pub const Model = struct {
         }
     }
 
-    fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, s: *State, ids: []const u32, progress: anytype) !void {
-        const rows: u32 = @intCast(ids.len);
+    /// Short prompts below the MLX gather-QMM threshold can share one
+    /// launch without changing any per-prompt projection or expert reduction.
+    pub fn canPack(self: *const Model, tokens: usize) bool {
+        return self.resident != null and self.pipelines.batch != null and tokens >= 33 and tokens <= 128;
+    }
+
+    pub fn prefillTogether(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, prompts: []const Prompt, progress: anytype) !void {
+        if (prompts.len < 2 or prompts.len > max_prompts) return error.InvalidBatch;
+        for (prompts, 0..) |prompt, i| {
+            const state = prompt.state;
+            if (!self.canPack(prompt.ids.len) or state.pos != 0 or state.capture != null) return error.InvalidBatch;
+            if (prompt.ids[prompt.ids.len - 1] >= inv.vocab) return error.InvalidToken;
+            for (prompts[0..i]) |other| if (other.state == state) return error.DuplicateStream;
+            try self.checkPrefill(state, prompt.ids);
+        }
+        try self.prefillChunk(device, queue, pool, prompts, progress);
+    }
+
+    fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, prompts: []const Prompt, progress: anytype) !void {
+        var lanes: [max_prompts]Lane = undefined;
+        var lengths: [max_prompts]u32 = undefined;
+        var rows: u32 = 0;
+        for (prompts, 0..) |prompt, i| {
+            lanes[i] = .{ .src = prompt.state, .dst = prompt.state };
+            lengths[i] = @intCast(prompt.ids.len - 1);
+            rows += lengths[i];
+        }
+        const segments = if (prompts.len > 1) lengths[0..prompts.len] else &.{};
         const bytes = rows * @sizeOf(ple.Staged);
         var staged = if (self.resident != null) try device.createPrivateBuffer(bytes) else try device.createSharedBuffer(bytes);
         defer staged.destroy();
-        var ple_state = s.ple;
         // These live across all layers, separately from reusable layer scratch.
         var rows_bufs: [4]metal.Buffer = undefined;
         for (&rows_bufs, [_]usize{ inv.hc_dim, inv.hidden, inv.hidden, inv.hc_count }, 0..) |*b, width, i| {
@@ -658,9 +687,14 @@ pub const Model = struct {
         {
             errdefer ws.abort();
             if (self.resident) |*tables| {
-                try tables.encodePrompt(&ws, ple_state.history, ids, h, staged);
-                ple_state.history = .{ if (ids.len == 1) ple_state.history[1] else ids[ids.len - 2], ids[ids.len - 1] };
+                var offset: u32 = 0;
+                for (prompts, lengths[0..prompts.len]) |prompt, n| {
+                    try tables.encodePromptAt(&ws, prompt.state.ple.history, prompt.ids[0..n], h, staged, offset);
+                    offset += n;
+                }
             } else {
+                const ids = prompts[0].ids[0..rows];
+                var ple_state = prompts[0].state.ple;
                 var embed_rows: [3]metal.Buffer = undefined;
                 for (&embed_rows, [_]usize{ embed_row, embed_group_row, embed_group_row }) |*b, width| b.* = try ws.constant(rows * width);
                 try self.embed.stage(ids, embed_rows);
@@ -670,7 +704,7 @@ pub const Model = struct {
             var first: usize = 0;
             while (true) : (first += group) {
                 const end = first + group;
-                try encodeLayers(&ws, self.pipelines, self.weights, &.{.{ .src = s, .dst = s }}, .prefill, first, end, rows, staged, h, x, y, inject);
+                try encodeLayers(&ws, self.pipelines, self.weights, lanes[0..prompts.len], .prefill, first, end, rows, staged, h, x, y, inject, segments);
                 if (end == inv.num_layers) break;
                 const next = try queue.beginConcurrentCommandBuffer();
                 pending[submitted] = ws.cmd.commit();
@@ -691,8 +725,11 @@ pub const Model = struct {
         const status = if (@TypeOf(progress) != void) progress.afterPrefillGroup(rows, submitted, submitted) else {};
         try waitPrefill(&pending, &submitted);
         if (@TypeOf(progress) != void) try status;
-        s.ple.history = ple_state.history;
-        s.pos += rows;
+        for (prompts, lengths[0..prompts.len]) |prompt, n| {
+            const state = prompt.state;
+            state.ple.history = .{ if (n == 1) state.ple.history[1] else prompt.ids[n - 2], prompt.ids[n - 1] };
+            state.pos += n;
+        }
     }
 
     /// Feeds token `id` at the state's position and returns the greedy next
@@ -813,7 +850,7 @@ pub const Model = struct {
         const inject = try ws.scratch(count * inv.hc_count * 2);
         for (lanes, 0..) |lane, i| try tables.encodeRow(ws, try lane.input(ws), lane.dst.next, h, staged, i);
         ws.barrier();
-        try encodeLayers(ws, p, self.weights, lanes, .batch, 0, inv.num_layers, count, staged, h, x, y, inject);
+        try encodeLayers(ws, p, self.weights, lanes, .batch, 0, inv.num_layers, count, staged, h, x, y, inject, &.{});
         ws.barrier();
         const logits = try ws.scratch(count * inv.vocab * 2);
         if (p.batch) |*batch| {
@@ -908,7 +945,7 @@ pub const Model = struct {
 };
 
 fn encodeBody(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, dst: *State, staged: metal.Buffer) !void {
-    try encodeLayers(ws, p, w, &.{.{ .src = s, .dst = dst }}, .decode, 0, inv.num_layers, 1, staged, s.hyper, s.x, s.y, s.inject);
+    try encodeLayers(ws, p, w, &.{.{ .src = s, .dst = dst }}, .decode, 0, inv.num_layers, 1, staged, s.hyper, s.x, s.y, s.inject, &.{});
     ws.barrier();
     try linear.encode(ws, p.linear, w.lm_head, s.x, dst.logits);
     ws.barrier();
@@ -971,7 +1008,7 @@ const prefill_reserve = 512 << 20;
 
 /// Keep a residual in (y, inject) until the next block reads the hyper
 /// state. Only PLE needs it applied separately, before the next mixer.
-fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, lanes: []const Lane, comptime mode: enum { prefill, decode, batch }, first: usize, end: usize, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer) !void {
+fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, lanes: []const Lane, comptime mode: enum { prefill, decode, batch }, first: usize, end: usize, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer, lengths: []const u32) !void {
     const s = lanes[0].src;
     const dst = lanes[0].dst;
     // Packing pays for itself sooner at the vocabulary head than in the
@@ -979,7 +1016,7 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
     const batch: ?*const BatchKernels = if (mode == .batch and p.batch != null) &p.batch.? else null;
     const prep = if (batch != null and rows >= 3) &batch.?.prepared else null;
     const groups = if (batch != null and rows >= 4) &batch.?.groups else null;
-    const mix: hyper.Mode = if (mode == .batch) .{ .batch = prep } else .sequence;
+    const mix: hyper.Mode = if (mode == .batch) .{ .batch = prep } else if (lengths.len != 0) .{ .packed_rows = lengths } else .sequence;
     const residual: hyper.Residual = .{ .y = y, .inject = inject };
     const last = inv.num_layers - 1;
     comptime std.debug.assert(inv.ple_layer < 4 and inv.num_layers % 4 == 0 and !inv.isLinear(last));
@@ -994,6 +1031,10 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
                 var streams: [max_batch]ple.Stream = undefined;
                 for (lanes, 0..) |l, j| streams[j] = .{ .src = l.src.ple.conv, .dst = l.dst.ple.conv };
                 try ple.encodeBatch(ws, p.ple, pl, streams[0..rows], staged, rows, h);
+            } else if (lengths.len != 0) {
+                var streams: [max_prompts]ple.Stream = undefined;
+                for (lanes, 0..) |l, j| streams[j] = .{ .src = l.src.ple.conv, .dst = null };
+                try ple.encodeSegments(ws, p.ple, pl, streams[0..lanes.len], staged, rows, h, lengths);
             } else try ple.encodeInto(ws, p.ple, pl, &s.ple, if (dst == s) null else dst.ple.conv, staged, rows, h);
             ws.finishStage();
         }
@@ -1001,16 +1042,40 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
         try hyper.encode(ws, p.hyper, &layer.attn_hc, rows, h, x, inject, previous, mix);
         ws.finishStage();
         if (mode != .batch) if (s.capture) |tap| try tap.collect(ws, i, x, s.pos, rows);
-        if (mode == .prefill and i == last) {
+        if (mode == .prefill and lengths.len != 0 and !inv.isLinear(i)) {
+            // Each attention kernel sees only its prompt, starting at RoPE
+            // position zero. The prompt's own row count selects its MLX route.
+            var offset: u32 = 0;
+            for (lanes, lengths) |lane, n| {
+                const cache = lane.src.layers[i].sparse;
+                const input = try ws.scratch(n * inv.hidden * 2);
+                try attention.copyRows(ws, p.attention, x, input, inv.hidden, n, offset, inv.hidden, inv.hidden, 0);
+                ws.barrier();
+                if (i == last) {
+                    try attention.encodeCacheRows(ws, p.attention, &layer.mixer.sparse, cache, 0, n, input);
+                } else {
+                    const out = try ws.scratch(n * inv.hidden * 2);
+                    try attention.encodeRows(ws, p.attention, &layer.mixer.sparse, cache, 0, n, input, out);
+                    ws.barrier();
+                    try attention.copyRows(ws, p.attention, out, y, inv.hidden, n, 0, inv.hidden, inv.hidden, offset);
+                }
+                ws.finishStage();
+                offset += n * inv.hidden;
+            }
+            if (i == last) return;
+        } else if (mode == .prefill and i == last) {
             // The next step consumes only the caches. The last attention
             // output and final MoE feed no further prefill layers.
             return attention.encodeCacheRows(ws, p.attention, &layer.mixer.sparse, ls.sparse, s.pos, rows, x);
-        }
-        switch (layer.mixer) {
+        } else switch (layer.mixer) {
             .linear => |*la| if (mode == .batch) {
                 var streams: [max_batch]gdn.Stream = undefined;
                 for (lanes, 0..) |l, j| streams[j] = .{ .src = l.src.layers[i].linear, .dst = l.dst.layers[i].linear };
                 try gdn.encodeBatch(ws, p.gdn, la, streams[0..rows], x, y, prep);
+            } else if (lengths.len != 0) {
+                var states: [max_prompts]gdn.State = undefined;
+                for (lanes, 0..) |l, j| states[j] = l.src.layers[i].linear;
+                try gdn.encodeSegments(ws, p.gdn, la, states[0..lanes.len], lengths, rows, x, y);
             } else try gdn.encodeInto(ws, p.gdn, la, ls.linear, if (dst == s) null else dst.layers[i].linear, rows, x, y),
             .sparse => |*sa| if (mode == .batch) {
                 var streams: [max_batch]attention.Stream = undefined;
@@ -1023,7 +1088,13 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
         ws.finishStage();
         if (mode == .batch) {
             try moe.encodeVerify(ws, p.moe, &layer.moe, x, rows, y, groups, prep);
-        } else try moe.encodeRows(ws, p.moe, &layer.moe, x, rows, y);
+        } else {
+            const kernels: ?moe.PreparedExperts = if (mode == .prefill and p.batch != null)
+                .{ .groups = &p.batch.?.groups, .prepared = &p.batch.?.prepared }
+            else
+                null;
+            try moe.encodeSegments(ws, p.moe, &layer.moe, x, rows, y, lengths, kernels);
+        }
         ws.finishStage();
 
         // Decode retains the first group's PLE scratch and reuses the next
@@ -1181,6 +1252,52 @@ fn checkDecodeStops(gpa: std.mem.Allocator, model: *const Model, device: *metal.
 }
 
 // Mix positions on both sides of the two-pass and sparse transitions.
+// Exercise unequal split-K routes, a partial attention block, and EOS on
+// both sides of a prompt boundary. Compare the complete persistent state
+// before decode can overwrite a misplaced cache row.
+fn checkShortPrefill(gpa: std.mem.Allocator, model: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool) !void {
+    if (!model.canPack(33)) return;
+    try std.testing.expect(!model.canPack(32));
+    try std.testing.expect(!model.canPack(129));
+    var isolated = model.*;
+    isolated.resident = null;
+    try std.testing.expect(!isolated.canPack(64));
+    var inputs: [max_prompts][128]u32 = undefined;
+    var states: [max_prompts]State = undefined;
+    var prompts: [max_prompts]Prompt = undefined;
+    var initialized: usize = 0;
+    defer for (states[0..initialized]) |*state| state.deinit();
+    for ([_]u32{ 32, 64, 65, 127 }, 0..) |rows, i| {
+        const ids = inputs[i][0 .. rows + 1];
+        for (ids, 0..) |*id, j| id.* = @intCast((i * 4099 + 317 * j + 42) % 32000);
+        ids[if (i % 2 == 0) rows - 1 else 0] = ple.eos;
+        states[i] = try model.initState(device, rows + 2);
+        initialized += 1;
+        prompts[i] = .{ .state = &states[i], .ids = ids };
+    }
+    try std.testing.expectError(error.DuplicateStream, model.prefillTogether(device, queue, pool, &.{ prompts[0], prompts[0] }, {}));
+    const last = &inputs[3][100];
+    const saved = last.*;
+    last.* = inv.vocab;
+    try std.testing.expectError(error.InvalidToken, model.prefillTogether(device, queue, pool, &prompts, {}));
+    for (&states) |*state| try std.testing.expectEqual(@as(u32, 0), state.pos);
+    last.* = saved;
+    try model.prefillTogether(device, queue, pool, &prompts, {});
+    for (prompts) |prompt| {
+        var ref = try isolated.initState(device, prompt.state.capacity);
+        defer ref.deinit();
+        try isolated.prefill(device, queue, &ref, prompt.ids);
+        var want = try ref.snapshot(gpa);
+        defer want.deinit(gpa);
+        var got = try prompt.state.snapshot(gpa);
+        defer got.deinit(gpa);
+        try std.testing.expectEqual(want.pos, got.pos);
+        try std.testing.expectEqual(want.history, got.history);
+        try std.testing.expectEqualSlices(u8, want.bytes, got.bytes);
+    }
+    std.debug.print("Qwen4 packed prefill: four persistent states match isolated prompts\n", .{});
+}
+
 // Change rows, remove and readmit streams, and keep two commands in flight.
 fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool) !void {
     if (model.resident == null) return;
@@ -1345,7 +1462,8 @@ fn checkGoldenBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
         }
         for (cases[0..n]) |*c| try std.testing.expectEqualStrings(c.digest, &std.fmt.bytesToHex(c.sha.finalResult(), .lower));
         std.debug.print("Qwen4 batch of {d}: all IDs and logits match MLX\n", .{n});
-        if (n < cases.len) break;
+        // A partial batch may also mean the next case needed more memory.
+        // After releasing these streams, resume at the saved iterator.
     }
 }
 
@@ -1412,6 +1530,8 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     try std.testing.expect(device.memory.current < before_stops + State.rolling_bytes);
 
     try checkDecodeBatches(gpa, &model, &device, &queue, &pool, pools);
+    try checkShortPrefill(gpa, &model, &device, &queue, &pools[0]);
+    pools[0].deinit();
     const schedule = root.get("_pins").?.object.get("schedule").?.string;
     const batched = std.mem.startsWith(u8, schedule, "generate_step(prefill_step_size=2048,");
     try std.testing.expect(batched or std.mem.startsWith(u8, schedule, "every token alone (T=1)"));

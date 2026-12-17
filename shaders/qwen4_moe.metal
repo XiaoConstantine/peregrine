@@ -452,25 +452,35 @@ kernel void verify_route_plan(device const float *logits [[buffer(0)]], device u
 template [[host_name("verify_route")]] kernel decltype(verify_route_plan<false>) verify_route_plan<false>;
 template [[host_name("verify_route_wide")]] kernel decltype(verify_route_plan<true>) verify_route_plan<true>;
 
-// A wide batch has 33..128 rows, each with eight distinct experts.
+// Decode batches have up to 128 rows. A group of four short prompts
+// can have up to 508 rows. All rows select eight distinct experts.
 // Group slots first by expert, then four per job. Atomic rank can vary:
 // each result is scattered to its original slot before the ordered mix.
-kernel void batch_compact(device const uint *ids [[buffer(0)]],
+template <uint Items>
+kernel void compact_slots(device const uint *ids [[buffer(0)]],
                           device uint2 *plan [[buffer(1)]],
                           constant uint &slots [[buffer(2)]],
                           constant uint &jobs [[buffer(3)]],
                           uint i [[thread_index_in_threadgroup]],
+                          uint threads [[threads_per_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup atomic_uint counts[256];
     threadgroup uint2 totals[8];
     // Each range holds the first slot and the exclusive job end.
     threadgroup uint2 ranges[256];
-    threadgroup ushort order[1024];
+    threadgroup ushort order[1024 * Items];
     if (i < 256) atomic_store_explicit(counts + i, 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint e = i < slots ? ids[i] : 0;
-    const uint rank = i < slots ? atomic_fetch_add_explicit(counts + e, 1, memory_order_relaxed) : 0;
+    uint expert[Items], rank[Items];
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < Items; ++j) {
+        const uint slot = i + j * threads;
+        if (slot < slots) {
+            expert[j] = ids[slot];
+            rank[j] = atomic_fetch_add_explicit(counts + expert[j], 1, memory_order_relaxed);
+        }
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Scan both the slot counts and the job counts for all 256 experts.
@@ -485,8 +495,12 @@ kernel void batch_compact(device const uint *ids [[buffer(0)]],
         ranges[i] = uint2(offset.x, offset.y + size.y);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (i < slots) order[ranges[e].x + rank] = ushort(i);
-    if (i >= ranges[255].y && i < jobs) plan[i] = 0;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < Items; ++j) {
+        const uint slot = i + j * threads;
+        if (slot < slots) order[ranges[expert[j]].x + rank[j]] = ushort(slot);
+    }
+    for (uint job = i + ranges[255].y; job < jobs; job += threads) plan[job] = 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (i >= 256) return;
     for (uint j = 0; j < size.y; ++j) {
@@ -494,19 +508,22 @@ kernel void batch_compact(device const uint *ids [[buffer(0)]],
         uint2 data(i | (batch << 8), 0);
         for (uint r = 0; r < batch; ++r) {
             const uint slot = order[offset.x + 4 * j + r];
-            data.x |= (slot >> 8) << (16 + 2 * r);
+            data.x |= (slot >> 8) << (16 + 4 * r);
             data.y |= (slot & 255) << (8 * r);
         }
         plan[offset.y + j] = data;
     }
 }
 
+template [[host_name("batch_compact")]] kernel decltype(compact_slots<1>) compact_slots<1>;
+template [[host_name("prefill_compact")]] kernel decltype(compact_slots<4>) compact_slots<4>;
+
 // Slots 0..255 retain their original byte encoding. The spare high
-// bits above the expert and count hold two extra bits per slot.
+// bits above the expert and count hold four extra bits per slot.
 METAL_FUNC ushort4 verify_slots(uint2 info) {
     const ushort4 lo = ushort4(as_type<uchar4>(info.y));
-    const ushort4 hi = ushort4(info.x >> 16) >> ushort4(0, 2, 4, 6);
-    return lo | ((hi & 3) << 8);
+    const ushort4 hi = ushort4(info.x >> 16) >> ushort4(0, 4, 8, 12);
+    return lo | ((hi & 15) << 8);
 }
 
 template <uint B>

@@ -169,7 +169,12 @@ pub const Stream = struct { src: metal.Buffer, dst: ?metal.Buffer, accepted: u32
 /// A prefill spans time within one stream. A batch of decode steps has
 /// independent convolution states and one row per stream.
 pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, streams: []const Stream, staged: metal.Buffer, rows: u32, hyper: metal.Buffer) !void {
-    const batch = streams.len > 1;
+    return encodeSegments(ws, p, ple, streams, staged, rows, hyper, &.{});
+}
+
+pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, streams: []const Stream, staged: metal.Buffer, rows: u32, hyper: metal.Buffer, lengths: []const u32) !void {
+    const batch = streams.len > 1 and lengths.len == 0;
+    if (lengths.len != 0 and lengths.len != streams.len) return error.InvalidPle;
     if (streams.len == 0 or (batch and streams.len != rows)) return error.InvalidPle;
     if (ple.key_proj.out_dim != width or ple.key_proj.in_dim != hidden or ple.value_proj.out_dim != hidden or ple.value_proj.in_dim != hidden or rows == 0)
         return error.InvalidPle;
@@ -189,8 +194,8 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, 
         try linear.encodeBatch(ws, p.linear, ple.key_proj, emb, rows, key);
         try linear.encodeBatch(ws, p.linear, ple.value_proj, emb, rows, value);
     } else {
-        try linear.encodeRows(ws, p.linear, ple.key_proj, emb, rows, key);
-        try linear.encodeRows(ws, p.linear, ple.value_proj, emb, rows, value);
+        try linear.encodeSegments(ws, p.linear, ple.key_proj, emb, rows, key, lengths);
+        try linear.encodeSegments(ws, p.linear, ple.value_proj, emb, rows, value, lengths);
     }
     ws.barrier();
     try rmsNorm(ws, p, key, ple.norm_key, nkey, rows);
@@ -203,10 +208,11 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, 
     const normed = query;
     try rmsNorm(ws, p, gated, ple.norm_conv, normed, rows);
     ws.barrier();
-    const tokens = try ws.u32buf(if (batch) 1 else rows);
+    var start: u32 = 0;
     for (streams, 0..) |stream, i| {
         if (stream.src.length < conv_state_bytes) return error.InputBufferTooSmall;
-        const args = [_]metal.Buffer{ normed, stream.src, ple.conv_weight, gated, hyper, tokens };
+        const n = if (batch) 1 else if (lengths.len == 0) rows else lengths[i];
+        const args = [_]metal.Buffer{ normed, stream.src, ple.conv_weight, gated, hyper, try ws.u32buf(n) };
         if (stream.dst) |dst| {
             if (dst.length < conv_state_bytes) return error.OutputBufferTooSmall;
             if (!batch and rows > 1) {
@@ -215,7 +221,8 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, 
             } else try gpu.dispatchRow(ws, p.conv_next, i, &(args ++ [_]metal.Buffer{dst}), &.{ width * 2, 0, 0, width * 2, width * 2, 0, 0 }, width * 32, 128);
         } else {
             std.debug.assert(!batch);
-            try ws.cmd.dispatch1DWithThreadgroup(p.conv, &args, width * 32, 128);
+            try gpu.dispatchRow(ws, p.conv, start, &args, &.{ width * 2, 0, 0, width * 2, width * 2, 0 }, width * 32, 128);
+            start += n;
         }
     }
 }

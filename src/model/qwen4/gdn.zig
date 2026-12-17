@@ -135,6 +135,14 @@ pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearA
     }
     if (next != null) return error.InvalidLinearAttention;
 
+    return encodeSegments(ws, p, la, &.{state}, &.{rows}, rows, x, y);
+}
+
+/// Share projections and normalizations, but keep each convolution window
+/// and recurrent scan inside one prompt, with its own state and time origin.
+pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearAttention, states: []const State, lengths: []const u32, rows: u32, x: metal.Buffer, y: metal.Buffer) !void {
+    if (states.len != lengths.len or states.len == 0) return error.InvalidBatch;
+    const splits: []const u32 = if (states.len == 1) &.{} else lengths;
     const qkv = try ws.scratch(rows * conv_dim * 2);
     const z = try ws.scratch(rows * value_dim * 2);
     const conv = try ws.scratch(rows * conv_dim * 2);
@@ -145,14 +153,18 @@ pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearA
     // a large NAX product can run alongside the scalar FP32 recurrence.
     const ultra = p.linear.family.m5Ultra();
     const overlap_z = ultra and rows >= 128;
-    try linear.encodeRows(ws, p.linear, la.in_qkv, x, rows, qkv);
-    if (!overlap_z) try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
+    try linear.encodeSegments(ws, p.linear, la.in_qkv, x, rows, qkv, splits);
+    if (!overlap_z) try linear.encodeSegments(ws, p.linear, la.in_z, x, rows, z, splits);
     const a = try ws.scratch(rows * v_heads * 2);
     const b = try ws.scratch(rows * v_heads * 2);
-    try linear.encodeRows(ws, p.linear, la.in_a, x, rows, a);
-    try linear.encodeRows(ws, p.linear, la.in_b, x, rows, b);
+    try linear.encodeSegments(ws, p.linear, la.in_a, x, rows, a, splits);
+    try linear.encodeSegments(ws, p.linear, la.in_b, x, rows, b, splits);
     ws.barrier();
-    try ws.cmd.dispatch1DWithThreadgroup(p.conv, &.{ qkv, conv_state, la.conv_weight, conv, try ws.u32buf(rows) }, conv_dim * ((rows + 15) / 16), 128);
+    var start: u32 = 0;
+    for (states, lengths) |st, n| {
+        try gpu.dispatchRow(ws, p.conv, start, &.{ qkv, st.conv, la.conv_weight, conv, try ws.u32buf(n) }, &.{ conv_dim * 2, 0, 0, conv_dim * 2, 0 }, conv_dim * ((n + 15) / 16), 128);
+        start += n;
+    }
     try ws.cmd.dispatch1D(p.gates, &.{ a, b, la.a_log_f32, la.dt_bias, g, beta, try ws.u32buf(rows * v_heads) }, rows * v_heads);
     ws.barrier();
     try ws.cmd.dispatch1DWithThreadgroup(p.qk_norm, &.{ conv, try ws.f32buf(qk_eps) }, rows * 2 * k_heads * 32, 32);
@@ -161,13 +173,17 @@ pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearA
     // buffers are wide enough for the smaller value projection.
     const core = qkv;
     const lanes: u32 = if (ultra) 8 else 4;
-    try ws.cmd.dispatch1DWithThreadgroup(p.recurrence, &.{ conv, g, beta, recurrent_state, core, try ws.u32buf(rows) }, v_heads * head_dim * lanes, if (ultra) 256 else 64);
-    if (overlap_z) try linear.encodeRows(ws, p.linear, la.in_z, x, rows, z);
+    start = 0;
+    for (states, lengths) |st, n| {
+        try gpu.dispatchRow(ws, p.recurrence, start, &.{ conv, g, beta, st.recurrent, core, try ws.u32buf(n) }, &.{ conv_dim * 2, v_heads * 4, v_heads * 2, 0, value_dim * 2, 0 }, v_heads * head_dim * lanes, if (ultra) 256 else 64);
+        start += n;
+    }
+    if (overlap_z) try linear.encodeSegments(ws, p.linear, la.in_z, x, rows, z, splits);
     ws.barrier();
     const normed = conv; // Recurrence was the last reader.
     try ws.cmd.dispatch1DWithThreadgroup(p.norm, &.{ core, z, la.norm, normed, try ws.f32buf(eps) }, rows * v_heads * 32, 32);
     ws.barrier();
-    try linear.encodeRows(ws, p.linear, la.out_proj, normed, rows, y);
+    try linear.encodeSegments(ws, p.linear, la.out_proj, normed, rows, y, splits);
 }
 
 pub const Stream = struct { src: State, dst: ?State };

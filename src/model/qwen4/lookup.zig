@@ -76,11 +76,24 @@ pub const Tables = struct {
     /// Upload just the checked token IDs and two predecessors. Keep the
     /// gathered rows in a private buffer until the PLE layer consumes them.
     pub fn encodePrompt(self: *const Tables, ws: *metal.Workspace, history: [2]u32, ids: []const u32, hyper: metal.Buffer, staged: metal.Buffer) !void {
+        return self.encodePromptAt(ws, history, ids, hyper, staged, 0);
+    }
+
+    pub fn encodePromptAt(self: *const Tables, ws: *metal.Workspace, history: [2]u32, ids: []const u32, hyper: metal.Buffer, staged: metal.Buffer, start: u32) !void {
         const input = try ws.constant((ids.len + 2) * @sizeOf(u32));
         const tokens = input.slice(u32);
         tokens[0..2].* = history;
         @memcpy(tokens[2..], ids);
-        return self.encodeIds(ws, input, @intCast(ids.len), hyper, staged);
+        if (start == 0) return self.encodeIds(ws, input, @intCast(ids.len), hyper, staged);
+        // The two preceding tokens belong to this prompt. Offset only the
+        // output bindings, so no n-gram straddles a prompt boundary.
+        const args = self.buffers ++ [_]metal.Buffer{ input, hyper, staged, try ws.valueBuf(Params, layout.params) };
+        var bindings: [args.len]metal.IndexedBuffer = undefined;
+        for (args, 0..) |b, i| bindings[i] = .{ .index = i, .buffer = b };
+        bindings[7].offset = start * inv.hc_dim * 2;
+        bindings[8].offset = start * @sizeOf(ple.Staged);
+        try ws.cmd.dispatchThreadgroups3D(self.prompt, &bindings, .{ .x = inv.hidden / 2 / 32, .y = ids.len }, .{ .x = 32 });
+        ws.barrier();
     }
     pub fn encodeIds(self: *const Tables, ws: *metal.Workspace, input: metal.Buffer, n: u32, hyper: metal.Buffer, staged: metal.Buffer) !void {
         const args = self.buffers ++ [_]metal.Buffer{ input, hyper, staged, try ws.valueBuf(Params, layout.params) };

@@ -324,37 +324,83 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, ro
         },
         .wide => |nv| try dispatch3(ws, p.native.?.wide[nv - 2], &.{ q.weight, q.scales, q.biases, x, y, dims[0], dims[1], dims[2] }, .{ div(rows, nv), div(n, 8), 1 }, .{ 32, 2, 1 }),
         .qmv_nax => try dispatch3(ws, p.native.?.qmv, &.{ q.weight, q.scales, q.biases, x, y, dims[0], dims[1], dims[2] }, .{ n / 32, 1, 1 }, .{ 32, 8, 1 }),
-        inline .qmm, .qmm_nax => |split, tag| {
-            const native = tag == .qmm_nax;
-            const bn: u32 = if (native) 64 else 32;
-            const aligned = n % bn == 0;
-            const bm: u32 = if (native and n >= 64) 64 else 32;
-            const grid = [3]usize{ div(n, bn), div(rows, bm), split };
-            const group: [3]usize = if (bm == 64) .{ 128, 1, 1 } else .{ 32, 2, 2 };
-            const kernel: K = if (split == 1) (if (aligned) .qmm_aligned else .qmm) else (if (aligned) .splitk_aligned else .splitk);
-            const pipeline = if (native) blk: {
-                const np = p.native.?;
-                if (!aligned) break :blk if (bm == 32) np.tail32 else np.tail64;
-                break :blk if (split > 1) np.split else np.qmm;
-            } else p.rows[@intFromEnum(kernel)];
-            if (split == 1) return dispatch3(ws, pipeline, &.{ q.weight, q.scales, q.biases, x, y, dims[0], dims[1], dims[2] }, grid, group);
-            // f32 partial sums, summed in part order and rounded once.
-            const stride = rows * n;
-            const parts = try ws.scratch(@as(usize, split) * stride * 4);
-            try dispatch3(ws, pipeline, &.{
-                q.weight, q.scales, q.biases, x, parts, dims[0], dims[1], dims[2], try ws.valueBuf(i32, @intCast(k / split)), try ws.valueBuf(i32, @intCast(stride)),
-            }, grid, group);
-            ws.barrier();
-            // A 1-D grid over the rows x n outputs: gid.x is the flat index.
-            try ws.cmd.dispatch1D(p.rows[@intFromEnum(K.splitk_accum)], &.{ parts, y, try ws.valueBuf(i32, @intCast(split)), try ws.valueBuf(i32, @intCast(stride)), dims[1] }, stride);
-        },
+        inline .qmm, .qmm_nax => |split, tag| return product(ws, p, q, x, 0, rows, y, dims, split, tag == .qmm_nax),
     }
 }
 
-fn dispatch3(ws: *metal.Workspace, pipeline: metal.Pipeline, buffers: []const metal.Buffer, grid: [3]usize, group: [3]usize) !void {
+/// Each independent prompt must use its own MLX split-K reduction. Merge
+/// adjacent spans only when both the kernel and partition count agree.
+pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, rows: u32, y: metal.Buffer, lengths: []const u32) !void {
+    if (lengths.len == 0) return encodeRows(ws, p, q, x, rows, y);
+    const k = q.in_dim;
+    const n = q.out_dim;
+    if (q.experts != 1 or k % 64 != 0 or n == 0) return error.UnsupportedQuantization;
+    if (x.length < @as(usize, rows) * k * 2) return error.InputBufferTooSmall;
+    if (y.length < @as(usize, rows) * n * 2) return error.OutputBufferTooSmall;
+    var remaining = rows;
+    for (lengths) |len| {
+        if (len < 32 or len > remaining) return error.InvalidBatch;
+        remaining -= len;
+    }
+    if (remaining != 0) return error.InvalidBatch;
+    var start: u32 = 0;
+    var rest = lengths;
+    while (rest.len != 0) {
+        const r = route(p.family, rest[0], n, k);
+        var count: u32 = 0;
+        while (rest.len != 0 and std.meta.eql(r, route(p.family, rest[0], n, k))) {
+            count += rest[0];
+            rest = rest[1..];
+        }
+        const dims = [3]metal.Buffer{ try ws.u32buf(k), try ws.u32buf(n), try ws.u32buf(count) };
+        switch (r) {
+            inline .qmm, .qmm_nax => |split, tag| try product(ws, p, q, x, start, count, y, dims, split, tag == .qmm_nax),
+            else => return error.ProjectionRouteNotPorted,
+        }
+        start += count;
+    }
+}
+
+fn product(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, start: u32, rows: u32, y: metal.Buffer, dims: [3]metal.Buffer, split: u32, comptime native: bool) !void {
+    const k = q.in_dim;
+    const n = q.out_dim;
+    const bn: u32 = if (native) 64 else 32;
+    const aligned = n % bn == 0;
+    const bm: u32 = if (native and n >= 64) 64 else 32;
+    const grid = [3]usize{ (n + bn - 1) / bn, (rows + bm - 1) / bm, split };
+    const group: [3]usize = if (bm == 64) .{ 128, 1, 1 } else .{ 32, 2, 2 };
+    const kernel: K = if (split == 1) (if (aligned) .qmm_aligned else .qmm) else (if (aligned) .splitk_aligned else .splitk);
+    const pipeline = if (native) blk: {
+        const np = p.native.?;
+        if (!aligned) break :blk if (bm == 32) np.tail32 else np.tail64;
+        break :blk if (split > 1) np.split else np.qmm;
+    } else p.rows[@intFromEnum(kernel)];
+    if (split == 1) return dispatchProduct(ws, pipeline, &.{ q.weight, q.scales, q.biases, x, y, dims[0], dims[1], dims[2] }, grid, group, start * k * 2, start * n * 2);
+    // f32 partial sums, summed in part order and rounded once.
+    const stride = rows * n;
+    const parts = try ws.scratch(@as(usize, split) * stride * 4);
+    try dispatchProduct(ws, pipeline, &.{
+        q.weight, q.scales, q.biases, x, parts, dims[0], dims[1], dims[2], try ws.valueBuf(i32, @intCast(k / split)), try ws.valueBuf(i32, @intCast(stride)),
+    }, grid, group, start * k * 2, 0);
+    ws.barrier();
+    // A 1-D grid over the rows x n outputs: gid.x is the flat index.
+    try ws.cmd.dispatch1DWithBindings(p.rows[@intFromEnum(K.splitk_accum)], &.{
+        .{ .buffer = parts },                                 .{ .buffer = y, .offset = start * n * 2 },
+        .{ .buffer = try ws.valueBuf(i32, @intCast(split)) }, .{ .buffer = try ws.valueBuf(i32, @intCast(stride)) },
+        .{ .buffer = dims[1] },
+    }, stride);
+}
+
+fn dispatchProduct(ws: *metal.Workspace, pipeline: metal.Pipeline, buffers: []const metal.Buffer, grid: [3]usize, group: [3]usize, input: usize, output: usize) !void {
     var indexed: [10]metal.IndexedBuffer = undefined;
     for (buffers, 0..) |b, i| indexed[i] = .{ .index = i, .buffer = b };
+    indexed[3].offset = input;
+    indexed[4].offset = output;
     try ws.cmd.dispatchThreadgroups3D(pipeline, indexed[0..buffers.len], .{ .x = grid[0], .y = grid[1], .z = grid[2] }, .{ .x = group[0], .y = group[1], .z = group[2] });
+}
+
+fn dispatch3(ws: *metal.Workspace, pipeline: metal.Pipeline, buffers: []const metal.Buffer, grid: [3]usize, group: [3]usize) !void {
+    return dispatchProduct(ws, pipeline, buffers, grid, group, 0, 0);
 }
 
 test "projection routes follow MLX's dispatch on each GPU family" {

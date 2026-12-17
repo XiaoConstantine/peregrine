@@ -97,7 +97,7 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, hc: *const weights.HyperC
     return encode(ws, p, hc, rows, hyper, mixed, inject, previous, .{ .batch = null });
 }
 
-pub const Mode = union(enum) { sequence, batch: ?*const Inputs };
+pub const Mode = union(enum) { sequence, packed_rows: []const u32, batch: ?*const Inputs };
 
 pub fn encode(
     ws: *metal.Workspace,
@@ -157,11 +157,12 @@ pub fn encode(
     const down = try ws.scratch(rows * hc.down.out_dim * 2);
     const act = try ws.scratch(rows * rank * 2);
     const up = try ws.scratch(rows * width * 2);
-    try linear.encodeRows(ws, p.linear, hc.down, normed, rows, down);
+    const lengths: []const u32 = if (mode == .packed_rows) mode.packed_rows else &.{};
+    try linear.encodeSegments(ws, p.linear, hc.down, normed, rows, down, lengths);
     ws.barrier();
     try applyGate(ws, p, d.out_dim, down, act, inject, rows);
     ws.barrier();
-    try linear.encodeRows(ws, p.linear, hc.up, act, rows, up);
+    try linear.encodeSegments(ws, p.linear, hc.up, act, rows, up, lengths);
     ws.barrier();
     try ws.cmd.dispatch1DWithThreadgroup(p.mix, &.{ up, normed, mixed, try ws.u32buf(rows * hidden) }, rows * hidden, 256);
 }
