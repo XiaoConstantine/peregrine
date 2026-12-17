@@ -417,14 +417,27 @@ fn appendLine(a: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value, 
 /// `text` with a backslash after the first byte of every control token in
 /// it, as qwen_escape writes `<\|im_`, so none of it encodes as one.
 fn appendEscaped(a: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, specials: []const []const u8) !void {
+    // Reject ordinary bytes once instead of testing every added token
+    // at every byte of a long document. Added tokens need not start with '<'.
+    var starts = [_]bool{false} ** 256;
+    starts['<'] = true;
+    for (specials) |special| {
+        if (special.len > 1) starts[special[0]] = true;
+    }
+    var start: usize = 0;
     for (text, 0..) |c, i| {
-        try out.append(a, c);
+        if (!starts[c]) continue;
         const rest = text[i..];
         const control = std.mem.startsWith(u8, rest, "<|im_") or for (specials) |special| {
             if (special.len > 1 and std.mem.startsWith(u8, rest, special)) break true;
         } else false;
-        if (control) try out.append(a, '\\');
+        if (control) {
+            try out.appendSlice(a, text[start .. i + 1]);
+            try out.append(a, '\\');
+            start = i + 1;
+        }
     }
+    try out.appendSlice(a, text[start..]);
 }
 
 /// A string as itself, anything else as compact JSON, escaped for the
@@ -525,6 +538,14 @@ fn anyModel(_: []const u8) bool {
 
 fn noModel(_: []const u8) bool {
     return false;
+}
+
+test "control escaping retains overlaps, adjacent controls and non-angle special tokens" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try appendEscaped(gpa, &out, "é aaa<|im_start|>#stop#stop!", &.{ "", "!", "aa", "#stop" });
+    try std.testing.expectEqualStrings("é a\\a\\a<\\|im_start|>#\\stop#\\stop!", out.items);
 }
 
 test "parse renders the shared state once and one suffix per question" {

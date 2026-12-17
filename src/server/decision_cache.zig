@@ -13,6 +13,11 @@ pub const Key = struct {
     labels: []const u32,
     temperature: f64,
 
+    pub fn eql(self: Key, other: Key) bool {
+        return self.temperature == other.temperature and std.mem.eql(u32, self.labels, other.labels) and
+            std.mem.eql(u8, self.suffix, other.suffix) and std.mem.eql(u8, self.prefix, other.prefix);
+    }
+
     fn hash(self: Key) ?u64 {
         if (self.prefix.len + self.suffix.len > max_bytes or self.labels.len > max_labels) return null;
         return std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, self.prefix), self.suffix);
@@ -21,7 +26,9 @@ pub const Key = struct {
 
 pub const Usage = struct { prefix: usize, suffix: usize };
 
-const max_bytes = 8192;
+// Cover long documents without retaining an unbounded client body.
+// Entry storage is allocated once, only when this budget fits at startup.
+const max_bytes = 256 << 10;
 const max_labels = systemone.max_choice_options;
 const capacity = 128;
 const Entry = struct {
@@ -37,10 +44,12 @@ const Entry = struct {
     probabilities: [max_labels]f64,
 
     fn matches(self: *const Entry, key: Key, hash: u64) bool {
-        return self.hash == hash and self.temperature == key.temperature and self.prefix_len == key.prefix.len and
-            std.mem.eql(u32, self.labels[0..self.count], key.labels) and
-            std.mem.eql(u8, self.text[0..self.prefix_len], key.prefix) and
-            std.mem.eql(u8, self.text[self.prefix_len..self.len], key.suffix);
+        return self.hash == hash and key.eql(.{
+            .prefix = self.text[0..self.prefix_len],
+            .suffix = self.text[self.prefix_len..self.len],
+            .temperature = self.temperature,
+            .labels = self.labels[0..self.count],
+        });
     }
 };
 
@@ -49,6 +58,30 @@ entries: []Entry = &.{},
 used: usize = 0,
 tick: u64 = 0,
 mutex: Io.Mutex = .init,
+pending: ?*Pending = null,
+ready: Io.Condition = .init,
+
+/// A connection can wait for an identical question only until it takes
+/// ownership of its first miss. Even requests in opposite question orders
+/// can never wait on one another. All key slices belong to the connection.
+pub const Pending = struct {
+    key: ?Key = null,
+    hash: u64 = 0,
+    next: ?*Pending = null,
+};
+
+/// Also called on reset or error. A waiter that finds no completed answer
+/// can claim the work itself.
+pub fn release(self: *Cache, io: Io, owner: *Pending) void {
+    if (owner.key == null) return;
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
+    var link = &self.pending;
+    while (link.* != owner) link = &link.*.?.next;
+    link.* = owner.next;
+    owner.* = .{};
+    self.ready.broadcast(io);
+}
 
 pub fn init(gpa: std.mem.Allocator) !Cache {
     return .{ .entries = try gpa.alloc(Entry, capacity) };
@@ -58,11 +91,32 @@ pub fn deinit(self: *Cache, gpa: std.mem.Allocator) void {
     gpa.free(self.entries);
 }
 
-pub fn get(self: *Cache, io: Io, key: Key, out: []f64) ?Usage {
+fn get(self: *Cache, io: Io, key: Key, out: []f64) ?Usage {
+    return self.lookup(io, key, out, null);
+}
+
+pub fn lookup(self: *Cache, io: Io, key: Key, out: []f64, owner: ?*Pending) ?Usage {
     if (self.entries.len == 0) return null;
     const hash = key.hash() orelse return null;
     self.mutex.lockUncancelable(io);
     defer self.mutex.unlock(io);
+    while (true) {
+        if (self.find(key, hash, out)) |usage| return usage;
+        const ticket = owner orelse return null;
+        if (ticket.key != null) return null;
+        var current = self.pending;
+        while (current) |m| : (current = m.next) {
+            if (m.hash == hash and key.eql(m.key.?)) break;
+        } else {
+            ticket.* = .{ .key = key, .hash = hash, .next = self.pending };
+            self.pending = ticket;
+            return null;
+        }
+        self.ready.waitUncancelable(io, &self.mutex);
+    }
+}
+
+fn find(self: *Cache, key: Key, hash: u64, out: []f64) ?Usage {
     for (self.entries[0..self.used]) |*e| {
         if (!e.matches(key, hash)) continue;
         self.tick +%= 1;
@@ -140,8 +194,9 @@ test "only identical rendered input, split, label order and temperature hit" {
 }
 
 test "a recently read question survives eviction" {
-    var small: [2]Entry = undefined;
-    var cache: Cache = .{ .entries = &small };
+    const small = try std.testing.allocator.alloc(Entry, 2);
+    defer std.testing.allocator.free(small);
+    var cache: Cache = .{ .entries = small };
     const io = std.testing.io;
     var key = Key{ .prefix = "prefix", .suffix = "A", .labels = &.{ 1, 2 }, .temperature = 1 };
     const values = [_]f64{ 0.75, 0.25 };
@@ -158,4 +213,28 @@ test "a recently read question survives eviction" {
     try std.testing.expect(cache.get(io, key, &out) == null);
     key.suffix = "A";
     try std.testing.expect(cache.get(io, key, &out) != null);
+}
+
+test "overlapping decisions cannot form a wait cycle and a failed owner releases its question" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var cache = try init(gpa);
+    defer cache.deinit(gpa);
+    const a = Key{ .prefix = "state", .suffix = "a", .labels = &.{ 1, 2 }, .temperature = 1 };
+    var b = a;
+    b.suffix = "b";
+    var ab: Pending = .{};
+    var ba: Pending = .{};
+    var out: [2]f64 = undefined;
+    try std.testing.expect(cache.lookup(io, a, &out, &ab) == null);
+    try std.testing.expect(cache.lookup(io, b, &out, &ba) == null);
+    try std.testing.expect(cache.lookup(io, b, &out, &ab) == null);
+    try std.testing.expect(cache.lookup(io, a, &out, &ba) == null);
+    cache.release(io, &ab);
+    try std.testing.expect(cache.pending == &ba and ba.next == null);
+    cache.release(io, &ba);
+    try std.testing.expect(cache.pending == null);
+    try std.testing.expect(cache.lookup(io, a, &out, &ba) == null);
+    try std.testing.expect(cache.pending == &ba);
+    cache.release(io, &ba);
 }

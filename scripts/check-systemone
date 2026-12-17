@@ -81,6 +81,18 @@ def mixed(max_options):
     for n in (85, 86, 87, 88, 89, 90, 91, 92, 128, 256, 510, 2049, 4093):
         yield dict(state=f"code {n}: " + " refund" * n, questions=questions(n))
 
+    # Duplicate names are forbidden, but names with the same rendered
+    # question count separately in usage and share one probability vector.
+    same = questions(81)["team"]
+    yield dict(state="Paid twice", questions={f"alias{i}": same for i in range(16)})
+    unusual = {f"item{i}": questions(i)["urgent"] for i in range(16)}
+    unusual["item4"]["instructions"] += " Compare." * 270
+    yield dict(state="Refund due", questions=unusual)
+    document = dict(state=" unresolved" * 1500, questions=questions(2))
+    yield document
+    yield document
+    yield {**document, "questions": questions(3)}
+
 
 def burst(i, width):
     return [dict(state=f"{i}-{n} " + " payment" * (40 + i * 33 + n % 5),
@@ -123,6 +135,19 @@ def main():
     for n, b in enumerate(burst(5, args.width)):
         if n != 1:
             digests.append(post(args.port, b) if args.record else live[n])
+    # Concurrent retries and reversed question orders must neither deadlock
+    # nor lose responses when the first connection resets mid-prefill.
+    shared = {"state": " order" * 512, "questions": questions(94)}
+    reverse = {**shared, "questions": dict(reversed(list(shared["questions"].items())))}
+    overlapping = [shared, reverse, shared, reverse]
+    if args.record:
+        digests.extend(post(args.port, row) for row in overlapping)
+    else:
+        with ThreadPoolExecutor(5) as pool:
+            abandoned = pool.submit(post, args.port, shared, reset=True)
+            sleep(0.01)
+            digests.extend(pool.map(lambda b: post(args.port, b), overlapping))
+            abandoned.result()
     post(args.port, {"state": "bad", "questions": {}}, invalid=True)
     for i in range(args.stress):
         q = {f"q{n}": list(questions(i * 16 + n).values())[n % 3] for n in range(i % 16 + 1)}

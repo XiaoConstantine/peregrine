@@ -734,14 +734,24 @@ fn answer(ctx: *Context, request: *const systemone.Request, socket: std.posix.fd
     var at: usize = 0;
     var prefix_tokens: usize = 0;
     var missing_values: usize = 0;
-    for (request.questions, out.probabilities) |q, *probabilities| {
+    var owner: DecisionCache.Pending = .{};
+    defer ctx.decisions.release(ctx.io, &owner);
+    questions: for (request.questions, out.probabilities) |q, *probabilities| {
         const ids = try a.alloc(u32, q.options.len);
         for (ids, q.options) |*id, o| id.* = ctx.label_ids[systemone.labelIndex(o.label)];
         const key = DecisionCache.Key{ .prefix = request.prefix, .suffix = q.suffix, .labels = ids, .temperature = q.temperature };
         const dest = out.flat[at..][0..ids.len];
         at += ids.len;
         probabilities.* = dest;
-        if (ctx.decisions.get(ctx.io, key, dest)) |usage| {
+        // Duplicate questions use a single score vector. Keep their
+        // original names, option keys and logical input-token accounting.
+        for (misses[0..count], suffixes[0..count]) |prior, suffix| {
+            if (!key.eql(prior.key)) continue;
+            probabilities.* = prior.dest;
+            out.input_tokens += suffix.len;
+            continue :questions;
+        }
+        if (ctx.decisions.lookup(ctx.io, key, dest, &owner)) |usage| {
             prefix_tokens = usage.prefix;
             out.input_tokens += usage.suffix;
             continue;
