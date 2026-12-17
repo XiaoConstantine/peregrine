@@ -247,7 +247,7 @@ fn appendToolCall(gpa: std.mem.Allocator, out: *std.ArrayList(u8), call: std.jso
 
 /// Jinja's tojson as transformers runs it: Python's json.dumps with ", " and
 /// ": " separators, non-ASCII text as is and floats as Python's repr.
-fn appendPyJson(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: std.json.Value) !void {
+pub fn appendPyJson(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: std.json.Value) !void {
     switch (value) {
         .null => try out.appendSlice(gpa, "null"),
         .bool => |b| try out.appendSlice(gpa, if (b) "true" else "false"),

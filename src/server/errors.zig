@@ -231,6 +231,11 @@ fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
             .code = "invalid_option_count",
             .message = "a choice takes 2 to 52 options and a score 2 to 10 levels",
         },
+        error.InvalidYevOptionCount => .{
+            .status = .bad_request,
+            .code = "invalid_option_count",
+            .message = "this yev model takes 2 to 26 choice options and 1 to 26 score levels",
+        },
         error.DuplicateDecisionOption => .{
             .status = .bad_request,
             .code = "duplicate_option",

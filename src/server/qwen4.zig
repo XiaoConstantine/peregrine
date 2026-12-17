@@ -76,6 +76,8 @@ const Context = struct {
     specials: []const []const u8,
     /// The token of each decision option label, from labelIds.
     label_ids: [systemone.label_texts.len]u32,
+    /// How decision questions are rendered and read, from decisionFormat.
+    decision_format: systemone.Format = .plain,
     options: Options,
     connection_slots: Io.Semaphore,
 
@@ -250,9 +252,14 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .tok = &tok,
         .specials = specials,
         .label_ids = try labelIds(gpa, &tok),
+        .decision_format = try decisionFormat(gpa, io, model_dir),
         .options = options,
         .connection_slots = .{ .permits = options.max_active_connections },
     };
+    switch (ctx.decision_format) {
+        .plain => {},
+        .yev => |t| log.info("/v1/systemone uses the yev prompt (calibration.json): temperatures choice {d:.4}, noul {d:.4}, score {d:.4}", .{ t.get(.choice), t.get(.noul), t.get(.score) }),
+    }
 
     ctx.engine.cache.byte_limit = byte_limit;
     ctx.engine.spec = spec;
@@ -369,7 +376,7 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
     };
     defer gpa.free(body);
     if (decision) {
-        var request = systemone.parse(gpa, body, api_response.isServedModelId, ctx.specials) catch |e| {
+        var request = systemone.parse(gpa, body, api_response.isServedModelId, ctx.specials, ctx.decision_format) catch |e| {
             return errors.respondRequestError(gpa, req, ctx.caps(), e);
         };
         defer request.deinit();
@@ -714,12 +721,25 @@ fn answer(ctx: *Context, request: *const systemone.Request, socket: std.posix.fd
     var at: usize = 0;
     for (request.questions, out.probabilities) |q, *probabilities| {
         const p = out.flat[at..][0..q.options.len];
-        systemone.normalize(p);
+        systemone.normalize(p, q.temperature);
         for (p) |v| if (std.math.isNan(v)) return error.InvalidModelOutput;
         probabilities.* = p;
         at += q.options.len;
     }
     return out;
+}
+
+/// The yev format when the checkpoint ships yev's calibration.json, whose
+/// per-type temperatures it reads; the plain format otherwise.
+fn decisionFormat(gpa: std.mem.Allocator, io: Io, model_dir: []const u8) !systemone.Format {
+    var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
+    defer dir.close(io);
+    const bytes = dir.readFileAlloc(io, "calibration.json", gpa, .limited(1 << 20)) catch |e| switch (e) {
+        error.FileNotFound => return .plain,
+        else => return e,
+    };
+    defer gpa.free(bytes);
+    return systemone.formatFromCalibration(gpa, bytes);
 }
 
 /// The token of each of systemone.label_texts. Fails when one is more than
@@ -824,7 +844,7 @@ fn testAnswer(engine: *batch.Engine, tok: *const Tokenizer, label_ids: *const [s
     _ = try decision.run(gpa, engine.model, engine.device, engine.queue, &engine.pools[0], &engine.cache, {});
     var at: usize = 0;
     for (request.questions) |q| {
-        systemone.normalize(logits[at..][0..q.options.len]);
+        systemone.normalize(logits[at..][0..q.options.len], q.temperature);
         at += q.options.len;
     }
     return logits;
@@ -864,11 +884,28 @@ test "a decision question answers the same alone and after another" {
     const state = "\"I was charged twice for order #4411 and the app still shows it as unpaid.\"";
     const team = "\"team\":{\"type\":\"choice\",\"instructions\":\"Which team should handle this ticket?\",\"criteria\":{\"billing\":\"Payments and refunds\",\"shipping\":\"Delivery\",\"technical\":\"App and login\"}}";
     const urgent = "\"urgent\":{\"type\":\"noul\",\"instructions\":\"Should this ticket be answered today?\"}";
+    // The prefix and a suffix are tokenized apart: together they must give
+    // the whole prompt's tokens, which the model was trained on.
+    for ([_]systemone.Format{ .plain, .{ .yev = .initFill(1) } }) |format| {
+        var r = try systemone.parse(gpa, "{\"state\":" ++ state ++ ",\"questions\":{" ++ team ++ "}}", api_response.isServedModelId, &.{}, format);
+        defer r.deinit();
+        const whole = try std.mem.concat(gpa, u8, &.{ r.prefix, r.questions[0].suffix });
+        defer gpa.free(whole);
+        const whole_ids = try tok.encode(gpa, whole);
+        defer gpa.free(whole_ids);
+        const prefix_ids = try tok.encode(gpa, r.prefix);
+        defer gpa.free(prefix_ids);
+        const suffix_ids = try tok.encode(gpa, r.questions[0].suffix);
+        defer gpa.free(suffix_ids);
+        const split = try std.mem.concat(gpa, u32, &.{ prefix_ids, suffix_ids });
+        defer gpa.free(split);
+        try std.testing.expectEqualSlices(u32, whole_ids, split);
+    }
     for ([_]usize{ 0, 8192 }) |budget| {
         engine.cache.budget = budget;
-        var both = try systemone.parse(gpa, "{\"state\":" ++ state ++ ",\"questions\":{" ++ urgent ++ "," ++ team ++ "}}", api_response.isServedModelId, &.{});
+        var both = try systemone.parse(gpa, "{\"state\":" ++ state ++ ",\"questions\":{" ++ urgent ++ "," ++ team ++ "}}", api_response.isServedModelId, &.{}, .plain);
         defer both.deinit();
-        var alone = try systemone.parse(gpa, "{\"state\":" ++ state ++ ",\"questions\":{" ++ team ++ "}}", api_response.isServedModelId, &.{});
+        var alone = try systemone.parse(gpa, "{\"state\":" ++ state ++ ",\"questions\":{" ++ team ++ "}}", api_response.isServedModelId, &.{}, .plain);
         defer alone.deinit();
         const after = try testAnswer(engine, &tok, &label_ids, &both);
         defer gpa.free(after);
