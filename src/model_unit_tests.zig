@@ -32,5 +32,6 @@ test {
     _ = @import("server/qwen4.zig");
     _ = @import("server/qwen4_batch.zig");
     _ = @import("qwen4_chat.zig");
+    _ = @import("systemone.zig");
     _ = @import("utf8_prefix.zig");
 }

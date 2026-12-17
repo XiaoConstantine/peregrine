@@ -24,6 +24,7 @@ const errors = @import("errors.zig");
 const generation_limits = @import("generation_limits.zig");
 const stop_sequences = @import("../stop_sequences.zig");
 const qwen4_chat = @import("../qwen4_chat.zig");
+const systemone = @import("../systemone.zig");
 
 const batch = @import("qwen4_batch.zig");
 const Disk = @import("qwen4_disk.zig");
@@ -36,7 +37,7 @@ const log = std.log.scoped(.peregrine_serve);
 pub const max_context_tokens = inventory.max_context_tokens;
 pub const default_context_tokens = 128 * 1024;
 pub const default_batch = 8;
-const health_body = "peregrine ok (qwen4-35b-a3b) - GET /health, /v1/models, /v1/models/{id}; POST /v1/chat/completions\n";
+const health_body = "peregrine ok (qwen4-35b-a3b) - GET /health, /v1/models, /v1/models/{id}; POST /v1/chat/completions, /v1/systemone\n";
 const health_headers = api_error.cors_headers ++ [_]http.Header{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }};
 
 pub const max_batch = qwen4.max_batch;
@@ -71,6 +72,10 @@ const Context = struct {
     gpa: std.mem.Allocator,
     engine: batch.Engine,
     tok: *const Tokenizer,
+    /// The tokenizer's added tokens, escaped in decision requests' text.
+    specials: []const []const u8,
+    /// The token of each decision option label, from labelIds.
+    label_ids: [systemone.label_texts.len]u32,
     options: Options,
     connection_slots: Io.Semaphore,
 
@@ -170,6 +175,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     log.info("Qwen4 decode lookup: {s}", .{if (model.resident != null) "GPU" else "CPU"});
     var tok = try Tokenizer.load(gpa, io, model_dir);
     defer tok.deinit();
+    const specials = try gpa.alloc([]const u8, tok.special_tokens.len);
+    defer gpa.free(specials);
+    for (specials, tok.special_tokens) |*s, t| s.* = t.content;
     api_response.served = api_response.qwen4_35b_a3b;
     const family = model.pipelines.linear.family;
     var arch: [64]u8 = undefined;
@@ -240,6 +248,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .gpa = std.heap.smp_allocator,
         .engine = batch.Engine.init(io, std.heap.smp_allocator, &device, &queue, &model, budget, batch_limit),
         .tok = &tok,
+        .specials = specials,
+        .label_ids = try labelIds(gpa, &tok),
         .options = options,
         .connection_slots = .{ .permits = options.max_active_connections },
     };
@@ -341,7 +351,8 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
         defer gpa.free(body);
         return req.respond(body, .{ .keep_alive = true, .extra_headers = &api_response.json_ct });
     }
-    if (!std.mem.eql(u8, path, "/v1/chat/completions")) {
+    const decision = std.mem.eql(u8, path, "/v1/systemone");
+    if (!decision and !std.mem.eql(u8, path, "/v1/chat/completions")) {
         if (errors.isKnownUnsupportedOpenAIPath(path)) return errors.respondUnsupportedOpenAIEndpoint(gpa, req);
         if (std.mem.startsWith(u8, path, model_prefix)) return errors.respondMethodNotAllowed(gpa, req);
         return errors.respondNotFound(gpa, req);
@@ -357,6 +368,16 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
         else => return e,
     };
     defer gpa.free(body);
+    if (decision) {
+        var request = systemone.parse(gpa, body, api_response.isServedModelId, ctx.specials) catch |e| {
+            return errors.respondRequestError(gpa, req, ctx.caps(), e);
+        };
+        defer request.deinit();
+        return decide(req, ctx, &request, socket) catch |e| switch (e) {
+            error.WriteFailed, error.ConnectionResetByPeer => return e,
+            else => return errors.respondGenError(gpa, req, ctx.caps(), e),
+        };
+    }
     const params = api_request.parseQwen4ChatParams(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens) catch |e| {
         return errors.respondRequestError(gpa, req, ctx.caps(), e);
     };
@@ -634,6 +655,86 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     try stream.end();
 }
 
+/// Answers a System One request on the engine's worker, which reads each
+/// question's option logits; normalizing them stays on this thread.
+fn decide(req: *http.Server.Request, ctx: *Context, request: *const systemone.Request, socket: std.posix.fd_t) !void {
+    const gpa = ctx.gpa;
+    var answers = try answer(ctx, request, socket);
+    defer answers.deinit(gpa);
+    const body = try systemone.writeResponse(gpa, api_response.served.id, request, answers.probabilities, answers.input_tokens);
+    defer gpa.free(body);
+    try req.respond(body, .{ .keep_alive = true, .extra_headers = &api_response.json_ct });
+}
+
+/// Each question's option probabilities, in question and option order.
+const Answers = struct {
+    flat: []f64,
+    probabilities: [][]const f64,
+    input_tokens: usize,
+
+    fn deinit(self: *Answers, gpa: std.mem.Allocator) void {
+        gpa.free(self.flat);
+        gpa.free(self.probabilities);
+    }
+};
+
+fn answer(ctx: *Context, request: *const systemone.Request, socket: std.posix.fd_t) !Answers {
+    const gpa = ctx.gpa;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = try ctx.tok.encode(a, request.prefix);
+    const suffixes = try a.alloc([]const u32, request.questions.len);
+    const labels = try a.alloc([]const u32, request.questions.len);
+    var option_count: usize = 0;
+    var input_tokens = prefix.len;
+    for (request.questions, suffixes, labels) |q, *s, *l| {
+        s.* = try ctx.tok.encode(a, q.suffix);
+        input_tokens += s.len;
+        const ids = try a.alloc(u32, q.options.len);
+        for (ids, q.options) |*id, o| id.* = ctx.label_ids[systemone.labelIndex(o.label)];
+        l.* = ids;
+        option_count += q.options.len;
+    }
+    var out: Answers = .{ .flat = try gpa.alloc(f64, option_count), .probabilities = undefined, .input_tokens = input_tokens };
+    errdefer gpa.free(out.flat);
+    out.probabilities = try gpa.alloc([]const f64, request.questions.len);
+    errdefer gpa.free(out.probabilities);
+
+    const decision: batch.Decision = .{ .prefix = prefix, .suffixes = suffixes, .labels = labels, .logits = out.flat };
+    // A question prefills all of its suffix but the last token, which a
+    // step feeds: prefix.len + suffix.len positions.
+    if (decision.capacity() > ctx.options.max_total_tokens) return error.DecisionTooLong;
+    var job: batch.Request = .{ .engine = &ctx.engine, .socket = socket, .ids = prefix, .out = &.{}, .stop_tokens = &.{}, .decision = &decision };
+    _ = job.submit() catch |e| return switch (e) {
+        error.ContextTooLarge => error.DecisionTooLong,
+        else => e,
+    };
+    job.close();
+    var at: usize = 0;
+    for (request.questions, out.probabilities) |q, *probabilities| {
+        const p = out.flat[at..][0..q.options.len];
+        systemone.normalize(p);
+        for (p) |v| if (std.math.isNan(v)) return error.InvalidModelOutput;
+        probabilities.* = p;
+        at += q.options.len;
+    }
+    return out;
+}
+
+/// The token of each of systemone.label_texts. Fails when one is more than
+/// one token, so the server refuses to start rather than every request.
+fn labelIds(gpa: std.mem.Allocator, tok: *const Tokenizer) ![systemone.label_texts.len]u32 {
+    var out: [systemone.label_texts.len]u32 = undefined;
+    for (systemone.label_texts, &out) |text, *id| {
+        const ids = try tok.encode(gpa, text);
+        defer gpa.free(ids);
+        if (ids.len != 1) return error.MultiTokenDecisionLabel;
+        id.* = ids[0];
+    }
+    return out;
+}
+
 fn streamChat(out: *Output, job: *batch.Request, include_usage: bool) !void {
     const sse = out.sse.?;
     try api_response.writeSseRole(out.gpa, sse.stream, sse.metadata);
@@ -698,4 +799,84 @@ test "Reader splits reasoning, content and tool calls as mlx-lm does" {
         try std.testing.expectEqual(c.calls.len, out.calls.items.len);
         for (c.calls, out.calls.items) |want, got| try std.testing.expectEqualStrings(want, got);
     };
+}
+
+/// Runs `request` on the worker's decision path without a worker thread or
+/// socket, and returns each question's normalized probabilities.
+fn testAnswer(engine: *batch.Engine, tok: *const Tokenizer, label_ids: *const [systemone.label_texts.len]u32, request: *const systemone.Request) ![]f64 {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const suffixes = try a.alloc([]const u32, request.questions.len);
+    const labels = try a.alloc([]const u32, request.questions.len);
+    var count: usize = 0;
+    for (request.questions, suffixes, labels) |q, *s, *l| {
+        s.* = try tok.encode(a, q.suffix);
+        const ids = try a.alloc(u32, q.options.len);
+        for (ids, q.options) |*id, o| id.* = label_ids[systemone.labelIndex(o.label)];
+        l.* = ids;
+        count += q.options.len;
+    }
+    const logits = try gpa.alloc(f64, count);
+    errdefer gpa.free(logits);
+    const decision: batch.Decision = .{ .prefix = try tok.encode(a, request.prefix), .suffixes = suffixes, .labels = labels, .logits = logits };
+    _ = try decision.run(gpa, engine.model, engine.device, engine.queue, &engine.pools[0], &engine.cache, {});
+    var at: usize = 0;
+    for (request.questions) |q| {
+        systemone.normalize(logits[at..][0..q.options.len]);
+        at += q.options.len;
+    }
+    return logits;
+}
+
+// Needs the real checkpoint: PEREGRINE_QWEN4_DIR names it. A question
+// starts at the prefix end from the same state whether it runs alone, after
+// another from the shared snapshot (room in the cache budget), or after
+// another from a fresh prefill of the prefix (no room), so its answer must
+// be the same.
+test "a decision question answers the same alone and after another" {
+    const dir = std.mem.span(std.c.getenv("PEREGRINE_QWEN4_DIR") orelse return error.SkipZigTest);
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var repo = try safetensors.Repository.open(gpa, io, dir);
+    defer repo.deinit();
+    try inventory.validate(&repo);
+    var device = try metal.Device.create();
+    defer device.destroy();
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var w = try weights.Weights.upload(gpa, &device, &queue, &repo);
+    defer w.deinit(gpa);
+    var model = try qwen4.Model.init(&device, library, &w, &repo, 4096);
+    defer model.deinit();
+    var tok = try Tokenizer.load(gpa, io, dir);
+    defer tok.deinit();
+    const label_ids = try labelIds(gpa, &tok);
+    // The engine's pools and cache, without starting its worker.
+    const engine = try gpa.create(batch.Engine);
+    defer gpa.destroy(engine);
+    engine.* = batch.Engine.init(io, gpa, &device, &queue, &model, 0, 1);
+    defer for (&engine.pools) |*pl| pl.deinit();
+    defer engine.cache.deinit(gpa);
+    const state = "\"I was charged twice for order #4411 and the app still shows it as unpaid.\"";
+    const team = "\"team\":{\"type\":\"choice\",\"instructions\":\"Which team should handle this ticket?\",\"criteria\":{\"billing\":\"Payments and refunds\",\"shipping\":\"Delivery\",\"technical\":\"App and login\"}}";
+    const urgent = "\"urgent\":{\"type\":\"noul\",\"instructions\":\"Should this ticket be answered today?\"}";
+    for ([_]usize{ 0, 8192 }) |budget| {
+        engine.cache.budget = budget;
+        var both = try systemone.parse(gpa, "{\"state\":" ++ state ++ ",\"questions\":{" ++ urgent ++ "," ++ team ++ "}}", api_response.isServedModelId, &.{});
+        defer both.deinit();
+        var alone = try systemone.parse(gpa, "{\"state\":" ++ state ++ ",\"questions\":{" ++ team ++ "}}", api_response.isServedModelId, &.{});
+        defer alone.deinit();
+        const after = try testAnswer(engine, &tok, &label_ids, &both);
+        defer gpa.free(after);
+        const first = try testAnswer(engine, &tok, &label_ids, &alone);
+        defer gpa.free(first);
+        // urgent has two options; team's three follow.
+        try std.testing.expectEqualSlices(f64, first, after[2..5]);
+        // Billing, the team question's first option.
+        try std.testing.expect(after[2] > 0.5);
+    }
 }

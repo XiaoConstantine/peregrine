@@ -196,6 +196,46 @@ fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
             .code = "unsafe_chat_content",
             .message = "chat content could not be rendered safely",
         },
+        error.MissingDecisionState => .{
+            .status = .bad_request,
+            .code = "missing_state",
+            .message = "decision request must include a non-null state",
+        },
+        error.MissingDecisionQuestions => .{
+            .status = .bad_request,
+            .code = "missing_questions",
+            .message = "decision request must include a non-empty questions object",
+        },
+        error.TooManyDecisionQuestions => .{
+            .status = .bad_request,
+            .code = "too_many_questions",
+            .message = "a decision request takes at most 16 questions",
+        },
+        error.InvalidDecisionQuestion => .{
+            .status = .bad_request,
+            .code = "invalid_question",
+            .message = "questions must be an object of named questions, each an object with a string type",
+        },
+        error.UnsupportedDecisionType => .{
+            .status = .bad_request,
+            .code = "unsupported_question_type",
+            .message = "supported question types: noul, choice, score",
+        },
+        error.InvalidDecisionCriteria => .{
+            .status = .bad_request,
+            .code = "invalid_criteria",
+            .message = "choice and score criteria must be an object or array of non-null options with keys on one line; noul criteria an object with only true and false",
+        },
+        error.TooFewDecisionOptions, error.TooManyDecisionOptions => .{
+            .status = .bad_request,
+            .code = "invalid_option_count",
+            .message = "a choice takes 2 to 52 options and a score 2 to 10 levels",
+        },
+        error.DuplicateDecisionOption => .{
+            .status = .bad_request,
+            .code = "duplicate_option",
+            .message = "options of one question must have distinct keys",
+        },
         error.InvalidRequestJson,
         error.MalformedChatRequest,
         error.MalformedRequest,
@@ -244,6 +284,15 @@ fn generationErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
             .status = .not_implemented,
             .code = "unsupported_on_device",
             .message = "this prompt needs a kernel route not ported for this GPU; nothing was computed",
+        },
+        error.DecisionTooLong => .{
+            .status = .bad_request,
+            .code = "context_too_long",
+            .message = std.fmt.bufPrint(
+                msg,
+                "the state plus the longest question exceeds max_total_tokens={d} or the GPU memory this device has for the model",
+                .{caps.max_total},
+            ) catch "the state plus the longest question exceeds the available sequence capacity",
         },
         error.InvalidModelOutput, error.MalformedModelOutput, error.InvalidToolCall => .{
             .status = .unprocessable_entity,

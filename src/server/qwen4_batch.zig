@@ -40,7 +40,7 @@ const PrefixCache = struct {
 
     const Entry = struct { ids: []u32, snap: qwen4.Snapshot };
 
-    fn deinit(self: *PrefixCache, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *PrefixCache, gpa: std.mem.Allocator) void {
         for (self.entries.items) |*e| free(gpa, e);
         self.entries.deinit(gpa);
     }
@@ -130,6 +130,15 @@ const PrefixCache = struct {
             if (self.disk) |disk| try disk.evictRam(victim.ids, &victim.snap, progress);
             self.remove(gpa, 0);
         }
+    }
+
+    /// Evicts entries until a snapshot of `tokens` more fits both bounds,
+    /// for a caller that frees it before the next insert. False, evicting
+    /// nothing, when it cannot fit.
+    fn reserve(self: *PrefixCache, gpa: std.mem.Allocator, tokens: usize, progress: anytype) !bool {
+        if (tokens > self.budget or tokens * cache_per_token + cache_fixed > self.byte_limit) return false;
+        try self.makeRoom(gpa, tokens, 0, false, progress);
+        return true;
     }
 
     fn remove(self: *PrefixCache, gpa: std.mem.Allocator, i: usize) void {
@@ -253,6 +262,12 @@ pub const Sequence = struct {
         if (self.hold) |*h| h.finish(&self.state) else self.state.deinit();
     }
 
+    /// Drops a disk checkpoint a failed sequence was about to publish.
+    fn cancelHold(self: *Sequence) void {
+        if (self.hold) |*h| h.cancel();
+        self.hold = null;
+    }
+
     /// Greedy tokens into `out` until an EOS (not kept), `out` is full, or a
     /// stop sequence ends the output's tokens or the sink's text. Returns how
     /// many it wrote.
@@ -261,6 +276,78 @@ pub const Sequence = struct {
         var gen: Generation = .{ .out = out, .stop_tokens = stop_tokens, .sink = sink };
         try model.decodeBounded(device, queue, pools, &self.state, self.last, out.len, &gen);
         return gen.n;
+    }
+};
+
+/// A System One decision: questions that share a prefix, each answered by
+/// the logits of its option labels after the question's last token.
+/// Nothing is generated.
+pub const Decision = struct {
+    /// The tokens every question shares.
+    prefix: []const u32,
+    /// Each question's tokens after the prefix.
+    suffixes: []const []const u32,
+    /// Each question's option label tokens.
+    labels: []const []const u32,
+    /// Receives each label's logit, in question and option order.
+    logits: []f64,
+
+    /// Positions the largest question needs: the prefix and its suffix.
+    pub fn capacity(self: *const Decision) usize {
+        var longest: usize = 0;
+        for (self.suffixes) |s| longest = @max(longest, s.len);
+        return self.prefix.len + longest;
+    }
+
+    /// Prefills the prefix once, from the prefix cache like a chat prompt.
+    /// Each question continues that state with its suffix and one step. A
+    /// suffix's prefill starts at the prefix end, not at a 2048-token
+    /// boundary, so answers match mlx-lm on the same prompt only up to
+    /// rounding. Returns the prompt tokens restored from the cache.
+    pub fn run(self: *const Decision, gpa: std.mem.Allocator, model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, scratch: *metal.ScratchPool, cache: *PrefixCache, progress: anytype) !u32 {
+        // The prefix and one more token, so the sequence prefills exactly
+        // the prefix and admits the rest of the longest suffix.
+        const first = try std.mem.concat(gpa, u32, &.{ self.prefix, self.suffixes[0][0..1] });
+        defer gpa.free(first);
+        const rest: u32 = @intCast(self.capacity() - first.len);
+        var seq: ?Sequence = try Sequence.startInterleaved(gpa, model, device, queue, scratch, cache, first, rest, null, progress);
+        defer if (seq) |*s| s.deinit();
+        errdefer if (seq) |*s| s.cancelHold();
+        const cached = seq.?.cached;
+        const state_capacity = seq.?.state.capacity;
+        // Refuse a suffix route this GPU lacks before any question runs.
+        for (self.suffixes) |suffix| try model.checkPrefill(&seq.?.state, suffix);
+        // The worker admits nothing else while a decision runs, so a host
+        // copy of the prefix state for later questions only needs room in
+        // the cache while it lives. Without room, each later question
+        // prefills the prefix again. It is not cached: off a 2048-token
+        // boundary, chat prompts restored from it would no longer match a
+        // cold prefill.
+        var shared: ?qwen4.Snapshot = if (self.suffixes.len > 1 and try cache.reserve(gpa, self.prefix.len, progress)) try seq.?.state.snapshotInterleaved(gpa, progress) else null;
+        defer if (shared) |*s| s.deinit(gpa);
+        // Admission counts one state, so only one may be alive at a time.
+        var fresh: ?qwen4.State = null;
+        defer if (fresh) |*f| f.deinit();
+        var at: usize = 0;
+        for (self.suffixes, self.labels, 0..) |suffix, labels, i| {
+            if (i > 0) {
+                if (seq) |*s| s.deinit();
+                seq = null;
+                if (fresh) |*f| f.deinit();
+                fresh = null;
+                if (shared) |*snap| {
+                    fresh = try model.initState(device, state_capacity);
+                    try fresh.?.restoreInterleaved(snap, progress);
+                } else seq = try Sequence.startInterleaved(gpa, model, device, queue, scratch, cache, first, rest, null, progress);
+            }
+            const state = if (seq) |*s| &s.state else &fresh.?;
+            try model.prefillInterleaved(device, queue, scratch, state, suffix, progress);
+            _ = try model.step(device, queue, scratch, state, suffix[suffix.len - 1]);
+            const logits = state.logits.slice(u16);
+            for (self.logits[at..][0..labels.len], labels) |*v, id| v.* = @as(f32, @bitCast(@as(u32, logits[id]) << 16));
+            at += labels.len;
+        }
+        return cached;
     }
 };
 
@@ -294,6 +381,9 @@ pub const Request = struct {
     ids: []const u32,
     out: []u32,
     stop_tokens: []const []const u32,
+    /// Answers a decision instead of generating into `out`, which is empty.
+    /// submit returns once its logits are written.
+    decision: ?*const Decision = null,
     next: ?*Request = null,
     changed: Io.Condition = .init,
     cached: ?u32 = null,
@@ -314,8 +404,8 @@ pub const Request = struct {
     }
 
     pub fn submit(self: *Request) !u32 {
-        if (self.out.len == 0) return error.EmptyInput;
-        if (self.ids.len + self.out.len > std.math.maxInt(u32)) return error.SequenceTooLong;
+        if (self.out.len == 0 and self.decision == null) return error.EmptyInput;
+        if (self.capacity() > std.math.maxInt(u32)) return error.SequenceTooLong;
         const e = self.engine;
         e.mutex.lockUncancelable(e.io);
         defer e.mutex.unlock(e.io);
@@ -324,6 +414,12 @@ pub const Request = struct {
         e.ready.signal(e.io);
         while (self.cached == null and !self.done) self.changed.waitUncancelable(e.io, &e.mutex);
         return self.cached orelse return self.failure.?;
+    }
+
+    /// Positions the request needs: its prompt and output, or its decision.
+    fn capacity(self: *const Request) usize {
+        if (self.decision) |d| return d.capacity();
+        return self.ids.len + self.out.len;
     }
 
     /// The connection can fall behind (for example, during a socket write).
@@ -467,10 +563,7 @@ const Slot = struct {
             std.debug.assert(stream.pending == 0);
             stream.deinit();
         }
-        if (self.failure != null) {
-            if (self.seq.hold) |*h| h.cancel();
-            self.seq.hold = null;
-        }
+        if (self.failure != null) self.seq.cancelHold();
         self.seq.deinit();
         self.job.finish(self.failure);
     }
@@ -623,7 +716,7 @@ pub const Engine = struct {
                 job.finishLocked(err);
                 continue;
             };
-            return self.canAdmit(@intCast(job.ids.len + job.out.len));
+            return self.canAdmit(@intCast(job.capacity()));
         }
         return false;
     }
@@ -655,7 +748,7 @@ pub const Engine = struct {
         defer self.mutex.unlock(self.io);
         while (self.head == null and !busy and !self.stopping) self.ready.waitUncancelable(self.io, &self.mutex);
         const job = self.head orelse return null;
-        const capacity: u32 = @intCast(job.ids.len + job.out.len);
+        const capacity: u32 = @intCast(job.capacity());
         if (self.model.resident != null and !self.canAdmit(capacity)) {
             // Cached scratch must never delay a request or reduce the
             // capacity of an otherwise idle server.
@@ -695,6 +788,21 @@ pub const Engine = struct {
                     };
                     rounds.drain();
                     const admission = Admission{ .rounds = &rounds, .job = job };
+                    // A decision holds no slot: it answers between rounds,
+                    // which keep running through its prefills.
+                    if (job.decision) |d| {
+                        const cached = d.run(self.gpa, self.model, self.device, self.queue, &scratch, &self.cache, admission) catch |err| {
+                            scratch.deinit();
+                            job.finish(err);
+                            rounds.step();
+                            continue;
+                        };
+                        if (self.model.resident == null or scratch.retainedBytes() > 256 << 20) scratch.deinit();
+                        job.admit(cached);
+                        job.finish(null);
+                        rounds.step();
+                        continue;
+                    }
                     const tap = if (self.spec != null and !busy and job.out.len >= 8) self.spec.?.promptCapture(job.ids.len) else null;
                     const seq = Sequence.startInterleaved(self.gpa, self.model, self.device, self.queue, &scratch, &self.cache, job.ids, @intCast(job.out.len), tap, admission) catch |err| {
                         scratch.deinit();
