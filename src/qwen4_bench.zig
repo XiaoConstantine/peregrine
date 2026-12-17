@@ -251,6 +251,11 @@ fn measureBatch(gpa: std.mem.Allocator, io: std.Io, device: *metal.Device, queue
         }
         std.crypto.hash.sha2.Sha256.hash(state.logits.slice(u8), &c.logits, .{});
     }
+    // These hashes let independent builds compare all streams. Feed
+    // each lane's 128 little-endian IDs and full final BF16 logit row
+    // in seed order. Hash only after the last timed interval ends.
+    var id_hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var logits_hash = std.crypto.hash.sha2.Sha256.init(.{});
     var timing: Timing = .{};
     for (0..times.len + 1) |run| {
         timing.last_end = 0; // Exclude the prefill between runs.
@@ -289,12 +294,16 @@ fn measureBatch(gpa: std.mem.Allocator, io: std.Io, device: *metal.Device, queue
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(c.state.logits.slice(u8), &digest, .{});
             if (!std.mem.eql(u8, &c.logits, &digest)) return error.InconsistentLogits;
+            if (run == times.len) {
+                id_hash.update(std.mem.sliceAsBytes(&c.tokens));
+                logits_hash.update(c.state.logits.slice(u8)[0 .. inventory.vocab * 2]);
+            }
         }
     }
     std.mem.sort(f64, times, {}, std.sort.asc(f64));
     const ms = (times[(times.len - 1) / 2] + times[times.len / 2]) / 2;
-    print("{d} rows, batch {d}, {d} tokens per stream: {d:.3} ms/round median [{d:.3}, {d:.3}], {d:.1} tok/s aggregate, {d:.1} per stream, tokens and final logits match\n", .{
-        rows, width, decode_tokens, ms, times[0], times[times.len - 1], 1e3 * @as(f64, @floatFromInt(width)) / ms, 1e3 / ms,
+    print("{d} rows, batch {d}, {d} tokens per stream: {d:.3} ms/round median [{d:.3}, {d:.3}], {d:.1} tok/s aggregate, {d:.1} per stream, tokens and final logits match, ids={x} logits={x}\n", .{
+        rows, width, decode_tokens, ms, times[0], times[times.len - 1], 1e3 * @as(f64, @floatFromInt(width)) / ms, 1e3 / ms, &id_hash.finalResult(), &logits_hash.finalResult(),
     });
     timing.report(times.len);
 }
@@ -340,19 +349,23 @@ const Suite = struct {
         for (0..runs + 1) |run| {
             var timing: Timing = .{};
             var elapsed: u64 = 0;
+            var prefill_ns: u64 = 0;
             var first: usize = 0;
             device.memory.peak = device.memory.current;
             const rows = s.steps + @as(usize, @intFromBool(run == 0));
             while (first < s.jobs.len) : (first += width) {
                 const jobs = s.jobs[first..][0..width];
+                var capacity: u32 = 0;
                 var initialized: usize = 0;
                 defer for (lanes[0..initialized]) |*l| {
                     l.stream.deinit();
                     l.state.deinit();
                 };
+                const before = Timestamp.now(io, .awake);
                 for (jobs, lanes, streams) |job, *l, *stream| {
                     const ids = job.prompt_ids;
                     l.state = try model.initState(device, @intCast(ids.len + s.steps));
+                    capacity = @max(capacity, l.state.capacity);
                     errdefer l.state.deinit();
                     try model.prefillInterleaved(device, queue, pool, &l.state, ids, {});
                     l.stream = try qwen4.DecodeStream.init(device, &l.state, ids[ids.len - 1]);
@@ -362,6 +375,7 @@ const Suite = struct {
                 }
                 timing.last_end = 0;
                 const start = Timestamp.now(io, .awake);
+                prefill_ns += @intCast(before.durationTo(start).toNanoseconds());
                 var pending = try model.submitBatch(device, queue, &pools[0], streams);
                 for (0..rows) |t| {
                     var ahead: ?metal.PendingCommandBuffer = null;
@@ -384,6 +398,11 @@ const Suite = struct {
                     if (ahead) |cmd| pending = cmd;
                 }
                 elapsed += @intCast(start.durationTo(Timestamp.now(io, .awake)).toNanoseconds());
+                if (run == 0) {
+                    const limit = qwen4.Model.decodePoolBytes(capacity, width);
+                    print("SCRATCH,{d},{d},{d},{d},{d},{d}\n", .{ width, first, capacity, pools[0].retainedBytes(), pools[1].retainedBytes(), limit });
+                    for (pools) |*pl| if (pl.retainedBytes() > limit) return error.ScratchOverBudget;
+                }
                 if (run == 0) for (jobs, lanes, 0..) |job, *l, i| {
                     const digest = std.fmt.bytesToHex(l.sha.finalResult(), .lower);
                     if (!std.mem.eql(u8, &digest, job.logits_sha256)) {
@@ -396,6 +415,7 @@ const Suite = struct {
                 print("AUDIT,{d},{d},{d},all IDs and logits match\n", .{ width, total, total + s.jobs.len });
             } else {
                 const rate = @as(f64, @floatFromInt(total)) * 1e9 / @as(f64, @floatFromInt(elapsed));
+                print("PREFILL_AND_SETUP,{d},{d},{d}\n", .{ width, run, prefill_ns });
                 print("THROUGHPUT,{d},{d},{d},{d},{d},{d},{d},{d:.3}\n", .{ width, run, total, elapsed, timing.busy, timing.gap, device.memory.peak, rate });
             }
         }

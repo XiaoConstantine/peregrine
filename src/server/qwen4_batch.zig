@@ -598,23 +598,35 @@ const Flight = struct {
     }
 };
 
+/// At most three deferrals before active decoders get another turn.
+/// The last prompt in a group always runs with normal interleaving.
+const ShortGroup = struct {
+    const max_prompts = 4;
+    const max_tokens = 512;
+    joined: usize = 0,
+    tokens: usize = 0,
+
+    fn admit(self: *ShortGroup, width: usize, tokens: usize) bool {
+        if (width <= 32 or tokens > max_tokens) return false;
+        self.joined += 1;
+        self.tokens += tokens;
+        return self.joined < max_prompts and self.tokens < max_tokens;
+    }
+};
+
 /// Only one previous round can be awaiting publication. Keep each
 /// submission's own row map even if streams stop or join between them.
 const Rounds = struct {
     engine: *Engine,
     active: []?Slot,
     pending: ?Flight = null,
-    joined: usize = 0,
-    prompt_tokens: usize = 0,
+    short: ShortGroup = .{},
 
     // Only an explicitly wide server with a real backlog can defer a
     // decode round. Never wait for another request to arrive. Bound the
     // work even if a steady stream of short prompts keeps arriving.
     fn groupShortPrompt(self: *Rounds, tokens: usize) bool {
-        if (self.active.len <= 32 or tokens > 512) return false;
-        self.joined += 1;
-        self.prompt_tokens += tokens;
-        return self.joined < 4 and self.prompt_tokens < 512 and self.engine.queued();
+        return self.short.admit(self.active.len, tokens) and self.engine.queued();
     }
 
     fn hasStreams(self: *const Rounds) bool {
@@ -637,8 +649,7 @@ const Rounds = struct {
     }
 
     fn step(self: *Rounds) void {
-        self.joined = 0;
-        self.prompt_tokens = 0;
+        self.short = .{};
         // Commit N+1 before waiting for N.
         const next = self.engine.submitRound(self.active);
         self.drain();
@@ -873,6 +884,38 @@ pub const Engine = struct {
         return flight;
     }
 };
+
+test "wide prompt admission bounds deferrals by both request count and cumulative tokens" {
+    var group: ShortGroup = .{};
+    try std.testing.expect(!group.admit(32, 1));
+    try std.testing.expect(!group.admit(128, 513));
+    try std.testing.expectEqual(@as(usize, 0), group.joined);
+    for (0..3) |_| try std.testing.expect(group.admit(33, 50));
+    try std.testing.expect(!group.admit(33, 50));
+    group = .{};
+    try std.testing.expect(group.admit(128, 300));
+    try std.testing.expect(group.admit(128, 211));
+    try std.testing.expect(!group.admit(128, 1));
+    group = .{};
+    try std.testing.expect(!group.admit(128, 512));
+}
+
+test "a wide server never waits to fill a group and resets it after interrupted admission" {
+    const engine = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(engine);
+    engine.* = Engine.init(std.testing.io, std.testing.allocator, undefined, undefined, undefined, 0, 33);
+    const slots = try std.testing.allocator.alloc(?Slot, 33);
+    defer std.testing.allocator.free(slots);
+    @memset(slots, null);
+    var rounds: Rounds = .{ .engine = engine, .active = slots };
+    try std.testing.expect(!rounds.groupShortPrompt(68)); // no queued client
+    rounds.step();
+    try std.testing.expectEqual(ShortGroup{}, rounds.short);
+    try std.testing.expect(rounds.short.admit(slots.len, 400));
+    // The disconnect and failed-prefill paths both call step.
+    rounds.step();
+    try std.testing.expect(rounds.short.admit(slots.len, 400));
+}
 
 fn putTestSnapshot(c: *PrefixCache, ids: []const u32, replace: bool) !void {
     try c.makeRoom(std.testing.allocator, ids.len, 0, replace, {});

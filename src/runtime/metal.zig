@@ -470,16 +470,21 @@ const workspace_constant_slot_count = 32768;
 pub const ScratchPool = struct {
     buffers: [workspace_scratch_slot_count]?Buffer = [_]?Buffer{null} ** workspace_scratch_slot_count,
     constants: [workspace_constant_slot_count]?Buffer = [_]?Buffer{null} ** workspace_constant_slot_count,
+    bytes: usize = 0,
 
     pub fn deinit(self: *ScratchPool) void {
-        for (&self.buffers) |*slot| {
-            if (slot.*) |*buffer| {
-                buffer.destroy();
-                slot.* = null;
-            }
-        }
-        for (&self.constants) |*slot| {
-            if (slot.*) |*buffer| {
+        self.trim(0, 0, 0);
+    }
+
+    /// Release idle slots from the tail, leaving the live prefix in place.
+    fn trim(self: *ScratchPool, scratch: usize, constants: usize, limit: usize) void {
+        inline for (.{ self.buffers[scratch..], self.constants[constants..] }) |slots| {
+            var i = slots.len;
+            while (i != 0 and self.bytes > limit) {
+                i -= 1;
+                const slot = &slots[i];
+                const buffer = if (slot.*) |*b| b else continue;
+                self.bytes -= buffer.length;
                 buffer.destroy();
                 slot.* = null;
             }
@@ -489,17 +494,11 @@ pub const ScratchPool = struct {
     /// Sum the capacities of all retained Metal buffers, including slots
     /// that were not used by the last command.
     pub fn retainedBytes(self: *const ScratchPool) usize {
-        var bytes: usize = 0;
-        inline for (.{ &self.buffers, &self.constants }) |slots| {
-            for (slots) |slot| if (slot) |b| {
-                bytes += b.length;
-            };
-        }
-        return bytes;
+        return self.bytes;
     }
 
     fn getScratch(self: *ScratchPool, device: *Device, index: usize, length: usize) Error!Buffer {
-        return getFromSlots(&self.buffers, device, index, length, .private);
+        return self.getFromSlots(&self.buffers, device, index, length, .private);
     }
 
     /// For a fixed sequence of allocations with varying row counts, grow
@@ -526,6 +525,7 @@ pub const ScratchPool = struct {
             const buf = slot orelse {
                 if (best == null) {
                     self.buffers[i] = try device.createPrivateBuffer(length);
+                    self.bytes += length;
                     best = i;
                 }
                 break;
@@ -542,15 +542,16 @@ pub const ScratchPool = struct {
     }
 
     fn getConstant(self: *ScratchPool, device: *Device, index: usize, length: usize) Error!Buffer {
-        return getFromSlots(&self.constants, device, index, length, .shared);
+        return self.getFromSlots(&self.constants, device, index, length, .shared);
     }
 
     const Storage = enum { shared, private };
 
-    fn getFromSlots(slots: []?Buffer, device: *Device, index: usize, length: usize, storage: Storage) Error!Buffer {
+    fn getFromSlots(self: *ScratchPool, slots: []?Buffer, device: *Device, index: usize, length: usize, storage: Storage) Error!Buffer {
         if (index >= slots.len) return error.TooManyBuffers;
         if (slots[index]) |*buffer| {
             if (buffer.length == length) return buffer.*;
+            self.bytes -= buffer.length;
             buffer.destroy();
             slots[index] = null;
         }
@@ -559,6 +560,7 @@ pub const ScratchPool = struct {
             .private => try device.createPrivateBuffer(length),
         };
         slots[index] = buffer;
+        self.bytes += length;
         return buffer;
     }
 };
@@ -584,6 +586,7 @@ pub const Workspace = struct {
     recycle_intermediates: bool = false,
     /// Retain the largest allocation at each scratch index across commands.
     grow_intermediates: bool = false,
+    byte_limit: usize = std.math.maxInt(usize),
     scalar_count: usize = 0,
     scalar_bits: [256]u32 = undefined,
     scalar_bufs: [256]Buffer = undefined,
@@ -612,8 +615,29 @@ pub const Workspace = struct {
         if (self.recycle_intermediates) self.n = 0;
     }
 
+    /// Bound indexed pools across changes of shape, including while a new
+    /// prefix is replacing an old one. Only unused slots may be reclaimed.
+    pub fn limitScratch(self: *Workspace, bytes: usize) void {
+        std.debug.assert(self.n == 0 and self.const_n == 0 and !self.recycle_intermediates and !self.grow_intermediates);
+        self.byte_limit = bytes;
+        self.scratch_pool.trim(0, 0, bytes);
+    }
+
+    fn makeRoom(self: *Workspace, slots: []const ?Buffer, index: usize, length: usize) Error!void {
+        if (self.byte_limit == std.math.maxInt(usize)) return;
+        if (index >= slots.len) return error.TooManyBuffers;
+        const pool = self.scratch_pool;
+        const old = if (slots[index]) |b| b.length else 0;
+        if (length <= self.byte_limit - pool.bytes + old) return;
+        // The slot being replaced may itself be released by trim.
+        if (length > self.byte_limit) return error.BufferCreateFailed;
+        pool.trim(self.n, self.const_n, self.byte_limit - length);
+        if (pool.bytes > self.byte_limit - length) return error.BufferCreateFailed;
+    }
+
     /// A tracked scratch buffer, freed by commitAndWait/abort (not the caller).
     pub fn scratch(self: *Workspace, length: usize) Error!Buffer {
+        try self.makeRoom(&self.scratch_pool.buffers, self.n, length);
         const b = if (self.recycle_intermediates)
             try self.scratch_pool.getBySize(self.device, self.n, length)
         else if (self.grow_intermediates)
@@ -626,6 +650,7 @@ pub const Workspace = struct {
 
     /// Host-written input kept alive across all stages of this workspace.
     pub fn constant(self: *Workspace, length: usize) Error!Buffer {
+        try self.makeRoom(&self.scratch_pool.constants, self.const_n, length);
         const b = try self.scratch_pool.getConstant(self.device, self.const_n, length);
         self.const_n += 1;
         return b;
@@ -795,6 +820,49 @@ test "a stage recycles private buffers by capacity and keeps CPU constants alive
         try std.testing.expect(pool.buffers[3] == null);
     }
     try std.testing.expectEqual(before, device.memory.current);
+}
+
+test "changing scratch shapes stay within budget even during slot replacement" {
+    var device = Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    const before = device.memory.current;
+    const limit = 16384;
+    var pool: ScratchPool = .{};
+    defer pool.deinit();
+    {
+        var ws = try Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        defer ws.abort();
+        ws.limitScratch(limit);
+        _ = try ws.scratch(1024);
+        _ = try ws.scratch(1024);
+        _ = try ws.scratch(12288);
+        _ = try ws.constant(2048);
+    }
+    {
+        var ws = try Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        defer ws.abort();
+        ws.limitScratch(limit);
+        const live = try ws.scratch(1024);
+        const c = try ws.u32buf(42);
+        _ = try ws.scratch(14336);
+        try std.testing.expect(pool.buffers[2] == null);
+        try std.testing.expectEqual(live.handle, pool.buffers[0].?.handle);
+        try std.testing.expectError(error.BufferCreateFailed, ws.constant(1024));
+        try std.testing.expectEqual(@as(u32, 42), c.slice(u32)[0]);
+        try std.testing.expectEqual(device.memory.current - before, pool.retainedBytes());
+        try std.testing.expect(device.memory.peak <= before + limit);
+    }
+    var smaller = try Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+    defer smaller.abort();
+    smaller.limitScratch(2048);
+    _ = try smaller.scratch(1024);
+    try std.testing.expect(pool.retainedBytes() <= 2048);
+    try std.testing.expectEqual(device.memory.current - before, pool.retainedBytes());
 }
 
 test "heap-backed buffers and fences are usable runtime primitives" {

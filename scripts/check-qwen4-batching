@@ -7,7 +7,7 @@ from http.client import HTTPConnection
 import json
 import socket
 import struct
-from threading import Event
+from threading import Barrier, Event
 from time import sleep, time_ns
 
 
@@ -64,12 +64,43 @@ def request(port, data, started=None, disconnect=False, half_close=False, reset=
         conn.close()
 
 
+def check_wide(port, reference_port, lead):
+    # Queue short jobs while a stream is active. Reuse several prompts so
+    # we can check every survivor against a small set of isolated replies.
+    cases = [prompt(f"Sample {i}. Count the marks." + " ." * n + " Give only the count.",
+                    32, i % 2 == 0) for i, n in enumerate((32, 43, 61, 76, 100, 105, 121, 148))]
+    expected = [request(reference_port, c)[:2] for c in cases]
+    started = Event()
+    ready = Barrier(48, timeout=30)
+
+    def burst(i):
+        ready.wait()
+        index = i % len(cases)
+        reset = i % 7 == 2
+        reply = request(port, cases[index], reset=reset, half_close=i % 9 == 1)
+        if not reset:
+            assert reply[:2] == expected[index], f"wide client {i} differs from serial"
+
+    baseline = request(reference_port, lead)[:2]
+    with ThreadPoolExecutor(49) as pool:
+        long = pool.submit(request, port, lead, started)
+        assert started.wait(30), "no stream to join"
+        list(pool.map(burst, range(48)))
+        assert not long.done(), "short group had to wait for the leading stream"
+        assert long.result()[:2] == baseline, "leading stream changed during group admission"
+    assert request(port, cases[0])[:2] == expected[0], "post-burst mismatch"
+    print("Wide admission passed with 41 survivors, seven resets and a live stream.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--reference-port", type=int, help="default: same server")
     parser.add_argument("--serial", action="store_true", help="allow serialized CPU lookup")
+    parser.add_argument("--wide", action="store_true", help="also exercise a backlog with a batch limit above 32 and at least 49 connections")
     args = parser.parse_args()
+    if args.wide and args.serial:
+        parser.error("--wide requires GPU batching")
     long_prompt = "Count these marks.\n" + " ." * 4250 + "\nReply only with the word IVORY."
     tool = dict(type="function", function=dict(name="temperature", description="Get air temperature",
                 parameters=dict(type="object", properties=dict(city=dict(type="string")), required=["city"])))
@@ -138,6 +169,8 @@ def main():
             assert short.result()[:2] == reference[:2], "interleaved output differs"
         assert request(args.reference_port or args.port, cold)[:2] == join[:2]
         print("Active stream finished during cold prefill. Both responses matched.")
+    if args.wide:
+        check_wide(args.port, args.reference_port or args.port, cases[0])
 
 
 if __name__ == "__main__":

@@ -529,14 +529,17 @@ pub const Model = struct {
     /// speculator. Each stream has its own KV and double-buffered rolling
     /// state. The worker shares the prefill and decode scratch pools.
     pub fn batchBytes(capacity: u32, streams: usize) u64 {
+        return (State.sizeFor(capacity) + State.rolling_bytes) * streams + 2 * decodePoolBytes(capacity, streams) + prefill_reserve;
+    }
+
+    pub fn decodePoolBytes(capacity: u32, streams: usize) u64 {
         // The two alternating decode pools each retain two groups of
         // layers. Per group allow 1.25 MiB per lane for projections, routed
         // experts and output, another 1.125 MiB for two-pass SDPA, and
         // one FP32 score per four tokens past the sparse threshold.
         const attention_bytes: u64 = if (capacity >= 1024) 1152 << 10 else 0;
         const score_bytes: u64 = if (capacity > attention.index_budget) capacity else 0;
-        const scratch = 4 * streams * ((1280 << 10) + attention_bytes + score_bytes);
-        return (State.sizeFor(capacity) + State.rolling_bytes) * streams + @max(decode_reserve, scratch) + prefill_reserve;
+        return @max(decode_reserve / 2, 2 * streams * ((1280 << 10) + attention_bytes + score_bytes));
     }
 
     /// The largest capacity initState admits on `device`.
@@ -771,14 +774,20 @@ pub const Model = struct {
         if (streams.len == 0 or streams.len > max_batch) return error.InvalidBatch;
         const tables = if (self.resident) |*t| t else return error.UnsupportedDevice;
         var lanes: [max_batch]Lane = undefined;
+        var capacity: u32 = 0;
         for (streams, 0..) |stream, i| {
             for (streams[0..i]) |prev| if (stream.state == prev.state) return error.DuplicateStream;
             lanes[i] = try stream.lane();
             if (lanes[i].src.pos >= lanes[i].src.capacity) return error.ContextFull;
+            capacity = @max(capacity, lanes[i].src.capacity);
         }
         var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, pool);
         errdefer ws.abort();
         ws.reuse_scalars = true;
+        // Sparse, two-pass and single-pass attention place the logits at
+        // different indices. Evict stale slots before they can put either
+        // pool over the reservation made at server startup.
+        ws.limitScratch(decodePoolBytes(capacity, streams.len));
         if (streams.len == 1) {
             const one = lanes[0];
             const staged = try tables.encode(&ws, try one.input(&ws), one.dst.next, one.src.hyper);
