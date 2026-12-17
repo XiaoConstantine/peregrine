@@ -197,7 +197,7 @@ pub const State = struct {
 
     /// Bytes `init` allocates, including bounded indexer windows. The
     /// block table rounds the capacity up to a whole row of 128 BF16s.
-    fn sizeFor(capacity: u64) u64 {
+    pub fn sizeFor(capacity: u64) u64 {
         const fixed = (inv.hc_dim + 2 * inv.hidden + inv.hc_count) * 2;
         const windows = 2 * attention.index_row * @min(capacity, attention.index_window);
         return fixed + rolling_bytes + capacity * kv_per_token +
@@ -437,6 +437,14 @@ pub const Prompt = struct {
     /// Optional state/question boundary. Only the projections and attention
     /// split here. Convolutions and the causal recurrence run straight through.
     split: u32 = 0,
+    /// When a short prefix is cached in two parts, both must keep the
+    /// full prefix's reduction schedule. Does not apply to the question.
+    prefix_rows: u32 = 0,
+
+    fn first(self: Prompt) linear.Segment {
+        const rows: u32 = if (self.split != 0) self.split else @intCast(self.ids.len - 1);
+        return .{ .rows = rows, .original = if (self.prefix_rows != 0) self.prefix_rows else rows };
+    }
 };
 
 pub const Score = struct {
@@ -689,7 +697,7 @@ pub const Model = struct {
         if (prompts.len < 2 or prompts.len > max_prompts) return error.InvalidBatch;
         for (prompts, 0..) |prompt, i| {
             const state = prompt.state;
-            if (prompt.split != 0 or !self.canPack(prompt.ids.len) or state.pos != 0 or state.capture != null) return error.InvalidBatch;
+            if (prompt.split != 0 or prompt.prefix_rows != 0 or !self.canPack(prompt.ids.len) or state.pos != 0 or state.capture != null) return error.InvalidBatch;
             if (prompt.ids[prompt.ids.len - 1] >= inv.vocab) return error.InvalidToken;
             for (prompts[0..i]) |other| if (other.state == state) return error.DuplicateStream;
             try self.checkPrefill(state, prompt.ids);
@@ -711,16 +719,26 @@ pub const Model = struct {
     /// every state before committing any of the shared commands.
     pub fn prefillSegments(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, prompts: []const Prompt, progress: anytype) !void {
         if (prompts.len == 0 or prompts.len > max_segments) return error.InvalidBatch;
-        const limit = self.segmentLimit(prompts[0].ids.len -| 1 -| prompts[0].split);
-        if (limit == 0) return error.InvalidBatch;
+        var limit: usize = 0;
         var rows: usize = 0;
         for (prompts, 0..) |prompt, i| {
-            if (self.segmentLimit(prompt.ids.len -| 1 -| prompt.split) != limit or prompt.state.capture != null) return error.InvalidBatch;
+            if (prompt.ids.len < 18 or prompt.ids.len > 2 * max_segment + 1 or prompt.split >= prompt.ids.len - 1 or prompt.state.capture != null) return error.InvalidBatch;
+            const part = prompt.first();
+            if (i == 0) limit = self.segmentLimit(part.original);
+            if (limit == 0 or part.rows < 17 or self.segmentLimit(part.original) != limit) return error.InvalidBatch;
+            if (prompt.prefix_rows != 0) {
+                // The dense, unfused attention route only. Either compute a
+                // header on a fresh state or complete exactly that prefix.
+                if (part.original > 256 or part.original > prompt.state.capacity or part.original <= part.rows) return error.InvalidBatch;
+                if (prompt.state.pos == 0) {
+                    if (prompt.split != 0 or part.original - part.rows < 17) return error.InvalidBatch;
+                } else if (prompt.state.pos != part.original - part.rows or prompt.state.pos < 17) return error.InvalidBatch;
+            }
             if (prompt.split != 0) {
-                if (self.segmentLimit(prompt.split) != limit or prompt.state.pos != 0) return error.InvalidBatch;
+                if (self.segmentLimit(prompt.ids.len - 1 - prompt.split) != limit or (prompt.state.pos != 0 and prompt.prefix_rows == 0)) return error.InvalidBatch;
                 try self.checkPrefill(prompt.state, prompt.ids[0 .. prompt.split + 1]);
                 var suffix = prompt.state.*;
-                suffix.pos = prompt.split;
+                suffix.pos += prompt.split;
                 try self.checkPrefill(&suffix, prompt.ids[prompt.split..]);
             } else try self.checkPrefill(prompt.state, prompt.ids);
             rows += prompt.ids.len - 1;
@@ -733,21 +751,21 @@ pub const Model = struct {
 
     fn prefillChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, prompts: []const Prompt, progress: anytype) !void {
         var lanes: [max_segments]Lane = undefined;
-        var lengths: [2 * max_segments]u32 = undefined;
+        var lengths: [2 * max_segments]linear.Segment = undefined;
         var parts: usize = 0;
         var rows: u32 = 0;
         for (prompts, 0..) |prompt, i| {
             const n: u32 = @intCast(prompt.ids.len - 1);
             lanes[i] = .{ .src = prompt.state, .dst = prompt.state, .rows = n };
+            lengths[parts] = prompt.first();
+            parts += 1;
             if (prompt.split != 0) {
-                lengths[parts] = prompt.split;
+                lengths[parts] = .whole(n - prompt.split);
                 parts += 1;
             }
-            lengths[parts] = n - prompt.split;
-            parts += 1;
             rows += n;
         }
-        const segments = if (parts > 1) lengths[0..parts] else &.{};
+        const segments = if (parts > 1 or prompts[0].prefix_rows != 0) lengths[0..parts] else &.{};
         const bytes = rows * @sizeOf(ple.Staged);
         var staged = if (self.resident != null) try device.createPrivateBuffer(bytes) else try device.createSharedBuffer(bytes);
         defer staged.destroy();
@@ -965,7 +983,7 @@ pub const Model = struct {
     /// Identical capacities give the same layout for all heads and windows.
     pub fn forkStates(self: *const Model, queue: *metal.Queue, src: *const State, branches: []State) !void {
         const kernels = self.pipelines.batch orelse return error.UnsupportedDevice;
-        if (branches.len == 0 or branches.len >= max_segments or src.capture != null) return error.InvalidBatch;
+        if (branches.len == 0 or branches.len > max_segments or src.capture != null) return error.InvalidBatch;
         var cmd = try queue.beginConcurrentCommandBuffer();
         {
             errdefer cmd.abort();
@@ -1202,7 +1220,7 @@ const prefill_reserve = 512 << 20;
 
 /// Keep a residual in (y, inject) until the next block reads the hyper
 /// state. Only PLE needs it applied separately, before the next mixer.
-fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, lanes: []const Lane, comptime mode: enum { prefill, decode, batch }, first: usize, end: usize, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer, lengths: []const u32) !void {
+fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, lanes: []const Lane, comptime mode: enum { prefill, decode, batch }, first: usize, end: usize, rows: u32, staged: metal.Buffer, h: metal.Buffer, x: metal.Buffer, y: metal.Buffer, inject: metal.Buffer, lengths: []const linear.Segment) !void {
     const s = lanes[0].src;
     const dst = lanes[0].dst;
     // Packing pays for itself sooner at the vocabulary head than in the
@@ -1246,7 +1264,8 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
             var offset: u32 = 0;
             var index: usize = 0;
             var consumed: u32 = 0;
-            for (lengths) |n| {
+            for (lengths) |part| {
+                const n = part.rows;
                 const lane = lanes[index];
                 const pos = lane.src.pos + consumed;
                 const cache = lane.src.layers[i].sparse;
@@ -1254,10 +1273,10 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
                 try attention.copyRows(ws, p.attention, x, input, inv.hidden, n, offset, inv.hidden, inv.hidden, 0);
                 ws.barrier();
                 if (i == last) {
-                    try attention.encodeCacheRows(ws, p.attention, &layer.mixer.sparse, cache, pos, n, input);
+                    try attention.encodeCacheSegment(ws, p.attention, &layer.mixer.sparse, cache, pos, part, input);
                 } else {
                     const out = try ws.scratch(n * inv.hidden * 2);
-                    try attention.encodeRows(ws, p.attention, &layer.mixer.sparse, cache, pos, n, input, out);
+                    try attention.encodeSegment(ws, p.attention, &layer.mixer.sparse, cache, pos, part, input, out);
                     ws.barrier();
                     try attention.copyRows(ws, p.attention, out, y, inv.hidden, n, 0, inv.hidden, inv.hidden, offset);
                 }
@@ -1503,6 +1522,42 @@ fn checkShortPrefill(gpa: std.mem.Allocator, model: *const Model, device: *metal
         try std.testing.expectEqualSlices(u8, want.bytes, got.bytes);
     }
     std.debug.print("Qwen4 packed prefill: four persistent states match isolated prompts\n", .{});
+}
+
+/// A causal header must match the entire state, even across the expert
+/// QMV/QMM boundary, uneven softmax groups and the minimum tail length.
+fn checkDecisionHeaders(gpa: std.mem.Allocator, model: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool) !void {
+    if (model.segmentLimit(17) == 0) return;
+    var serial = model.*;
+    serial.resident = null;
+    const cases = [_][2]u32{ .{ 34, 17 }, .{ 63, 31 }, .{ 64, 31 }, .{ 65, 31 }, .{ 106, 31 }, .{ 127, 32 }, .{ 128, 56 }, .{ 129, 56 }, .{ 131, 56 }, .{ 159, 56 }, .{ 161, 56 }, .{ 238, 221 } };
+    var ids: [256]u32 = undefined;
+    for (cases) |c| {
+        const n, const cut = c;
+        for (&ids, 0..) |*id, i| id.* = @intCast((n * 8191 + i * 317) % 32000);
+        ids[cut - 2] = ple.eos;
+        var header = try model.initState(device, 256);
+        defer header.deinit();
+        var branches = [_]State{try model.initState(device, 256)};
+        const branch = &branches[0];
+        defer branch.deinit();
+        var ref = try serial.initState(device, 256);
+        defer ref.deinit();
+        try std.testing.expectError(error.InvalidBatch, model.prefillSegments(device, queue, pool, &.{.{ .state = &header, .ids = ids[0 .. cut + 1], .prefix_rows = cut - 1 }}, {}));
+        try model.prefillSegments(device, queue, pool, &.{.{ .state = &header, .ids = ids[0 .. cut + 1], .prefix_rows = n }}, {});
+        try model.forkStates(queue, &header, &branches);
+        try std.testing.expectError(error.InvalidBatch, model.prefillSegments(device, queue, pool, &.{.{ .state = branch, .ids = ids[cut .. n + 1], .prefix_rows = n + 1 }}, {}));
+        try model.prefillSegments(device, queue, pool, &.{.{ .state = branch, .ids = ids[cut .. n + 1], .prefix_rows = n }}, {});
+        try serial.prefill(device, queue, &ref, ids[0 .. n + 1]);
+        var want = try ref.snapshot(gpa);
+        defer want.deinit(gpa);
+        var got = try branch.snapshot(gpa);
+        defer got.deinit(gpa);
+        try std.testing.expectEqual(want.pos, got.pos);
+        try std.testing.expectEqual(want.history, got.history);
+        try std.testing.expectEqualSlices(u8, want.bytes, got.bytes);
+    }
+    std.debug.print("System One: {d} forked headers match full prefix states byte for byte\n", .{cases.len});
 }
 
 /// Compare raw scores with an independent full-vocabulary step. A shared
@@ -1832,6 +1887,7 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
 
     try checkDecodeBatches(gpa, &model, &device, &queue, &pool, pools);
     try checkShortPrefill(gpa, &model, &device, &queue, &pools[0]);
+    try checkDecisionHeaders(gpa, &model, &device, &queue, &pools[0]);
     try checkScores(&model, &device, &queue, &pools[0]);
     pools[0].deinit();
     const schedule = root.get("_pins").?.object.get("schedule").?.string;

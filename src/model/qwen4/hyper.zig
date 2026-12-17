@@ -97,7 +97,7 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, hc: *const weights.HyperC
     return encode(ws, p, hc, rows, hyper, mixed, inject, previous, .{ .batch = null });
 }
 
-pub const Mode = union(enum) { sequence, packed_rows: []const u32, batch: ?*const Inputs };
+pub const Mode = union(enum) { sequence, packed_rows: []const linear.Segment, batch: ?*const Inputs };
 
 pub fn encode(
     ws: *metal.Workspace,
@@ -157,7 +157,7 @@ pub fn encode(
     const down = try ws.scratch(rows * hc.down.out_dim * 2);
     const act = try ws.scratch(rows * rank * 2);
     const up = try ws.scratch(rows * width * 2);
-    const lengths: []const u32 = if (mode == .packed_rows) mode.packed_rows else &.{};
+    const lengths: []const linear.Segment = if (mode == .packed_rows) mode.packed_rows else &.{};
     try linear.encodeSegments(ws, p.linear, hc.down, normed, rows, down, lengths);
     ws.barrier();
     try applyGate(ws, p, d.out_dim, down, act, inject, rows);

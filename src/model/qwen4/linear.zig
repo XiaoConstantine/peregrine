@@ -345,9 +345,26 @@ pub fn encodeRows(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, ro
     }
 }
 
+/// A physical span of rows with the reduction schedule of its complete
+/// MLX call. A reused causal prefix can bisect a projection. Both pieces
+/// must keep the original kernel and split-K count.
+pub const Segment = struct {
+    rows: u32,
+    original: u32,
+
+    pub fn whole(rows: u32) Segment {
+        return .{ .rows = rows, .original = rows };
+    }
+
+    pub fn project(self: Segment, ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, y: metal.Buffer) !void {
+        if (self.rows == self.original) return encodeRows(ws, p, q, x, self.rows, y);
+        return encodeSegments(ws, p, q, x, self.rows, y, &.{self});
+    }
+};
+
 /// Each independent prompt must use its own MLX split-K reduction. Merge
 /// adjacent spans only when both the kernel and partition count agree.
-pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, rows: u32, y: metal.Buffer, lengths: []const u32) !void {
+pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, rows: u32, y: metal.Buffer, lengths: []const Segment) !void {
     if (lengths.len == 0) return encodeRows(ws, p, q, x, rows, y);
     const k = q.in_dim;
     const n = q.out_dim;
@@ -355,18 +372,18 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer
     if (x.length < @as(usize, rows) * k * 2) return error.InputBufferTooSmall;
     if (y.length < @as(usize, rows) * n * 2) return error.OutputBufferTooSmall;
     var remaining = rows;
-    for (lengths) |len| {
-        if (len < 17 or len > remaining) return error.InvalidBatch;
-        remaining -= len;
+    for (lengths) |part| {
+        if (part.rows < 17 or part.rows > remaining or part.original < part.rows) return error.InvalidBatch;
+        remaining -= part.rows;
     }
     if (remaining != 0) return error.InvalidBatch;
     var start: u32 = 0;
     var rest = lengths;
     while (rest.len != 0) {
-        const r = route(p.family, rest[0], n, k);
+        const r = route(p.family, rest[0].original, n, k);
         var count: u32 = 0;
-        while (rest.len != 0 and std.meta.eql(r, route(p.family, rest[0], n, k))) {
-            count += rest[0];
+        while (rest.len != 0 and std.meta.eql(r, route(p.family, rest[0].original, n, k))) {
+            count += rest[0].rows;
             rest = rest[1..];
         }
         const dims = [3]metal.Buffer{ try ws.u32buf(k), try ws.u32buf(n), try ws.u32buf(count) };

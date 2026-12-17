@@ -227,7 +227,7 @@ pub const PreparedExperts = struct {
     }
 };
 
-pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, rows: u32, y: metal.Buffer, lengths: []const u32, kernels: ?PreparedExperts) !void {
+pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, rows: u32, y: metal.Buffer, lengths: []const linear.Segment, kernels: ?PreparedExperts) !void {
     const experts = moe.gate_proj.experts;
     const inter = moe.gate_proj.out_dim;
     const shared_inter = moe.shared_gate_proj.out_dim;
@@ -238,10 +238,10 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Mo
     const slots = rows * top_k;
     // Select the expert reduction before packing. Vector reductions have
     // 12-bit slots. The sorted matrix route accepts a larger batch.
-    const first = if (lengths.len == 0) rows else lengths[0];
+    const first = if (lengths.len == 0) rows else lengths[0].original;
     const rhs = first * top_k / experts >= 4;
     if (lengths.len != 0 and (kernels == null or rows >= 1024 or (!rhs and slots > 4096))) return error.InvalidBatch;
-    for (lengths) |n| if (n < 17 or (n * top_k / experts >= 4) != rhs) return error.InvalidBatch;
+    for (lengths) |part| if (part.rows < 17 or (part.original * top_k / experts >= 4) != rhs) return error.InvalidBatch;
     if (rhs) try checkExpertShape(p, inter);
     if (x.length < rows * hidden * 2) return error.InputBufferTooSmall;
     if (y.length < rows * hidden * 2) return error.OutputBufferTooSmall;
@@ -314,13 +314,13 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Mo
         }
     }
     if (tokens) |order| {
-        try encodeExpertsSorted(ws, p, moe.gate_proj, groups, slots, xs, act, .{ .order = order, .up = moe.up_proj });
+        try encodeExpertsSorted(ws, p, rhs, moe.gate_proj, groups, slots, xs, act, .{ .order = order, .up = moe.up_proj });
     } else {
         const gate = try ws.scratch(slots * inter * 2);
         const up = try ws.scratch(slots * inter * 2);
         if (sorted) {
-            try encodeExpertsSorted(ws, p, moe.gate_proj, groups, slots, xs, gate, null);
-            try encodeExpertsSorted(ws, p, moe.up_proj, groups, slots, xs, up, null);
+            try encodeExpertsSorted(ws, p, rhs, moe.gate_proj, groups, slots, xs, gate, null);
+            try encodeExpertsSorted(ws, p, rhs, moe.up_proj, groups, slots, xs, up, null);
         } else {
             try linear.encodeExperts(ws, p.linear, moe.gate_proj, groups, slots, xs, hidden, top_k, gate);
             try linear.encodeExperts(ws, p.linear, moe.up_proj, groups, slots, xs, hidden, top_k, up);
@@ -330,7 +330,7 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Mo
     }
     ws.barrier();
     if (sorted) {
-        try encodeExpertsSorted(ws, p, moe.down_proj, groups, slots, act, routed, null);
+        try encodeExpertsSorted(ws, p, rhs, moe.down_proj, groups, slots, act, routed, null);
     } else {
         try linear.encodeExperts(ws, p.linear, moe.down_proj, groups, slots, act, inter, 1, routed);
     }
@@ -535,7 +535,7 @@ fn expertTiles(slots: u32, experts: u32, tile_rows: u32) u32 {
 
 /// Native expert kernels take tile descriptors. The MLX gather kernel
 /// takes the starting offset of each expert.
-fn encodeExpertsSorted(ws: *metal.Workspace, p: Pipelines, q: weights.Q4, groups: metal.Buffer, slots: u32, x: metal.Buffer, y: metal.Buffer, pair: ?struct { order: metal.Buffer, up: weights.Q4 }) !void {
+fn encodeExpertsSorted(ws: *metal.Workspace, p: Pipelines, use_matrix: bool, q: weights.Q4, groups: metal.Buffer, slots: u32, x: metal.Buffer, y: metal.Buffer, pair: ?struct { order: metal.Buffer, up: weights.Q4 }) !void {
     const n = q.out_dim;
     const bindings = [_]metal.IndexedBuffer{
         .{ .index = 0, .buffer = x },
@@ -548,7 +548,9 @@ fn encodeExpertsSorted(ws: *metal.Workspace, p: Pipelines, q: weights.Q4, groups
         .{ .index = 8, .buffer = try ws.valueBuf(i32, @intCast(q.in_dim)) },
     };
     if (p.native) |native| {
-        if (slots / q.experts < 4) {
+        // Physical rows may be only the uncached tail of a matrix
+        // projection. Use the same tile layout as the sort above.
+        if (!use_matrix) {
             return ws.cmd.dispatchThreadgroups3D(native.grouped_qmv, &bindings, .{ .x = n / 16, .y = expertTiles(slots, q.experts, 3), .z = 1 }, .{ .x = 64, .y = 1, .z = 1 });
         }
         const tiles = expertTiles(slots, q.experts, 64);

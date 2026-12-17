@@ -807,10 +807,11 @@ kernel void qwen4_causal_mask_bf16(
     constant uint &keys [[buffer(1)]],
     constant uint &rows [[buffer(2)]],
     constant uint &count [[buffer(3)]],
+    constant uint &pos [[buffer(4)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= count) return;
     const uint key = i % keys;
     const uint row = (i / keys) % rows;
-    if (key > keys - rows + row) scores[i] = as_type<bfloat>(ushort(0xff7f));
+    if (key > pos + row) scores[i] = as_type<bfloat>(ushort(0xff7f));
 }

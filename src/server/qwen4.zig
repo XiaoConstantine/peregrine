@@ -280,6 +280,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     // Charge against unreserved memory only. Never displace a KV snapshot.
     if (budget >= snapshot_step and spare -| byte_limit >= DecisionCache.bytes) {
         ctx.decisions = DecisionCache.init(ctx.gpa) catch .{};
+        const reserved = ctx.engine.reserveDecisionStates(spare - byte_limit - DecisionCache.bytes);
+        if (reserved != 0) log.info("System One short state cache: up to {d} MiB in spare memory", .{ceilMiB(reserved)});
     }
     defer ctx.decisions.deinit(ctx.gpa);
     ctx.engine.cache.byte_limit = byte_limit;

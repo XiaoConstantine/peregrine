@@ -147,7 +147,7 @@ pub fn encodeInto(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearA
 
 /// Share projections and normalizations, but keep each convolution window
 /// and recurrent scan inside one prompt, with its own state and time origin.
-pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearAttention, states: []const State, lengths: []const u32, splits: []const u32, rows: u32, x: metal.Buffer, y: metal.Buffer) !void {
+pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, la: *const weights.LinearAttention, states: []const State, lengths: []const u32, splits: []const linear.Segment, rows: u32, x: metal.Buffer, y: metal.Buffer) !void {
     if (states.len != lengths.len or states.len == 0) return error.InvalidBatch;
     const qkv = try ws.scratch(rows * conv_dim * 2);
     const z = try ws.scratch(rows * value_dim * 2);
