@@ -169,10 +169,10 @@ pub const Stream = struct { src: metal.Buffer, dst: ?metal.Buffer, accepted: u32
 /// A prefill spans time within one stream. A batch of decode steps has
 /// independent convolution states and one row per stream.
 pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, streams: []const Stream, staged: metal.Buffer, rows: u32, hyper: metal.Buffer) !void {
-    return encodeSegments(ws, p, ple, streams, staged, rows, hyper, &.{});
+    return encodeSegments(ws, p, ple, streams, staged, rows, hyper, &.{}, &.{});
 }
 
-pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, streams: []const Stream, staged: metal.Buffer, rows: u32, hyper: metal.Buffer, lengths: []const u32) !void {
+pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Ple, streams: []const Stream, staged: metal.Buffer, rows: u32, hyper: metal.Buffer, lengths: []const u32, splits: []const u32) !void {
     const batch = streams.len > 1 and lengths.len == 0;
     if (lengths.len != 0 and lengths.len != streams.len) return error.InvalidPle;
     if (streams.len == 0 or (batch and streams.len != rows)) return error.InvalidPle;
@@ -194,8 +194,8 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Pl
         try linear.encodeBatch(ws, p.linear, ple.key_proj, emb, rows, key);
         try linear.encodeBatch(ws, p.linear, ple.value_proj, emb, rows, value);
     } else {
-        try linear.encodeSegments(ws, p.linear, ple.key_proj, emb, rows, key, lengths);
-        try linear.encodeSegments(ws, p.linear, ple.value_proj, emb, rows, value, lengths);
+        try linear.encodeSegments(ws, p.linear, ple.key_proj, emb, rows, key, splits);
+        try linear.encodeSegments(ws, p.linear, ple.value_proj, emb, rows, value, splits);
     }
     ws.barrier();
     try rmsNorm(ws, p, key, ple.norm_key, nkey, rows);

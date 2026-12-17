@@ -30,6 +30,7 @@ const K = enum { qmv_fast, qmv_fast_pr, qmv, mma_32_1, mma_16_1, mma_16_2, qmm, 
 
 const Native = struct {
     aligned: metal.Pipeline,
+    labels: metal.Pipeline,
     batch: [3]metal.Pipeline,
     wide: [7]metal.Pipeline, // 2..8 vectors per threadgroup
     qmv: metal.Pipeline,
@@ -41,6 +42,8 @@ const Native = struct {
     fn init(device: *metal.Device, library: metal.Library) !Native {
         var aligned = try device.createPipeline(library, "qwen4_qmv_aligned");
         errdefer aligned.destroy();
+        var labels = try device.createPipeline(library, "qwen4_qmv_labels");
+        errdefer labels.destroy();
         var batch: [3]metal.Pipeline = undefined;
         inline for ([_]u32{ 2, 3, 4 }, 0..) |b, i| {
             errdefer for (batch[0..i]) |*done| done.destroy();
@@ -63,6 +66,7 @@ const Native = struct {
         errdefer tail32.destroy();
         return .{
             .aligned = aligned,
+            .labels = labels,
             .batch = batch,
             .wide = wide,
             .qmv = qmv,
@@ -75,6 +79,7 @@ const Native = struct {
 
     fn deinit(self: *Native) void {
         self.aligned.destroy();
+        self.labels.destroy();
         for (&self.batch) |*b| b.destroy();
         for (&self.wide) |*w| w.destroy();
         self.qmv.destroy();
@@ -132,6 +137,18 @@ pub const Pipelines = struct {
 /// unsupported here; MLX uses qmv_quad for in_dim 64 and 128.
 pub fn encode(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, y: metal.Buffer) !void {
     return encodeFrom(ws, p, q, x, y, 0);
+}
+
+/// Select vocabulary rows without changing the single-token reduction.
+pub fn encodeLabels(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, row: usize, ids: []const u32, y: metal.Buffer) !void {
+    const native = p.native orelse return error.UnsupportedDevice;
+    if (q.experts != 1 or q.in_dim % 512 != 0 or @as(u64, q.out_dim) * q.in_dim > std.math.maxInt(u32)) return error.UnsupportedQuantization;
+    if (x.length < (row + 1) * q.in_dim * 2) return error.InputBufferTooSmall;
+    if (ids.len == 0 or y.length < ids.len * 2) return error.OutputBufferTooSmall;
+    for (ids) |id| if (id >= q.out_dim) return error.InvalidToken;
+    const labels = try ws.constant(ids.len * 4);
+    @memcpy(labels.slice(u32)[0..ids.len], ids);
+    try dispatchProduct(ws, native.labels, &.{ q.weight, q.scales, q.biases, x, y, try ws.u32buf(q.in_dim), labels }, .{ ids.len, 1, 1 }, .{ 32, 1, 1 }, row * q.in_dim * 2, 0);
 }
 
 /// Only y[first..] is needed. The aligned kernel can skip whole pairs
@@ -339,7 +356,7 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer
     if (y.length < @as(usize, rows) * n * 2) return error.OutputBufferTooSmall;
     var remaining = rows;
     for (lengths) |len| {
-        if (len < 32 or len > remaining) return error.InvalidBatch;
+        if (len < 17 or len > remaining) return error.InvalidBatch;
         remaining -= len;
     }
     if (remaining != 0) return error.InvalidBatch;
@@ -354,6 +371,7 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer
         }
         const dims = [3]metal.Buffer{ try ws.u32buf(k), try ws.u32buf(n), try ws.u32buf(count) };
         switch (r) {
+            .wide => |nv| try dispatchProduct(ws, p.native.?.wide[nv - 2], &.{ q.weight, q.scales, q.biases, x, y, dims[0], dims[1], dims[2] }, .{ (count + nv - 1) / nv, (n + 7) / 8, 1 }, .{ 32, 2, 1 }, start * k * 2, start * n * 2),
             inline .qmm, .qmm_nax => |split, tag| try product(ws, p, q, x, start, count, y, dims, split, tag == .qmm_nax),
             else => return error.ProjectionRouteNotPorted,
         }

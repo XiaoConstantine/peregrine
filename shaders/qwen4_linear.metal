@@ -91,6 +91,41 @@ kernel void qwen4_qmv_aligned(
     }
 }
 
+// Prefix state buffers are 16-byte aligned and all dispatches cover
+// complete vectors. Copy the stored bits, including the FP32 recurrence.
+kernel void qwen4_fork_buffer(
+    device const uint4 *src [[buffer(0)]],
+    device uint4 *dst [[buffer(1)]],
+    uint i [[thread_position_in_grid]]) {
+    dst[i] = src[i];
+}
+
+// System One scores a few named labels. Keep the same 16 values per lane,
+// accumulation order and BF16 rounding as qwen4_qmv_aligned above.
+kernel void qwen4_qmv_labels(
+    device const uchar *w [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device const bfloat *biases [[buffer(2)]],
+    device const bfloat *x [[buffer(3)]],
+    device bfloat *y [[buffer(4)]],
+    constant uint &width [[buffer(5)]],
+    device const uint *ids [[buffer(6)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint row = ids[tg];
+    float result = 0;
+    for (uint k = lane * 16; k < width; k += 512) {
+        float xv[16];
+        const float sum = qwen4_load_x<16>(x + k, xv);
+        const uint offset = row * width + k;
+        const uint group = offset / 64;
+        result += qwen4_qdot<16>(w + offset / 2, xv, scales[group], biases[group], sum);
+    }
+    const float value = simd_sum(result);
+    if (lane == 0) y[tg] = bfloat(value);
+}
+
 // Independent decode streams share weights. Each stream keeps its own
 // qmv_fast accumulator, 16 values per lane and increasing 512-wide blocks.
 // In particular, never switch to the prefill QMM for a larger batch.

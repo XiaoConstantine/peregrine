@@ -236,11 +236,12 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Mo
     // the top-k kernel tracks at most 32 experts per lane.
     if (moe.gate_proj.in_dim != hidden or experts <= hidden / 16 or experts > 1024 or experts % 4 != 0 or rows == 0) return error.InvalidMoe;
     const slots = rows * top_k;
-    // The expert reduction changes at 128 rows per prompt. Concatenating
-    // shorter prompts must keep the grouped vector kernel.
-    if (lengths.len != 0 and (kernels == null or rows > 512)) return error.InvalidBatch;
-    for (lengths) |n| if (n < 32 or n * top_k / experts >= 4) return error.InvalidBatch;
-    const rhs = lengths.len == 0 and slots / experts >= 4;
+    // Select the expert reduction before packing. Vector reductions have
+    // 12-bit slots. The sorted matrix route accepts a larger batch.
+    const first = if (lengths.len == 0) rows else lengths[0];
+    const rhs = first * top_k / experts >= 4;
+    if (lengths.len != 0 and (kernels == null or rows > 1024 or (!rhs and slots > 4096))) return error.InvalidBatch;
+    for (lengths) |n| if (n < 17 or (n * top_k / experts >= 4) != rhs) return error.InvalidBatch;
     if (rhs) try checkExpertShape(p, inter);
     if (x.length < rows * hidden * 2) return error.InputBufferTooSmall;
     if (y.length < rows * hidden * 2) return error.OutputBufferTooSmall;
