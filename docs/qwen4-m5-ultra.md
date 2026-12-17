@@ -240,6 +240,69 @@ decode for active clients. Over three trials the first response began at
 output throughput including prefill was 68.7 tok/s. All 24 responses
 matched the serial runs.
 
+### Independent streams on the M5 Ultra
+
+On a 96 GiB M5 Ultra, 128 distinct greedy requests each generated
+128 tokens. They covered code, prose, table generation and editing in
+equal numbers. Input lengths were 60 to 525 tokens. Each row replays
+the same 16,384 generated tokens, with a fresh state per request and
+no shared prefix cache. The baseline used the engine from `02c81fd`.
+The candidate used `73cd83b`. This checkout includes the benchmark inputs.
+
+To replay the exact inputs and check the native MLX references on the
+candidate, set `MODEL` to the pinned checkpoint directory and run
+
+```sh
+zig build install-bench-qwen4 -Doptimize=ReleaseFast
+suite=src/model/qwen4/testdata/throughput-m5u.json
+./zig-out/bin/qwen4-bench "$MODEL" 3 --goldens "$suite" 32 64 128
+```
+
+To replay the baseline, use the benchmark driver at `37b1866` with the
+same file and widths `1 32`. That commit adds the driver to `02c81fd`
+and leaves the engine unchanged.
+
+The table shows the median of three timed runs after a full audit.
+Every width matched the native MLX IDs and all 16,512 BF16 logit rows,
+including one continuation per request. Timings cover decode, excluding
+prefill and model loading. The last column counts tracked Metal buffers.
+
+| Engine | Active streams | Total tok/s | Tok/s per active stream | Peak GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 1 | 268.5 | 268.5 | 29.37 |
+| Baseline | 32 | 907.7 | 28.4 | 33.48 |
+| Candidate | 32 | 1,216.8 | 38.0 | 33.50 |
+| Candidate | 64 | 1,418.4 | 22.2 | 37.81 |
+| Candidate | 128 | 1,570.7 | 12.3 | 46.25 |
+
+At 32 streams, the new kernels delivered 1.34× the baseline throughput.
+At 128 streams, each client received about one token every 81 ms while
+the whole batch was active. The automatic limit remains eight.
+
+The same 128 clients started together on localhost using streaming
+chat completions, an 8,192-token context and a 144-connection limit.
+Timing includes prefill, queueing and receiving the responses. TTFT
+measures time to the first nonempty content. Each entry is the median
+of three bursts. The text and both usage counts matched native MLX.
+
+| Engine and cap | HTTP tok/s | TTFT p50 | TTFT p95 | Completion p50 | Completion p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline 32 | 664.9 | 10.08 s | 20.32 s | 16.07 s | 24.58 s |
+| Candidate 32 | 803.9 | 8.54 s | 17.02 s | 13.24 s | 20.32 s |
+| Candidate 128 | 969.1 | 3.81 s | 8.79 s | 15.83 s | 16.89 s |
+
+Compared with the baseline, the 128-stream cap shortened the queue.
+The median time from first content to completion grew from 5.85 s
+to 12.16 s. Use a lower cap for interactive workloads.
+
+A separate comparison alternated builds for three rounds on synthetic
+prompts. The paired throughput ratio for 32 streams was 1.38× at 128
+rows and 1.34× at 2,048 rows. The 128-row single-prompt prefill ratio
+was 0.9485×, below the 0.98× regression threshold.
+A separate 128-row check with eight alternating pairs and 31 samples
+per build per pair measured a prefill ratio of 0.9996×. The original
+three-round comparison still failed its regression check.
+
 ### Reusing temporary buffers on the server
 
 The single-stream benchmark above allocates fresh prefill scratch for
