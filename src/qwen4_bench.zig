@@ -45,7 +45,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 4) {
-        print("usage: zig build bench-qwen4 -Doptimize=ReleaseFast -- DIR RUNS ([--batch N] ROWS [ROWS ...] | --prompt-file FILE)\n", .{});
+        print("usage: zig build bench-qwen4 -Doptimize=ReleaseFast -- DIR RUNS ([--batch N] ROWS [ROWS ...] | --prompt-file FILE | --goldens FILE WIDTH [WIDTH ...])\n", .{});
         return error.Usage;
     }
     const runs = try std.fmt.parseInt(u16, args[2], 10);
@@ -58,6 +58,10 @@ pub fn main(init: std.process.Init) !void {
         break :blk n;
     } else 0;
     const gpa = init.gpa;
+    const suite = if (std.mem.eql(u8, args[3], "--goldens")) blk: {
+        if (args.len < 6) return error.Usage;
+        break :blk try Suite.read(arena, init.io, args[4]);
+    } else null;
     const prompt = if (std.mem.eql(u8, args[3], "--prompt-file")) blk: {
         if (args.len != 5) return error.Usage;
         const text = try std.Io.Dir.cwd().readFileAlloc(init.io, args[4], gpa, .unlimited);
@@ -73,15 +77,18 @@ pub fn main(init: std.process.Init) !void {
     // A short benchmark should not have to reserve the full 1M context.
     const inputs = args[if (batch == 0) @as(usize, 3) else 5..];
     var longest: usize = 0;
-    if (prompt) |ids| {
+    if (suite) |s| {
+        longest = s.capacity - s.steps;
+    } else if (prompt) |ids| {
         longest = ids.len;
     } else for (inputs) |arg| {
         const rows = try std.fmt.parseInt(u32, arg, 10);
         if (rows == 0 or rows >= max_tokens - decode_tokens) return error.InvalidRows;
         longest = @max(longest, rows + 1);
     }
-    if (longest > max_tokens - decode_tokens) return error.InvalidRows;
-    const capacity: u32 = @intCast(longest + decode_tokens);
+    const steps = if (suite) |s| s.steps else decode_tokens;
+    if (longest > max_tokens - steps) return error.InvalidRows;
+    const capacity: u32 = @intCast(longest + steps);
     var repo = try safetensors.Repository.open(gpa, init.io, args[1]);
     defer repo.deinit();
     try inventory.validate(&repo);
@@ -106,6 +113,16 @@ pub fn main(init: std.process.Init) !void {
     const f = model.pipelines.linear.family;
     print("GPU {s}, dispatch generation {d} class {c}, {d} runs after warmup\n", .{ device.architecture(&arch), f.gen, f.class, runs });
     if (capacity > model.maxCapacity(&device)) return error.ContextTooLarge;
+    if (suite) |s| {
+        if (model.resident == null) return error.BatchRequiresGpuLookup;
+        for (args[5..]) |arg| {
+            const width = try std.fmt.parseInt(usize, arg, 10);
+            if (width == 0 or width > qwen4.max_batch or s.jobs.len % width != 0) return error.InvalidBatch;
+            if (device.memory.current + qwen4.Model.batchBytes(capacity, width) > device.recommendedWorkingSet()) return error.ContextTooLarge;
+            try s.measureWidth(arena, init.io, &device, &queue, pool, pools, &model, width, runs);
+        }
+        return;
+    }
     if (prompt) |ids| {
         return measure(init.io, &device, &queue, pool, pools, &model, ids, times);
     }
@@ -281,3 +298,106 @@ fn measureBatch(gpa: std.mem.Allocator, io: std.Io, device: *metal.Device, queue
     });
     timing.report(times.len);
 }
+
+/// Use the same requests at every concurrency, including width one.
+/// The untimed pass hashes every logit plus the post-output row. Timed
+/// passes still check every ID, with no teacher forcing or shared KV.
+const Suite = struct {
+    jobs: []const Job,
+    steps: usize,
+    capacity: usize,
+
+    const Hash = std.crypto.hash.sha2.Sha256;
+    const Job = struct { prompt_ids: []const u32, greedy: []const u32, logits_sha256: []const u8 };
+    const Lane = struct { state: qwen4.State, stream: qwen4.DecodeStream, sha: Hash };
+
+    fn read(arena: std.mem.Allocator, io: std.Io, path: []const u8) !Suite {
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(32 << 20));
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{});
+        if (root != .object) return error.InvalidSuite;
+        var it = root.object.iterator();
+        var jobs: std.ArrayList(Job) = .empty;
+        var capacity: usize = 0;
+        while (it.next()) |item| {
+            if (std.mem.eql(u8, "_pins", item.key_ptr.*)) continue;
+            const job = try std.json.parseFromValueLeaky(Job, arena, item.value_ptr.*, .{ .ignore_unknown_fields = true });
+            if (job.prompt_ids.len == 0 or job.greedy.len == 0 or job.logits_sha256.len != 64 or
+                job.prompt_ids.len + job.greedy.len > max_tokens or
+                (jobs.items.len > 0 and jobs.items[0].greedy.len != job.greedy.len)) return error.InvalidSuite;
+            for (job.prompt_ids) |id| if (id >= inventory.vocab) return error.InvalidToken;
+            for (job.greedy) |id| if (id >= inventory.vocab) return error.InvalidToken;
+            capacity = @max(capacity, job.prompt_ids.len + job.greedy.len);
+            try jobs.append(arena, job);
+        }
+        if (jobs.items.len == 0) return error.InvalidSuite;
+        return .{ .jobs = jobs.items, .steps = jobs.items[0].greedy.len, .capacity = capacity };
+    }
+
+    fn measureWidth(s: Suite, arena: std.mem.Allocator, io: std.Io, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool, model: *const qwen4.Model, width: usize, runs: usize) !void {
+        const lanes = try arena.alloc(Lane, width);
+        const streams = try arena.alloc(*qwen4.DecodeStream, width);
+        const total = s.steps * s.jobs.len;
+        for (0..runs + 1) |run| {
+            var timing: Timing = .{};
+            var elapsed: u64 = 0;
+            var first: usize = 0;
+            device.memory.peak = device.memory.current;
+            const rows = s.steps + @as(usize, @intFromBool(run == 0));
+            while (first < s.jobs.len) : (first += width) {
+                const jobs = s.jobs[first..][0..width];
+                var initialized: usize = 0;
+                defer for (lanes[0..initialized]) |*l| {
+                    l.stream.deinit();
+                    l.state.deinit();
+                };
+                for (jobs, lanes, streams) |job, *l, *stream| {
+                    const ids = job.prompt_ids;
+                    l.state = try model.initState(device, @intCast(ids.len + s.steps));
+                    errdefer l.state.deinit();
+                    try model.prefillInterleaved(device, queue, pool, &l.state, ids, {});
+                    l.stream = try qwen4.DecodeStream.init(device, &l.state, ids[ids.len - 1]);
+                    stream.* = &l.stream;
+                    l.sha = Hash.init(.{});
+                    initialized += 1;
+                }
+                timing.last_end = 0;
+                const start = Timestamp.now(io, .awake);
+                var pending = try model.submitBatch(device, queue, &pools[0], streams);
+                for (0..rows) |t| {
+                    var ahead: ?metal.PendingCommandBuffer = null;
+                    if (t + 1 < rows) {
+                        ahead = model.submitBatch(device, queue, &pools[(t + 1) % 2], streams) catch |err| {
+                            pending.wait() catch {};
+                            return err;
+                        };
+                    }
+                    errdefer if (ahead) |*cmd| cmd.wait() catch {};
+                    timing.record(try pending.waitTimed());
+                    for (jobs, lanes, 0..) |job, *l, i| {
+                        const actual = l.stream.accept();
+                        if (t < s.steps and actual != job.greedy[t]) {
+                            print("case {d} token {d}: got {d}, expected {d}\n", .{ first + i, t, actual, job.greedy[t] });
+                            return error.InconsistentDecode;
+                        }
+                        if (run == 0) l.sha.update(l.state.logits.slice(u8)[0 .. inventory.vocab * 2]);
+                    }
+                    if (ahead) |cmd| pending = cmd;
+                }
+                elapsed += @intCast(start.durationTo(Timestamp.now(io, .awake)).toNanoseconds());
+                if (run == 0) for (jobs, lanes, 0..) |job, *l, i| {
+                    const digest = std.fmt.bytesToHex(l.sha.finalResult(), .lower);
+                    if (!std.mem.eql(u8, &digest, job.logits_sha256)) {
+                        print("case {d} logits: got {s}, expected {s}\n", .{ first + i, &digest, job.logits_sha256 });
+                        return error.InconsistentLogits;
+                    }
+                };
+            }
+            if (run == 0) {
+                print("AUDIT,{d},{d},{d},all IDs and logits match\n", .{ width, total, total + s.jobs.len });
+            } else {
+                const rate = @as(f64, @floatFromInt(total)) * 1e9 / @as(f64, @floatFromInt(elapsed));
+                print("THROUGHPUT,{d},{d},{d},{d},{d},{d},{d},{d:.3}\n", .{ width, run, total, elapsed, timing.busy, timing.gap, device.memory.peak, rate });
+            }
+        }
+    }
+};

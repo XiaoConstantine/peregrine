@@ -55,6 +55,9 @@ pub fn build(b: *std.Build) void {
     addMetalRuntime(b, bench_mod, options);
     const bench = b.addExecutable(.{ .name = "qwen4-bench", .root_module = bench_mod });
     const run_bench = b.addRunArtifact(bench);
+    const install_bench = b.addInstallArtifact(bench, .{});
+    install_bench.step.dependOn(&install_metallib.step);
+    b.step("install-bench-qwen4", "Install the Qwen4 benchmark").dependOn(&install_bench.step);
     run_bench.step.dependOn(&install_metallib.step);
     if (b.args) |args| run_bench.addArgs(args);
     b.step("bench-qwen4", "Benchmark uncached Qwen4 prefill and greedy decode").dependOn(&run_bench.step);
