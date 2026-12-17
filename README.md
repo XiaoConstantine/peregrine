@@ -79,7 +79,11 @@ pinned draft, validation commands and limits.
 
 Run `./scripts/check-qwen4-batching` against a local server with the
 default settings to compare simultaneous JSON and streaming responses with
-isolated runs. Use `--serial` for the CPU lookup path.
+isolated runs. Use `--serial` for the CPU lookup path. On a wide server
+use `--wide` for disconnects during a burst or `--burst "$MODEL"` to time
+128 simultaneous streaming requests against native M5 Ultra references.
+See [the replay and memory checks](docs/qwen4-m5-ultra.md) before raising
+concurrency on long prompts.
 
 To check Qwen4 against mlx-lm on your GPU, generate cases there with mlx
 0.32.5 and mlx-lm 9e1accb, then run the parity test. Native kernels round

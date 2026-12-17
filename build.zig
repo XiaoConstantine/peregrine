@@ -161,9 +161,11 @@ pub fn build(b: *std.Build) void {
     const script_check_step = b.step("script-check", "Syntax-check shell and Python helper scripts");
     script_check_step.dependOn(&shell_check.step);
     script_check_step.dependOn(&shell_check_qwen4.step);
-    const check_spec = b.addSystemCommand(&.{ "python3", "-IB", "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())" });
-    check_spec.addFileArg(b.path("scripts/check-qwen4-spec"));
-    script_check_step.dependOn(&check_spec.step);
+    for ([_][]const u8{ "scripts/check-qwen4-spec", "scripts/check-qwen4-batching", "scripts/check-qwen4-wide" }) |path| {
+        const check = b.addSystemCommand(&.{ "python3", "-IB", "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())" });
+        check.addFileArg(b.path(path));
+        script_check_step.dependOn(&check.step);
+    }
 
     // `zig build ci` = fmt-check + tests + compile + script checks + metallib
     const ci_step = b.step("ci", "fmt-check, test, compile, script-check, and build metallib");

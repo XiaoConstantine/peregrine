@@ -164,6 +164,19 @@ requests and covers prefix reuse, cancellation and text stops. Add
 above 32 and at least 49 connections to exercise a live stream alongside
 48 new requests, including seven connection resets.
 
+To replay the HTTP workload against a running server, start it with
+`--max-total-tokens 8192 --max-active-connections 144 --qwen4-max-batch 128`.
+Use Python with `tokenizers` installed. Each invocation sends one burst.
+
+```sh
+./scripts/check-qwen4-batching --port 8080 --burst "$MODEL"
+```
+
+This check reconstructs the 128 user messages from `throughput-m5u.json`,
+verifies the rendered token IDs round-trip and compares each streaming
+response with the expected text and usage. The timer includes queueing,
+prefill, decode and HTTP. TTFT ends at the first nonempty content delta.
+
 ## Measurements
 
 Measured on an Apple M5 Ultra with a 64-core GPU, 96 GiB of unified memory,
@@ -351,6 +364,49 @@ A separate 128-row check with eight alternating pairs and 31 samples
 per build per pair measured a prefill ratio of 0.9996×. The original
 three-round comparison still failed its regression check.
 
+### Short prompt groups and recurrent memory
+
+On the same Studio, `cd9de24` grouped 80 of the 128 prompts in fixture
+order. The other 48 ran individually. Three runs after a full MLX audit
+measured 1,631.8, 1,604.7 and 1,622.3 output tokens/s during decode.
+Including allocation and prefill, the median was 1,097.1 tokens/s.
+At this width, throughput is the sum over all clients. Each stream
+received 12.7 tokens/s during steady decode.
+
+The HTTP rows below use three new bursts per build with the same
+8,192-token context and 144-connection limit. All 768 replies matched the
+MLX text and both usage counts. The earlier decode measurement is from
+the identical engine at `73cd83b`. Peak memory counts Metal buffers in
+the fixed-width benchmark.
+
+| 128 active streams | Before (`a2f6495`) | After (`cd9de24`) |
+| --- | ---: | ---: |
+| Decode tok/s | 1,570.7 | 1,622.3 |
+| Peak GiB | 46.25 | 38.74 |
+| HTTP tok/s | 960.1 | 1,025.7 |
+| TTFT p50 | 4.08 s | 3.48 s |
+| TTFT p95 | 8.91 s | 7.69 s |
+| Completion p50 | 16.16 s | 15.07 s |
+| Completion p95 | 17.05 s | 15.95 s |
+
+**Full 8K contexts still create memory pressure.** In a separate test
+each of 128 prompts used 8,064 input tokens and generated 128 tokens.
+All 16,384 IDs and 16,512 logit rows matched native MLX. One timed pass
+after the audit gave the following results. The setup column includes
+prefill for the entire set. Pageouts and swapouts count system-wide
+changes over both the audit and timed pass.
+
+| Build | Width | Setup | Decode tok/s | Peak GiB | Pageouts | Swapouts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `44f1517` | 128 | 99.79 s | 1,364.3 | 68.97 | 414 | 0 |
+| `f9b6322` | 64 | 97.67 s | 1,285.2 | 49.14 | 5 | 0 |
+| `cd9de24` | 128 | 98.70 s | 1,319.9 | 61.52 | 149 | 0 |
+
+All three failed the zero-paging check. At width 128 the new build used
+7.45 GiB less peak memory but decoded 3.3% more slowly in this trial.
+For long prompts, start at the default width of eight and measure
+pressure on the intended host before raising the limit.
+
 ### Reusing temporary buffers on the server
 
 The single-stream benchmark above allocates fresh prefill scratch for
@@ -508,14 +564,20 @@ would require 8.45 ms. These runs reached 187.8 ms.
   During decode, one command writes the token and its history for the
   next command to read. If there is insufficient room for the tables,
   context and scratch, CPU lookup uses 18.12 GiB of GPU weights.
-- Two scratch pools and separate rolling states allow one command to run
-  ahead. On a stop or disconnect the worker drains any queued successor
-  without accepting its token or recurrent state. KV rows are append-only.
-  With GPU lookup, the worker admits one prompt at a time and decodes
-  up to eight streams together by default. It can change the active set every
-  round. During long prompts the worker schedules decode between
-  groups of four prefill layers and while copying the prefix cache. Each
-  request has its own rolling state, KV cache, stop conditions and response.
+- Two scratch pools and separate token, logit and convolution buffers let
+  one command run ahead. Resumable streams also keep two versions of the
+  Gated DeltaNet matrices. A worker configured above 32 streams updates
+  those matrices in place for requests that discard their state at the end.
+  This saves 60 MiB per such request. Each GPU thread owns a disjoint
+  slice and consecutive commands use the same tracked buffers in order.
+  The worker drains any queued successor on a stop or disconnect. A
+  stream with a parked disk checkpoint always keeps both versions.
+  Startup still reserves room for every slot to take that path.
+- With GPU lookup, the default worker admits one prompt at a time and
+  decodes up to eight streams together. A wide worker can also prefill
+  groups of short prompts. During long prompts, decode runs between
+  groups of four prefill layers and while copying the prefix cache.
+  Each request owns its rolling state, KV cache, stops and response.
 - Existing barriers also let Gated DeltaNet reuse its projection and
   convolution buffers, and PLE reuse its key and query buffers. Across
   the paired builds, temporary Metal storage fell from 283.0 to 224.7 MiB
@@ -566,12 +628,16 @@ front of `PATH`. If the standalone Command Line Tools are selected, run
 For the M5 Ultra release check, use the existing `release-m5u.json` and
 `long2-m5u.json` generated on the target GPU. Point `GOLDENS` at their
 directory and `PEREGRINE_QWEN4_DIR` at the pinned checkpoint. The first
-build runs regular CI checks. The two native builds should pass 107/107 on
-this revision and print a match for every case, including the long prompt
-restores. Check that the log reports GPU lookup. With resident tables,
+build runs regular CI checks. The native builds should pass all tests and
+print a match for all three release cases and all six long cases, including
+the long prompt restores. Check that the log reports GPU lookup. With resident tables,
 the test also changes batch membership and compares every accepted logit,
 the PLE history and a snapshot of each stream against independent steps
-using CPU lookup. It continues through an EOS after the last batch.
+using CPU lookup. It mixes shared and separate recurrent matrices and
+continues through an EOS after the last batch. The server test rejects an
+invalid prompt in a group, checks queue order and allocation cleanup, then
+admits two groups of four and two with a decode in flight. All six replies
+must match isolated execution.
 
 ```sh
 unset MLX_METAL_GPU_ARCH PEREGRINE_QWEN4_CPU_LOOKUP

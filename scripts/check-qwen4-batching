@@ -4,11 +4,14 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
+import hashlib
 import json
+from pathlib import Path
 import socket
+from statistics import median
 import struct
 from threading import Barrier, Event
-from time import sleep, time_ns
+from time import perf_counter, sleep, time_ns
 
 
 def prompt(text, limit, stream=False, **kwargs):
@@ -19,7 +22,7 @@ def prompt(text, limit, stream=False, **kwargs):
     return data
 
 
-def request(port, data, started=None, disconnect=False, half_close=False, reset=False):
+def request(port, data, started=None, disconnect=False, half_close=False, reset=False, first_content=None):
     conn = HTTPConnection("127.0.0.1", port, timeout=90)
     try:
         conn.request("POST", "/v1/chat/completions", json.dumps(data),
@@ -45,6 +48,9 @@ def request(port, data, started=None, disconnect=False, half_close=False, reset=
                 if "error" in item:
                     raise RuntimeError(item["error"])
                 chunks.append(item["choices"])
+                if first_content is not None and not first_content:
+                    if any(choice.get("delta", {}).get("content") for choice in item["choices"]):
+                        first_content.append(perf_counter())
                 if len(chunks) == 3:
                     if started:
                         started.set()
@@ -62,6 +68,57 @@ def request(port, data, started=None, disconnect=False, half_close=False, reset=
         return chunks, usage, cached
     finally:
         conn.close()
+
+
+def check_burst(port, model):
+    """Replay the same native fixture as the fixed-width decode benchmark."""
+    from tokenizers import Tokenizer
+
+    fixture = Path(__file__).resolve().parents[1] / "src/model/qwen4/testdata/throughput-m5u.json"
+    jobs = json.loads(fixture.read_text())
+    pins = jobs.pop("_pins")
+    if len(jobs) != 128 or any(len(job["greedy"]) != 128 for job in jobs.values()):
+        raise ValueError("Expected 128 requests with 128 outputs each")
+    if len({tuple(job["prompt_ids"]) for job in jobs.values()}) != len(jobs):
+        raise ValueError("The throughput fixture contains duplicate prompts")
+    if hashlib.sha256((model / "config.json").read_bytes()).hexdigest() != pins["config_sha256"]:
+        raise ValueError("Model does not match the throughput fixture")
+    tokenizer = Tokenizer.from_file(str(model / "tokenizer.json"))
+    prefix = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n"
+    suffix = "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    cases = []
+    for name, job in jobs.items():
+        ids = job["prompt_ids"]
+        text = tokenizer.decode(ids, skip_special_tokens=False)
+        if (not text.startswith(prefix) or not text.endswith(suffix)
+                or tokenizer.encode(text, add_special_tokens=False).ids != ids):
+            raise ValueError(f"{name} does not round-trip through this tokenizer")
+        data = prompt(text[len(prefix):-len(suffix)], len(job["greedy"]), True)
+        cases.append((name, data, tokenizer.decode(job["greedy"], skip_special_tokens=False)))
+    ready = Barrier(len(cases), timeout=30)
+
+    def run(case):
+        name, data, expected = case
+        first = []
+        ready.wait()
+        start = perf_counter()
+        chunks, usage, cached = request(port, data, first_content=first)
+        end = perf_counter()
+        text = "".join(choice.get("delta", {}).get("content") or "" for part in chunks for choice in part)
+        if (not first or text != expected or cached or usage["prompt_tokens"] != len(jobs[name]["prompt_ids"])
+                or usage["completion_tokens"] != data["max_tokens"]):
+            raise ValueError(f"{name} differs from the native reference or used the prefix cache")
+        return start, first[0], end
+
+    with ThreadPoolExecutor(len(cases)) as pool:
+        results = list(pool.map(run, cases))
+    wall = max(end for _, _, end in results) - min(start for start, _, _ in results)
+    count = sum(len(job["greedy"]) for job in jobs.values())
+    print(f"{len(results)} streaming replies matched MLX text and usage, {count} tokens in "
+          f"{wall:.3f} s, {count / wall:.2f} tok/s")
+    for label, index in (("TTFT", 1), ("Completion", 2)):
+        durations = sorted(row[index] - row[0] for row in results)
+        print(f"{label} p50 {median(durations):.3f} s, p95 {durations[int(0.95 * len(results))]:.3f} s")
 
 
 def check_wide(port, reference_port, lead):
@@ -98,7 +155,12 @@ def main():
     parser.add_argument("--reference-port", type=int, help="default: same server")
     parser.add_argument("--serial", action="store_true", help="allow serialized CPU lookup")
     parser.add_argument("--wide", action="store_true", help="also exercise a backlog with a batch limit above 32 and at least 49 connections")
+    parser.add_argument("--burst", metavar="MODEL", type=Path, help="time and verify 128 concurrent SSE requests from throughput-m5u.json")
     args = parser.parse_args()
+    if args.burst:
+        if args.serial or args.wide or args.reference_port is not None:
+            parser.error("--burst uses its own MLX references and runs separately")
+        return check_burst(args.port, args.burst)
     if args.wide and args.serial:
         parser.error("--wide requires GPU batching")
     long_prompt = "Count these marks.\n" + " ." * 4250 + "\nReply only with the word IVORY."
