@@ -103,6 +103,35 @@ compare their tokens and final logits with isolated runs.
 See [Qwen4 on M5 Ultra](docs/qwen4-m5-ultra.md) for measured speedups,
 benchmark methodology, and instructions for checking the logits against MLX.
 
+## yev3 decision model
+
+```sh
+./scripts/run-yev3
+```
+
+[yev3-35b-a3b](https://huggingface.co/choyiny/yev3-35b-a3b) is Qwen4-35B-A3B
+fine-tuned for decisions. `POST /v1/systemone` takes a `state` and named
+`noul`, `choice` or `score` questions and returns a probability for every
+option without generating text, using yev's prompt and the temperatures in its
+`calibration.json`. On DecideBench v2 it answers 87.8% of items, against
+79.8% for stock Qwen4 on the same endpoint.
+
+```sh
+curl -s localhost:8080/v1/systemone -d '{"state": {"ticket": "Charged twice for one order"},
+  "questions": {"team": {"type": "choice", "criteria": {"billing": null, "shipping": null}},
+                "urgent": {"type": "noul", "instructions": "Did the customer lose money?"}}}'
+```
+
+yev3 ships bf16 weights only. On first run the script sets up Qwen4 with
+`scripts/run-qwen4 --setup-only`, downloads the yev3 layers the fine-tune
+changed (about 21 GB), and swaps them, re-quantized to 4-bit, into a copy of
+the stock checkpoint at `~/.cache/peregrine/yev3-35b-a3b-4bit-aed2538`
+(about 31 GB). The conversion needs about 85 GB of free disk and installs
+`mlx` into `~/.cache/peregrine/venv`. Later runs serve that checkpoint
+directly, without the stock one, which you can delete from the Hugging Face
+cache to free 31 GB if you only serve yev3. Other flags go to
+`scripts/run-qwen4`.
+
 ## Model Download
 
 Peregrine does not download model files itself. Use the Hugging Face CLI once,

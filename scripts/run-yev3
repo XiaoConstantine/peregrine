@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# The yev3 revision whose calibration and DecideBench scores Peregrine is
+# measured against, and the stock checkpoint it is converted onto. The stock
+# revision must match scripts/run-qwen4.
+readonly YEV=choyiny/yev3-35b-a3b
+readonly YEV_REVISION=aed2538426a841a28ac5aa51e1703f0408338d78
+readonly STOCK=mlx-community/Qwen4-35B-A3B-4bit-text
+readonly STOCK_REVISION=a273992c21ffb7ce7fdfd67c360a6497d5bb364f
+readonly CACHE="$HOME/.cache/peregrine"
+readonly OUT="$CACHE/yev3-35b-a3b-4bit-${YEV_REVISION:0:7}"
+
+usage() {
+  cat >&2 <<EOF
+usage:
+  scripts/run-yev3 [--repo DIR] [RUN_QWEN4_FLAGS...]
+
+Serves the yev3-35b-a3b decision model: POST /v1/systemone answers with
+yev's prompt and calibrated temperatures, and the chat API works as for
+Qwen4. Everything else is scripts/run-qwen4, which takes the other flags,
+such as --port, --setup-only or --dry-run.
+
+yev3 ships bf16 weights only, so on first run this builds a 4-bit checkpoint
+at $OUT (about 31 GB):
+  1. scripts/run-qwen4 --setup-only: Zig, Metal, the build and the stock
+     $STOCK checkpoint (about 31 GB)
+  2. the yev3 shards the fine-tune changed, from $YEV at
+     revision $YEV_REVISION (about 21 GB, deleted after conversion)
+  3. scripts/yev3_to_mlx4.py, with mlx and the Hugging Face CLI installed
+     into $CACHE/venv, swaps yev3's re-quantized layers into the stock
+     checkpoint and adds yev3's calibration.json
+Expect about 85 GB free disk during the conversion. Once it is done, yev3
+no longer needs the stock checkpoint.
+
+--repo DIR serves a checkpoint already converted.
+EOF
+}
+
+die() {
+  printf 'peregrine: %s\n' "$*" >&2
+  exit 2
+}
+
+say() {
+  printf 'peregrine: %s\n' "$*" >&2
+}
+
+venv() {
+  if [[ ! -x "$CACHE/venv/bin/python" ]]; then
+    python3 -m venv "$CACHE/venv"
+  fi
+  if ! "$CACHE/venv/bin/python" -c 'import mlx.core, huggingface_hub' 2>/dev/null; then
+    say "installing mlx and the Hugging Face CLI into $CACHE/venv..."
+    "$CACHE/venv/bin/pip" install -q mlx huggingface_hub
+  fi
+}
+
+convert() {
+  local scripts="$1"
+  "$scripts/run-qwen4" --setup-only
+  local stock="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}/models--${STOCK//\//--}/snapshots/$STOCK_REVISION"
+  if [[ -n "${PEREGRINE_QWEN4_REPO:-}" ]]; then
+    stock="$PEREGRINE_QWEN4_REPO"
+  fi
+  [[ -f "$stock/model.safetensors.index.json" ]] || die "no stock Qwen4 checkpoint at $stock"
+
+  venv
+  local py="$CACHE/venv/bin/python" hf="$CACHE/venv/bin/hf" src="$CACHE/yev3-src-${YEV_REVISION:0:7}"
+  say "downloading the yev3 layers from $YEV ($YEV_REVISION), about 21 GB..."
+  "$hf" download "$YEV" model.safetensors.index.json calibration.json \
+    --revision "$YEV_REVISION" --local-dir "$src" >/dev/null
+  local shards=()
+  while IFS= read -r shard; do shards+=("$shard"); done < <("$py" -I "$scripts/yev3_to_mlx4.py" --shards "$src/model.safetensors.index.json")
+  # Named files, not --include globs: a glob download has skipped shards.
+  "$hf" download "$YEV" "${shards[@]}" --revision "$YEV_REVISION" --local-dir "$src" >/dev/null
+  local shard
+  for shard in "${shards[@]}"; do
+    [[ -f "$src/$shard" ]] || die "the download did not produce $src/$shard; run again to resume"
+  done
+
+  say "converting yev3 to 4-bit at $OUT..."
+  rm -rf "$OUT.partial"
+  "$py" -I "$scripts/yev3_to_mlx4.py" "$stock" "$src" "$OUT.partial" >&2
+  mv "$OUT.partial" "$OUT"
+  rm -rf "$src"
+}
+
+main() {
+  local scripts
+  scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ "${1:-}" == serve ]]; then
+    shift
+  fi
+  local arg dry_run=0
+  for arg in "$@"; do
+    case "$arg" in
+      -h|--help) usage; exit 0 ;;
+      --repo) exec "$scripts/run-qwen4" "$@" ;;
+      --dry-run) dry_run=1 ;;
+      bench) die "bench the stock model with scripts/run-qwen4 bench" ;;
+    esac
+  done
+  [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || die "Peregrine runs on Apple Silicon Macs"
+  if [[ ! -f "$OUT/calibration.json" ]]; then
+    if [[ "$dry_run" == 1 ]]; then
+      say "dry-run: would build $OUT, then run scripts/run-qwen4 --repo $OUT $*"
+      return
+    fi
+    convert "$scripts"
+  fi
+  exec "$scripts/run-qwen4" --repo "$OUT" "$@"
+}
+
+main "$@"
