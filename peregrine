@@ -43,6 +43,8 @@ class Parser(argparse.ArgumentParser):
             near = difflib.get_close_matches(arg, options, n=1, cutoff=0.7)
             if near:
                 message += f". Did you mean {near[0]}?"
+        if "--prefix-cache-tokens:" in message and "got '0'" in message:
+            message += ". Use 1 to disable Qwen4 caching."
         self.exit(2, f"{self.prog}: {message}\nTry '{self.prog} --help'.\n")
 
 
@@ -176,6 +178,9 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     inst = sub.add_parser("install", help="link this checkout into ~/.local/bin")
     inst.add_argument("--prefix", type=Path, default=Path.home()/".local", metavar="DIR",
                       help="install as DIR/bin/peregrine without changing shell files")
+    completion = sub.add_parser("completion", help="print a shell completion script",
+                                epilog="In an interactive shell, run source <(%(prog)s zsh) or use bash.")
+    completion.add_argument("shell", choices=["zsh", "bash"])
     bench = sub.add_parser("bench", help="measure Qwen4 prefill and decode")
     bench.add_argument("--repo", "--model-dir", dest="model_dir", type=Path, metavar="DIR")
     bench.add_argument("--dry-run", action="store_true")
@@ -219,11 +224,21 @@ def doctor(port):
     xcode = setup.select_xcode()
     metal = setup.probe("xcrun", "-sdk", "macosx", "metal", "--version") if xcode else ""
     zig = setup.zig_path()
-    print(f"Platform  {platform.system()} {platform.machine()}")
+    chip = setup.probe("/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string") if mac else ""
+    memory = setup.probe("/usr/sbin/sysctl", "-n", "hw.memsize") if mac else ""
+    print(f"Platform  {chip or platform.system()} {platform.machine()}" +
+          (f"   {int(memory) / 2**30:.0f} GiB unified memory" if memory.isdigit() else ""))
+    if os.environ.get("MLX_METAL_GPU_ARCH"):
+        print("GPU       MLX_METAL_GPU_ARCH overrides detection. Unset it to use native kernels.")
+    if os.environ.get("PEREGRINE_QWEN4_CPU_LOOKUP") == "1":
+        print("Lookup    PEREGRINE_QWEN4_CPU_LOOKUP=1 forces serial Qwen4 decode.")
     print("Xcode    ", xcode[0] if xcode else "full Xcode required, check DEVELOPER_DIR")
     print("Metal    ", metal.splitlines()[0] if metal else "missing compiler")
     print(f"Zig       {setup.ZIG} at {zig}" if zig else f"Zig       {setup.ZIG} required")
-    print(f"Disk      {shutil.disk_usage(ROOT).free / 1e9:.1f} GB free on the checkout volume")
+    volume = setup.hub()
+    while not volume.exists() and volume != volume.parent:
+        volume = volume.parent
+    print(f"Disk      {shutil.disk_usage(volume).free / 1e9:.1f} GB free on the model cache volume")
     try:
         check_port("127.0.0.1", port)
         print(f"Port      127.0.0.1:{port} available")
@@ -329,6 +344,48 @@ def install(prefix):
     if shutil.which("peregrine") != str(target):
         print("To use this command in your shell, run")
         print(f'  export PATH={shlex.quote(str(target.parent))}:"$PATH"')
+
+
+def completions(shell, commands):
+    """Emit static completions. No Python or model discovery on each Tab."""
+    zsh = shell == "zsh"
+    print("_peregrine() {")
+    if zsh:
+        print('  local sub="${words[2]}" prev="${words[CURRENT-1]}"')
+        print("  local -a options")
+        print("  if (( CURRENT == 2 )); then")
+    else:
+        print('  local sub="${COMP_WORDS[1]}" prev="${COMP_WORDS[COMP_CWORD-1]}"')
+        print("  local -a options")
+        print("  if (( COMP_CWORD == 1 )); then")
+    print("    options=(" + " ".join(commands) + " --help --version)")
+    print('  elif [[ "$prev" == --model ]]; then')
+    print("    options=(" + " ".join(PRESETS) + ")")
+    if zsh:
+        print('  elif [[ "$prev" == --*-dir || "$prev" == --repo || "$prev" == --prefix ]]; then')
+        print("    _files -/; return")
+        print('  elif [[ "$prev" == --*-file ]]; then')
+        print("    _files; return")
+    else:
+        print('  elif [[ "$prev" == --*-dir || "$prev" == --repo || "$prev" == --prefix || "$prev" == --*-file ]]; then')
+        print("    COMPREPLY=(); return")
+    print('  elif [[ "$sub" == completion ]]; then')
+    print("    options=(zsh bash)")
+    print("  else")
+    print('    case "$sub" in')
+    for name, cmd in commands.items():
+        # argparse keeps actions from all groups in declaration order.
+        flags = (option for action in cmd._actions if action.help != argparse.SUPPRESS
+                 for option in action.option_strings if option.startswith("--"))
+        print(f"      {name}) options=({' '.join(flags)}) ;;")
+    print("    esac")
+    print("  fi")
+    if zsh:
+        print('  compadd -- "${options[@]}"')
+        print("}\ncompdef _peregrine peregrine ./peregrine")
+    else:
+        print('  COMPREPLY=( $(compgen -W "${options[*]}" -- "${COMP_WORDS[COMP_CWORD]}") )')
+        print("}\ncomplete -o default -F _peregrine peregrine ./peregrine")
 
 
 def choose(args):
@@ -512,7 +569,8 @@ def main():
     if args.version:
         release = re.search(r'\.version\s*=\s*"([^"]+)"', (ROOT / "build.zig.zon").read_text())[1]
         revision = setup.probe("git", "-C", ROOT, "rev-parse", "--short=7", "HEAD")
-        print("Peregrine", "dev" if release == "0.0.0" else release, f"({revision})" if revision else "")
+        version = "dev" if release == "0.0.0" else release
+        print(f"Peregrine {version}" + (f" ({revision})" if revision else ""))
     elif not args.command:
         p.print_help()
     elif args.command == "models":
@@ -525,6 +583,8 @@ def main():
         pi(args)
     elif args.command == "install":
         install(args.prefix)
+    elif args.command == "completion":
+        completions(args.shell, commands)
     else:
         launch(args)
 

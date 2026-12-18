@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -123,6 +124,23 @@ class Launcher(unittest.TestCase):
         self.assertIn("1 --batch 8 128", self.cli("bench", "--dry-run", "--batch", "8", "1", "128",
                                                   command=ROOT / "scripts/run-qwen4"))
         self.assertIn(str(self.snapshot("yev3")), self.cli("--dry-run", command=ROOT / "scripts/run-yev3"))
+
+    def test_shell_completions(self):
+        for shell in ("bash", "zsh"):
+            if not shutil.which(shell):
+                continue
+            script = self.cli("completion", shell)
+            self.assertIn("--prefix-cache-tokens", script)
+            self.assertNotIn("--setup-only", script)
+            if shell == "zsh":
+                script = "compdef() { :; }; compadd() { echo \"$@\"; }\n" + script
+                script += "words=(peregrine serve --model q); CURRENT=4; _peregrine\n"
+            else:
+                script += "COMP_WORDS=(peregrine serve --model q); COMP_CWORD=3; _peregrine\n"
+                script += "declare -p COMPREPLY\n"
+            output = subprocess.check_output([shell, "-f"], input=script, text=True, env=self.env)
+            self.assertIn("qwen4", output)
+            self.assertIn("qwen35", output)
 
     def test_qwen35_local_mtp_and_overrides(self):
         q35 = self.snapshot("qwen35")
