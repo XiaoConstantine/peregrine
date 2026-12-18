@@ -2,6 +2,7 @@
 
 test {
     _ = @import("server/status.zig");
+    _ = @import("server/web.zig");
     _ = @import("api/response.zig");
     _ = @import("model/argmax.zig");
     _ = @import("model/block_attn.zig");

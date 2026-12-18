@@ -27,6 +27,7 @@ pub const serve =
     \\
     \\Network
     \\  --verbose                     Include detailed startup diagnostics (off)
+    \\  --no-webui                    Disable browser pages (on by default)
     \\  --host IP                     Bind address (127.0.0.1)
     \\  --port N                      HTTP port (8080, 0 chooses a free port)
     \\  --max-active-connections N    Connection limit (32)

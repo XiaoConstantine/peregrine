@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Check a running local Peregrine server, including the chat page and API."""
+import argparse
+import http.client
+import json
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check(port, webui):
+    def request(path, *, accept="*/*", data=None, status=200):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        try:
+            c.request("GET" if data is None else "POST", path,
+                      json.dumps(data) if data is not None else None,
+                      {"Accept": accept, "Content-Type": "application/json"})
+            response = c.getresponse()
+            body = response.read()
+            if response.status != status:
+                raise RuntimeError((path, response.status, body[:160]))
+            return body, response.headers
+        finally:
+            c.close()
+
+    def get(path):
+        return json.loads(request(path)[0])
+
+    health = request("/health")[0]
+    assert request("/")[0] == request("/", accept="application/json")[0] == health
+    assert get("/ready") == {"ready": True}
+    info = get("/status")
+    s = info["settings"]
+    assert info["service"] == "peregrine" and info["ready"] and s["webui"] == webui
+    assert s["model"] == get("/v1/models")["data"][0]["id"]
+    assert s["max_total_tokens"] == get("/v1/models/" + s["model"])["max_model_len"]
+    assert "prompt" not in info and "path" not in s
+    cli = subprocess.check_output([ROOT / "peregrine", "status", "--port", str(port), "--json"])
+    assert json.loads(cli)["settings"] == s
+
+    browser, headers = request("/", accept="text/html, */*;q=0.8")
+    if webui:
+        assert headers.get_content_type() == "text/html"
+        assert "default-src 'none'" in headers["content-security-policy"]
+        assert browser == request("/chat")[0] == request("/chat/?test")[0]
+        assert b"/chat/app.js" in browser
+        for file in ("app.js", "style.css", "falcon.svg"):
+            assert request("/chat/" + file)[0] == (ROOT / "src/server/chat" / file).read_bytes()
+    else:
+        assert browser == health
+        for path in ("/chat", "/chat/app.js", "/chat/style.css", "/chat/falcon.svg"):
+            request(path, status=404)
+    request("/dashboard", status=200 if s["dashboard"] else 404)
+    request("/chat/not-an-asset", status=404)
+
+    payload = {"messages": [{"role": "user", "content": "Write a single greeting."}],
+               "max_tokens": min(16, s["max_new_tokens"])}
+    path = "/v1/chat/completions"
+    expected = json.loads(request(path, data=payload)[0])["choices"][0]["message"]["content"]
+    payload.update(stream=True, stream_options={"include_usage": True})
+    stream = request(path, data=payload)[0]
+    assert stream.rstrip().endswith(b"data: [DONE]")
+    chunks = [json.loads(line[6:]) for line in stream.splitlines()
+              if line.startswith(b"data: ") and line != b"data: [DONE]"]
+    assert any(chunk.get("usage") for chunk in chunks)
+    assert expected == "".join(choice["delta"].get("content", "")
+                               for chunk in chunks for choice in chunk["choices"])
+    assert get("/status")["requests"]["chat"] >= info["requests"]["chat"] + 2
+    metrics, headers = request("/metrics")
+    assert headers.get_content_type() == "text/plain"
+    assert f"peregrine_batch_limit {s['batch_limit']}\n".encode() in metrics
+    print(f"PASS {s['name']}, browser pages {'on' if webui else 'off'}, status, metrics, JSON and SSE")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--no-webui", action="store_true", help="expect an API-only launch")
+    args = parser.parse_args()
+    check(args.port, not args.no_webui)

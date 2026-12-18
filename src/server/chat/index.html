@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Peregrine · Chat</title>
+  <link rel="icon" href="/chat/falcon.svg">
+  <link rel="stylesheet" href="/chat/style.css">
+  <script src="/chat/app.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="new" viewBox="0 0 24 24"><path d="M11 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-5M17 4l3 3M21 6a2.1 2.1 0 0 0-3-3l-9 9-1 4 4-1z"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M4 15c-1 0-1-1-1-2V6q0-3 3-3h7q2 0 2 2"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+    <symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="drop" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="again" viewBox="0 0 24 24"><path d="M4 11a8 8 0 1 1 2 6M4 5v6h6"/></symbol>
+    <symbol id="think" viewBox="0 0 24 24"><path d="M9 18c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4M10 10l2 2 2-2m-2 2v5"/></symbol>
+    <symbol id="tune" viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></symbol>
+    <symbol id="code" viewBox="0 0 24 24"><path d="m6 7-5 5 5 5m12-10 5 5-5 5M14 4l-4 16"/></symbol>
+    <symbol id="pen" viewBox="0 0 24 24"><path d="m3 21 3-11 9-5 4 4-5 9ZM3 21l6.5-6.5M14 4l2-2 6 6-2 2Z"/><circle cx="11" cy="13" r="2"/></symbol>
+    <symbol id="book" viewBox="0 0 24 24"><path d="M12 6Q8 3 2 4v15q6-1 10 2 4-3 10-2V4q-6-1-10 2v15"/></symbol>
+    <symbol id="chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3m0 14v3m-6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/><rect x="9" y="9" width="6" height="6" rx="1"/></symbol>
+  </svg>
+  <header>
+    <div class="brand"><img src="/chat/falcon.svg" alt="" width="33" height="33">Peregrine</div>
+    <button id="server" aria-haspopup="dialog" title="Server details">
+      <span id="signal"></span><span id="model">Connecting…</span><svg><use href="#drop"/></svg>
+    </button>
+    <button id="fresh" title="New chat" aria-label="New chat" disabled>
+      <svg><use href="#new"/></svg><span>New chat</span>
+    </button>
+  </header>
+  <noscript>Enable JavaScript to chat, or send a request to /v1/chat/completions.</noscript>
+  <main id="chat">
+    <div id="welcome">
+      <svg class="landscape" viewBox="0 0 460 138" aria-hidden="true" fill="none">
+        <defs>
+          <linearGradient id="sun" x2="0" y2="1">
+            <stop stop-color="#fd9d5a"/><stop offset="1" stop-color="#f8c88e"/>
+          </linearGradient>
+          <linearGradient id="mist">
+            <stop stop-color="white" stop-opacity="0"/><stop offset=".2" stop-color="white"/>
+            <stop offset=".8" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+          </linearGradient>
+          <mask id="fade"><path fill="url(#mist)" d="M0 0h460v142H0z"/></mask>
+        </defs>
+        <g mask="url(#fade)">
+          <circle cx="257" cy="74" r="46" fill="url(#sun)"/>
+          <path class="haze" d="M40 87h95l11-3h49m84-24h47l9-3h38M53 98h43l18-3h23m143-24h50"/>
+          <path class="ridge back" d="m0 127 100-23 27-9 11 2 23-8 36 16 36-10 12-9 13 3 11-7 35 16 35-6 69 29 52 3v15H0Z"/>
+          <path class="ridge mid" d="m0 126 59-14 24 2 42-10 47-6 46 15 40-5 26-11 12 2 27-12 13 5 29-8 17 10 24 3 54 22v22H0Z"/>
+          <path class="ridge front" d="m0 116 38-4 22-7 63 8 23-3 42 6 36 10 57-8 42-13 25-4 15-11 25-2 23 7 49 5v42H0Z"/>
+        </g>
+        <path class="ground" d="M0 108c113 5 158 25 231 24 85-1 114-26 229-25v44H0Z"/>
+        <g class="bird">
+          <path d="m216 74-29-27-25-8-35-2 29-3 21 1 32 11 30 19Z"/>
+          <path d="m215 77 16-30 30-26 39-17-23 17-18 17-14 25-12 9Z"/>
+          <path d="m172 88 20-9-11-2 32-5 31-10 9-6 10 1 6 6-9-1-11 8-29 9Z"/>
+        </g>
+      </svg>
+      <h1>What can I help with?</h1>
+    </div>
+    <div id="scroll" tabindex="0" hidden>
+      <div id="messages" role="log" aria-label="Conversation" aria-live="off"></div>
+    </div>
+    <div id="dock">
+      <button id="jump" title="Latest message" aria-label="Latest message" hidden><svg><use href="#arrow"/></svg></button>
+      <div id="notice" role="alert" hidden><span></span><button id="reconnect">Reconnect</button></div>
+      <form id="composer">
+        <textarea id="input" aria-label="Message" placeholder="Message Peregrine…" rows="2" autocomplete="off"></textarea>
+        <div class="tools">
+          <button type="button" id="thinking" aria-pressed="false" title="Let the model reason before answering">
+            <svg><use href="#think"/></svg>Thinking
+          </button>
+          <button type="button" id="settings" title="Generation settings" aria-label="Generation settings" aria-haspopup="dialog">
+            <svg><use href="#tune"/></svg><span id="custom"></span>
+          </button>
+          <button id="send" type="submit" title="Send message" aria-label="Send message" disabled>
+            <svg><use href="#arrow"/></svg>
+          </button>
+        </div>
+      </form>
+      <div id="examples" aria-label="Try a prompt">
+        <button data-prompt="Explain how a GPS determines my location using a simple analogy."><svg><use href="#book"/></svg>Explain GPS</button>
+        <button data-prompt="Write a small Python script that finds duplicate files by content. Print the duplicates without deleting anything."><svg><use href="#code"/></svg>Write a script</button>
+        <button data-prompt="Draft a friendly two-sentence email to reschedule a meeting for next week."><svg><use href="#pen"/></svg>Draft an email</button>
+      </div>
+    </div>
+  </main>
+  <footer><svg><use href="#chip"/></svg><span id="location">Connecting to Peregrine…</span></footer>
+  <div class="sr-only" id="announce" role="status"></div>
+
+  <dialog id="details" aria-labelledby="details-title">
+    <div class="heading"><h2 id="details-title">Server details</h2><button class="close" aria-label="Close"><svg><use href="#close"/></svg></button></div>
+    <dl id="values"></dl>
+    <label for="endpoint">OpenAI-compatible API base</label>
+    <div class="url"><code id="endpoint"></code><button id="copy-url" title="Copy API base" aria-label="Copy API base"><svg><use href="#copy"/></svg></button></div>
+    <div class="links">
+      <a href="/status" target="_blank" rel="noopener">Status JSON</a>
+      <a href="/metrics" target="_blank" rel="noopener">Metrics</a>
+      <a id="dashboard" href="/dashboard" target="_blank" rel="noopener" hidden>Dashboard</a>
+    </div>
+  </dialog>
+
+  <dialog id="options" aria-labelledby="options-title">
+    <div class="heading"><h2 id="options-title">Generation settings</h2><button class="close" aria-label="Close"><svg><use href="#close"/></svg></button></div>
+    <form id="generation">
+      <label for="instruction">System prompt <span>Optional</span></label>
+      <textarea id="instruction" rows="4" placeholder="How should the model respond?"></textarea>
+      <label for="limit">Maximum output tokens</label>
+      <input id="limit" type="number" required min="1" step="1" aria-describedby="allowed">
+      <small id="allowed"></small>
+      <div class="actions"><button type="button" id="defaults">Reset defaults</button><button type="submit">Save</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

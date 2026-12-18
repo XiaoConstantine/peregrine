@@ -83,6 +83,8 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             agent_optimized = true;
         } else if (cli.eq(argv[i], "--verbose")) {
             out.verbose = true;
+        } else if (cli.eq(argv[i], "--no-webui")) {
+            out.options.webui = false;
         } else if (std.mem.eql(u8, argv[i], "--host")) {
             out.host = try nextArg(argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--port")) {

@@ -36,6 +36,7 @@ const monotonicNowNs = runtime_time.monotonicNowNs;
 const msFromNs = runtime_time.msFromNs;
 const log = std.log.scoped(.peregrine_serve);
 pub const Options = struct {
+    webui: bool = true,
     max_total_tokens: ?usize = null,
     qwen35_default_total_tokens: usize = 8192,
     default_new_tokens: u32 = 512,
@@ -109,6 +110,7 @@ const health_body =
     "POST /v1/chat/completions, /v1/prefix/warmup\n";
 const health_headers = api_error.cors_headers ++ [_]http.Header{
     .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
+    .{ .name = "vary", .value = "Accept" },
 };
 
 const PostRoute = enum {
@@ -183,6 +185,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     var repo = try safetensors.Repository.open(gpa, io, model_dir);
     defer repo.deinit();
     if (kind == .qwen4_35b_a3b) return qwen4_server.run(gpa, io, model_dir, &repo, &listener, .{
+        .webui = options.webui,
         .max_total_tokens = max_total,
         .default_new_tokens = options.default_new_tokens,
         .max_new_tokens = options.max_new_tokens,
@@ -271,6 +274,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         prefix_persist.saveAfterPrewarm(io, &ctx.prefix_cache, state, prewarm_computed_tokens);
     }
     ctx.status = try Status.start(&listener, .{
+        .webui = options.webui,
+        .dashboard = options.webui,
         .model = api_response.served.id,
         .name = "Qwen3.5-9B (4-bit)",
         .max_total_tokens = max_total,
@@ -411,7 +416,7 @@ fn serveGet(req: *http.Server.Request, ctx: *Context, path: []const u8) !void {
         try respondMetrics(req, ctx);
     } else if (std.mem.eql(u8, path, "/v1/metrics/history")) {
         try respondMetricsHistory(req, ctx);
-    } else if (std.mem.eql(u8, path, "/dashboard")) {
+    } else if (ctx.status.settings.dashboard and std.mem.eql(u8, path, "/dashboard")) {
         try respondDashboard(req, ctx);
     } else if (std.mem.eql(u8, path, "/v1/chat/completions")) {
         try errors.respondUnsupportedOpenAIEndpoint(ctx.request_gpa, req);

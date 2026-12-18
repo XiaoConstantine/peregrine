@@ -40,11 +40,15 @@ pub const max_context_tokens = inventory.max_context_tokens;
 pub const default_context_tokens = 128 * 1024;
 pub const default_batch = 8;
 const health_body = "peregrine ok (qwen4-35b-a3b) - GET /health, /v1/models, /v1/models/{id}; POST /v1/chat/completions, /v1/systemone\n";
-const health_headers = api_error.cors_headers ++ [_]http.Header{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }};
+const health_headers = api_error.cors_headers ++ [_]http.Header{
+    .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
+    .{ .name = "vary", .value = "Accept" },
+};
 
 pub const max_batch = qwen4.max_batch;
 
 pub const Options = struct {
+    webui: bool = true,
     batch_limit: ?usize = null,
     dflash_dir: ?[]const u8 = null,
     max_total_tokens: usize,
@@ -316,6 +320,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     const calibrated = ctx.decision_format == .yev;
     const name: []const u8 = if (!calibrated) "Qwen4-35B-A3B (4-bit)" else if (std.mem.startsWith(u8, std.fs.path.basename(model_dir), "yev3")) "yev3-35B-A3B (4-bit)" else "Qwen4 (yev calibration)";
     ctx.status = try Status.start(listener, .{
+        .webui = options.webui,
         .model = api_response.served.id,
         .name = name,
         .max_total_tokens = options.max_total_tokens,

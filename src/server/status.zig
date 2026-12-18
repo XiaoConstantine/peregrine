@@ -4,11 +4,14 @@ const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const http = std.http;
+const web = @import("web.zig");
 const now = @import("../runtime/time.zig").monotonicNowNs;
 const Status = @This();
 const Counter = std.atomic.Value(u64);
 
 pub const Settings = struct {
+    webui: bool = true,
+    dashboard: bool = false,
     model: []const u8,
     name: []const u8,
     max_total_tokens: usize,
@@ -80,12 +83,19 @@ pub fn start(server: *net.Server, s: Settings) !Status {
         \\  Context   {d} tokens   Output up to {d}   Batch up to {d}
         \\  Metal     {d:.2} GiB at startup   {s} lookup   Draft {s}
         \\  Cache     {d} tokens   SSD {s}
+        \\
+    , .{ s.name, s.model, s.max_total_tokens, s.max_new_tokens, s.batch_limit, @as(f64, @floatFromInt(s.metal_bytes_at_start)) / (1 << 30), s.lookup, s.draft, s.prefix_cache_tokens, ssd });
+    if (s.webui) {
+        std.debug.print("  Chat      http://{f}/chat\n", .{url});
+        if (s.dashboard) std.debug.print("  Dashboard http://{f}/dashboard\n", .{url});
+    }
+    std.debug.print(
         \\  API       http://{f}/v1
         \\  Status    http://{f}/status
         \\
         \\Keep this terminal open. Press Ctrl+C to stop.
         \\
-    , .{ s.name, s.model, s.max_total_tokens, s.max_new_tokens, s.batch_limit, @as(f64, @floatFromInt(s.metal_bytes_at_start)) / (1 << 30), s.lookup, s.draft, s.prefix_cache_tokens, ssd, url, url });
+    , .{ url, url });
     return .{ .settings = s, .started = now() };
 }
 
@@ -129,6 +139,7 @@ fn metrics(self: *const Status, gpa: std.mem.Allocator) ![]u8 {
 }
 
 pub fn serveGet(self: *const Status, gpa: std.mem.Allocator, req: *http.Server.Request, path: []const u8) !bool {
+    if (self.settings.webui and try web.serve(req, path)) return true;
     const is_metrics = std.mem.eql(u8, path, "/metrics");
     const ready = std.mem.eql(u8, path, "/ready");
     if (!ready and !is_metrics and !std.mem.eql(u8, path, "/status")) return false;

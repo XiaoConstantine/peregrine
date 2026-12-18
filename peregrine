@@ -129,6 +129,7 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
         mtp.add_argument("--no-mtp", action="store_true", help="disable MTP")
     serve.add_argument("--setup-only", action="store_true", help=argparse.SUPPRESS)
     serve.add_argument("--verbose", action="store_true", help="show detailed startup logs")
+    serve.add_argument("--no-webui", action="store_true", help="disable browser pages")
     g = serve.add_argument_group("network")
     network(g, serve=True)
     g.add_argument("--max-active-connections", type=number(1, 2**32-1), metavar="N", help="connection limit (32)")
@@ -243,6 +244,8 @@ def status(args):
             print(json.dumps(data))
             return
         print(f"Ready  {s['name']}   {data['uptime_seconds']}s uptime")
+        if s.get("webui"):
+            print(f"  Chat      http://{conn_host(args.host)}:{args.port}/chat")
         print(f"  API       http://{conn_host(args.host)}:{args.port}/v1")
         print(f"  Model     {s['model']}")
         print(f"  Context   {s['max_total_tokens']:,} tokens   Output up to {s['max_new_tokens']:,}   Batch up to {s['batch_limit']}")
@@ -359,7 +362,7 @@ def serve_flags(name, args):
     flags = ["--host", args.host, "--port", str(args.port)]
     if agent:
         flags.append("--agent-optimized")
-    for key in common + batching + prewarm + ("verbose",):
+    for key in common + batching + prewarm + ("verbose", "no_webui"):
         value = getattr(args, key)
         if value:
             flags.append(flag(key))
