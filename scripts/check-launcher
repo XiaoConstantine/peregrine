@@ -137,6 +137,17 @@ class Launcher(unittest.TestCase):
         with patch.object(setup, "probe", return_value=""):
             self.assertIsNone(setup.device())
 
+    def test_skip_impossible_automatic_weight_downloads(self):
+        report = dict(qwen4_prefill="metal", architecture="test", metal_budget_bytes=12 << 30)
+        with patch.object(setup, "device", return_value=report):
+            for name in ("qwen4", "yev3"):
+                with self.assertRaisesRegex(setup.SetupError, "12.00 GiB.*18.12 GiB.*qwen35.*setup --model " + name):
+                    setup.check_qwen4_download(name, "peregrine")
+            # Let the server evaluate all other cases, including an unknown budget.
+            for budget in (0, setup.QWEN4_CORE_BYTES, 64 << 30):
+                report["metal_budget_bytes"] = budget
+                setup.check_qwen4_download("qwen4", "peregrine")
+
     def test_compatibility_and_units(self):
         folder = self.snapshot()
         draft = self.snapshot("dflash")

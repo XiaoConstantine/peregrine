@@ -33,10 +33,12 @@ to use `zig build` directly in the same terminal.
 
 On M5 Ultra (`applegpu_g17d`), Qwen4 uses native Metal Neural Accelerator
 (NAX) kernels for prefill by default. Other NAX GPUs currently return
-HTTP 501 for prompts that need more than one row of prefill. On these GPUs,
-`serve` skips an automatic Qwen4 or yev3 download and suggests Qwen3.5.
-An explicit `setup` can still download the files. GPUs without NAX use
-the older Metal kernels and CPU lookup.
+HTTP 501 for prompts that need more than one row of prefill. GPUs without
+NAX use the older Metal kernels and CPU lookup.
+
+If prefill is unavailable or the Metal working set cannot hold the 18.12 GiB
+of required weights, `serve` skips the automatic Qwen4 or yev3 download and
+suggests Qwen3.5. An explicit `setup` can still download the files.
 
 Add `--verbose` to see the selected Metal kernels.
 If you previously set `MLX_METAL_GPU_ARCH=air64_v27`, run

@@ -244,8 +244,8 @@ def doctor(port):
                  "unsupported": "chat prefill unavailable, use qwen35"}[info["qwen4_prefill"]]
         print(f"Device    {info['architecture']}   {info['metal_budget_bytes'] / 2**30:.2f} GiB recommended working set")
         print(f"Qwen4     {route}")
-        if 0 < info["metal_budget_bytes"] < 18 * 2**30:
-            print("Memory    Qwen4 needs about 18 GiB for weights alone. Try qwen35.")
+        if 0 < info["metal_budget_bytes"] < setup.QWEN4_CORE_BYTES:
+            print(f"Memory    Qwen4 needs {setup.QWEN4_CORE_BYTES / 2**30:.2f} GiB for weights alone. Try qwen35.")
     print(f"Zig       {setup.ZIG} at {zig}" if zig else f"Zig       {setup.ZIG} required")
     volume = setup.hub()
     while not volume.exists() and volume != volume.parent:

@@ -46,6 +46,10 @@ YEV = CACHE / ("yev3-35b-a3b-4bit-" + REVISIONS["yev3"][:7])
 # The draft loader accepts exactly one SHA-256. Check its size during
 # discovery without having to read the whole file on every "models".
 DFLASH_BYTES = 790_326_328
+# Both pinned 4-bit checkpoints have the same 2,220 tensors after excluding
+# embed_tokens and ngram_embedding. Even CPU lookup uploads these. Scratch
+# space, context and batch size are checked separately by the server.
+QWEN4_CORE_BYTES = 19_455_204_608
 OVERRIDES = {
     "qwen4": "PEREGRINE_QWEN4_REPO",
     "qwen35": "PEREGRINE_QWEN35_REPO",
@@ -105,14 +109,22 @@ def device():
 
 
 def check_qwen4_download(name, program):
-    """Avoid a large automatic download when every chat prompt would get HTTP 501.
-    An explicit setup or an already local checkpoint is still available."""
+    """Skip automatic downloads for known incompatible GPUs. Keep explicit
+    setup and already local checkpoints available."""
     info = device()
-    if info and info["qwen4_prefill"] == "unsupported":
+    if not info:
+        return
+    budget = info["metal_budget_bytes"]
+    if info["qwen4_prefill"] == "unsupported":
         override = " Unset MLX_METAL_GPU_ARCH and retry." if os.environ.get("MLX_METAL_GPU_ARCH") else ""
-        raise SetupError(f"Qwen4 chat prefill is unavailable on the selected GPU (HTTP 501).{override} "
-                         f"Skipped the {name} download. Try '{program} serve --model qwen35' or "
-                         f"'{program} setup --model {name}' to prepare the files anyway.")
+        reason = f"Qwen4 chat prefill is unavailable on the selected GPU (HTTP 501).{override}"
+    elif 0 < budget < QWEN4_CORE_BYTES:
+        reason = (f"Metal allows {budget / 2**30:.2f} GiB. Even with CPU lookup, {name} needs "
+                  f"{QWEN4_CORE_BYTES / 2**30:.2f} GiB for weights alone.")
+    else:
+        return
+    raise SetupError(f"{reason} Skipped the {name} download. Try '{program} serve --model qwen35' or "
+                     f"'{program} setup --model {name}' to prepare the files anyway.")
 
 
 def ensure_tools(offline):
