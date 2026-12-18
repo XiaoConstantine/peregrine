@@ -26,8 +26,9 @@ pub const serve =
     \\After Ready, open the printed URL. Press Ctrl+C to stop the server.
     \\
     \\Network
+    \\  --verbose                     Include detailed startup diagnostics (off)
     \\  --host IP                     Bind address (127.0.0.1)
-    \\  --port N                      HTTP port (8080)
+    \\  --port N                      HTTP port (8080, 0 chooses a free port)
     \\  --max-active-connections N    Connection limit (32)
     \\  --socket-timeout-s N          Timeout, e.g. 30s or 2m (30s, max 1h)
     \\
@@ -129,4 +130,16 @@ test "units apply to their options and overflow is never truncated" {
     try std.testing.expectError(error.BadNumber, number(u16, "--port", "8k"));
     try std.testing.expectError(error.BadNumber, number(u32, "--max-new-tokens", "4096M"));
     try std.testing.expectError(error.BadNumber, number(usize, "--max-total-tokens", "18446744073709551615k"));
+}
+
+pub var verbose = false;
+
+pub fn log(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
+    if (verbose or scope != .peregrine_serve) return std.log.defaultLog(level, scope, format, args);
+    switch (level) {
+        .warn => std.debug.print("Warning: " ++ format ++ "\n", args),
+        .err => std.debug.print("peregrine: " ++ format ++ "\n", args),
+        .info => if (comptime std.mem.startsWith(u8, format, "prewarm") or std.mem.startsWith(u8, format, "trace:")) std.debug.print(format ++ "\n", args),
+        .debug => {},
+    }
 }

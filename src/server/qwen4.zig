@@ -28,6 +28,7 @@ const systemone = @import("../systemone.zig");
 const DecisionCache = @import("decision_cache.zig");
 
 const batch = @import("qwen4_batch.zig");
+const Status = @import("status.zig");
 const Disk = @import("qwen4_disk.zig");
 const Spec = @import("../model/qwen4/spec.zig").Spec;
 pub const Sink = batch.Sink;
@@ -69,6 +70,7 @@ pub const Options = struct {
 };
 
 const Context = struct {
+    status: Status = undefined, // initialized before accepting clients
     io: Io,
     gpa: std.mem.Allocator,
     engine: batch.Engine,
@@ -176,7 +178,7 @@ test "Qwen4 sizes even the shortest cache entries and checks overrides before mu
 }
 
 /// Serves the checkpoint in `repo` until the process exits.
-pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const safetensors.Repository, host: []const u8, port: u16, options: Options) !void {
+pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const safetensors.Repository, listener: *net.Server, options: Options) !void {
     if (options.max_total_tokens > max_context_tokens) return error.ContextTooLarge;
     try inventory.validate(repo);
     var device = try metal.Device.create();
@@ -187,6 +189,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     defer library.destroy();
     var w = try weights.Weights.upload(gpa, &device, &queue, repo);
     defer w.deinit(gpa);
+    std.debug.print("Preparing Metal kernels and the tokenizer…\n", .{});
     var model = try qwen4.Model.init(&device, library, &w, repo, std.math.cast(u32, options.max_total_tokens) orelse return error.SequenceTooLong);
     defer model.deinit();
     log.info("Qwen4 decode lookup: {s}", .{if (model.resident != null) "GPU" else "CPU"});
@@ -211,6 +214,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
             log.warn("DFlash2 needs native M5 Ultra GPU lookup. Continuing with regular decoding.", .{});
             break :blk null;
         }
+        std.debug.print("Checking the DFlash2 draft…\n", .{});
         const prior = device.memory.current;
         const engine = Spec.create(gpa, io, &model, &device, &queue, library, path, tok.id_to_token) catch |err| switch (err) {
             error.BufferCreateFailed => {
@@ -306,15 +310,29 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         ctx.engine.cache.disk = &disk.?;
         log.info("Qwen4 SSD prefix cache enabled, up to {d} GiB of evictions", .{options.prefix_cache_disk_bytes >> 30});
     }
-    const address = try net.IpAddress.parse(host, port);
-    var server = try address.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
     const worker = try ctx.engine.start();
     defer ctx.engine.shutdown(worker);
     log.info("Qwen4 decode batch limit: {d}", .{ctx.engine.limit()});
-    log.info("listening on http://{s}:{d} (max_total_tokens={d}, max_new_tokens={d})", .{ host, port, options.max_total_tokens, options.max_new_tokens });
+    const calibrated = ctx.decision_format == .yev;
+    const name: []const u8 = if (!calibrated) "Qwen4-35B-A3B (4-bit)" else if (std.mem.startsWith(u8, std.fs.path.basename(model_dir), "yev3")) "yev3-35B-A3B (4-bit)" else "Qwen4 (yev calibration)";
+    ctx.status = try Status.start(listener, .{
+        .model = api_response.served.id,
+        .name = name,
+        .max_total_tokens = options.max_total_tokens,
+        .default_new_tokens = options.default_new_tokens,
+        .max_new_tokens = options.max_new_tokens,
+        .batch_limit = ctx.engine.limit(),
+        .max_active_connections = options.max_active_connections,
+        .lookup = if (model.resident != null) "GPU" else "CPU",
+        .draft = if (spec != null) "DFlash2" else "off",
+        .systemone = if (calibrated) "yev" else "plain",
+        .prefix_cache_tokens = if (budget >= snapshot_step) budget else 0,
+        .prefix_cache_disk_bytes = if (disk != null) options.prefix_cache_disk_bytes else 0,
+        .metal_bytes_at_start = device.memory.current,
+        .metal_budget_bytes = working,
+    });
     while (true) {
-        const stream = server.accept(io) catch |e| {
+        const stream = listener.accept(io) catch |e| {
             log.warn("accept failed: {}", .{e});
             continue;
         };
@@ -364,6 +382,7 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
     if (req.head.method == .OPTIONS) return api_error.respondOptions(req);
     const model_prefix = "/v1/models/";
     if (req.head.method == .GET) {
+        if (try ctx.status.serveGet(gpa, req, path)) return;
         if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/health")) {
             return req.respond(health_body, .{ .keep_alive = true, .extra_headers = &health_headers });
         }
@@ -398,6 +417,8 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
         else => return e,
     };
     defer gpa.free(body);
+    ctx.status.begin(decision);
+    defer ctx.status.end();
     if (decision) {
         var request = systemone.parse(gpa, body, api_response.isServedModelId, ctx.specials, ctx.decision_format) catch |e| {
             return errors.respondRequestError(gpa, req, ctx.caps(), e);

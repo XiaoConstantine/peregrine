@@ -12,6 +12,7 @@ const metal = @import("runtime/metal.zig");
 const runtime_time = @import("runtime/time.zig");
 const config = @import("model/config.zig");
 const safetensors = @import("model/safetensors.zig");
+const Status = @import("server/status.zig");
 const qwen4_server = @import("server/qwen4.zig");
 const model_mod = @import("model/model.zig");
 const mtp_mod = @import("model/mtp.zig");
@@ -128,6 +129,7 @@ fn modelIdFromPath(path: []const u8) ?[]const u8 {
 }
 
 const Context = struct {
+    status: Status = undefined, // initialized after prewarm, before accepting clients
     io: Io,
     request_gpa: std.mem.Allocator,
     device: *metal.Device,
@@ -174,10 +176,13 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         if (kind != .qwen4_35b_a3b or options.mtp_dir != null) return error.IncompatibleDraftModel;
         if (!std.fs.path.isAbsolute(path)) return error.DraftRequiresAbsolutePath;
     }
+    var listener = try Status.reserve(host, port);
+    defer listener.deinit(io);
     log.info("loading {s}", .{model_dir});
+    std.debug.print("Loading {s} weights…\n", .{if (kind == .qwen35_9b) "Qwen3.5" else "Qwen4"});
     var repo = try safetensors.Repository.open(gpa, io, model_dir);
     defer repo.deinit();
-    if (kind == .qwen4_35b_a3b) return qwen4_server.run(gpa, io, model_dir, &repo, host, port, .{
+    if (kind == .qwen4_35b_a3b) return qwen4_server.run(gpa, io, model_dir, &repo, &listener, .{
         .max_total_tokens = max_total,
         .default_new_tokens = options.default_new_tokens,
         .max_new_tokens = options.max_new_tokens,
@@ -265,16 +270,23 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     if (prefix_persist_state) |state| {
         prefix_persist.saveAfterPrewarm(io, &ctx.prefix_cache, state, prewarm_computed_tokens);
     }
-    const address = try net.IpAddress.parse(host, port);
-    var server = try address.listen(io, .{ .reuse_address = true });
-    defer server.close(io);
-    log.info(
-        "listening on http://{s}:{d} (max_total_tokens={d}, default_new_tokens={d}, max_new_tokens={d}, prefix_cache_tokens={d}, prefill_chunk_tokens={d}, prefill_chunk_group_size={d}, max_active_connections={d}, socket_timeout_s={d})",
-        .{ host, port, ctx.max_total, ctx.default_new, ctx.max_new_cap, ctx.prefix_cache.max_tokens, ctx.prefill_chunk_tokens, ctx.prefill_chunk_group_size, options.max_active_connections, options.socket_timeout_seconds },
-    );
+    ctx.status = try Status.start(&listener, .{
+        .model = api_response.served.id,
+        .name = "Qwen3.5-9B (4-bit)",
+        .max_total_tokens = max_total,
+        .default_new_tokens = options.default_new_tokens,
+        .max_new_tokens = options.max_new_tokens,
+        .batch_limit = 1,
+        .max_active_connections = options.max_active_connections,
+        .lookup = "GPU",
+        .draft = if (mtp != null) "MTP" else "off",
+        .prefix_cache_tokens = ctx.prefix_cache.max_tokens,
+        .metal_bytes_at_start = device.memory.current,
+        .metal_budget_bytes = device.recommendedWorkingSet(),
+    });
 
     while (true) {
-        const stream = server.accept(io) catch |e| {
+        const stream = listener.accept(io) catch |e| {
             std.log.warn("accept failed: {}", .{e});
             continue;
         };
@@ -371,10 +383,13 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context) !void {
     const body = try readLimitedBody(req, ctx) orelse return;
     defer ctx.request_gpa.free(body);
 
+    if (route == .chat) ctx.status.begin(false);
+    defer if (route == .chat) ctx.status.end();
     try servePost(req, ctx, route, body);
 }
 
 fn serveGet(req: *http.Server.Request, ctx: *Context, path: []const u8) !void {
+    if (try ctx.status.serveGet(ctx.request_gpa, req, path)) return;
     if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/health")) {
         try req.respond(health_body, .{ .keep_alive = true, .extra_headers = &health_headers });
     } else if (std.mem.eql(u8, path, "/v1/me")) {

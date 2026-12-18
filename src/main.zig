@@ -4,7 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const peregrine = @import("peregrine");
 
-pub const std_options: std.Options = .{ .log_level = .info };
+pub const std_options: std.Options = .{ .log_level = .info, .logFn = cli.log };
 
 const cli = @import("cli.zig");
 
@@ -18,6 +18,7 @@ const agent_optimized_prefill_chunk_group_size: usize = peregrine.model.DEFAULT_
 
 const ServeArgs = struct {
     model_dir: []const u8,
+    verbose: bool = false,
     host: []const u8 = default_host,
     port: u16 = default_port,
     options: peregrine.server.Options = .{},
@@ -80,6 +81,8 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
         problem.* = .{ .flag = argv[i] };
         if (std.mem.eql(u8, argv[i], "--agent-optimized")) {
             agent_optimized = true;
+        } else if (cli.eq(argv[i], "--verbose")) {
+            out.verbose = true;
         } else if (std.mem.eql(u8, argv[i], "--host")) {
             out.host = try nextArg(argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--port")) {
@@ -139,7 +142,6 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
         return error.Usage;
     }
     if (cli.eq(out.host, "localhost")) out.host = default_host;
-    if (out.port == 0) return problem.fail("--port must be between 1 and 65535");
     _ = Io.net.IpAddress.parse(out.host, out.port) catch return problem.fail("--host needs an IP address or localhost");
     return out;
 }
@@ -306,6 +308,7 @@ pub fn main(init: std.process.Init) !void {
     if (cli.eq(argv[1], "serve")) {
         for (argv[2..]) |arg| if (cli.help(arg)) return out.writeStreamingAll(io, cli.serve);
         var sv = parseServeArgs(argv, &problem) catch problem.exit("serve");
+        cli.verbose = sv.verbose;
         sv.model_dir = directory(io, arena, "model", sv.model_dir);
         if (sv.options.dflash_dir) |path| sv.options.dflash_dir = directory(io, arena, "DFlash2", path);
         if (sv.options.mtp_dir) |path| sv.options.mtp_dir = directory(io, arena, "MTP", path);
