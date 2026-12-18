@@ -99,8 +99,14 @@ GET  /v1/prefix/status
 
 ```text
 POST /v1/chat/completions
+POST /v1/responses
+POST /v1/responses/input_tokens
+POST /v1/messages
+POST /v1/messages/count_tokens
 POST /v1/prefix/warmup
 ```
+
+See [Agent APIs](agent-apis.md) for mu, streaming and tool replay.
 
 ### Metrics and dashboard
 

@@ -15,6 +15,7 @@ The [launcher](cli.md) sets up Zig 0.16.0 and the Metal toolchain, builds
 of `mlx-community/Qwen4-35B-A3B-4bit-text` (about 31 GB). At **Ready**, open
 `http://127.0.0.1:8080/chat` or use `http://127.0.0.1:8080/v1` with model
 `qwen4-35b-a3b-4bit`. The default context is 131,072 tokens including output.
+For mu with continuity, use [Responses or Messages](agent-apis.md#connect-mu).
 Use `--max-context 1M` for the full context if memory allows.
 
 To prepare without serving, run `./peregrine setup --model qwen4`.

@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Exercise mu's real continuity and read tool on a local Peregrine server."""
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
+
+
+def get(port, path):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        assert response.status == 200, response.status
+        return json.load(response)
+    finally:
+        conn.close()
+
+
+def check(mu, port, api, model, output_limit):
+    with tempfile.TemporaryDirectory(prefix="peregrine-mu-") as tmp:
+        home = Path(tmp).resolve()
+        workspace = home / "work"
+        workspace.mkdir()
+        (home / ".mu").mkdir()
+        config = home / ".mu" / "models.json"
+        config.write_text(json.dumps({"providers": {"peregrine": {
+            "name": "Peregrine", "baseUrl": f"http://127.0.0.1:{port}/v1",
+            "api": api, "apiKey": "local",
+            "models": [{"id": model["id"], "name": model["id"],
+                        "contextWindow": model["max_model_len"], "maxTokens": output_limit}],
+        }}}))
+        config.chmod(0o600)
+        # Print mode uses an in-process session. Pass no real home, credentials,
+        # session IDs or terminal input to the subprocess.
+        env = dict(PATH=os.environ["PATH"], HOME=str(home), TMPDIR=str(home), LANG="en_US.UTF-8")
+        cmd = [mu, "-p", "-output-format", "json", "-provider", "peregrine", "-model", model["id"],
+               "-probe-local=false", "-no-bash", "-continuity=true", "-workspace", workspace]
+
+        def turn(flag, prompt):
+            p = subprocess.run([*cmd, flag, prompt], cwd=workspace, stdin=subprocess.DEVNULL,
+                               capture_output=True, env=env, timeout=120, text=True)
+            if p.returncode:
+                raise RuntimeError(f"{api} {flag} failed ({p.returncode})\n{p.stderr[-900:]}")
+            return json.loads(p.stdout)["messages"]
+
+        def text(message):
+            return "".join(part["Text"] for part in message["Content"])
+
+        def read_once(flag, name, label):
+            code = secrets.token_hex(4)
+            path = workspace / name
+            path.write_text(f"{label} code: {code}\n")
+            history = turn(flag, f"Read the first line of {name} using the read tool once "
+                                 f"(path {name}, offset 1, limit 1). Reply with the complete line, then stop.")
+            path.unlink()
+            assert history[-1]["Role"] == "assistant" and code in text(history[-1]), (name, text(history[-1])[:180])
+            return code
+
+        first = read_once("-new", "note.txt", "First")
+        second = read_once("-continue", "next.txt", "Second")
+        resumed = turn("-continue", "Without calling tools, repeat the two file contents from your previous replies. "
+                                    "First the line from note.txt, then the line from next.txt.")
+        final = text(resumed[-1])
+        assert first in final and second in final and final.index(first) < final.index(second), (first, second, final[:180])
+        calls = [c for m in resumed for c in m.get("ToolCalls") or []]
+        results = [r for m in resumed for r in m.get("ToolResults") or []]
+        assert len({c["ID"] for c in calls}) == len(calls) == len(results) == 2
+        by_id = {r["CallID"]: r for r in results}
+        for call, name, code in zip(calls, ["note.txt", "next.txt"], [first, second]):
+            assert call["Name"] == "read" and Path(call["Arguments"]["path"]).name == name
+            assert call["ID"] and call["ID"] in by_id
+            result = by_id[call["ID"]]
+            assert not result["IsError"] and code in text(result), (name, text(result)[:180])
+        if api == "openai-responses":
+            assert all(m.get("ProviderData") for m in resumed if m["Role"] == "assistant")
+        print(f"PASS {model['id']} {api} with continuity, three turns and {len(calls)} verified tool calls")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--mu", type=Path, default=Path("../mu/mu"))
+    parser.add_argument("--api", choices=("openai-responses", "anthropic-messages"))
+    args = parser.parse_args()
+    model = get(args.port, "/v1/models")["data"][0]
+    settings = get(args.port, "/status")["settings"]
+    assert model["id"] == settings["model"]
+    for api in [args.api] if args.api else ["openai-responses", "anthropic-messages"]:
+        check(args.mu.resolve(strict=True), args.port, api, model, settings["max_new_tokens"])

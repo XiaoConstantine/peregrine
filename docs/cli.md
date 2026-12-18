@@ -56,6 +56,12 @@ requires one. The server has no authentication. Keep the default
 - **Ctrl+C** in the server terminal stops the process. Restart it to change
   the model or pick up a new build.
 
+## Connect mu
+
+Use [Responses or Messages](agent-apis.md#connect-mu) for multi-turn
+sessions with continuity and tool calls. Both use the model and context
+shown by `./peregrine status`.
+
 ## Connect Pi
 
 In a second terminal, with Pi already on your `PATH`, run
@@ -135,6 +141,9 @@ Decisions generate no tokens, so their first-token and decode rates are `null`
 and they do not affect chat averages or chat cache hit rates.
 
 ## HTTP checks
+
+The chat counters include Chat Completions, Responses and Messages.
+Token counting requests do not affect them.
 
 `GET /ready` returns `{"ready":true}` after startup. `/status` returns JSON
 settings and request counters. Token totals include completed generations and count cached input

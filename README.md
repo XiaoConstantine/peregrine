@@ -1,7 +1,8 @@
 # Peregrine
 
 Run Qwen locally on Apple Silicon with Zig and Metal. Chat in your browser,
-connect Pi, or use the OpenAI-compatible chat API.
+connect [mu](docs/agent-apis.md#connect-mu) or [Pi](docs/cli.md#connect-pi),
+or use [OpenAI Responses or Anthropic Messages](docs/agent-apis.md).
 
 ## Quick start
 
@@ -99,6 +100,7 @@ curl -sS http://127.0.0.1:8080/v1/systemone \
 | Available on | GET | POST |
 | --- | --- | --- |
 | All models | `/chat`, `/health`, `/ready`, `/status`, `/v1/models`, `/v1/models/{id}` | `/v1/chat/completions` (JSON or SSE) |
+| [All models · agents](docs/agent-apis.md) | — | `/v1/responses`, `/v1/messages` (JSON or SSE), `/v1/responses/input_tokens`, `/v1/messages/count_tokens` |
 | [All models · metrics](docs/cli.md#dashboard) | `/dashboard`, `/metrics` (Prometheus), `/v1/metrics` and `/v1/metrics/history` (JSON) | — |
 | Qwen4 and yev3 | — | `/v1/systemone` |
 | Qwen3.5 | `/v1/me`, `/v1/prefix/status` | `/v1/prefix/warmup` |
