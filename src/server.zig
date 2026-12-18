@@ -505,9 +505,10 @@ fn handleChat(req: *http.Server.Request, ctx: *Context, body: []const u8, ep: ap
 
     ctx.status.chatUsage(c.prompt_tokens, c.completion_tokens);
     if (ep == .chat) return api_response.respondChatJson(gpa, req, c, !params.thinking_disabled, params.response_format_validation);
-    var assistant = try api_response.parseAssistantOutputOrContent(gpa, c.text, !params.thinking_disabled);
-    defer assistant.deinit(gpa);
-    return api_response.respondJsonOutput(gpa, req, &params, c, assistant);
+    return api_response.respondAgentJson(gpa, req, &params, c) catch |e| switch (e) {
+        error.InvalidToolCall => return errors.respondGenError(gpa, req, tokenCaps(ctx), ep, e),
+        else => return e,
+    };
 }
 
 fn handlePrefixWarmup(req: *http.Server.Request, ctx: *Context, body: []const u8) !void {
@@ -738,7 +739,13 @@ fn respondChatSseStreaming(
     try api_response.flushSse(&stream);
 
     const expose_reasoning = !params.thinking_disabled;
-    var sink: api_response.ChatTokenSink = .{ .gpa = gpa, .tok = ctx.tok, .stream = &stream, .metadata = metadata, .stop_sequences = params.stop, .expose_reasoning = expose_reasoning };
+    var sink: api_response.ChatTokenSink = .{
+        .gpa = gpa,
+        .destination = .{ .live = .{ .tok = ctx.tok, .stream = &stream, .metadata = metadata } },
+        .stop_sequences = params.stop,
+        .expose_reasoning = expose_reasoning,
+        .recognize_tools = params.recognize_tools,
+    };
     defer sink.deinit();
     const result = generateWithStaticPrefixCache(ctx, ids, params, gen, .{
         .context = &sink,
@@ -799,8 +806,6 @@ fn finishChatSse(
         .stop_sequence = stopped.sequence,
         .hit_max = generated.len == effective_max_new and !stopped.stopped and !stopped_by_token_sequence,
     };
-    var assistant = try api_response.parseAssistantOutputOrContent(gpa, stopped.text, !params.thinking_disabled);
-    defer assistant.deinit(gpa);
     try sink.flushFinal();
     if (ctx.trace_prefill) {
         log.info(
@@ -808,19 +813,22 @@ fn finishChatSse(
             .{ sink.emitted_len, sink.pending_bytes.items.len, sink.assistant_bytes.items.len },
         );
     }
-    if (assistant.reasoning_content) |reasoning| {
-        if (sink.reasoning_emitted_len < reasoning.len) {
-            try api_response.writeSseReasoning(gpa, stream, metadata, reasoning[sink.reasoning_emitted_len..]);
+    var reason = api_response.finishReason(c);
+    if (params.endpoint == .chat) {
+        var assistant = try api_response.parseAssistantOutputOrContent(gpa, stopped.text, !params.thinking_disabled);
+        defer assistant.deinit(gpa);
+        if (assistant.reasoning_content) |reasoning| {
+            if (sink.reasoning_emitted_len < reasoning.len) {
+                try api_response.writeSseReasoning(gpa, stream, metadata, reasoning[sink.reasoning_emitted_len..]);
+            }
         }
-    }
-    if (assistant.tool_call) |call| {
-        if (!sink.emitted_tool_call) try api_response.writeSseToolCall(gpa, stream, metadata, call, 0);
-    } else {
-        if (!sink.stop_seen and sink.emitted_len < assistant.content.len) {
+        if (assistant.tool_call) |call| {
+            if (!sink.emitted_tool_call) try api_response.writeSseToolCall(gpa, stream, metadata, call, 0);
+            reason = "tool_calls";
+        } else if (!sink.stop_seen and sink.emitted_len < assistant.content.len) {
             try api_response.writeSseContent(gpa, stream, metadata, assistant.content[sink.emitted_len..]);
         }
     }
-    const reason = if (assistant.tool_call != null) "tool_calls" else api_response.finishReason(c);
     try api_response.writeSseFinish(gpa, stream, metadata, reason, c, params.stream_include_usage);
     ctx.status.chatUsage(c.prompt_tokens, c.completion_tokens);
     try api_response.writeSseDone(stream, metadata);

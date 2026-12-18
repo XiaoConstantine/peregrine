@@ -184,24 +184,41 @@ pub const AssistantOutput = struct {
 
 pub const ChatTokenSink = struct {
     gpa: std.mem.Allocator,
-    tok: *const Tokenizer,
-    stream: *http.BodyWriter,
-    metadata: *Stream,
+    destination: union(enum) {
+        live: struct { tok: *const Tokenizer, stream: *http.BodyWriter, metadata: *Stream },
+        collected: struct {
+            content: std.ArrayList(u8) = .empty,
+            reasoning: std.ArrayList(u8) = .empty,
+            calls: std.ArrayList(ToolCall) = .empty,
+        },
+    },
     emitted_len: usize = 0,
     reasoning_emitted_len: usize = 0,
     stop_sequences: []const []const u8 = &.{},
     stop_seen: bool = false,
     expose_reasoning: bool = false,
+    recognize_tools: bool = true,
     consumed_token_count: usize = 0,
     emitted_tool_call: bool = false,
     assistant_state: AssistantStreamState = .visible,
-    after_thought: bool = false,
+    after_block: bool = false,
     pending_bytes: std.ArrayList(u8) = .empty,
     assistant_bytes: std.ArrayList(u8) = .empty,
     tool_call_bytes: std.ArrayList(u8) = .empty,
     tool_call_count: usize = 0,
 
+    fn agent(self: *const ChatTokenSink) bool {
+        return self.destination == .collected or self.destination.live.metadata.* != .chat;
+    }
+
     pub fn deinit(self: *ChatTokenSink) void {
+        if (self.destination == .collected) {
+            const out = &self.destination.collected;
+            for (out.calls.items) |*call| call.deinit(self.gpa);
+            out.calls.deinit(self.gpa);
+            out.content.deinit(self.gpa);
+            out.reasoning.deinit(self.gpa);
+        }
         self.tool_call_bytes.deinit(self.gpa);
         self.assistant_bytes.deinit(self.gpa);
         self.pending_bytes.deinit(self.gpa);
@@ -212,7 +229,7 @@ pub const ChatTokenSink = struct {
         const self: *ChatTokenSink = @ptrCast(@alignCast(context));
         if (self.stop_seen) return;
         if (generated_ids.len < self.consumed_token_count) return error.InvalidGeneratedPrefix;
-        const decoded = try self.tok.decode(self.gpa, generated_ids[self.consumed_token_count..]);
+        const decoded = try self.destination.live.tok.decode(self.gpa, generated_ids[self.consumed_token_count..]);
         defer self.gpa.free(decoded);
         try self.pending_bytes.appendSlice(self.gpa, decoded);
         self.consumed_token_count = generated_ids.len;
@@ -229,13 +246,14 @@ pub const ChatTokenSink = struct {
         const self: *ChatTokenSink = @ptrCast(@alignCast(context));
         _ = done;
         _ = total;
-        try writeSseKeepalive(self.gpa, self.stream, self.metadata);
-        try flushSse(self.stream);
+        const live = self.destination.live;
+        try writeSseKeepalive(self.gpa, live.stream, live.metadata);
+        try flushSse(live.stream);
     }
 
     pub fn flushFinal(self: *ChatTokenSink) !void {
         if (!self.stop_seen) {
-            const emit_len = utf8_prefix.prefixLenIncludingFirstInvalidByte(self.pending_bytes.items);
+            const emit_len = if (self.agent()) self.pending_bytes.items.len else utf8_prefix.prefixLenIncludingFirstInvalidByte(self.pending_bytes.items);
             if (emit_len > 0) {
                 try self.emitDelta(self.pending_bytes.items[0..emit_len]);
                 self.discardPendingPrefix(emit_len);
@@ -251,26 +269,42 @@ pub const ChatTokenSink = struct {
 
     fn emitVisibleDelta(self: *ChatTokenSink, delta: []const u8) !void {
         if (delta.len == 0) return;
-        try writeSseContent(self.gpa, self.stream, self.metadata, delta);
-        try flushSse(self.stream);
+        switch (self.destination) {
+            .live => |live| {
+                try writeSseContent(self.gpa, live.stream, live.metadata, delta);
+                try flushSse(live.stream);
+            },
+            .collected => |*out| try out.content.appendSlice(self.gpa, delta),
+        }
         self.emitted_len += delta.len;
     }
 
     fn emitReasoningDelta(self: *ChatTokenSink, delta: []const u8) !void {
-        if (delta.len == 0) return;
-        if (self.expose_reasoning) {
-            try writeSseReasoning(self.gpa, self.stream, self.metadata, delta);
-            try flushSse(self.stream);
-            self.reasoning_emitted_len += delta.len;
+        if (delta.len == 0 or !self.expose_reasoning) return;
+        switch (self.destination) {
+            .live => |live| {
+                try writeSseReasoning(self.gpa, live.stream, live.metadata, delta);
+                try flushSse(live.stream);
+            },
+            .collected => |*out| try out.reasoning.appendSlice(self.gpa, delta),
         }
+        self.reasoning_emitted_len += delta.len;
     }
 
     fn emitToolCall(self: *ChatTokenSink, body: []const u8) !void {
         const index = self.tool_call_count;
         var call = try parseToolCallBlock(self.gpa, body, index);
-        defer call.deinit(self.gpa);
-        try writeSseToolCall(self.gpa, self.stream, self.metadata, call, index);
-        try flushSse(self.stream);
+        switch (self.destination) {
+            .live => |live| {
+                defer call.deinit(self.gpa);
+                try writeSseToolCall(self.gpa, live.stream, live.metadata, call, index);
+                try flushSse(live.stream);
+            },
+            .collected => |*out| {
+                errdefer call.deinit(self.gpa);
+                try out.calls.append(self.gpa, call);
+            },
+        }
         self.tool_call_count += 1;
         self.emitted_tool_call = true;
     }
@@ -279,17 +313,17 @@ pub const ChatTokenSink = struct {
         while (true) {
             switch (self.assistant_state) {
                 .visible => {
-                    // Qwen3.5 separates a thought and its answer with blank
-                    // lines. Match the JSON parser across delta boundaries.
+                    // Qwen3.5 separates thoughts, calls and answers with
+                    // blank lines. Do not replay them as extra messages.
                     // Keep the historical chat stream byte-for-byte intact.
-                    if (self.after_thought) {
+                    if (self.after_block) {
                         const rest = trimLeadingAscii(self.assistant_bytes.items);
                         self.discardAssistantPrefix(self.assistant_bytes.items.len - rest.len);
                         if (rest.len == 0) return;
-                        self.after_thought = false;
+                        self.after_block = false;
                     }
-                    const marker = nextAssistantMarker(self.assistant_bytes.items) orelse {
-                        const hold_len = if (final) 0 else controlMarkerSuffixLen(self.assistant_bytes.items);
+                    const marker = nextAssistantMarker(self.assistant_bytes.items, self.recognize_tools) orelse {
+                        const hold_len = if (final) 0 else controlMarkerSuffixLen(self.assistant_bytes.items, self.recognize_tools);
                         const emit_len = self.assistant_bytes.items.len - hold_len;
                         if (emit_len > 0) {
                             try self.emitVisibleDelta(self.assistant_bytes.items[0..emit_len]);
@@ -305,22 +339,22 @@ pub const ChatTokenSink = struct {
                 },
                 .reasoning => {
                     const close = "</think>";
-                    const agent = self.metadata.* != .chat;
-                    if (agent and self.reasoning_emitted_len == 0) {
+                    const trim = self.agent();
+                    if (trim and self.reasoning_emitted_len == 0) {
                         const rest = std.mem.trimStart(u8, self.assistant_bytes.items, "\r\n");
                         self.discardAssistantPrefix(self.assistant_bytes.items.len - rest.len);
                     }
                     if (std.mem.indexOf(u8, self.assistant_bytes.items, close)) |index| {
                         const part = self.assistant_bytes.items[0..index];
-                        try self.emitReasoningDelta(if (agent) std.mem.trimEnd(u8, part, "\r\n") else part);
+                        try self.emitReasoningDelta(if (trim) std.mem.trimEnd(u8, part, "\r\n") else part);
                         self.discardAssistantPrefix(index + close.len);
                         self.assistant_state = .visible;
-                        self.after_thought = agent;
+                        self.after_block = trim;
                         continue;
                     }
                     const hold_len = if (final) 0 else suffixPrefixLen(self.assistant_bytes.items, close);
                     const part = self.assistant_bytes.items[0 .. self.assistant_bytes.items.len - hold_len];
-                    const emit_len = if (agent) std.mem.trimEnd(u8, part, "\r\n").len else part.len;
+                    const emit_len = if (trim) std.mem.trimEnd(u8, part, "\r\n").len else part.len;
                     if (emit_len > 0) {
                         try self.emitReasoningDelta(self.assistant_bytes.items[0..emit_len]);
                         self.discardAssistantPrefix(emit_len);
@@ -343,6 +377,7 @@ pub const ChatTokenSink = struct {
                     try self.emitToolCall(self.tool_call_bytes.items[0..index]);
                     self.tool_call_bytes.clearRetainingCapacity();
                     self.assistant_state = .visible;
+                    self.after_block = self.agent();
                 },
             }
         }
@@ -360,6 +395,26 @@ pub const ChatTokenSink = struct {
         self.assistant_bytes.items.len = remaining_len;
     }
 };
+
+/// Qwen3.5 chat JSON historically keeps the first tool call. Agent JSON
+/// needs all of them, in the same order as the streaming reader.
+pub fn respondAgentJson(gpa: std.mem.Allocator, req: *http.Server.Request, params: *const ChatParams, c: Completion) !void {
+    var sink: ChatTokenSink = .{
+        .gpa = gpa,
+        .destination = .{ .collected = .{} },
+        .expose_reasoning = !params.thinking_disabled,
+        .recognize_tools = params.recognize_tools,
+    };
+    defer sink.deinit();
+    try sink.assistant_bytes.appendSlice(gpa, c.text);
+    try sink.processAssistantBytes(true);
+    const out = sink.destination.collected;
+    try respondJsonOutput(gpa, req, params, c, .{
+        .content = out.content.items,
+        .reasoning_content = if (params.thinking_disabled) null else out.reasoning.items,
+        .tool_calls = out.calls.items,
+    });
+}
 
 pub fn respondChatJson(
     gpa: std.mem.Allocator,
@@ -775,9 +830,9 @@ const AssistantMarker = struct {
     state: AssistantStreamState,
 };
 
-fn nextAssistantMarker(text: []const u8) ?AssistantMarker {
+fn nextAssistantMarker(text: []const u8, recognize_tools: bool) ?AssistantMarker {
     const think = std.mem.indexOf(u8, text, "<think>");
-    const tool = std.mem.indexOf(u8, text, "<tool_call>");
+    const tool = if (recognize_tools) std.mem.indexOf(u8, text, "<tool_call>") else null;
     if (think == null and tool == null) return null;
     if (tool == null or (think != null and think.? <= tool.?)) {
         return .{ .index = think.?, .text = "<think>", .state = .reasoning };
@@ -802,13 +857,13 @@ fn fallbackAssistantOutput(raw: []const u8, expose_reasoning: bool) AssistantOut
 }
 
 fn firstControlMarkerIndex(text: []const u8) ?usize {
-    return if (nextAssistantMarker(text)) |marker| marker.index else null;
+    return if (nextAssistantMarker(text, true)) |marker| marker.index else null;
 }
 
-fn controlMarkerSuffixLen(text: []const u8) usize {
+fn controlMarkerSuffixLen(text: []const u8, recognize_tools: bool) usize {
     return @max(
         suffixPrefixLen(text, "<think>"),
-        suffixPrefixLen(text, "<tool_call>"),
+        if (recognize_tools) suffixPrefixLen(text, "<tool_call>") else 0,
     );
 }
 
@@ -949,4 +1004,54 @@ test "buildChatJson emits valid tool call response JSON" {
     const choices = root.get("choices").?.array;
     const choice = choices.items[0].object;
     try std.testing.expectEqualStrings("tool_calls", choice.get("finish_reason").?.string);
+}
+
+test "Qwen3.5 agent output keeps parallel calls and ignores an unfinished one" {
+    const raw =
+        \\<think>
+        \\work
+        \\</think>
+        \\
+        \\<tool_call>
+        \\<function=read>
+        \\<parameter=path>
+        \\a.txt
+        \\</parameter>
+        \\</function>
+        \\</tool_call>
+        \\<tool_call>
+        \\<function=read>
+        \\<parameter=path>
+        \\b.txt
+        \\</parameter>
+        \\</function>
+        \\</tool_call>
+        \\<tool_call><function=read><parameter=path>incomplete
+    ;
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 1, 3, raw.len }) |size| {
+        var sink: ChatTokenSink = .{ .gpa = gpa, .destination = .{ .collected = .{} }, .expose_reasoning = true };
+        defer sink.deinit();
+        var cursor: usize = 0;
+        while (cursor < raw.len) : (cursor += size) {
+            try sink.emitDelta(raw[cursor..@min(cursor + size, raw.len)]);
+        }
+        try sink.flushFinal();
+        const out = sink.destination.collected;
+        try std.testing.expectEqualStrings("work", out.reasoning.items);
+        try std.testing.expectEqualStrings("", out.content.items);
+        try std.testing.expectEqual(2, out.calls.items.len);
+        try std.testing.expectEqualStrings("{\"path\":\"a.txt\"}", out.calls.items[0].arguments_json);
+        try std.testing.expectEqualStrings("{\"path\":\"b.txt\"}", out.calls.items[1].arguments_json);
+    }
+}
+
+test "Qwen3.5 treats quoted tool markup as text without offered functions" {
+    const example = "<tool_call><function=read>\n</function></tool_call>";
+    var sink: ChatTokenSink = .{ .gpa = std.testing.allocator, .destination = .{ .collected = .{} }, .recognize_tools = false };
+    defer sink.deinit();
+    try sink.emitDelta(example);
+    try sink.flushFinal();
+    try std.testing.expectEqualStrings(example, sink.destination.collected.content.items);
+    try std.testing.expectEqual(0, sink.tool_call_count);
 }

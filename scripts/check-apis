@@ -33,7 +33,7 @@ def request(path, data=None, status=200):
 
 def counted(path, payload):
     def counters():
-        return request("/status")["requests"], request("/v1/metrics")["requests_total"]
+        return request("/status")["requests"]["chat"], request("/v1/metrics")["requests_total"]
     before = counters()
     reply = request(path, payload)
     assert before == counters(), "token count changed generation counters"
@@ -70,7 +70,7 @@ def responses(payload):
             assert a["call_id"] != b["call_id"]
             assert a["name"] == b["name"] == "read"
             assert a["arguments"] == b["arguments"] == deltas[b["id"]]
-            assert json.loads(a["arguments"]) == {"path": "notes.txt"}
+            assert isinstance(json.loads(a["arguments"]), dict)
         else:
             assert a["content"] == b["content"]
             assert "".join(p["text"] for p in b["content"]) == deltas[b["id"]]
@@ -99,6 +99,7 @@ def check_responses(model):
     user = dict(role="user", content=[dict(type="input_text", text=USE_TOOL)])
     result = responses(dict(base, input=[user], tools=tools))
     call, = [x for x in result["output"] if x["type"] == "function_call"]
+    assert json.loads(call["arguments"]) == {"path": "notes.txt"}
     history = [user, *result["output"], dict(type="function_call_output", call_id=call["call_id"], output="A blue bird.")]
     responses(dict(base, input=history, tools=tools))
     for invalid in [dict(previous_response_id="unknown"), dict(store=True),
@@ -189,6 +190,97 @@ def check_messages(model):
     print("PASS Messages JSON, block events, counts, replay, custom stops, limits and errors")
 
 
+def check_engine(settings):
+    # The same rendered prompt must cross the API boundary unchanged. No
+    # content, tool arguments or call IDs belong in the dashboard history.
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from time import monotonic, sleep
+
+    chat = "/v1/chat/completions"
+    resp = "/v1/responses"
+    msg = "/v1/messages"
+
+    def generate(path, prompt, limit=64):
+        if path == resp:
+            r = request(path, dict(input=prompt, max_output_tokens=limit))
+            value = "".join(p["text"] for x in r["output"] if x["type"] == "message" for p in x["content"])
+        else:
+            r = request(path, dict(messages=[dict(role="user", content=prompt)], max_tokens=limit))
+            if path == chat:
+                u = r["usage"]
+                return r["choices"][0]["message"]["content"], u["prompt_tokens"], u["completion_tokens"]
+            value = "".join(x["text"] for x in r["content"] if x["type"] == "text")
+        return value, r["usage"]["input_tokens"], r["usage"]["output_tokens"]
+
+    def since(start, count):
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            history = request("/v1/metrics/history")["records"]
+            assert "quail-marker" not in str(history)
+            rows = [r for r in history if r["request_id"] > start and r["ok"]]
+            if len(rows) >= count:
+                return rows
+            sleep(.02)
+        raise RuntimeError("timed out waiting for request metrics")
+
+    if settings["max_total_tokens"] >= 4096 and settings["prefix_cache_tokens"] >= 4096:
+        prompt = "quail-marker " + "one two three four five six seven eight nine ten. " * 222 + "After seven comes"
+        start = request("/v1/metrics")["requests_total"]
+        ref = generate(resp, prompt, 12)
+        assert ref == generate(msg, prompt, 12) == generate(chat, prompt, 12)
+        warm = request(resp, dict(input=prompt, max_output_tokens=12))
+        rows = since(start, 4)
+        details = warm["usage"]["input_tokens_details"]
+        assert details["cached_tokens"] >= 2048 and details["cache_write_tokens"] == 0, details
+        assert sum(r["reuse_tokens"] >= 2048 for r in rows) >= 3
+        print(f"PASS cross-API cache, {details['cached_tokens']}/{ref[1]} tokens reused")
+
+    prompts = [f"List the 100 integers starting at {i * 200 + 7}, separated by commas." for i in range(6)]
+    routes = [chat, msg, resp] * 2
+    refs = [generate(chat, p) for p in prompts]
+    workers = min(len(routes), settings["batch_limit"], settings["max_active_connections"])
+    if workers > 1:
+        barrier = Barrier(workers)
+        start = request("/v1/metrics")["requests_total"]
+
+        def simultaneous(i):
+            barrier.wait(timeout=30)
+            return generate(routes[i], prompts[i])
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            assert list(pool.map(simultaneous, range(workers))) == refs[:workers]
+        peak = max(r["batch_size"] for r in since(start, workers))
+        assert 1 < peak <= settings["batch_limit"], peak
+        print(f"PASS mixed API batch with {peak} concurrent streams")
+
+    if settings["model"].startswith("qwen3.5"):
+        # This checkpoint emits a blank line between the two XML calls.
+        # Both must survive parsing with no stray message between them.
+        prompt = "Call read on a.txt and b.txt in parallel now. Emit two separate tool calls and nothing else."
+        tool = dict(TOOL, description="Read a file by path.")
+        r = responses(dict(input=prompt, max_output_tokens=160, tools=[dict(tool, type="function", parameters=SCHEMA)]))
+        m = messages(dict(messages=[dict(role="user", content=prompt)], max_tokens=160, tools=[dict(tool, input_schema=SCHEMA)]))
+        assert [json.loads(x["arguments"])["path"] for x in r["output"]] == ["a.txt", "b.txt"]
+        assert [x["input"]["path"] for x in m["content"]] == ["a.txt", "b.txt"]
+        print("PASS Qwen3.5 parallel calls in both APIs, JSON and SSE")
+
+    for path, event in [(resp, b"response.output_text.delta"), (msg, b"content_block_delta")]:
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+        try:
+            limit = min(1024, settings["max_new_tokens"])
+            body = (dict(input=prompts[0], max_output_tokens=limit) if path == resp else
+                    dict(messages=[dict(role="user", content=prompts[0])], max_tokens=limit))
+            conn.request("POST", path, json.dumps(dict(body, stream=True)), {"Content-Type": "application/json"})
+            with conn.getresponse() as reply:
+                assert reply.status == 200
+                assert any(line.strip() == b"event: " + event for line in reply)
+        finally:
+            conn.close()
+        assert generate(path, prompts[0]) == refs[0]
+    print("PASS both streams recover after a disconnect during output")
+
+
 GREETING = "Write a single greeting in French."
 USE_TOOL = "Use the read tool to look up notes.txt. Do not answer without calling it."
 TOOL = dict(name="read", description="Read a file")
@@ -198,7 +290,11 @@ SCHEMA = {"type": "object", "properties": {"path": {"type": "string"}}, "require
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8080)
-    PORT = parser.parse_args().port
+    parser.add_argument("--engine", action="store_true", help="also check a fresh server's cache, batching and disconnects")
+    args = parser.parse_args()
+    PORT = args.port
+    if args.engine:
+        check_engine(request("/status")["settings"])
     model = request("/v1/models")["data"][0]["id"]
     check_responses(model)
     check_messages(model)

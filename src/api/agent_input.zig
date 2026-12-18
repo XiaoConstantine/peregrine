@@ -96,8 +96,10 @@ fn parts(a: Allocator, v: Value, kind: []const u8, separator: []const u8) ![]con
 const History = struct {
     a: Allocator,
     messages: Array,
-    calls: std.StringHashMapUnmanaged(bool) = .empty,
+    // Position within the batch of parallel calls, or null once resolved.
+    calls: std.StringHashMapUnmanaged(?usize) = .empty,
     pending: usize = 0,
+    result_base: usize = 0,
     assistant_open: bool = false,
 
     fn add(self: *History, role: []const u8, content: []const u8) !void {
@@ -115,7 +117,7 @@ const History = struct {
         const o = try self.assistant();
         const entry = try self.calls.getOrPut(self.a, id);
         if (entry.found_existing) return error.UnmatchedToolCall;
-        entry.value_ptr.* = true;
+        entry.value_ptr.* = self.pending;
         self.pending += 1;
         const arguments = if (args == .string) try std.json.parseFromSliceLeaky(Value, self.a, args.string, .{}) else args;
         if (arguments != .object) return error.InvalidToolArguments;
@@ -125,12 +127,18 @@ const History = struct {
     }
 
     fn result(self: *History, id: []const u8, content: []const u8) !void {
-        const pending = self.calls.getPtr(id) orelse return error.UnmatchedToolCall;
-        if (!pending.*) return error.UnmatchedToolCall;
-        pending.* = false;
+        const slot = self.calls.getPtr(id) orelse return error.UnmatchedToolCall;
+        const index = slot.* orelse return error.UnmatchedToolCall;
+        // Both templates omit the result ID from the rendered text, so
+        // preserve call order even if the client completed tools out of order.
+        if (self.assistant_open) {
+            self.assistant_open = false;
+            self.result_base = self.messages.items.len;
+            try self.messages.resize(self.result_base + self.pending);
+        }
+        slot.* = null;
         self.pending -= 1;
-        self.assistant_open = false;
-        try self.messages.append(try obj(self.a, .{ .role = string("tool"), .content = string(content), .tool_call_id = string(id) }));
+        self.messages.items[self.result_base + index] = try obj(self.a, .{ .role = string("tool"), .content = string(content), .tool_call_id = string(id) });
     }
 };
 

@@ -23,6 +23,8 @@ pub const ChatParams = struct {
     stream: bool,
     stream_include_usage: bool,
     thinking_disabled: bool,
+    /// Only recognize agent tool XML when the request offers tools.
+    recognize_tools: bool = true,
     response_format_validation: response_format.Validation,
     stop: [][]u8,
     /// The offered tools as JSON (Qwen4), for typing the calls' arguments.
@@ -73,6 +75,7 @@ pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tok
 
     const options = if (endpoint == .responses) try agent_input.ResponseOptions.init(gpa, parsed.value.object) else agent_input.ResponseOptions{};
     errdefer if (options.tools) |t| gpa.free(t);
+    const offered = root.get("tools") orelse std.json.Value.null;
     return .{
         .endpoint = endpoint,
         .response_options = options,
@@ -82,6 +85,8 @@ pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tok
         .stream = try jsonBool(&root, "stream"),
         .stream_include_usage = try jsonStreamIncludeUsage(&root),
         .thinking_disabled = rendered.thinking_disabled,
+        .recognize_tools = endpoint == .chat or (offered == .array and offered.array.items.len != 0 and
+            !std.mem.eql(u8, jsonStringField(&root, "tool_choice") orelse "", "none")),
         .response_format_validation = rendered.response_format_validation,
         .stop = stop,
         .tools = tools,
@@ -444,8 +449,8 @@ test "Responses replay renders the same prompt and tools as chat on both templat
         \\{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"output_text","text":"Ok","annotations":[]}]},
         \\{"type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":\"1\"}"},
         \\{"type":"function_call","call_id":"c2","name":"read","arguments":"{\"path\":\"2\"}"},
-        \\{"type":"function_call_output","call_id":"c1","output":"A"},
-        \\{"type":"function_call_output","call_id":"c2","output":[{"type":"input_text","text":"B"}]}]}
+        \\{"type":"function_call_output","call_id":"c2","output":[{"type":"input_text","text":"B"}]},
+        \\{"type":"function_call_output","call_id":"c1","output":"A"}]}
     ;
     const chat =
         \\{"tools":[{"type":"function","function":{"name":"read","description":"Open","parameters":{"type":"object"}}}],
@@ -499,8 +504,8 @@ test "Messages maps a system prompt, parallel tools and results to the chat temp
         \\"tools":[{"name":"f","input_schema":{"type":"object"}}],"thinking":{"type":"disabled"},
         \\"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]},
         \\{"role":"assistant","content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"a","name":"f","input":{"i":1}},{"type":"tool_use","id":"b","name":"f","input":{"i":2}}]},
-        \\{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"first"}]},
-        \\{"type":"tool_result","tool_use_id":"b","content":"second"},{"type":"text","text":"next"}]}]}
+        \\{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"second"},
+        \\{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"first"}]},{"type":"text","text":"next"}]}]}
     ;
     const chat =
         \\{"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],
