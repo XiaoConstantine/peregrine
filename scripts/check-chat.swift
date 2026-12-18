@@ -51,6 +51,8 @@ input.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", cancelable: true
 for (let i = 0; i < 2; i++) {
   await waitFor(() => find(".retry"), "Reply did not finish")
   if (!find(".answer").textContent || !find(".meta span")) throw Error("Expected text and token counts")
+  find(".meta [aria-expanded]").click()
+  if (find(".usage").hidden || !find(".usage").textContent.includes("ms to first text")) throw Error("Missing timing")
   if (find("#messages").childElementCount !== 1) throw Error("Retry duplicated the prompt")
   if (i === 0) find(".retry").click()
 }

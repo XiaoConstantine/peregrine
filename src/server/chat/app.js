@@ -132,7 +132,9 @@ function details(data) {
 }
 
 async function refresh() {
-  if (checking) return;
+  // With one connection, the stream itself holds the only slot. A status
+  // poll on tab focus could otherwise time out and report a false disconnect.
+  if (checking || (pending && server?.max_active_connections === 1)) return;
   checking = true;
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(), 5000);
@@ -258,6 +260,27 @@ function conversation() {
   return messages;
 }
 
+function showUsage(meta, usage, start, firstText) {
+  const elapsed = (performance.now() - start) / 1000;
+  const count = usage.completion_tokens;
+  const parts = [usage.prompt_tokens.toLocaleString() + " input tokens",
+    (usage.prompt_tokens_details?.cached_tokens || 0).toLocaleString() + " cached"];
+  if (firstText) parts.push(Math.round(firstText - start) + " ms to first text");
+  if (elapsed > 0) parts.push((count / elapsed).toFixed(1) + " tokens/s including prompt time");
+  const more = node("div", "usage", parts.join(" · "));
+  more.hidden = true;
+  const timing = action("drop", node("span", "", count.toLocaleString() +
+    (count === 1 ? " token" : " tokens") + " · " + elapsed.toFixed(2) + " s"), () => {
+    more.hidden = !more.hidden;
+    timing.setAttribute("aria-expanded", String(!more.hidden));
+    if (!more.hidden && meta.closest("section:last-child")) scrollDown();
+  });
+  timing.title = "Token counts and timing";
+  timing.setAttribute("aria-expanded", "false");
+  meta.append(timing);
+  meta.after(more);
+}
+
 async function ask(prompt) {
   const control = new AbortController();
   pending = control;
@@ -284,7 +307,7 @@ async function ask(prompt) {
   scrollDown();
 
   const start = performance.now();
-  let usage, finish, frame = 0;
+  let usage, finish, firstText, frame = 0;
   try {
     const response = await fetch("/v1/chat/completions", {
       method: "POST", signal: control.signal,
@@ -300,6 +323,7 @@ async function ask(prompt) {
       const delta = choice?.delta;
       if (event.usage) usage = event.usage;
       if (choice?.finish_reason) finish = choice.finish_reason;
+      if (!firstText && (delta?.reasoning_content || delta?.content)) firstText = performance.now();
       if (delta?.reasoning_content) {
         thought.hidden = false;
         progress.textContent = "Thinking";
@@ -313,7 +337,11 @@ async function ask(prompt) {
       }
       if (!frame) frame = requestAnimationFrame(() => { frame = 0; scrollDown(); });
     });
-    if (finish === "length") {
+    if (finish === "length" && usage?.total_tokens >= server.max_total_tokens) {
+      issue.textContent = "Context full. Start a new chat or shorten your prompt.";
+    } else if (finish === "length" && (outputLimit || server.default_new_tokens) >= server.max_new_tokens) {
+      issue.textContent = "Server output limit reached. Ask for a shorter answer or restart with a higher --max-new-tokens.";
+    } else if (finish === "length") {
       issue.textContent = "Output limit reached. Raise the limit in generation settings or ask for a shorter answer.";
     } else if (!turn.answer) {
       issue.textContent = "No answer returned. Try more output tokens or disable thinking.";
@@ -324,20 +352,14 @@ async function ask(prompt) {
       issue.textContent = "Generation stopped.";
     } else {
       issue.textContent = error instanceof TypeError ? "Lost connection to Peregrine." : error.message;
-      refresh();
+      queueMicrotask(refresh);
     }
   } finally {
     cancelAnimationFrame(frame);
     pending = null;
     progress.hidden = true;
     issue.hidden = !issue.textContent;
-    if (usage) {
-      const elapsed = (performance.now() - start) / 1000;
-      const timing = node("span", "", usage.completion_tokens.toLocaleString() + " tokens · " + elapsed.toFixed(2) + " s");
-      timing.title = usage.prompt_tokens.toLocaleString() + " input tokens · " +
-        (usage.prompt_tokens_details?.cached_tokens || 0).toLocaleString() + " cached";
-      meta.append(timing);
-    }
+    if (usage) showUsage(meta, usage, start, firstText);
     if (turn.answer) {
       format(answer, turn.answer);
       meta.append(action("copy", "Copy", e => copy(e.currentTarget, turn.answer)));
