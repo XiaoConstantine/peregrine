@@ -6,16 +6,7 @@ const peregrine = @import("peregrine");
 
 pub const std_options: std.Options = .{ .log_level = .info };
 
-const USAGE =
-    \\usage:
-    \\  peregrine serve <dir> [--host H] [--port P] [--agent-optimized] [--max-total-tokens N] [--default-new-tokens N] [--max-new-tokens N] [--prefix-cache-tokens N] [--prefix-cache-dir DIR] [--prefix-cache-disk-gib N] [--prefill-chunk-tokens N] [--prefill-chunk-group N] [--max-active-connections N] [--qwen4-max-batch N] [--socket-timeout-s N] [--prewarm-prompt-file FILE] [--prewarm-request-file FILE] [--prefix-state-file FILE] [--no-prefix-state] [--mtp-dir DIR] [--dflash-dir DIR]
-    \\  peregrine mtp-bench <target-dir> <mtp-dir> [--prompt TEXT|--prompt-file FILE] [--tokens N]
-    \\
-    \\  Qwen4 supports up to 1048576 total tokens including output (default 131072).
-    \\  The GPU batch limit fits memory automatically unless --qwen4-max-batch is set.
-    \\  Use --prefix-cache-dir with an existing writable directory for SSD spill (default quota 32 GiB).
-    \\
-;
+const cli = @import("cli.zig");
 
 const default_host = "127.0.0.1";
 const default_port: u16 = 8080;
@@ -56,68 +47,81 @@ const AgentOptimizedOverrides = struct {
     }
 };
 
-fn nextArg(argv: []const []const u8, index: *usize) error{Usage}![]const u8 {
+fn nextArg(argv: []const []const u8, index: *usize, problem: *cli.Problem) error{Usage}![]const u8 {
     index.* += 1;
-    if (index.* >= argv.len) return error.Usage;
+    if (index.* >= argv.len or std.mem.startsWith(u8, argv[index.*], "--")) {
+        problem.reason = "missing value for";
+        return error.Usage;
+    }
     return argv[index.*];
 }
 
-fn nextInt(comptime T: type, argv: []const []const u8, index: *usize) error{ Usage, BadNumber }!T {
-    return std.fmt.parseInt(T, try nextArg(argv, index), 10) catch return error.BadNumber;
+fn nextInt(comptime T: type, argv: []const []const u8, index: *usize, problem: *cli.Problem) error{ Usage, BadNumber }!T {
+    const raw = try nextArg(argv, index, problem);
+    return cli.number(T, problem.flag, raw) catch {
+        problem.reason = "invalid number for";
+        problem.value = raw;
+        return error.BadNumber;
+    };
 }
 
-/// Parse `serve <model_dir> [--host H] [--port P] [--max-total-tokens N] [--max-new-tokens N]`.
 fn parseServe(argv: []const []const u8) error{ Usage, BadNumber }!ServeArgs {
-    if (argv.len < 3) return error.Usage;
+    var problem: cli.Problem = .{};
+    return parseServeArgs(argv, &problem);
+}
+
+fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage, BadNumber }!ServeArgs {
+    if (argv.len < 3 or argv[2].len == 0 or argv[2][0] == '-') return problem.fail("serve needs a model directory, e.g. peregrine serve ./my-model");
     var out = ServeArgs{ .model_dir = argv[2] };
     var agent_optimized = false;
     var overrides = AgentOptimizedOverrides{};
     var i: usize = 3;
     while (i < argv.len) : (i += 1) {
+        problem.* = .{ .flag = argv[i] };
         if (std.mem.eql(u8, argv[i], "--agent-optimized")) {
             agent_optimized = true;
         } else if (std.mem.eql(u8, argv[i], "--host")) {
-            out.host = try nextArg(argv, &i);
+            out.host = try nextArg(argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--port")) {
-            out.port = try nextInt(u16, argv, &i);
-        } else if (std.mem.eql(u8, argv[i], "--max-total-tokens")) {
-            out.options.max_total_tokens = try nextInt(usize, argv, &i);
+            out.port = try nextInt(u16, argv, &i, problem);
+        } else if (cli.eq(argv[i], "--max-total-tokens") or cli.eq(argv[i], "--max-context")) {
+            out.options.max_total_tokens = try nextInt(usize, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--default-new-tokens")) {
-            out.options.default_new_tokens = try nextInt(u32, argv, &i);
+            out.options.default_new_tokens = try nextInt(u32, argv, &i, problem);
             overrides.default_new_tokens = out.options.default_new_tokens;
         } else if (std.mem.eql(u8, argv[i], "--max-new-tokens")) {
-            out.options.max_new_tokens = try nextInt(u32, argv, &i);
+            out.options.max_new_tokens = try nextInt(u32, argv, &i, problem);
             overrides.max_new_tokens = out.options.max_new_tokens;
         } else if (std.mem.eql(u8, argv[i], "--prefix-cache-tokens")) {
-            out.options.prefix_cache_tokens = try nextInt(usize, argv, &i);
+            out.options.prefix_cache_tokens = try nextInt(usize, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--prefix-cache-dir")) {
-            out.options.prefix_cache_dir = try nextArg(argv, &i);
+            out.options.prefix_cache_dir = try nextArg(argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--prefix-cache-disk-gib")) {
-            out.options.prefix_cache_disk_gib = try nextInt(u32, argv, &i);
+            out.options.prefix_cache_disk_gib = try nextInt(u32, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--prefill-chunk-tokens")) {
-            out.options.prefill_chunk_tokens = try nextInt(usize, argv, &i);
+            out.options.prefill_chunk_tokens = try nextInt(usize, argv, &i, problem);
             overrides.prefill_chunk_tokens = out.options.prefill_chunk_tokens;
         } else if (std.mem.eql(u8, argv[i], "--prefill-chunk-group")) {
-            out.options.prefill_chunk_group_size = try nextInt(usize, argv, &i);
+            out.options.prefill_chunk_group_size = try nextInt(usize, argv, &i, problem);
             overrides.prefill_chunk_group_size = out.options.prefill_chunk_group_size;
         } else if (std.mem.eql(u8, argv[i], "--max-active-connections")) {
-            out.options.max_active_connections = try nextInt(usize, argv, &i);
+            out.options.max_active_connections = try nextInt(usize, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--qwen4-max-batch")) {
-            out.options.qwen4_max_batch = try nextInt(usize, argv, &i);
+            out.options.qwen4_max_batch = try nextInt(usize, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--socket-timeout-s")) {
-            out.options.socket_timeout_seconds = try nextInt(u32, argv, &i);
+            out.options.socket_timeout_seconds = try nextInt(u32, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--prewarm-prompt-file")) {
-            out.options.prewarm_prompt_file = try nextArg(argv, &i);
+            out.options.prewarm_prompt_file = try nextArg(argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--prewarm-request-file")) {
-            out.options.prewarm_request_file = try nextArg(argv, &i);
+            out.options.prewarm_request_file = try nextArg(argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--prefix-state-file")) {
-            out.options.prefix_state_file = try nextArg(argv, &i);
+            out.options.prefix_state_file = try nextArg(argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--no-prefix-state")) {
             out.options.persist_prefix_state = false;
         } else if (std.mem.eql(u8, argv[i], "--dflash-dir")) {
-            out.options.dflash_dir = try nextArg(argv, &i);
+            out.options.dflash_dir = try nextArg(argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--mtp-dir")) {
-            out.options.mtp_dir = try nextArg(argv, &i);
+            out.options.mtp_dir = try nextArg(argv, &i, problem);
         } else return error.Usage;
     }
     if (agent_optimized) {
@@ -126,28 +130,39 @@ fn parseServe(argv: []const []const u8) error{ Usage, BadNumber }!ServeArgs {
     if (overrides.max_new_tokens != null and overrides.default_new_tokens == null and out.options.default_new_tokens > out.options.max_new_tokens) {
         out.options.default_new_tokens = out.options.max_new_tokens;
     }
-    out.options.validate() catch return error.Usage;
+    if (out.options.problem()) |msg| {
+        const flag = std.mem.sliceTo(msg, ' ');
+        problem.* = .{ .reason = msg };
+        for (argv[3..], 3..) |arg, pos| {
+            if (cli.eq(arg, flag) and pos + 1 < argv.len) problem.value = argv[pos + 1];
+        }
+        return error.Usage;
+    }
+    if (cli.eq(out.host, "localhost")) out.host = default_host;
+    if (out.port == 0) return problem.fail("--port must be between 1 and 65535");
+    _ = Io.net.IpAddress.parse(out.host, out.port) catch return problem.fail("--host needs an IP address or localhost");
     return out;
 }
 
-fn parseMtpBench(argv: []const []const u8) error{ Usage, BadNumber }!MtpBenchArgs {
-    if (argv.len < 4) return error.Usage;
+fn parseMtpBench(argv: []const []const u8, problem: *cli.Problem) error{ Usage, BadNumber }!MtpBenchArgs {
+    if (argv.len < 4) return problem.fail("mtp-bench needs a target directory and an MTP directory");
     var out = MtpBenchArgs{
         .target_dir = argv[2],
         .mtp_dir = argv[3],
     };
     var i: usize = 4;
     while (i < argv.len) : (i += 1) {
+        problem.* = .{ .flag = argv[i] };
         if (std.mem.eql(u8, argv[i], "--prompt")) {
-            out.prompt = try nextArg(argv, &i);
+            out.prompt = try nextArg(argv, &i, problem);
             out.prompt_file = null;
         } else if (std.mem.eql(u8, argv[i], "--prompt-file")) {
-            out.prompt_file = try nextArg(argv, &i);
+            out.prompt_file = try nextArg(argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--tokens")) {
-            out.tokens = try nextInt(u32, argv, &i);
+            out.tokens = try nextInt(u32, argv, &i, problem);
         } else return error.Usage;
     }
-    if (out.tokens < 3) return error.Usage;
+    if (out.tokens < 3) return problem.fail("--tokens must be at least 3");
     return out;
 }
 
@@ -231,36 +246,81 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
         try std.testing.expectError(error.Usage, parseServe(&(batch ++ .{width})));
 }
 
-fn exitUsage() noreturn {
-    std.debug.print(USAGE, .{});
-    std.process.exit(2);
+test "serve diagnoses the exact flag and keeps small output overrides" {
+    const base = [_][]const u8{ "peregrine", "serve", "/tmp/checkpoint" };
+    var problem: cli.Problem = .{};
+    try std.testing.expectError(error.Usage, parseServeArgs(&(base ++ .{ "--poot", "8080" }), &problem));
+    try std.testing.expectEqualStrings("--poot", problem.flag);
+    try std.testing.expectError(error.Usage, parseServeArgs(&(base ++ .{ "--host", "--port", "8080" }), &problem));
+    try std.testing.expectEqualStrings("--host", problem.flag);
+    try std.testing.expectError(error.BadNumber, parseServeArgs(&(base ++ .{ "--port", "65536" }), &problem));
+    try std.testing.expectEqualStrings("65536", problem.value.?);
+    try std.testing.expectError(error.Usage, parseServeArgs(&(base ++ .{ "--prefix-cache-tokens", "0" }), &problem));
+    try std.testing.expect(std.mem.startsWith(u8, problem.reason, "--prefix-cache-tokens"));
+    const ok = try parseServe(&(base ++ .{ "--host", "localhost", "--max-total-tokens", "64K", "--max-new-tokens", "12" }));
+    try std.testing.expectEqualStrings("127.0.0.1", ok.host);
+    try std.testing.expectEqual(65536, ok.options.max_total_tokens.?);
+    try std.testing.expectEqual(12, ok.options.default_new_tokens);
+}
+
+fn fail(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("peregrine: " ++ fmt ++ "\n", args);
+    std.process.exit(1);
+}
+
+fn directory(io: Io, arena: std.mem.Allocator, label: []const u8, path: []const u8) []const u8 {
+    const absolute = Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => fail("{s} directory '{s}' was not found. Check the path and try again.", .{ label, path }),
+        else => fail("cannot open {s} directory '{s}' ({s})", .{ label, path, @errorName(err) }),
+    };
+    var dir = Io.Dir.openDirAbsolute(io, absolute, .{}) catch |err| fail("cannot open {s} directory '{s}' ({s})", .{ label, path, @errorName(err) });
+    dir.close(io);
+    return absolute;
+}
+
+fn serveError(sv: ServeArgs, err: anyerror) noreturn {
+    switch (err) {
+        error.AddressInUse => fail("port {d} is in use. Stop the other server or choose another --port.", .{sv.port}),
+        error.AddressUnavailable => fail("cannot bind to {s}. Try --host 127.0.0.1.", .{sv.host}),
+        error.MalformedIndex, error.NoShardsFound, error.MalformedHeader, error.TruncatedHeader => fail("incomplete or invalid weights in '{s}'. Check the safetensors index and all shards ({s}).", .{ sv.model_dir, @errorName(err) }),
+        error.FileNotFound, error.NotDir => fail("missing checkpoint or setup file for '{s}'. Check config.json, tokenizer.json, the weight shards and any optional paths.", .{sv.model_dir}),
+        error.UnsupportedArchitecture, error.InvalidConfig, error.UnsupportedQuantization, error.NotQwen35_9B, error.NotQwen4_35B_A3B, error.MissingField, error.Syntax => fail("unsupported checkpoint at '{s}'. Expected an MLX 4-bit Qwen4-35B-A3B, yev3 or Qwen3.5-9B directory ({s}).", .{ sv.model_dir, @errorName(err) }),
+        error.IncompatibleDraftModel => fail("use --dflash-dir with Qwen4 or --mtp-dir with Qwen3.5", .{}),
+        error.BufferCreateFailed, error.OutOfMemory => fail("insufficient memory for '{s}'. Try a shorter --max-total-tokens or fewer streams.", .{sv.model_dir}),
+        else => fail("could not start '{s}' ({s})", .{ sv.model_dir, @errorName(err) }),
+    }
 }
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const arena = init.arena.allocator();
-    const io = init.io; // process-provided Threaded Io (no need for a second one)
-
+    const io = init.io;
     const raw = try init.minimal.args.toSlice(arena);
     const argv = try arena.alloc([]const u8, raw.len);
     for (raw, argv) |src, *dst| dst.* = src;
+    const out = Io.File.stdout();
+    if (argv.len < 2 or cli.help(argv[1]) or cli.eq(argv[1], "help")) return out.writeStreamingAll(io, cli.overview);
+    if (cli.eq(argv[1], "--version") or cli.eq(argv[1], "-V")) return out.writeStreamingAll(io, cli.version);
 
-    // `peregrine serve <model_dir> [--host H] [--port P] [--max-total-tokens N] [--max-new-tokens N]`
-    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "serve")) {
-        const sv = parseServe(argv) catch {
-            exitUsage();
-        };
-        return peregrine.server.run(gpa, io, sv.model_dir, sv.host, sv.port, sv.options);
+    var problem: cli.Problem = .{};
+    if (cli.eq(argv[1], "serve")) {
+        for (argv[2..]) |arg| if (cli.help(arg)) return out.writeStreamingAll(io, cli.serve);
+        var sv = parseServeArgs(argv, &problem) catch problem.exit("serve");
+        sv.model_dir = directory(io, arena, "model", sv.model_dir);
+        if (sv.options.dflash_dir) |path| sv.options.dflash_dir = directory(io, arena, "DFlash2", path);
+        if (sv.options.mtp_dir) |path| sv.options.mtp_dir = directory(io, arena, "MTP", path);
+        peregrine.server.run(gpa, io, sv.model_dir, sv.host, sv.port, sv.options) catch |err| serveError(sv, err);
+        return;
     }
-
-    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "mtp-bench")) {
-        const bench = parseMtpBench(argv) catch {
-            exitUsage();
-        };
+    if (cli.eq(argv[1], "mtp-bench")) {
+        for (argv[2..]) |arg| if (cli.help(arg)) return out.writeStreamingAll(io, cli.bench);
+        var bench = parseMtpBench(argv, &problem) catch problem.exit("mtp-bench");
+        bench.target_dir = directory(io, arena, "model", bench.target_dir);
+        bench.mtp_dir = directory(io, arena, "MTP", bench.mtp_dir);
         return runMtpBench(gpa, arena, io, bench);
     }
-
-    exitUsage();
+    std.debug.print("peregrine: unknown command '{s}'. Try 'peregrine --help'.\n", .{argv[1]});
+    std.process.exit(2);
 }
 
 fn runMtpBench(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, args: MtpBenchArgs) !void {

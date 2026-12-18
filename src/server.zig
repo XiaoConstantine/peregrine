@@ -75,31 +75,29 @@ pub const Options = struct {
         return self.prefix_cache_tokens orelse self.qwen35_default_prefix_cache_tokens;
     }
 
-    pub fn validate(self: Options) !void {
+    /// The CLI reports the particular option without duplicating the bounds.
+    pub fn problem(self: Options) ?[]const u8 {
         const total = self.max_total_tokens orelse qwen4_server.default_context_tokens;
         const batch = self.qwen4_max_batch orelse qwen4_server.default_batch;
-        if (total == 0 or
-            total > qwen4_server.max_context_tokens or
-            self.default_new_tokens == 0 or
-            self.max_new_tokens == 0 or
-            self.qwen35PrefixTokens() == 0 or
-            self.prefix_cache_disk_gib == 0 or
-            (self.prefix_cache_disk_gib != null and self.prefix_cache_dir == null) or
-            (self.prefix_cache_dir != null and self.prefix_cache_dir.?.len == 0) or
-            self.prefill_chunk_tokens == 0 or
-            self.prefill_chunk_tokens > model_mod.MAX_BATCHED_PREFILL_CHUNK_TOKENS or
-            self.prefill_chunk_group_size == 0 or
-            self.prefill_chunk_group_size > model_mod.MAX_BATCHED_PREFILL_CHUNK_GROUP_SIZE or
-            self.default_new_tokens > self.max_new_tokens or
-            self.max_new_tokens > total or
-            self.max_active_connections == 0 or
-            batch == 0 or
-            batch > qwen4_server.max_batch or
-            self.socket_timeout_seconds == 0 or
-            self.socket_timeout_seconds > MAX_SOCKET_TIMEOUT_SECONDS)
-        {
-            return error.InvalidServerOptions;
-        }
+        if (total == 0 or total > qwen4_server.max_context_tokens) return "--max-total-tokens must be between 1 and 1048576";
+        if (self.default_new_tokens == 0) return "--default-new-tokens must be positive";
+        if (self.max_new_tokens == 0) return "--max-new-tokens must be positive";
+        if (self.default_new_tokens > self.max_new_tokens) return "--default-new-tokens cannot exceed --max-new-tokens";
+        if (self.max_new_tokens > total) return "--max-new-tokens cannot exceed --max-total-tokens";
+        if (self.qwen35PrefixTokens() == 0) return "--prefix-cache-tokens must be positive (use 1 to disable Qwen4 caching)";
+        if (self.prefix_cache_disk_gib == 0) return "--prefix-cache-disk-gib must be positive";
+        if (self.prefix_cache_disk_gib != null and self.prefix_cache_dir == null) return "--prefix-cache-disk-gib requires --prefix-cache-dir DIR";
+        if (self.prefix_cache_dir != null and self.prefix_cache_dir.?.len == 0) return "--prefix-cache-dir needs a writable directory";
+        if (self.prefill_chunk_tokens == 0 or self.prefill_chunk_tokens > model_mod.MAX_BATCHED_PREFILL_CHUNK_TOKENS) return "--prefill-chunk-tokens must be between 1 and 1600";
+        if (self.prefill_chunk_group_size == 0 or self.prefill_chunk_group_size > model_mod.MAX_BATCHED_PREFILL_CHUNK_GROUP_SIZE) return "--prefill-chunk-group must be between 1 and 10";
+        if (self.max_active_connections == 0) return "--max-active-connections must be positive";
+        if (batch == 0 or batch > qwen4_server.max_batch) return "--qwen4-max-batch must be between 1 and 128";
+        if (self.socket_timeout_seconds == 0 or self.socket_timeout_seconds > MAX_SOCKET_TIMEOUT_SECONDS) return "--socket-timeout-s must be between 1 and 3600 seconds";
+        return null;
+    }
+
+    pub fn validate(self: Options) !void {
+        if (self.problem() != null) return error.InvalidServerOptions;
     }
 };
 const MAX_BODY = 1 << 20; // 1 MiB request-body ceiling
@@ -155,7 +153,15 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     // Reject unsupported checkpoints before any weight upload.
     const kind = try config.detect(gpa, io, model_dir);
     const max_total = options.contextTokens(kind);
-    if (options.max_new_tokens > max_total) return error.InvalidServerOptions;
+    if (options.max_new_tokens > max_total) {
+        log.err("--max-new-tokens cannot exceed this model's context of {d} tokens", .{max_total});
+        return error.InvalidServerOptions;
+    }
+    if (kind == .qwen4_35b_a3b and options.mtp_dir != null) return error.IncompatibleDraftModel;
+    if (kind == .qwen35_9b and options.qwen4_max_batch != null) {
+        log.err("--qwen4-max-batch requires Qwen4", .{});
+        return error.InvalidServerOptions;
+    }
     if (kind == .qwen35_9b and max_total > model_mod.MAX_CONTEXT_TOKENS) {
         log.err("Qwen3.5 supports at most {d} total tokens", .{model_mod.MAX_CONTEXT_TOKENS});
         return error.InvalidServerOptions;
