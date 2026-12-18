@@ -2,18 +2,10 @@
 
 // This tab owns the transcript. No saved history, external rendering or HTML
 // from a message. Only successful turns are sent back as conversation context.
-const $ = id => document.getElementById(id);
 const input = $("input"), scroller = $("scroll");
 const turns = [];
 let server, pending, checking = false, online = false;
 let systemPrompt = "", outputLimit, follow = true;
-
-function node(tag, cls, text) {
-  const el = document.createElement(tag);
-  if (cls) el.className = cls;
-  if (text) el.textContent = text;
-  return el;
-}
 
 function action(icon, label, click) {
   const button = node("button");
@@ -22,22 +14,6 @@ function action(icon, label, click) {
   button.append(svg, label);
   button.onclick = click;
   return button;
-}
-
-async function copy(button, text) {
-  const original = Array.from(button.childNodes);
-  button.disabled = true;
-  try {
-    await navigator.clipboard.writeText(text);
-    button.textContent = "Copied";
-  } catch {
-    button.textContent = "Select and copy manually";
-  }
-  $("announce").textContent = button.textContent;
-  setTimeout(() => {
-    button.replaceChildren(...original);
-    button.disabled = false;
-  }, 1600);
 }
 
 // Keep prose and code as text, including any HTML the model writes. Do this
@@ -116,21 +92,6 @@ for (const button of $("examples").children) {
   };
 }
 
-function details(data) {
-  const s = data.settings, r = data.requests;
-  const rows = [
-    ["Model", s.name.replace(" (4-bit)", "")], ["API model ID", s.model],
-    ["Context", s.max_total_tokens.toLocaleString() + " tokens"],
-    ["Batch limit", s.batch_limit], ["Draft", s.draft],
-    ["Metal at startup", (s.metal_bytes_at_start / 2**30).toFixed(2) + " GiB"],
-    ["In flight", r.in_flight], ["Chat requests", r.chat],
-  ];
-  if (s.systemone !== "off") rows.push(["System One requests", r.systemone]);
-  $("values").replaceChildren();
-  for (const [key, value] of rows) $("values").append(node("dt", "", key), node("dd", "", String(value)));
-  $("dashboard").hidden = !s.dashboard;
-}
-
 async function refresh() {
   // With one connection, the stream itself holds the only slot. A status
   // poll on tab focus could otherwise time out and report a false disconnect.
@@ -146,28 +107,24 @@ async function refresh() {
     if (outputLimit > s.max_new_tokens) outputLimit = s.max_new_tokens;
     server = s;
     online = true;
-    $("model").textContent = s.name.replace(" (4-bit)", "");
+    $("dashboard").hidden = !s.dashboard;
     const local = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
     $("location").textContent = (local ? "Running locally" : location.host) +
       " · " + s.max_total_tokens.toLocaleString() + " tokens of context";
-    details(data);
+    showServer(data);
   } catch {
     online = false;
-    $("details").close();
-    $("model").textContent = "Offline";
+    showServer(null);
     $("location").textContent = "Disconnected";
     $("notice").firstElementChild.textContent = "Can’t reach Peregrine. Start the server and wait for Ready.";
   } finally {
     clearTimeout(timer);
     checking = false;
     $("notice").hidden = online;
-    $("signal").classList.toggle("online", online);
     update();
   }
 }
 
-$("endpoint").textContent = location.origin + "/v1";
-$("copy-url").onclick = e => copy(e.currentTarget, $("endpoint").textContent);
 $("server").onclick = () => {
   if (online) $("details").showModal();
   refresh();
@@ -176,7 +133,6 @@ $("reconnect").onclick = refresh;
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (!pending && !document.hidden) refresh(); }, 15000);
 
-for (const close of document.querySelectorAll(".close")) close.onclick = () => close.closest("dialog").close();
 $("thinking").onclick = e => {
   const button = e.currentTarget;
   button.setAttribute("aria-pressed", button.getAttribute("aria-pressed") !== "true");

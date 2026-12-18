@@ -15,7 +15,8 @@ async function waitFor(ready, problem) {
 await waitFor(() => find("#signal.online"), "Waiting for /status")
 find("#server").click()
 if (find("#endpoint").textContent !== location.origin + "/v1") throw Error("Wrong API endpoint")
-if (find("#dashboard").hidden || find("#dashboard").href !== location.origin + "/dashboard") throw Error("Missing dashboard link")
+if (find("#dashboard").hidden || find("#dashboard").href !== location.origin + "/dashboard" ||
+    find("#dashboard").target !== "_blank") throw Error("Missing dashboard link")
 find("#details .close").click()
 
 // An event can split in the middle of a UTF-8 character. Require a final
@@ -128,6 +129,12 @@ while (!find("#status.idle, #status.busy")) {
 }
 if (!find(".chart-svg circle") || !find("#req-body tr:nth-child(2)")) throw Error("Missing charts or requests")
 if (document.documentElement.scrollWidth > innerWidth) throw Error("Dashboard overflows mobile screen")
+if (!find('#signal.online') || !find('header a[href="/chat"]')) throw Error("Missing server or chat link")
+find("#server").click()
+if (!find("#details[open]") || find("#endpoint").textContent !== location.origin + "/v1" ||
+    !find("#values").textContent.includes(find("#model").textContent)) throw Error("Wrong dashboard server details")
+find("#details .close").click()
+if (find("script:not([src]), style, [style]")) throw Error("Unexpected inline script or style")
 const filter = find("#filter")
 function select(value) {
   filter.value = value

@@ -52,7 +52,7 @@ requires one. The server has no authentication. Keep the default
 - `./peregrine status` prints live limits, memory at startup and request
   and token counts. Use `--json` for scripts. Pass the same `--port` as the server.
 - Open the [dashboard](#dashboard) from the **Ready** summary, `./peregrine status`
-  or the model menu in Chat.
+  or the Chat header. The header link opens a new tab so your conversation stays open.
 - **Ctrl+C** in the server terminal stops the process. Restart it to change
   the model or pick up a new build.
 
@@ -113,6 +113,8 @@ the native defaults shown by `zig-out/bin/peregrine serve --help`. Use
 ## Dashboard
 
 Open [Dashboard](http://127.0.0.1:8080/dashboard) on the server's port.
+Both pages follow your system's light or dark setting. Select the model
+in either header to see the server limits or copy the API base URL.
 Select a request to see its response format, timings, token counts and cache
 occupancy. Filter by Chat Completions, Responses, Messages, System One or
 failures. **All chat** combines the three generation APIs.

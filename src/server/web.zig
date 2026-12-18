@@ -20,7 +20,23 @@ fn acceptsHtml(accept: []const u8) bool {
     return false;
 }
 
-pub fn serve(req: *http.Server.Request, path: []const u8) !bool {
+// Assemble the shared header controls at compile time.
+fn page(comptime source: []const u8) []const u8 {
+    const slot = "<!-- server controls -->";
+    const i = comptime std.mem.indexOf(u8, source, slot) orelse @compileError("missing server controls");
+    return source[0..i] ++ @embedFile("ui/server.html") ++ source[i + slot.len ..];
+}
+
+pub fn serve(req: *http.Server.Request, path: []const u8, dashboard: bool) !bool {
+    if (dashboard) {
+        if (eql(u8, path, "/dashboard") or eql(u8, path, "/dashboard/")) {
+            return send(req, "text/html", page(@embedFile("dashboard/index.html")));
+        }
+        if (eql(u8, path, "/dashboard/style.css")) return send(req, "text/css", @embedFile("dashboard/style.css"));
+        if (eql(u8, path, "/dashboard/app.js")) return send(req, "text/javascript", @embedFile("dashboard/app.js"));
+    }
+    if (eql(u8, path, "/ui/base.css")) return send(req, "text/css", @embedFile("ui/base.css"));
+    if (eql(u8, path, "/ui/base.js")) return send(req, "text/javascript", @embedFile("ui/base.js"));
     if (eql(u8, path, "/")) {
         // The root doubles as a plain health probe. A wildcard Accept (curl)
         // must not opt existing clients into the browser application.
@@ -35,7 +51,7 @@ pub fn serve(req: *http.Server.Request, path: []const u8) !bool {
     } else if (eql(u8, path, "/chat/falcon.svg")) {
         return send(req, "image/svg+xml", @embedFile("chat/falcon.svg"));
     } else if (!eql(u8, path, "/chat") and !eql(u8, path, "/chat/")) return false;
-    return send(req, "text/html", @embedFile("chat/index.html"));
+    return send(req, "text/html", page(@embedFile("chat/index.html")));
 }
 
 fn send(req: *http.Server.Request, comptime mime: []const u8, content: []const u8) !bool {

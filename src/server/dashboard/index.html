@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Peregrine · Dashboard</title>
+  <link rel="icon" href="/chat/falcon.svg">
+  <link rel="stylesheet" href="/ui/base.css">
+  <link rel="stylesheet" href="/dashboard/style.css">
+  <script src="/ui/base.js" defer></script>
+  <script src="/dashboard/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <!-- server controls -->
+    <a class="page-link" href="/chat">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 19H6l-3 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4H8Z"/><path d="M8 9h8m-8 4h5"/></svg>
+      Chat
+    </a>
+  </header>
+  <main>
+    <div class="title">
+      <h1>Dashboard</h1>
+      <div class="live">
+        <span id="poll-time"></span>
+        <span id="status" role="status">Connecting</span>
+      </div>
+    </div>
+    <noscript>Enable JavaScript to view charts or open <a href="/v1/metrics">metrics JSON</a>.</noscript>
+    <p id="notice" hidden>Can’t reach Peregrine. Retrying automatically.</p>
+
+    <section aria-labelledby="overview" id="summary">
+      <h2 id="overview">Latest request</h2>
+      <div class="panel">
+        <div id="hero-grid"></div>
+        <div class="totals">
+          <h3>Since startup</h3>
+          <div id="stat-strip"></div>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="trends">
+      <div class="section-heading">
+        <h2 id="trends">Trends</h2>
+        <span id="window"></span>
+      </div>
+      <div id="chart-grid"></div>
+      <div id="no-samples" class="empty panel" hidden>
+        <img src="/chat/falcon.svg" width="39" height="39" alt="">
+        <div>Charts appear after the first successful request.</div>
+        <a href="/chat">Start a chat</a>
+      </div>
+    </section>
+
+    <section aria-labelledby="cache-title">
+      <div class="section-heading">
+        <h2 id="cache-title">Prefix cache</h2>
+        <span id="cache-note" hidden>Last known occupancy</span>
+      </div>
+      <div id="cache-panel" class="panel"></div>
+    </section>
+
+    <section aria-labelledby="recent">
+      <div class="section-heading">
+        <h2 id="recent">Recent requests</h2>
+        <span>Newest first · Select a row for details</span>
+        <div class="picker">
+          <select id="filter" aria-label="Filter requests">
+            <option value="all">All requests</option>
+            <option value="all-chat">All chat</option>
+            <option value="chat">Chat Completions</option>
+            <option value="responses">Responses</option>
+            <option value="messages">Messages</option>
+            <option value="systemone">System One</option>
+            <option value="failed">Failed</option>
+          </select>
+          <svg aria-hidden="true"><use href="#drop"/></svg>
+        </div>
+      </div>
+      <div class="panel table-panel">
+        <div class="table-scroll" tabindex="0" role="region" aria-labelledby="recent">
+          <table id="req-table">
+            <thead><tr id="columns"></tr></thead>
+            <tbody id="req-body"></tbody>
+          </table>
+        </div>
+        <div id="empty" class="empty" hidden></div>
+      </div>
+    </section>
+
+    <footer>
+      <span>Only counts, timings and request categories are kept. No message text.</span>
+      <a href="/v1/metrics">Metrics JSON</a>
+      <a href="/v1/metrics/history">History JSON</a>
+      <a href="/metrics">Prometheus</a>
+    </footer>
+  </main>
+  <dialog id="detail" aria-labelledby="request-title">
+    <div class="heading">
+      <h2 id="request-title"></h2>
+      <button class="close" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button>
+    </div>
+    <p id="request-summary"></p>
+    <dl id="breakdown"></dl>
+  </dialog>
+</body>
+</html>

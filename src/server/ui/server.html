@@ -1,0 +1,22 @@
+<svg class="symbols" aria-hidden="true">
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M4 15c-1 0-1-1-1-2V6q0-3 3-3h7q2 0 2 2"/></symbol>
+  <symbol id="drop" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+</svg>
+<div class="brand"><img src="/chat/falcon.svg" alt="" width="33" height="33">Peregrine</div>
+<button id="server" aria-haspopup="dialog" title="Server details">
+  <span id="signal"></span><span id="model">Connecting…</span><svg aria-hidden="true"><use href="#drop"/></svg>
+</button>
+<div class="sr-only" id="announce" role="status"></div>
+
+<dialog id="details" aria-labelledby="details-title">
+  <div class="heading"><h2 id="details-title">Server details</h2><button class="close" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+  <dl id="values"></dl>
+  <div class="endpoint-label">OpenAI-compatible API base</div>
+  <div class="url"><code id="endpoint"></code><button id="copy-url" title="Copy API base" aria-label="Copy API base"><svg aria-hidden="true"><use href="#copy"/></svg></button></div>
+  <div class="links">
+    <a href="/status" target="_blank" rel="noopener">Status JSON</a>
+    <a href="/metrics" target="_blank" rel="noopener">Prometheus</a>
+    <a href="/v1/metrics" target="_blank" rel="noopener">Metrics JSON</a>
+  </div>
+</dialog>

@@ -166,7 +166,7 @@ fn metrics(self: *const Status, gpa: std.mem.Allocator) ![]u8 {
 }
 
 pub fn serveGet(self: *const Status, gpa: std.mem.Allocator, req: *http.Server.Request, path: []const u8) !bool {
-    if (self.settings.webui and try web.serve(req, path)) return true;
+    if (self.settings.webui and try web.serve(req, path, self.settings.dashboard)) return true;
     const is_metrics = std.mem.eql(u8, path, "/metrics");
     const ready = std.mem.eql(u8, path, "/ready");
     if (!ready and !is_metrics and !std.mem.eql(u8, path, "/status")) return false;

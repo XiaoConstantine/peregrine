@@ -43,25 +43,40 @@ def check(port, webui, *, fresh=False):
     assert json.loads(cli)["settings"] == s
 
     browser, headers = request("/", accept="text/html, */*;q=0.8")
+    assert s["dashboard"] == webui and (b"/dashboard" in health) == webui
     if webui:
-        assert headers.get_content_type() == "text/html"
-        assert "default-src 'none'" in headers["content-security-policy"]
-        assert browser == request("/chat")[0] == request("/chat/?test")[0]
-        assert b"/chat/app.js" in browser
-        for file in ("app.js", "style.css", "falcon.svg"):
-            assert request("/chat/" + file)[0] == (ROOT / "src/server/chat" / file).read_bytes()
+        assert browser == request("/chat")[0]
     else:
         assert browser == health
-        for path in ("/chat", "/chat/app.js", "/chat/style.css", "/chat/falcon.svg"):
-            request(path, status=404)
-    assert s["dashboard"] == webui and (b"/dashboard" in health) == webui
-    dashboard, headers = request("/dashboard", status=200 if webui else 404)
-    if webui:
-        assert headers["connection"] == "close" and headers.get_content_type() == "text/html"
-        assert dashboard == (ROOT / "src/server/dashboard.html").read_bytes()
+    ui = ROOT / "src/server"
+    for page in ("chat", "dashboard"):
+        path = "/" + page
+        doc, headers = request(path, status=200 if webui else 404)
+        if not webui:
+            request(path + "/", status=404)
+            continue
+        assert headers.get_content_type() == "text/html" and headers["connection"] == "close"
+        policy = headers["content-security-policy"]
+        assert "default-src 'none'" in policy and "unsafe-inline" not in policy
+        assert "script-src 'self'" in policy and "style-src 'self'" in policy
+        source = (ui / page / "index.html").read_bytes()
+        assert doc == source.replace(b"<!-- server controls -->", (ui / "ui/server.html").read_bytes())
+        assert doc == request(path + "/?test")[0]
+        assert b"/ui/base.js" in doc and b"/ui/base.css" in doc
+    for asset in ("chat/app.js", "chat/style.css", "chat/falcon.svg", "ui/base.js",
+                  "ui/base.css", "dashboard/app.js", "dashboard/style.css"):
+        content, headers = request("/" + asset, status=200 if webui else 404)
+        if webui:
+            assert content == (ui / asset).read_bytes()
+            assert headers["connection"] == "close" and headers["cache-control"] == "no-store"
+            assert headers["x-content-type-options"] == "nosniff"
+            assert headers.get_content_type() == {"js": "text/javascript", "css": "text/css",
+                                                  "svg": "image/svg+xml"}[Path(asset).suffix[1:]]
     status = subprocess.check_output([ROOT / "peregrine", "status", "--port", str(port)])
     assert (f":{port}/dashboard".encode() in status) == webui
     request("/chat/not-an-asset", status=404)
+    request("/dashboard/not-an-asset", status=404)
+    request("/ui/server.html", status=404)
 
     initial = get("/v1/metrics")
     assert initial["object"] == "metrics.snapshot"
