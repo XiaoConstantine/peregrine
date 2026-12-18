@@ -8,6 +8,7 @@ const Tokenizer = @import("../model/tokenizer.zig").Tokenizer;
 const api_error = @import("error.zig");
 const ChatParams = @import("request.zig").ChatParams;
 const Responses = @import("responses.zig");
+const Messages = @import("messages.zig");
 const response_format = @import("../response_format.zig");
 const stop_sequences = @import("../stop_sequences.zig");
 const utf8_prefix = @import("../utf8_prefix.zig");
@@ -64,29 +65,36 @@ fn decodedPathByte(encoded: []const u8, index: *usize) u8 {
 pub const ChatSseMetadata = struct {
     id: []u8,
     created: u64,
-    responses: ?*Responses = null,
-
-    fn agent(self: ChatSseMetadata) bool {
-        return self.responses != null;
-    }
 
     pub fn deinit(self: *ChatSseMetadata, gpa: std.mem.Allocator) void {
-        if (self.responses) |r| {
-            r.deinit();
-            gpa.destroy(r);
-        }
         gpa.free(self.id);
         self.* = undefined;
     }
 };
 
-pub fn initSseMetadata(gpa: std.mem.Allocator, params: *const ChatParams) !ChatSseMetadata {
-    if (params.endpoint == .chat) return initChatSseMetadata(gpa);
-    const r = try gpa.create(Responses);
-    errdefer gpa.destroy(r);
-    r.* = try Responses.init(gpa, params.response_options);
-    return .{ .id = &.{}, .created = r.identity.created, .responses = r };
-}
+/// Exactly one request-local event encoder. The model readers feed it the
+/// same text, reasoning and parsed calls regardless of the HTTP protocol.
+pub const Stream = union(enum) {
+    chat: ChatSseMetadata,
+    responses: Responses,
+    messages: Messages,
+
+    pub fn init(gpa: std.mem.Allocator, params: *const ChatParams, prompt_tokens: usize) !Stream {
+        return switch (params.endpoint) {
+            .chat => .{ .chat = try initChatSseMetadata(gpa) },
+            .responses => .{ .responses = try Responses.init(gpa, params.response_options) },
+            .messages => .{ .messages = try Messages.init(gpa, prompt_tokens) },
+            .response_tokens, .message_tokens => unreachable,
+        };
+    }
+
+    pub fn deinit(self: *Stream, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .chat => |*m| m.deinit(gpa),
+            inline else => |*m| m.deinit(),
+        }
+    }
+};
 
 pub fn initChatSseMetadata(gpa: std.mem.Allocator) !ChatSseMetadata {
     const created = unixTimestampSeconds();
@@ -130,6 +138,7 @@ pub const Completion = struct {
     cached_tokens: usize = 0,
     cache_write_tokens: usize = 0,
     reasoning_tokens: usize = 0,
+    stop_sequence: ?[]const u8 = null,
 };
 
 /// Count generated IDs inside the thought, excluding the markers. Qwen4
@@ -177,7 +186,7 @@ pub const ChatTokenSink = struct {
     gpa: std.mem.Allocator,
     tok: *const Tokenizer,
     stream: *http.BodyWriter,
-    metadata: ChatSseMetadata,
+    metadata: *Stream,
     emitted_len: usize = 0,
     reasoning_emitted_len: usize = 0,
     stop_sequences: []const []const u8 = &.{},
@@ -296,7 +305,7 @@ pub const ChatTokenSink = struct {
                 },
                 .reasoning => {
                     const close = "</think>";
-                    const agent = self.metadata.agent();
+                    const agent = self.metadata.* != .chat;
                     if (agent and self.reasoning_emitted_len == 0) {
                         const rest = std.mem.trimStart(u8, self.assistant_bytes.items, "\r\n");
                         self.discardAssistantPrefix(self.assistant_bytes.items.len - rest.len);
@@ -395,7 +404,8 @@ pub fn respondJsonOutput(gpa: std.mem.Allocator, req: *http.Server.Request, para
     const body = switch (params.endpoint) {
         .chat => try buildChatJsonOutput(gpa, c, assistant),
         .responses => try Responses.json(gpa, params.response_options, c, assistant),
-        .response_tokens => unreachable,
+        .messages => try Messages.json(gpa, c, assistant),
+        .response_tokens, .message_tokens => unreachable,
     };
     defer gpa.free(body);
     try req.respond(body, .{ .keep_alive = true, .extra_headers = &json_ct });
@@ -460,9 +470,11 @@ fn appendToolCallObject(gpa: std.mem.Allocator, out: *std.ArrayList(u8), call: T
     try out.appendSlice(gpa, "\"}}");
 }
 
-pub fn writeSseRole(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata) !void {
-    if (metadata.responses) |r| return r.start(&stream.writer);
-    try writeSseChunk(gpa, stream, metadata, "{\"role\":\"assistant\"}", null);
+pub fn writeSseRole(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: *Stream) !void {
+    switch (metadata.*) {
+        .chat => |m| try writeSseChunk(gpa, stream, m, "{\"role\":\"assistant\"}", null),
+        inline else => |*m| try m.start(&stream.writer),
+    }
 }
 
 pub fn flushSse(stream: *http.BodyWriter) !void {
@@ -470,19 +482,28 @@ pub fn flushSse(stream: *http.BodyWriter) !void {
     try stream.flush();
 }
 
-fn writeSseKeepalive(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata) !void {
-    if (metadata.responses != null) return stream.writer.writeAll(": keepalive\n\n");
-    try writeSseChunk(gpa, stream, metadata, "{}", null);
+fn writeSseKeepalive(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: *Stream) !void {
+    switch (metadata.*) {
+        .chat => |m| try writeSseChunk(gpa, stream, m, "{}", null),
+        .responses => try stream.writer.writeAll(": keepalive\n\n"),
+        .messages => |*m| try m.ping(),
+    }
 }
 
-pub fn writeSseReasoning(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata, text: []const u8) !void {
-    if (metadata.responses) |r| return r.delta(text, true);
-    try writeSseStringDelta(gpa, stream, metadata, "reasoning_content", text);
+pub fn writeSseReasoning(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: *Stream, text: []const u8) !void {
+    switch (metadata.*) {
+        .chat => |m| try writeSseStringDelta(gpa, stream, m, "reasoning_content", text),
+        .responses => |*r| try r.delta(text, true),
+        .messages => unreachable, // never request unsigned thinking
+    }
 }
 
-pub fn writeSseContent(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata, text: []const u8) !void {
-    if (metadata.responses) |r| return r.delta(text, false);
-    try writeSseStringDelta(gpa, stream, metadata, "content", text);
+pub fn writeSseContent(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: *Stream, text: []const u8) !void {
+    switch (metadata.*) {
+        .chat => |m| try writeSseStringDelta(gpa, stream, m, "content", text),
+        .responses => |*r| try r.delta(text, false),
+        .messages => |*m| try m.delta(text),
+    }
 }
 
 fn writeSseStringDelta(
@@ -502,12 +523,16 @@ fn writeSseStringDelta(
     try writeSseChunk(gpa, stream, metadata, delta.items, null);
 }
 
-pub fn writeSseToolCall(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata, call: ToolCall, index: usize) !void {
-    if (metadata.responses) |r| return r.tool(call);
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try appendSseToolCallChunk(gpa, &out, metadata, call, index);
-    try stream.writer.writeAll(out.items);
+pub fn writeSseToolCall(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: *Stream, call: ToolCall, index: usize) !void {
+    switch (metadata.*) {
+        .chat => |m| {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            try appendSseToolCallChunk(gpa, &out, m, call, index);
+            try stream.writer.writeAll(out.items);
+        },
+        inline else => |*m| try m.tool(call),
+    }
 }
 
 fn appendSseToolCallChunk(gpa: std.mem.Allocator, out: *std.ArrayList(u8), metadata: ChatSseMetadata, call: ToolCall, index: usize) !void {
@@ -525,10 +550,14 @@ fn appendSseToolCallChunk(gpa: std.mem.Allocator, out: *std.ArrayList(u8), metad
     try appendSseChunk(gpa, out, metadata, delta.items, null);
 }
 
-pub fn writeSseFinish(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata, reason: []const u8, c: Completion, include_usage: bool) !void {
-    if (metadata.responses) |r| return r.end(c);
-    try writeSseChunk(gpa, stream, metadata, "{}", reason);
-    if (include_usage) try writeSseUsage(gpa, stream, metadata, c);
+pub fn writeSseFinish(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: *Stream, reason: []const u8, c: Completion, include_usage: bool) !void {
+    switch (metadata.*) {
+        .chat => |m| {
+            try writeSseChunk(gpa, stream, m, "{}", reason);
+            if (include_usage) try writeSseUsage(gpa, stream, m, c);
+        },
+        inline else => |*m| try m.end(c),
+    }
 }
 
 pub fn writeSseUsage(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata, c: Completion) !void {
@@ -538,7 +567,7 @@ pub fn writeSseUsage(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata:
     try stream.writer.writeAll(out.items);
 }
 
-pub fn writeSseError(stream: *http.BodyWriter, metadata: ChatSseMetadata, e: anyerror) !void {
+pub fn writeSseError(stream: *http.BodyWriter, metadata: *Stream, e: anyerror) !void {
     const payload: api_error.Payload = switch (e) {
         error.InvalidModelOutput, error.MalformedModelOutput, error.InvalidToolCall => .{
             .code = "invalid_model_output",
@@ -549,12 +578,15 @@ pub fn writeSseError(stream: *http.BodyWriter, metadata: ChatSseMetadata, e: any
             .message = "request failed",
         },
     };
-    if (metadata.responses) |r| return r.fail(payload.code, payload.message);
-    try api_error.writeSse(stream, payload.code, payload.message);
+    switch (metadata.*) {
+        .chat => try api_error.writeSse(stream, payload.code, payload.message),
+        .responses => |*r| try r.fail(payload.code, payload.message),
+        .messages => |*m| try m.fail(payload.message),
+    }
 }
 
-pub fn writeSseDone(stream: *http.BodyWriter, metadata: ChatSseMetadata) !void {
-    if (metadata.responses != null) return;
+pub fn writeSseDone(stream: *http.BodyWriter, metadata: *Stream) !void {
+    if (metadata.* != .chat) return;
     try stream.writer.writeAll("data: [DONE]\n\n");
 }
 

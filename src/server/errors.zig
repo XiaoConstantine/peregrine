@@ -4,6 +4,7 @@ const std = @import("std");
 const http = std.http;
 
 const api_error = @import("../api/error.zig");
+const Endpoint = @import("../api/agent_input.zig").Endpoint;
 
 /// The generic I/O interfaces return ReadFailed or WriteFailed. Recover the
 /// socket error to distinguish client cancellations from internal failures.
@@ -33,14 +34,40 @@ const Response = struct {
     message: []const u8,
 };
 
+fn messageError(gpa: std.mem.Allocator, request: *http.Server.Request, status: http.Status, message: []const u8) !void {
+    const kind = switch (status) {
+        .payload_too_large => "request_too_large",
+        .not_found => "not_found_error",
+        .internal_server_error, .not_implemented => "api_error",
+        else => "invalid_request_error",
+    };
+    const body = try std.json.Stringify.valueAlloc(gpa, .{
+        .type = "error",
+        .@"error" = .{ .type = kind, .message = message },
+    }, .{});
+    defer gpa.free(body);
+    try request.respond(body, .{
+        .status = status,
+        .keep_alive = status != .payload_too_large,
+        .extra_headers = &api_error.json_ct,
+    });
+}
+
 pub fn respondRequestError(
     gpa: std.mem.Allocator,
     request: *http.Server.Request,
     caps: TokenCaps,
+    endpoint: Endpoint,
     err: anyerror,
 ) !void {
     var msg: [256]u8 = undefined;
     const response = requestErrorResponse(caps, err, &msg);
+    if (endpoint.anthropic()) return messageError(gpa, request, response.status, switch (err) {
+        error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidRequestJson, error.MalformedChatRequest => "Supply a valid Messages request with text or tool blocks.",
+        error.UnsupportedMessageRole => "Use user and assistant roles. Supply system instructions in the top-level system field.",
+        error.UnsupportedSamplingParameter => "Use greedy decoding (temperature 0 and top_p 1) and at most four nonempty stop sequences.",
+        else => response.message,
+    });
     try api_error.respondJson(gpa, request, response.status, response.code, response.message);
 }
 
@@ -48,14 +75,17 @@ pub fn respondGenError(
     gpa: std.mem.Allocator,
     request: *http.Server.Request,
     caps: TokenCaps,
+    endpoint: Endpoint,
     err: anyerror,
 ) !void {
     var msg: [256]u8 = undefined;
     const response = generationErrorResponse(caps, err, &msg);
+    if (endpoint.anthropic()) return messageError(gpa, request, response.status, response.message);
     try api_error.respondJson(gpa, request, response.status, response.code, response.message);
 }
 
-pub fn respondRequestBodyTooLarge(gpa: std.mem.Allocator, request: *http.Server.Request) !void {
+pub fn respondRequestBodyTooLarge(gpa: std.mem.Allocator, request: *http.Server.Request, endpoint: Endpoint) !void {
+    if (endpoint.anthropic()) return messageError(gpa, request, .payload_too_large, "Request body exceeds the server request-body limit.");
     try api_error.respondJsonAndClose(gpa, request, .payload_too_large, "request_body_too_large", "request body exceeds the server request-body limit");
 }
 
@@ -64,6 +94,10 @@ pub fn respondNotFound(gpa: std.mem.Allocator, request: *http.Server.Request) !v
 }
 
 pub fn respondMethodNotAllowed(gpa: std.mem.Allocator, request: *http.Server.Request) !void {
+    const path = std.mem.sliceTo(request.head.target, '?');
+    if (Endpoint.fromPath(path)) |ep| {
+        if (ep.anthropic()) return messageError(gpa, request, .method_not_allowed, "Use POST for Messages and token counts.");
+    }
     try api_error.respondJson(gpa, request, .method_not_allowed, "method_not_allowed", "unsupported method for this endpoint; see /health capabilities");
 }
 
@@ -76,7 +110,7 @@ pub fn respondUnsupportedOpenAIEndpoint(gpa: std.mem.Allocator, request: *http.S
 }
 
 pub fn isKnownUnsupportedOpenAIPath(path: []const u8) bool {
-    if (@import("../api/agent_input.zig").Endpoint.fromPath(path) != null) return false;
+    if (Endpoint.fromPath(path) != null) return false;
     if (isChatCompletionStoragePath(path)) return true;
 
     const prefixes = [_][]const u8{
@@ -129,6 +163,16 @@ fn isChatCompletionStoragePath(path: []const u8) bool {
 
 fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
     return switch (err) {
+        error.UnsupportedThinking => .{
+            .status = .bad_request,
+            .code = "unsupported_thinking",
+            .message = "Signed thinking blocks are unavailable. Omit thinking or set its type to disabled.",
+        },
+        error.UnsupportedMessageFormat => .{
+            .status = .bad_request,
+            .code = "unsupported_message_format",
+            .message = "Messages supports text and custom tools. Omit the structured output format.",
+        },
         error.UnsupportedResponseStorage => .{
             .status = .bad_request,
             .code = "unsupported_response_storage",

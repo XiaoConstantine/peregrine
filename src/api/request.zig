@@ -94,7 +94,10 @@ pub fn respondCount(gpa: std.mem.Allocator, req: *std.http.Server.Request, tok: 
     const ids = try tok.encode(gpa, params.prompt);
     defer gpa.free(ids);
     var buf: [96]u8 = undefined;
-    const body = try std.fmt.bufPrint(&buf, "{{\"object\":\"response.input_tokens\",\"input_tokens\":{d}}}", .{ids.len});
+    const body = if (params.endpoint.anthropic())
+        try std.fmt.bufPrint(&buf, "{{\"input_tokens\":{d}}}", .{ids.len})
+    else
+        try std.fmt.bufPrint(&buf, "{{\"object\":\"response.input_tokens\",\"input_tokens\":{d}}}", .{ids.len});
     try req.respond(body, .{ .keep_alive = true, .extra_headers = &response.json_ct });
 }
 
@@ -486,5 +489,60 @@ test "Responses rejects unsupported history, non-text input and unmatched tools"
     ));
     try std.testing.expectError(error.UnsupportedAgentTool, parse(
         \\{"input":"x","tools":[{"type":"web_search"}]}
+    ));
+}
+
+test "Messages maps a system prompt, parallel tools and results to the chat template" {
+    const gpa = std.testing.allocator;
+    const body =
+        \\{"max_tokens":48,"system":[{"type":"text","text":"local"},{"type":"text","text":"agent","cache_control":{"type":"ephemeral"}}],
+        \\"tools":[{"name":"f","input_schema":{"type":"object"}}],"thinking":{"type":"disabled"},
+        \\"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]},
+        \\{"role":"assistant","content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"a","name":"f","input":{"i":1}},{"type":"tool_use","id":"b","name":"f","input":{"i":2}}]},
+        \\{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"first"}]},
+        \\{"type":"tool_result","tool_use_id":"b","content":"second"},{"type":"text","text":"next"}]}]}
+    ;
+    const chat =
+        \\{"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],
+        \\"messages":[{"role":"system","content":"local\n\nagent"},{"role":"user","content":"hi"},
+        \\{"role":"assistant","content":"ok","tool_calls":[
+        \\{"id":"a","function":{"name":"f","arguments":{"i":1}}},{"id":"b","function":{"name":"f","arguments":{"i":2}}}]},
+        \\{"role":"tool","tool_call_id":"a","content":"first"},{"role":"tool","tool_call_id":"b","content":"second"},{"role":"user","content":"next"}]}
+    ;
+    inline for (.{ Template.qwen35, Template.qwen4 }) |t| {
+        const expected = try parseGeneration(gpa, chat, 64, 256, t, .chat);
+        defer expected.deinit(gpa);
+        const got = try parseGeneration(gpa, body, 64, 256, t, .messages);
+        defer got.deinit(gpa);
+        try std.testing.expectEqualStrings(expected.prompt, got.prompt);
+        try std.testing.expectEqualStrings(expected.tools orelse "", got.tools orelse "");
+        try std.testing.expectEqualStrings(expected.cache_prefix_prompt orelse "", got.cache_prefix_prompt orelse "");
+        try std.testing.expect(got.thinking_disabled and got.max_new_tokens == 48);
+        const count = try parseGeneration(gpa, body, 64, 256, t, .message_tokens);
+        defer count.deinit(gpa);
+        try std.testing.expectEqualStrings(got.prompt, count.prompt);
+    }
+}
+
+test "Messages validates generation only fields and never drops unsupported blocks" {
+    const parse = struct {
+        fn run(s: []const u8) !ChatParams {
+            return parseGeneration(std.testing.allocator, s, 64, 256, .qwen4, .messages);
+        }
+    }.run;
+    try std.testing.expectError(error.InvalidMaxTokens, parse(
+        \\{"messages":[{"role":"user","content":"hello"}]}
+    ));
+    try std.testing.expectError(error.UnsupportedMessageContent, parse(
+        \\{"max_tokens":32,"messages":[{"role":"user","content":[{"type":"text","text":"yes"},{"type":"image"}]}]}
+    ));
+    try std.testing.expectError(error.UnsupportedThinking, parse(
+        \\{"max_tokens":32,"messages":[],"thinking":{"type":"adaptive"}}
+    ));
+    try std.testing.expectError(error.UnmatchedToolCall, parse(
+        \\{"max_tokens":32,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"missing","content":"no"}]}]}
+    ));
+    try std.testing.expectError(error.UnsupportedAgentTool, parse(
+        \\{"max_tokens":32,"messages":[],"tools":[{"name":"x","type":"web_search_20250305"}]}
     ));
 }

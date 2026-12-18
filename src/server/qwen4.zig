@@ -43,7 +43,7 @@ pub const max_context_tokens = inventory.max_context_tokens;
 pub const default_context_tokens = 128 * 1024;
 pub const default_batch = 8;
 const health_get = "peregrine ok (qwen4-35b-a3b) - GET /health, /v1/models, /v1/models/{id}, /v1/metrics, /v1/metrics/history";
-const health_post = "; POST /v1/chat/completions, /v1/responses, /v1/responses/input_tokens, /v1/systemone\n";
+const health_post = "; POST /v1/chat/completions, /v1/responses, /v1/responses/input_tokens, /v1/messages, /v1/messages/count_tokens, /v1/systemone\n";
 const health_headers = api_error.cors_headers ++ [_]http.Header{
     .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
     .{ .name = "vary", .value = "Accept" },
@@ -445,21 +445,22 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
     }
     if (req.head.method != .POST) return errors.respondMethodNotAllowed(gpa, req);
     // A full 1M-token chat routinely exceeds 1 MiB of UTF-8 and JSON.
+    const ep = endpoint orelse .chat;
     const max_body = @max(1 << 20, 16 * ctx.options.max_total_tokens);
-    if (req.head.content_length) |cl| if (cl > max_body) return errors.respondRequestBodyTooLarge(gpa, req);
+    if (req.head.content_length) |cl| if (cl > max_body) return errors.respondRequestBodyTooLarge(gpa, req, ep);
     var body_buf: [64 * 1024]u8 = undefined;
     const reader = try req.readerExpectContinue(&body_buf);
     const body = reader.allocRemaining(gpa, .limited(max_body)) catch |e| switch (e) {
-        error.StreamTooLong => return errors.respondRequestBodyTooLarge(gpa, req),
+        error.StreamTooLong => return errors.respondRequestBodyTooLarge(gpa, req, ep),
         else => return e,
     };
     defer gpa.free(body);
-    if (endpoint) |ep| if (ep.countOnly()) {
+    if (ep.countOnly()) {
         const params = api_request.parseGeneration(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, .qwen4, ep) catch |e|
-            return errors.respondRequestError(gpa, req, ctx.caps(), e);
+            return errors.respondRequestError(gpa, req, ctx.caps(), ep, e);
         defer params.deinit(gpa);
         return api_request.respondCount(gpa, req, ctx.tok, params);
-    };
+    }
     ctx.status.begin(decision);
     defer ctx.status.end();
     var metric = ctx.metrics.beginRequest(0);
@@ -471,25 +472,25 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
         metric.setMode(.systemone);
         var request = systemone.parse(gpa, body, api_response.isServedModelId, ctx.specials, ctx.decision_format) catch |e| {
             metric.record.error_kind = .validation;
-            return errors.respondRequestError(gpa, req, ctx.caps(), e);
+            return errors.respondRequestError(gpa, req, ctx.caps(), ep, e);
         };
         defer request.deinit();
         return decide(req, ctx, &request, socket, &metric) catch |e| {
             metric.record.error_kind = metrics_mod.errorKind(e);
             if (e == error.WriteFailed or e == error.ConnectionResetByPeer) return e;
             log.warn("/v1/systemone failed: {s}", .{@errorName(e)});
-            return errors.respondGenError(gpa, req, ctx.caps(), e);
+            return errors.respondGenError(gpa, req, ctx.caps(), ep, e);
         };
     }
-    const params = api_request.parseGeneration(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, .qwen4, endpoint.?) catch |e| {
+    const params = api_request.parseGeneration(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, .qwen4, ep) catch |e| {
         metric.record.error_kind = .validation;
-        return errors.respondRequestError(gpa, req, ctx.caps(), e);
+        return errors.respondRequestError(gpa, req, ctx.caps(), ep, e);
     };
     defer params.deinit(gpa);
     chat(req, ctx, &params, socket, &metric) catch |e| {
         metric.record.error_kind = metrics_mod.errorKind(e);
         if (e == error.WriteFailed or e == error.ConnectionResetByPeer) return e;
-        return errors.respondGenError(gpa, req, ctx.caps(), e);
+        return errors.respondGenError(gpa, req, ctx.caps(), ep, e);
     };
 }
 
@@ -626,7 +627,7 @@ const Output = struct {
     reader: Reader,
     endpoint: api_request.Endpoint = .chat,
     thinking: bool = false,
-    sse: ?struct { stream: *http.BodyWriter, metadata: api_response.ChatSseMetadata } = null,
+    sse: ?struct { stream: *http.BodyWriter, metadata: *api_response.Stream } = null,
     pending: std.ArrayList(u8) = .empty,
     consumed: usize = 0,
     fed: usize = 0,
@@ -691,6 +692,7 @@ const Output = struct {
             .text = self.content.items,
             .prompt_tokens = prompt_tokens,
             .completion_tokens = generated.len,
+            .stop_sequence = cut.sequence,
             .hit_max = generated.len == max_new and !cut.stopped and !stop_sequences.generatedEndsWith(generated, stop_tokens),
             .tool_calls = self.calls.items.len,
             .cached_tokens = self.cached,
@@ -799,8 +801,9 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
         });
     }
 
-    var metadata = try api_response.initSseMetadata(gpa, params);
-    defer metadata.deinit(gpa);
+    var encoder = try api_response.Stream.init(gpa, params, ids.len);
+    defer encoder.deinit(gpa);
+    const metadata = &encoder;
     var body_buf: [16 * 1024]u8 = undefined;
     var stream = try req.respondStreaming(&body_buf, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &api_response.sse_ct } });
     out.sse = .{ .stream = &stream, .metadata = metadata };

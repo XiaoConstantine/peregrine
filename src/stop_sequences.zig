@@ -11,6 +11,7 @@ pub const default_chat_stop = "<|im_end|>";
 pub const AppliedText = struct {
     text: []const u8,
     stopped: bool,
+    sequence: ?[]const u8 = null,
 };
 
 pub const StreamDecision = struct {
@@ -105,7 +106,11 @@ pub fn freeTokenSequences(gpa: std.mem.Allocator, sequences: [][]u32) void {
 
 pub fn apply(text: []const u8, sequences: []const []const u8) AppliedText {
     const stop_index = earliestStopIndex(text, sequences) orelse return .{ .text = text, .stopped = false };
-    return .{ .text = text[0..stop_index], .stopped = true };
+    for (sequences) |s| {
+        if (s.len != 0 and std.mem.startsWith(u8, text[stop_index..], s))
+            return .{ .text = text[0..stop_index], .stopped = true, .sequence = if (std.mem.eql(u8, s, default_chat_stop)) null else s };
+    }
+    unreachable;
 }
 
 pub fn generatedEndsWith(generated_ids: []const u32, token_sequences: []const []const u32) bool {

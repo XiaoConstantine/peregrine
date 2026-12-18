@@ -3,7 +3,10 @@
 test {
     _ = @import("server/status.zig");
     _ = @import("server/web.zig");
+    _ = @import("api/request.zig");
     _ = @import("api/response.zig");
+    _ = @import("api/responses.zig");
+    _ = @import("api/messages.zig");
     _ = @import("model/argmax.zig");
     _ = @import("model/block_attn.zig");
     _ = @import("model/block_linear.zig");

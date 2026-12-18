@@ -107,7 +107,7 @@ const MAX_BODY = 1 << 20; // 1 MiB request-body ceiling
 const MAX_PREWARM_PROMPT_BYTES = 1 << 20;
 pub const MAX_SOCKET_TIMEOUT_SECONDS: u32 = 3600;
 const health_get = "peregrine ok - GET /health, /v1/me, /v1/models, /v1/models/{id}, /v1/prefix/status, /v1/metrics, /v1/metrics/history";
-const health_post = "; POST /v1/chat/completions, /v1/responses, /v1/responses/input_tokens, /v1/prefix/warmup\n";
+const health_post = "; POST /v1/chat/completions, /v1/responses, /v1/responses/input_tokens, /v1/messages, /v1/messages/count_tokens, /v1/prefix/warmup\n";
 const health_headers = api_error.cors_headers ++ [_]http.Header{
     .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
     .{ .name = "vary", .value = "Accept" },
@@ -409,7 +409,7 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context) !void {
         return;
     };
 
-    const body = try readLimitedBody(req, ctx) orelse return;
+    const body = try readLimitedBody(req, ctx, if (route == .chat) route.chat else .chat) orelse return;
     defer ctx.request_gpa.free(body);
 
     try servePost(req, ctx, route, body);
@@ -449,16 +449,16 @@ fn serveGet(req: *http.Server.Request, ctx: *Context, path: []const u8) !void {
     }
 }
 
-fn readLimitedBody(req: *http.Server.Request, ctx: *Context) !?[]u8 {
+fn readLimitedBody(req: *http.Server.Request, ctx: *Context, ep: api_request.Endpoint) !?[]u8 {
     if (req.head.content_length) |cl| if (cl > MAX_BODY) {
-        try errors.respondRequestBodyTooLarge(ctx.request_gpa, req);
+        try errors.respondRequestBodyTooLarge(ctx.request_gpa, req, ep);
         return null;
     };
     var body_buf: [64 * 1024]u8 = undefined;
     const body_reader = try req.readerExpectContinue(&body_buf);
     return body_reader.allocRemaining(ctx.request_gpa, .limited(MAX_BODY)) catch |e| switch (e) {
         error.StreamTooLong => {
-            try errors.respondRequestBodyTooLarge(ctx.request_gpa, req);
+            try errors.respondRequestBodyTooLarge(ctx.request_gpa, req, ep);
             return null;
         },
         else => return e,
@@ -480,20 +480,12 @@ fn tokenCaps(ctx: *const Context) errors.TokenCaps {
     };
 }
 
-fn respondGenError(req: *http.Server.Request, ctx: *const Context, e: anyerror) !void {
-    try errors.respondGenError(ctx.request_gpa, req, tokenCaps(ctx), e);
-}
-
-fn respondRequestError(req: *http.Server.Request, ctx: *const Context, e: anyerror) !void {
-    try errors.respondRequestError(ctx.request_gpa, req, tokenCaps(ctx), e);
-}
-
 fn handleChat(req: *http.Server.Request, ctx: *Context, body: []const u8, ep: api_request.Endpoint) !void {
     if (!ep.countOnly()) ctx.status.begin(false);
     defer if (!ep.countOnly()) ctx.status.end();
     const gpa = ctx.request_gpa;
     const params = api_request.parseGeneration(gpa, body, ctx.default_new, ctx.max_new_cap, .qwen35, ep) catch |e| {
-        return respondRequestError(req, ctx, e);
+        return errors.respondRequestError(gpa, req, tokenCaps(ctx), ep, e);
     };
     defer params.deinit(gpa);
     if (ep.countOnly()) return api_request.respondCount(gpa, req, ctx.tok, params);
@@ -501,13 +493,13 @@ fn handleChat(req: *http.Server.Request, ctx: *Context, body: []const u8, ep: ap
     if (params.stream) {
         respondChatSseStreaming(req, ctx, &params) catch |e| switch (e) {
             error.WriteFailed, error.ConnectionResetByPeer => return e,
-            else => return respondGenError(req, ctx, e),
+            else => return errors.respondGenError(gpa, req, tokenCaps(ctx), ep, e),
         };
         return;
     }
 
     const c = complete(ctx, &params) catch |e| {
-        return respondGenError(req, ctx, e);
+        return errors.respondGenError(gpa, req, tokenCaps(ctx), ep, e);
     };
     defer gpa.free(c.text);
 
@@ -521,12 +513,12 @@ fn handleChat(req: *http.Server.Request, ctx: *Context, body: []const u8, ep: ap
 fn handlePrefixWarmup(req: *http.Server.Request, ctx: *Context, body: []const u8) !void {
     const gpa = ctx.request_gpa;
     const prompt = api_request.parseWarmupPrompt(gpa, body) catch |e| {
-        return respondRequestError(req, ctx, e);
+        return errors.respondRequestError(gpa, req, tokenCaps(ctx), .chat, e);
     };
     defer gpa.free(prompt);
 
     const result = prewarmPromptCache(ctx, prompt) catch |e| {
-        return respondGenError(req, ctx, e);
+        return errors.respondGenError(gpa, req, tokenCaps(ctx), .chat, e);
     };
 
     var out: std.ArrayList(u8) = .empty;
@@ -707,7 +699,7 @@ fn startupPrewarmFile(io: Io, ctx: *Context, path: []const u8, kind: StartupPrew
     return result.computed_tokens;
 }
 
-fn finishChatSseWithError(stream: *http.BodyWriter, metadata: api_response.ChatSseMetadata, e: anyerror) !void {
+fn finishChatSseWithError(stream: *http.BodyWriter, metadata: *api_response.Stream, e: anyerror) !void {
     // A client may press Stop during generation or while end() flushes.
     // Do not retry a failed write or send a second response on that socket.
     if (e == error.WriteFailed or e == error.ConnectionResetByPeer) return e;
@@ -732,8 +724,9 @@ fn respondChatSseStreaming(
     const stop_tokens = try stop_sequences.encode(gpa, ctx.tok, params.stop);
     defer stop_sequences.freeTokenSequences(gpa, stop_tokens);
 
-    var metadata = try api_response.initSseMetadata(gpa, params);
-    defer metadata.deinit(gpa);
+    var encoder = try api_response.Stream.init(gpa, params, ids.len);
+    defer encoder.deinit(gpa);
+    const metadata = &encoder;
     var body_buf: [16 * 1024]u8 = undefined;
     var stream = try req.respondStreaming(&body_buf, .{
         .respond_options = .{
@@ -779,7 +772,7 @@ fn finishChatSse(
     gpa: std.mem.Allocator,
     ctx: *Context,
     stream: *http.BodyWriter,
-    metadata: api_response.ChatSseMetadata,
+    metadata: *api_response.Stream,
     sink: *api_response.ChatTokenSink,
     generated: []const u32,
     prompt_tokens: usize,
@@ -803,6 +796,7 @@ fn finishChatSse(
         .cached_tokens = result.reused,
         .cache_write_tokens = result.written,
         .reasoning_tokens = if (params.endpoint == .responses and !params.thinking_disabled) api_response.reasoningTokens(ctx.tok, generated, false) else 0,
+        .stop_sequence = stopped.sequence,
         .hit_max = generated.len == effective_max_new and !stopped.stopped and !stopped_by_token_sequence,
     };
     var assistant = try api_response.parseAssistantOutputOrContent(gpa, stopped.text, !params.thinking_disabled);
@@ -1723,6 +1717,7 @@ fn complete(ctx: *Context, params: *const api_request.ChatParams) !Completion {
         .cached_tokens = result.reused,
         .cache_write_tokens = result.written,
         .reasoning_tokens = if (params.endpoint == .responses and !params.thinking_disabled) api_response.reasoningTokens(ctx.tok, gen[0..n], false) else 0,
+        .stop_sequence = stopped.sequence,
         .hit_max = n == effective_max_new and !stopped.stopped and !stopped_by_token_sequence,
     };
 }

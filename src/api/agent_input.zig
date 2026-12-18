@@ -11,16 +11,24 @@ pub const Endpoint = enum {
     chat,
     responses,
     response_tokens,
+    messages,
+    message_tokens,
 
     pub fn fromPath(path: []const u8) ?Endpoint {
         if (eq(path, "/v1/chat/completions")) return .chat;
         if (eq(path, "/v1/responses")) return .responses;
         if (eq(path, "/v1/responses/input_tokens")) return .response_tokens;
+        if (eq(path, "/v1/messages")) return .messages;
+        if (eq(path, "/v1/messages/count_tokens")) return .message_tokens;
         return null;
     }
 
     pub fn countOnly(self: Endpoint) bool {
-        return self == .response_tokens;
+        return self == .response_tokens or self == .message_tokens;
+    }
+
+    pub fn anthropic(self: Endpoint) bool {
+        return self == .messages or self == .message_tokens;
     }
 };
 
@@ -128,17 +136,21 @@ const History = struct {
 
 /// Normalize function definitions to Chat's nested form. Provider transport
 /// fields (e.g. streaming hints) are not part of the model's tool schema.
-fn tools(a: Allocator, definitions: Value) !Value {
+fn tools(a: Allocator, definitions: Value, anthropic: bool) !Value {
     if (definitions != .array) return error.UnsupportedAgentTool;
     var functions = Array.init(a);
     for (definitions.array.items) |v| {
         if (v != .object) return error.UnsupportedAgentTool;
         const tool = v.object;
-        if (!eq(try required(tool, "type"), "function")) return error.UnsupportedAgentTool;
+        const kind = get(tool, "type");
+        if (anthropic) {
+            if (kind != .null and !eq(try text(kind), "custom")) return error.UnsupportedAgentTool;
+        } else if (kind != .string or !eq(kind.string, "function")) return error.UnsupportedAgentTool;
         var function = try obj(a, .{ .name = string(try required(tool, "name")) });
         const description = get(tool, "description");
         if (description != .null) try function.object.put(a, "description", string(try text(description)));
-        const schema = get(tool, "parameters");
+        const schema = get(tool, if (anthropic) "input_schema" else "parameters");
+        if (anthropic and schema == .null) return error.UnsupportedAgentTool;
         if (schema != .null) {
             if (schema != .object) return error.UnsupportedAgentTool;
             try function.object.put(a, "parameters", schema);
@@ -228,15 +240,97 @@ fn responses(h: *History, src: Object, root: *Object) !void {
     }
 }
 
+/// An Anthropic user message may start with several tool results followed
+/// by ordinary text. Preserve those as distinct tool and user turns.
+fn message(h: *History, o: Object) !void {
+    const role = try required(o, "role");
+    const assistant = eq(role, "assistant");
+    if (!assistant and !eq(role, "user")) return error.UnsupportedMessageRole;
+    const content = get(o, "content");
+    if (content == .string) return h.add(role, content.string);
+    if (content != .array or content.array.items.len == 0) return error.UnsupportedMessageContent;
+    var body: std.ArrayList(u8) = .empty;
+    if (assistant) try h.add("assistant", "");
+    var has_text = false;
+    for (content.array.items) |v| {
+        if (v != .object) return error.UnsupportedMessageContent;
+        const part = v.object;
+        const kind = try required(part, "type");
+        if (eq(kind, "text")) {
+            has_text = true;
+            try body.appendSlice(h.a, try text(get(part, "text")));
+        } else if (assistant and eq(kind, "tool_use")) {
+            const args = get(part, "input");
+            if (args != .object) return error.InvalidToolArguments;
+            try h.call(try required(part, "id"), try required(part, "name"), args);
+        } else if (!assistant and eq(kind, "tool_result")) {
+            if (has_text) return error.UnmatchedToolCall;
+            const value = get(part, "content");
+            const result = if (value == .null) "" else try parts(h.a, value, "text", "\n");
+            const failed = get(part, "is_error");
+            if (failed != .null and failed != .bool) return error.InvalidRequestJson;
+            try h.result(try required(part, "tool_use_id"), if (failed == .bool and failed.bool)
+                try std.mem.concat(h.a, u8, &.{ "Tool failed.\n", result })
+            else
+                result);
+        } else return error.UnsupportedMessageContent;
+    }
+    if (assistant) {
+        try (try h.assistant()).put(h.a, "content", string(body.items));
+    } else if (has_text) try h.add("user", body.items);
+}
+
+fn messages(h: *History, src: Object, root: *Object, count: bool) !void {
+    const a = h.a;
+    if (!count) {
+        const max = get(src, "max_tokens");
+        if (max == .null) return error.InvalidMaxTokens;
+        try root.put(a, "max_tokens", max);
+    }
+    const thinking = get(src, "thinking");
+    if (thinking != .null and (thinking != .object or !eq(try required(thinking.object, "type"), "disabled")))
+        return error.UnsupportedThinking;
+    const output = get(src, "output_config");
+    if (get(src, "output_format") != .null or (output != .null and (output != .object or get(output.object, "format") != .null)))
+        return error.UnsupportedMessageFormat;
+    const k = get(src, "top_k");
+    if (k != .null and (k != .integer or k.integer != 1)) return error.UnsupportedSamplingParameter;
+    if (src.get("stop_sequences")) |v| {
+        if (v != .null and v != .array) return error.UnsupportedSamplingParameter;
+        try root.put(a, "stop", v);
+    }
+    const choice = get(src, "tool_choice");
+    if (choice != .null) {
+        if (choice != .object) return error.UnsupportedAgentTool;
+        const mode = try required(choice.object, "type");
+        if (!eq(mode, "none") and !eq(mode, "auto")) return error.UnsupportedAgentTool;
+        const single = get(choice.object, "disable_parallel_tool_use");
+        if (single != .null and (single != .bool or single.bool)) return error.UnsupportedAgentTool;
+        try root.put(a, "tool_choice", string(mode));
+    }
+    const system = get(src, "system");
+    if (system != .null) try h.add("system", try parts(a, system, "text", "\n\n"));
+    const items = get(src, "messages");
+    if (items != .array) return error.MissingMessages;
+    if (items.array.items.len == 0) return error.EmptyMessages;
+    for (items.array.items) |v| {
+        if (v != .object) return error.InvalidRequestJson;
+        try message(h, v.object);
+    }
+}
+
 pub fn normalize(a: Allocator, endpoint: Endpoint, src: Object) !Object {
     if (endpoint == .chat) return src;
     var root: Object = .empty;
     for ([_][]const u8{ "model", "stream", "temperature", "top_p", "top_logprobs", "metadata" }) |name| {
         if (src.get(name)) |v| try root.put(a, name, v);
     }
-    if (get(src, "tools") != .null) try root.put(a, "tools", try tools(a, get(src, "tools")));
+    if (get(src, "tools") != .null) try root.put(a, "tools", try tools(a, get(src, "tools"), endpoint.anthropic()));
     var history: History = .{ .a = a, .messages = Array.init(a) };
-    try responses(&history, src, &root);
+    if (endpoint.anthropic())
+        try messages(&history, src, &root, endpoint.countOnly())
+    else
+        try responses(&history, src, &root);
     if (history.pending != 0) return error.UnmatchedToolCall;
     try root.put(a, "messages", .{ .array = history.messages });
     return root;

@@ -112,6 +112,83 @@ def check_responses(model):
     print("PASS Responses JSON, events, usage, replay, limits, errors and shared chat counters")
 
 
+def messages(payload):
+    n = counted("/v1/messages/count_tokens", payload)
+    reply = request("/v1/messages", payload)
+    events = request("/v1/messages", dict(payload, stream=True))
+    assert events[0]["type"] == "message_start" and events[-1] == {"type": "message_stop"}
+    start = events[0]["message"]
+    assert start["id"] != reply["id"] and start["content"] == []
+    assert start["role"] == "assistant" and start["stop_reason"] is None
+    assert start["usage"]["input_tokens"] == reply["usage"]["input_tokens"] == n
+    assert events[-2]["type"] == "message_delta"
+    assert events[-2]["usage"]["output_tokens"] == reply["usage"]["output_tokens"]
+    for field in ("stop_reason", "stop_sequence"):
+        assert events[-2]["delta"][field] == reply[field]
+    current, parts, blocks = None, [], []
+    for e in events[1:-2]:
+        if e["type"] == "ping":
+            continue
+        assert e["index"] == len(blocks)
+        if e["type"] == "content_block_start":
+            assert current is None
+            current, parts = e["content_block"], []
+        elif e["type"] == "content_block_delta":
+            assert current
+            d = e["delta"]
+            if current["type"] == "text":
+                assert d["type"] == "text_delta"
+                parts.append(d["text"])
+            else:
+                assert d["type"] == "input_json_delta"
+                parts.append(d["partial_json"])
+        else:
+            assert e["type"] == "content_block_stop" and current
+            if current["type"] == "text":
+                current["text"] += "".join(parts)
+            else:
+                assert current["type"] == "tool_use" and current["input"] == {}
+                assert current["id"] != reply["content"][len(blocks)]["id"]
+                current["id"] = reply["content"][len(blocks)]["id"]
+                current["input"] = json.loads("".join(parts))
+            blocks.append(current)
+            current = None
+    assert current is None and reply["content"] == blocks
+    return reply
+
+
+def check_messages(model):
+    user = dict(role="user", content=GREETING)
+    base = dict(model=model, messages=[user], max_tokens=96)
+    text = messages(base)
+    assert text["stop_reason"] == "end_turn"
+    answer = request("/v1/chat/completions", base)
+    assert text["content"][0]["text"] == answer["choices"][0]["message"]["content"]
+    short = messages(dict(base, max_tokens=1))
+    assert short["stop_reason"] == "max_tokens"
+    stop = text["content"][0]["text"][2:5]
+    cut = messages(dict(base, stop_sequences=[stop]))
+    assert cut["stop_reason"] == "stop_sequence" and cut["stop_sequence"] == stop
+    assert cut["content"][0]["text"] == text["content"][0]["text"].split(stop)[0]
+    tools = [dict(TOOL, input_schema=SCHEMA)]
+    first = dict(role="user", content=USE_TOOL)
+    turn = messages(dict(base, messages=[first], tools=tools))
+    assert turn["stop_reason"] == "tool_use"
+    call, = [p for p in turn["content"] if p["type"] == "tool_use"]
+    assert call["name"] == "read" and call["input"] == {"path": "notes.txt"}
+    result = dict(type="tool_result", tool_use_id=call["id"], content="A blue bird.")
+    history = [first, dict(role="assistant", content=turn["content"]), dict(role="user", content=[result])]
+    messages(dict(base, messages=history, tools=tools))
+    for invalid in [dict(max_tokens=None), dict(thinking={"type": "enabled", "budget_tokens": 1024}),
+                    dict(messages=[history[-1]]), dict(messages=[dict(role="user", content=[dict(type="image")])]),
+                    dict(tools=[dict(type="web_search_20250305")]), dict(model="wrong"), dict(temperature=0.6)]:
+        error = request("/v1/messages", {**base, **invalid}, 400)
+        assert error["type"] == "error" and error["error"]["type"] == "invalid_request_error"
+    assert request("/v1/messages/count_tokens", dict(messages=[]), 400)["type"] == "error"
+    assert request("/v1/messages", status=405)["type"] == "error"
+    print("PASS Messages JSON, block events, counts, replay, custom stops, limits and errors")
+
+
 GREETING = "Write a single greeting in French."
 USE_TOOL = "Use the read tool to look up notes.txt. Do not answer without calling it."
 TOOL = dict(name="read", description="Read a file")
@@ -124,3 +201,4 @@ if __name__ == "__main__":
     PORT = parser.parse_args().port
     model = request("/v1/models")["data"][0]["id"]
     check_responses(model)
+    check_messages(model)
