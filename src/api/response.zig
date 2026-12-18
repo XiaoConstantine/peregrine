@@ -6,6 +6,8 @@ const http = std.http;
 const runtime_time = @import("../runtime/time.zig");
 const Tokenizer = @import("../model/tokenizer.zig").Tokenizer;
 const api_error = @import("error.zig");
+const ChatParams = @import("request.zig").ChatParams;
+const Responses = @import("responses.zig");
 const response_format = @import("../response_format.zig");
 const stop_sequences = @import("../stop_sequences.zig");
 const utf8_prefix = @import("../utf8_prefix.zig");
@@ -62,12 +64,29 @@ fn decodedPathByte(encoded: []const u8, index: *usize) u8 {
 pub const ChatSseMetadata = struct {
     id: []u8,
     created: u64,
+    responses: ?*Responses = null,
+
+    fn agent(self: ChatSseMetadata) bool {
+        return self.responses != null;
+    }
 
     pub fn deinit(self: *ChatSseMetadata, gpa: std.mem.Allocator) void {
+        if (self.responses) |r| {
+            r.deinit();
+            gpa.destroy(r);
+        }
         gpa.free(self.id);
         self.* = undefined;
     }
 };
+
+pub fn initSseMetadata(gpa: std.mem.Allocator, params: *const ChatParams) !ChatSseMetadata {
+    if (params.endpoint == .chat) return initChatSseMetadata(gpa);
+    const r = try gpa.create(Responses);
+    errdefer gpa.destroy(r);
+    r.* = try Responses.init(gpa, params.response_options);
+    return .{ .id = &.{}, .created = r.identity.created, .responses = r };
+}
 
 pub fn initChatSseMetadata(gpa: std.mem.Allocator) !ChatSseMetadata {
     const created = unixTimestampSeconds();
@@ -109,7 +128,22 @@ pub const Completion = struct {
     tool_calls: usize = 0,
     /// Prompt tokens restored from the prefix cache (Qwen4).
     cached_tokens: usize = 0,
+    cache_write_tokens: usize = 0,
+    reasoning_tokens: usize = 0,
 };
+
+/// Count generated IDs inside the thought, excluding the markers. Qwen4
+/// opens the thought in its prompt, Qwen3.5 generates the opening marker.
+pub fn reasoningTokens(tok: *const Tokenizer, generated: []const u32, already_open: bool) usize {
+    var start: ?usize = if (already_open) 0 else null;
+    for (generated, 0..) |id, i| {
+        const token = tok.id_to_token[id];
+        if (start) |offset| {
+            if (std.mem.eql(u8, token, "</think>")) return i - offset;
+        } else if (std.mem.eql(u8, token, "<think>")) start = i + 1;
+    }
+    return generated.len - (start orelse generated.len);
+}
 
 pub const ToolCall = struct {
     id: []u8,
@@ -152,6 +186,7 @@ pub const ChatTokenSink = struct {
     consumed_token_count: usize = 0,
     emitted_tool_call: bool = false,
     assistant_state: AssistantStreamState = .visible,
+    after_thought: bool = false,
     pending_bytes: std.ArrayList(u8) = .empty,
     assistant_bytes: std.ArrayList(u8) = .empty,
     tool_call_bytes: std.ArrayList(u8) = .empty,
@@ -235,6 +270,15 @@ pub const ChatTokenSink = struct {
         while (true) {
             switch (self.assistant_state) {
                 .visible => {
+                    // Qwen3.5 separates a thought and its answer with blank
+                    // lines. Match the JSON parser across delta boundaries.
+                    // Keep the historical chat stream byte-for-byte intact.
+                    if (self.after_thought) {
+                        const rest = trimLeadingAscii(self.assistant_bytes.items);
+                        self.discardAssistantPrefix(self.assistant_bytes.items.len - rest.len);
+                        if (rest.len == 0) return;
+                        self.after_thought = false;
+                    }
                     const marker = nextAssistantMarker(self.assistant_bytes.items) orelse {
                         const hold_len = if (final) 0 else controlMarkerSuffixLen(self.assistant_bytes.items);
                         const emit_len = self.assistant_bytes.items.len - hold_len;
@@ -252,14 +296,22 @@ pub const ChatTokenSink = struct {
                 },
                 .reasoning => {
                     const close = "</think>";
+                    const agent = self.metadata.agent();
+                    if (agent and self.reasoning_emitted_len == 0) {
+                        const rest = std.mem.trimStart(u8, self.assistant_bytes.items, "\r\n");
+                        self.discardAssistantPrefix(self.assistant_bytes.items.len - rest.len);
+                    }
                     if (std.mem.indexOf(u8, self.assistant_bytes.items, close)) |index| {
-                        try self.emitReasoningDelta(self.assistant_bytes.items[0..index]);
+                        const part = self.assistant_bytes.items[0..index];
+                        try self.emitReasoningDelta(if (agent) std.mem.trimEnd(u8, part, "\r\n") else part);
                         self.discardAssistantPrefix(index + close.len);
                         self.assistant_state = .visible;
+                        self.after_thought = agent;
                         continue;
                     }
                     const hold_len = if (final) 0 else suffixPrefixLen(self.assistant_bytes.items, close);
-                    const emit_len = self.assistant_bytes.items.len - hold_len;
+                    const part = self.assistant_bytes.items[0 .. self.assistant_bytes.items.len - hold_len];
+                    const emit_len = if (agent) std.mem.trimEnd(u8, part, "\r\n").len else part.len;
                     if (emit_len > 0) {
                         try self.emitReasoningDelta(self.assistant_bytes.items[0..emit_len]);
                         self.discardAssistantPrefix(emit_len);
@@ -339,8 +391,12 @@ fn buildChatJson(
 
 /// Responds with an already split assistant output, without response-format
 /// validation.
-pub fn respondChatJsonOutput(gpa: std.mem.Allocator, req: *http.Server.Request, c: Completion, assistant: AssistantOutput) !void {
-    const body = try buildChatJsonOutput(gpa, c, assistant);
+pub fn respondJsonOutput(gpa: std.mem.Allocator, req: *http.Server.Request, params: *const ChatParams, c: Completion, assistant: AssistantOutput) !void {
+    const body = switch (params.endpoint) {
+        .chat => try buildChatJsonOutput(gpa, c, assistant),
+        .responses => try Responses.json(gpa, params.response_options, c, assistant),
+        .response_tokens => unreachable,
+    };
     defer gpa.free(body);
     try req.respond(body, .{ .keep_alive = true, .extra_headers = &json_ct });
 }
@@ -405,6 +461,7 @@ fn appendToolCallObject(gpa: std.mem.Allocator, out: *std.ArrayList(u8), call: T
 }
 
 pub fn writeSseRole(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata) !void {
+    if (metadata.responses) |r| return r.start(&stream.writer);
     try writeSseChunk(gpa, stream, metadata, "{\"role\":\"assistant\"}", null);
 }
 
@@ -414,14 +471,17 @@ pub fn flushSse(stream: *http.BodyWriter) !void {
 }
 
 fn writeSseKeepalive(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata) !void {
+    if (metadata.responses != null) return stream.writer.writeAll(": keepalive\n\n");
     try writeSseChunk(gpa, stream, metadata, "{}", null);
 }
 
 pub fn writeSseReasoning(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata, text: []const u8) !void {
+    if (metadata.responses) |r| return r.delta(text, true);
     try writeSseStringDelta(gpa, stream, metadata, "reasoning_content", text);
 }
 
 pub fn writeSseContent(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata, text: []const u8) !void {
+    if (metadata.responses) |r| return r.delta(text, false);
     try writeSseStringDelta(gpa, stream, metadata, "content", text);
 }
 
@@ -443,6 +503,7 @@ fn writeSseStringDelta(
 }
 
 pub fn writeSseToolCall(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata, call: ToolCall, index: usize) !void {
+    if (metadata.responses) |r| return r.tool(call);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     try appendSseToolCallChunk(gpa, &out, metadata, call, index);
@@ -464,8 +525,10 @@ fn appendSseToolCallChunk(gpa: std.mem.Allocator, out: *std.ArrayList(u8), metad
     try appendSseChunk(gpa, out, metadata, delta.items, null);
 }
 
-pub fn writeSseFinish(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata, reason: []const u8) !void {
+pub fn writeSseFinish(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata, reason: []const u8, c: Completion, include_usage: bool) !void {
+    if (metadata.responses) |r| return r.end(c);
     try writeSseChunk(gpa, stream, metadata, "{}", reason);
+    if (include_usage) try writeSseUsage(gpa, stream, metadata, c);
 }
 
 pub fn writeSseUsage(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: ChatSseMetadata, c: Completion) !void {
@@ -475,7 +538,7 @@ pub fn writeSseUsage(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata:
     try stream.writer.writeAll(out.items);
 }
 
-pub fn writeSseError(stream: *http.BodyWriter, e: anyerror) !void {
+pub fn writeSseError(stream: *http.BodyWriter, metadata: ChatSseMetadata, e: anyerror) !void {
     const payload: api_error.Payload = switch (e) {
         error.InvalidModelOutput, error.MalformedModelOutput, error.InvalidToolCall => .{
             .code = "invalid_model_output",
@@ -486,10 +549,12 @@ pub fn writeSseError(stream: *http.BodyWriter, e: anyerror) !void {
             .message = "request failed",
         },
     };
+    if (metadata.responses) |r| return r.fail(payload.code, payload.message);
     try api_error.writeSse(stream, payload.code, payload.message);
 }
 
-pub fn writeSseDone(stream: *http.BodyWriter) !void {
+pub fn writeSseDone(stream: *http.BodyWriter, metadata: ChatSseMetadata) !void {
+    if (metadata.responses != null) return;
     try stream.writer.writeAll("data: [DONE]\n\n");
 }
 

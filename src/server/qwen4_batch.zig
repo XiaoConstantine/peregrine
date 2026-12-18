@@ -183,6 +183,8 @@ pub const Sequence = struct {
     hold: ?Disk.Hold = null,
     /// Prompt tokens restored from the cache.
     cached: u32 = 0,
+    /// Newly computed tokens covered by the published RAM snapshots.
+    cache_write_tokens: u32 = 0,
 
     /// Admits a sequence of `ids` plus up to `max_new` generated tokens and
     /// prefills all of `ids` but the last, as generate_step does: from the
@@ -260,11 +262,18 @@ pub const Sequence = struct {
             hold = cache.disk.?.hold(ids[0..boundary], &state);
         }
         try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos..], progress);
-        for (staged) |item| if (item) |snap| cache.insert(gpa, ids[0..snap.pos], snap);
+        var stored = cached;
+        for (staged) |item| if (item) |snap| {
+            const before = cache.tokens;
+            cache.insert(gpa, ids[0..snap.pos], snap);
+            // A shared snapshot can overlap the session snapshot. Count a
+            // prompt token once and only if the insertion succeeded.
+            if (cache.tokens > before) stored = @max(stored, snap.pos);
+        };
         if (original) |*h| {
             if (reuse) hold = h.* else h.cancel();
         }
-        return .{ .state = state, .last = ids[ids.len - 1], .cached = cached, .hold = hold };
+        return .{ .state = state, .last = ids[ids.len - 1], .cached = cached, .cache_write_tokens = stored - cached, .hold = hold };
     }
 
     fn stageSnapshot(gpa: std.mem.Allocator, state: *const qwen4.State, progress: anytype) !?qwen4.Snapshot {
@@ -539,6 +548,7 @@ pub const Request = struct {
     next: ?*Request = null,
     changed: Io.Condition = .init,
     cached: ?u32 = null,
+    cache_write_tokens: u32 = 0,
     produced: usize = 0,
     cancelled: bool = false,
     done: bool = false,
@@ -1541,6 +1551,7 @@ pub const Engine = struct {
                         rounds.step();
                         continue;
                     };
+                    job.cache_write_tokens = seq.cache_write_tokens;
                     // Retain at most one full native chunk's reusable buffers.
                     // Give them back on the smaller CPU-lookup working set.
                     if (self.model.resident == null or scratch.retainedBytes() > 256 << 20) scratch.deinit();

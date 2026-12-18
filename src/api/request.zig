@@ -3,14 +3,20 @@
 const std = @import("std");
 
 const response = @import("response.zig");
+const agent_input = @import("agent_input.zig");
+const Tokenizer = @import("../model/tokenizer.zig").Tokenizer;
 const qwen_chat = @import("../qwen_chat.zig");
 const qwen4_chat = @import("../qwen4_chat.zig");
 const response_format = @import("../response_format.zig");
 const stop_sequences = @import("../stop_sequences.zig");
 
 pub const WarmupMode = qwen_chat.RenderMode;
+pub const Endpoint = agent_input.Endpoint;
+pub const Template = enum { qwen35, qwen4 };
 
 pub const ChatParams = struct {
+    endpoint: Endpoint = .chat,
+    response_options: agent_input.ResponseOptions = .{},
     prompt: []u8,
     cache_prefix_prompt: ?[]u8 = null,
     max_new_tokens: u32,
@@ -23,6 +29,7 @@ pub const ChatParams = struct {
     tools: ?[]u8 = null,
 
     pub fn deinit(self: *const ChatParams, gpa: std.mem.Allocator) void {
+        if (self.response_options.tools) |t| gpa.free(t);
         if (self.tools) |t| gpa.free(t);
         if (self.cache_prefix_prompt) |prefix| gpa.free(prefix);
         gpa.free(self.prompt);
@@ -31,19 +38,19 @@ pub const ChatParams = struct {
 };
 
 pub fn parseChatParams(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32) !ChatParams {
-    return parseChat(gpa, body, default_new_tokens, max_new_tokens, .qwen35);
+    return parseGeneration(gpa, body, default_new_tokens, max_new_tokens, .qwen35, .chat);
 }
 
 /// parseChatParams with Qwen4's chat template.
 pub fn parseQwen4ChatParams(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32) !ChatParams {
-    return parseChat(gpa, body, default_new_tokens, max_new_tokens, .qwen4);
+    return parseGeneration(gpa, body, default_new_tokens, max_new_tokens, .qwen4, .chat);
 }
 
-fn parseChat(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32, comptime template: enum { qwen35, qwen4 }) !ChatParams {
+pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32, comptime template: Template, endpoint: Endpoint) !ChatParams {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
     defer parsed.deinit();
     const root = switch (parsed.value) {
-        .object => |o| o,
+        .object => |o| try agent_input.normalize(parsed.arena.allocator(), endpoint, o),
         else => return error.MalformedChatRequest,
     };
     try validateRequestModel(&root);
@@ -64,7 +71,11 @@ fn parseChat(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, 
     };
     errdefer rendered.deinit(gpa);
 
+    const options = if (endpoint == .responses) try agent_input.ResponseOptions.init(gpa, parsed.value.object) else agent_input.ResponseOptions{};
+    errdefer if (options.tools) |t| gpa.free(t);
     return .{
+        .endpoint = endpoint,
+        .response_options = options,
         .prompt = rendered.text,
         .cache_prefix_prompt = rendered.cache_prefix,
         .max_new_tokens = try requestedChatMaxTokens(&root, default_new_tokens, max_new_tokens),
@@ -75,6 +86,16 @@ fn parseChat(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, 
         .stop = stop,
         .tools = tools,
     };
+}
+
+/// Count the complete rendered prompt. Do not submit a generation job or
+/// reserve a slot, update the cache, or increment generation counters.
+pub fn respondCount(gpa: std.mem.Allocator, req: *std.http.Server.Request, tok: *const Tokenizer, params: ChatParams) !void {
+    const ids = try tok.encode(gpa, params.prompt);
+    defer gpa.free(ids);
+    var buf: [96]u8 = undefined;
+    const body = try std.fmt.bufPrint(&buf, "{{\"object\":\"response.input_tokens\",\"input_tokens\":{d}}}", .{ids.len});
+    try req.respond(body, .{ .keep_alive = true, .extra_headers = &response.json_ct });
 }
 
 pub fn parseWarmupPrompt(gpa: std.mem.Allocator, body: []const u8) ![]u8 {
@@ -408,4 +429,62 @@ fn jsonStreamIncludeUsage(root: *const std.json.ObjectMap) !bool {
         .bool => |b| b,
         else => error.InvalidRequestJson,
     };
+}
+
+test "Responses replay renders the same prompt and tools as chat on both templates" {
+    const gpa = std.testing.allocator;
+    const input =
+        \\{"instructions":"local","store":false,"stream":true,"max_output_tokens":32,"tools":[
+        \\{"type":"function","name":"read","description":"Open","parameters":{"type":"object"},"strict":true}],
+        \\"input":[{"role":"user","content":[{"type":"input_text","text":"read 🐦"}]},
+        \\{"id":"rs_1","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"plan"}]},
+        \\{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"output_text","text":"Ok","annotations":[]}]},
+        \\{"type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":\"1\"}"},
+        \\{"type":"function_call","call_id":"c2","name":"read","arguments":"{\"path\":\"2\"}"},
+        \\{"type":"function_call_output","call_id":"c1","output":"A"},
+        \\{"type":"function_call_output","call_id":"c2","output":[{"type":"input_text","text":"B"}]}]}
+    ;
+    const chat =
+        \\{"tools":[{"type":"function","function":{"name":"read","description":"Open","parameters":{"type":"object"}}}],
+        \\"messages":[{"role":"system","content":"local"},{"role":"user","content":"read 🐦"},
+        \\{"role":"assistant","reasoning_content":"plan","content":"Ok","tool_calls":[
+        \\{"id":"c1","type":"function","function":{"name":"read","arguments":{"path":"1"}}},
+        \\{"id":"c2","type":"function","function":{"name":"read","arguments":{"path":"2"}}}]},
+        \\{"role":"tool","tool_call_id":"c1","content":"A"},{"role":"tool","tool_call_id":"c2","content":"B"}]}
+    ;
+    inline for (.{ Template.qwen35, Template.qwen4 }) |t| {
+        const expected = try parseGeneration(gpa, chat, 64, 256, t, .chat);
+        defer expected.deinit(gpa);
+        const got = try parseGeneration(gpa, input, 64, 256, t, .responses);
+        defer got.deinit(gpa);
+        try std.testing.expectEqualStrings(expected.prompt, got.prompt);
+        try std.testing.expectEqualStrings(expected.tools orelse "", got.tools orelse "");
+        try std.testing.expect(got.stream and got.max_new_tokens == 32);
+        const count = try parseGeneration(gpa, input, 64, 256, t, .response_tokens);
+        defer count.deinit(gpa);
+        try std.testing.expectEqualStrings(got.prompt, count.prompt);
+    }
+}
+
+test "Responses rejects unsupported history, non-text input and unmatched tools" {
+    const parse = struct {
+        fn run(s: []const u8) !ChatParams {
+            return parseGeneration(std.testing.allocator, s, 64, 256, .qwen4, .responses);
+        }
+    }.run;
+    try std.testing.expectError(error.UnsupportedResponseStorage, parse(
+        \\{"input":"test","previous_response_id":"missing"}
+    ));
+    try std.testing.expectError(error.UnsupportedResponseStorage, parse(
+        \\{"input":"test","store":true}
+    ));
+    try std.testing.expectError(error.UnsupportedMessageContent, parse(
+        \\{"input":[{"role":"user","content":[{"type":"input_image","image_url":"x"}]}]}
+    ));
+    try std.testing.expectError(error.UnmatchedToolCall, parse(
+        \\{"input":[{"type":"function_call_output","call_id":"wrong","output":"x"}]}
+    ));
+    try std.testing.expectError(error.UnsupportedAgentTool, parse(
+        \\{"input":"x","tools":[{"type":"web_search"}]}
+    ));
 }

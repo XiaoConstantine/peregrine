@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Black-box local checks for the agent endpoints. Run on an idle test server."""
+import argparse
+from collections import defaultdict
+import http.client
+import json
+
+
+def request(path, data=None, status=200):
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=90)
+    try:
+        c.request("GET" if data is None else "POST", path, None if data is None else json.dumps(data),
+                  {"Content-Type": "application/json"})
+        res = c.getresponse()
+        raw = res.read()
+        assert res.status == status, (path, res.status, raw[:300])
+        if res.headers.get_content_type() == "application/json":
+            return json.loads(raw)
+        assert res.headers.get_content_type() == "text/event-stream"
+        events = []
+        for frame in raw.decode().strip().split("\n\n"):
+            if frame.startswith(":"):
+                continue
+            name, payload = frame.splitlines()
+            assert payload.startswith("data: ") and "[DONE]" != payload[6:]
+            event = json.loads(payload[6:])
+            assert name == "event: " + event["type"]
+            events.append(event)
+        return events
+    finally:
+        c.close()
+
+
+def counted(path, payload):
+    def counters():
+        return request("/status")["requests"], request("/v1/metrics")["requests_total"]
+    before = counters()
+    reply = request(path, payload)
+    assert before == counters(), "token count changed generation counters"
+    assert reply["input_tokens"] > 0
+    return reply["input_tokens"]
+
+
+def responses(payload):
+    n = counted("/v1/responses/input_tokens", payload)
+    reply = request("/v1/responses", payload)
+    events = request("/v1/responses", dict(payload, stream=True))
+    assert [e["type"] for e in events[:2]] == ["response.created", "response.in_progress"]
+    assert [e["sequence_number"] for e in events] == list(range(len(events)))
+    result = events[-1]["response"]
+    assert events[-1]["type"] == "response." + result["status"]
+    assert events[0]["response"]["id"] == result["id"] != reply["id"]
+    assert reply["status"] == result["status"]
+    assert result["store"] is False
+    assert result["output"] == [e["item"] for e in events if e["type"] == "response.output_item.done"]
+    assert len(result["output"]) == len(reply["output"])
+    ids, deltas = {}, defaultdict(str)
+    for e in events:
+        if e["type"] == "response.output_item.added":
+            ids[e["output_index"]] = e["item"]["id"]
+        if "item_id" in e:
+            assert ids[e["output_index"]] == e["item_id"]
+        if e["type"].endswith(".delta"):
+            deltas[e["item_id"]] += e["delta"]
+    assert len(set(ids.values())) == len(result["output"])
+    for i, (a, b) in enumerate(zip(reply["output"], result["output"])):
+        assert ids[i] == b["id"] != a["id"]
+        assert a["type"] == b["type"] and a["status"] == b["status"]
+        if a["type"] == "function_call":
+            assert a["call_id"] != b["call_id"]
+            assert a["name"] == b["name"] == "read"
+            assert a["arguments"] == b["arguments"] == deltas[b["id"]]
+            assert json.loads(a["arguments"]) == {"path": "notes.txt"}
+        else:
+            assert a["content"] == b["content"]
+            assert "".join(p["text"] for p in b["content"]) == deltas[b["id"]]
+    for r in [reply, result]:
+        u = r["usage"]
+        assert n == u["input_tokens"] == u["total_tokens"] - u["output_tokens"]
+        d = u["input_tokens_details"]
+        assert 0 <= d["cached_tokens"] + d["cache_write_tokens"] <= n
+        assert 0 <= u["output_tokens_details"]["reasoning_tokens"] <= u["output_tokens"]
+    return result
+
+
+def check_responses(model):
+    base = dict(model=model, store=False, max_output_tokens=96)
+    before = request("/status")["requests"]["chat"]
+    text = responses(dict(base, input=GREETING))
+    assistant = request("/v1/chat/completions", dict(model=model, max_tokens=96,
+                        messages=[dict(role="user", content=GREETING)]))
+    assert text["output"][0]["content"][0]["text"] == assistant["choices"][0]["message"]["content"]
+    assert text["usage"]["input_tokens"] == assistant["usage"]["prompt_tokens"]
+    assert request("/status")["requests"]["chat"] == before + 3
+    short = responses(dict(base, input=GREETING, max_output_tokens=1))
+    assert short["incomplete_details"] == {"reason": "max_output_tokens"}
+    responses(dict(base, input="What is 12+7? Answer with a number.", reasoning={"effort": "low"}))
+    tools = [dict(TOOL, type="function", parameters=SCHEMA)]
+    user = dict(role="user", content=[dict(type="input_text", text=USE_TOOL)])
+    result = responses(dict(base, input=[user], tools=tools))
+    call, = [x for x in result["output"] if x["type"] == "function_call"]
+    history = [user, *result["output"], dict(type="function_call_output", call_id=call["call_id"], output="A blue bird.")]
+    responses(dict(base, input=history, tools=tools))
+    for invalid in [dict(previous_response_id="unknown"), dict(store=True),
+                    dict(input=[dict(type="item_reference", id="fake")]), dict(temperature=0.7),
+                    dict(input=[history[-1]]), dict(input=history + [history[-1]]),
+                    dict(input=[dict(role="user", content=[dict(type="input_image")])]),
+                    dict(tools=[dict(type="web_search")]), dict(model="wrong")]:
+        assert request("/v1/responses", {**base, "input": GREETING, **invalid}, 400)["error"]["message"]
+    request("/v1/responses", status=405)
+    request("/v1/responses/nonexistent", status=501)
+    print("PASS Responses JSON, events, usage, replay, limits, errors and shared chat counters")
+
+
+GREETING = "Write a single greeting in French."
+USE_TOOL = "Use the read tool to look up notes.txt. Do not answer without calling it."
+TOOL = dict(name="read", description="Read a file")
+SCHEMA = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8080)
+    PORT = parser.parse_args().port
+    model = request("/v1/models")["data"][0]["id"]
+    check_responses(model)

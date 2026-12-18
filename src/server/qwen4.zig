@@ -1,6 +1,6 @@
 //! The OpenAI-compatible chat server for Qwen4-35B-A3B: GET /health,
-//! /v1/models and /v1/models/{id}; POST /v1/chat/completions, as JSON or
-//! SSE. Greedy decode on mlx-lm's generate_step schedule, so the output
+//! /v1/models and /v1/models/{id}; text generation as JSON or SSE.
+//! Greedy decode on mlx-lm's generate_step schedule, so the output
 //! matches mlx-lm token for token, and tool calls in the format of Qwen4's
 //! template. With GPU lookup, active requests decode in batches. Prompts
 //! resume from snapshots taken at 2048-token prefill boundaries of earlier
@@ -43,7 +43,7 @@ pub const max_context_tokens = inventory.max_context_tokens;
 pub const default_context_tokens = 128 * 1024;
 pub const default_batch = 8;
 const health_get = "peregrine ok (qwen4-35b-a3b) - GET /health, /v1/models, /v1/models/{id}, /v1/metrics, /v1/metrics/history";
-const health_post = "; POST /v1/chat/completions, /v1/systemone\n";
+const health_post = "; POST /v1/chat/completions, /v1/responses, /v1/responses/input_tokens, /v1/systemone\n";
 const health_headers = api_error.cors_headers ++ [_]http.Header{
     .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
     .{ .name = "vary", .value = "Accept" },
@@ -413,6 +413,7 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
     const path = t[0 .. std.mem.indexOfScalar(u8, t, '?') orelse t.len];
     if (req.head.method == .OPTIONS) return api_error.respondOptions(req);
     const model_prefix = "/v1/models/";
+    const endpoint = api_request.Endpoint.fromPath(path);
     if (req.head.method == .GET) {
         if (try ctx.status.serveGet(gpa, req, path)) return;
         if (try dashboard.serveGet(req, path, gpa, ctx)) return;
@@ -429,13 +430,15 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
             }
         else if (errors.isKnownUnsupportedOpenAIPath(path) or std.mem.eql(u8, path, "/v1/chat/completions"))
             return errors.respondUnsupportedOpenAIEndpoint(gpa, req)
+        else if (endpoint != null)
+            return errors.respondMethodNotAllowed(gpa, req)
         else
             return errors.respondNotFound(gpa, req);
         defer gpa.free(body);
         return req.respond(body, .{ .keep_alive = true, .extra_headers = &api_response.json_ct });
     }
     const decision = std.mem.eql(u8, path, "/v1/systemone");
-    if (!decision and !std.mem.eql(u8, path, "/v1/chat/completions")) {
+    if (!decision and endpoint == null) {
         if (errors.isKnownUnsupportedOpenAIPath(path)) return errors.respondUnsupportedOpenAIEndpoint(gpa, req);
         if (std.mem.startsWith(u8, path, model_prefix)) return errors.respondMethodNotAllowed(gpa, req);
         return errors.respondNotFound(gpa, req);
@@ -451,6 +454,12 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
         else => return e,
     };
     defer gpa.free(body);
+    if (endpoint) |ep| if (ep.countOnly()) {
+        const params = api_request.parseGeneration(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, .qwen4, ep) catch |e|
+            return errors.respondRequestError(gpa, req, ctx.caps(), e);
+        defer params.deinit(gpa);
+        return api_request.respondCount(gpa, req, ctx.tok, params);
+    };
     ctx.status.begin(decision);
     defer ctx.status.end();
     var metric = ctx.metrics.beginRequest(0);
@@ -472,7 +481,7 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
             return errors.respondGenError(gpa, req, ctx.caps(), e);
         };
     }
-    const params = api_request.parseQwen4ChatParams(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens) catch |e| {
+    const params = api_request.parseGeneration(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, .qwen4, endpoint.?) catch |e| {
         metric.record.error_kind = .validation;
         return errors.respondRequestError(gpa, req, ctx.caps(), e);
     };
@@ -615,12 +624,15 @@ const Output = struct {
     /// The offered tools, which type the calls' arguments.
     tools: std.json.Value,
     reader: Reader,
+    endpoint: api_request.Endpoint = .chat,
+    thinking: bool = false,
     sse: ?struct { stream: *http.BodyWriter, metadata: api_response.ChatSseMetadata } = null,
     pending: std.ArrayList(u8) = .empty,
     consumed: usize = 0,
     fed: usize = 0,
     /// Prompt tokens the prefix cache restored, for the usage.
     cached: usize = 0,
+    cache_write_tokens: usize = 0,
     stop_seen: bool = false,
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
@@ -671,7 +683,9 @@ const Output = struct {
         var piece: Reader.Out = .{};
         defer piece.deinit(self.gpa);
         try self.reader.feed(self.gpa, cut.text[@min(self.fed, cut.text.len)..], &piece);
-        try self.reader.finish(self.gpa, &piece);
+        // Preserve chat's mlx-lm behavior. An agent must never execute an
+        // unclosed call if the output limit cut through its arguments.
+        if (self.endpoint == .chat or self.reader.state != .call) try self.reader.finish(self.gpa, &piece);
         try self.publish(&piece);
         return .{
             .text = self.content.items,
@@ -680,6 +694,8 @@ const Output = struct {
             .hit_max = generated.len == max_new and !cut.stopped and !stop_sequences.generatedEndsWith(generated, stop_tokens),
             .tool_calls = self.calls.items.len,
             .cached_tokens = self.cached,
+            .cache_write_tokens = self.cache_write_tokens,
+            .reasoning_tokens = if (self.endpoint == .responses and self.thinking) api_response.reasoningTokens(self.tok, generated, true) else 0,
         };
     }
 
@@ -760,6 +776,8 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
         .stop = params.stop,
         .tools = if (tools) |t| t.value else .null,
         .reader = .{ .tools = tools != null, .state = if (thinking) .reasoning else .content },
+        .endpoint = params.endpoint,
+        .thinking = thinking,
     };
     defer out.deinit();
 
@@ -767,20 +785,21 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     var job: batch.Request = .{ .engine = &ctx.engine, .socket = socket, .ids = ids, .out = gen, .stop_tokens = stop_tokens };
     defer recordJob(metric, &job, out.consumed);
     out.cached = try job.submit();
+    out.cache_write_tokens = job.cache_write_tokens;
     defer job.close();
 
     if (!params.stream) {
         const n = try job.consume(out.sink());
         const c = try out.finish(gen[0..n], ids.len, max_new, stop_tokens);
         ctx.status.chatUsage(c.prompt_tokens, c.completion_tokens);
-        return api_response.respondChatJsonOutput(gpa, req, c, .{
+        return api_response.respondJsonOutput(gpa, req, params, c, .{
             .content = out.content.items,
             .reasoning_content = if (thinking) out.reasoning.items else null,
             .tool_calls = out.calls.items,
         });
     }
 
-    var metadata = try api_response.initChatSseMetadata(gpa);
+    var metadata = try api_response.initSseMetadata(gpa, params);
     defer metadata.deinit(gpa);
     var body_buf: [16 * 1024]u8 = undefined;
     var stream = try req.respondStreaming(&body_buf, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &api_response.sse_ct } });
@@ -788,9 +807,9 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     streamChat(&out, &job, params.stream_include_usage, &ctx.status) catch |e| {
         metric.record.error_kind = metrics_mod.errorKind(e);
         if (e == error.WriteFailed or e == error.ConnectionResetByPeer) return e;
-        try api_response.writeSseError(&stream, e);
+        try api_response.writeSseError(&stream, metadata, e);
     };
-    try api_response.writeSseDone(&stream);
+    try api_response.writeSseDone(&stream, metadata);
     // end() can finish the body and then fail flushing to a disconnected
     // client. Never retry it or send a second response on that socket.
     try stream.end();
@@ -941,8 +960,7 @@ fn streamChat(out: *Output, job: *batch.Request, include_usage: bool, status: *S
     try api_response.flushSse(sse.stream);
     const n = try job.consume(out.sink());
     const c = try out.finish(job.out[0..n], job.ids.len, @intCast(job.out.len), job.stop_tokens);
-    try api_response.writeSseFinish(out.gpa, sse.stream, sse.metadata, api_response.finishReason(c));
-    if (include_usage) try api_response.writeSseUsage(out.gpa, sse.stream, sse.metadata, c);
+    try api_response.writeSseFinish(out.gpa, sse.stream, sse.metadata, api_response.finishReason(c), c, include_usage);
     status.chatUsage(c.prompt_tokens, c.completion_tokens);
 }
 

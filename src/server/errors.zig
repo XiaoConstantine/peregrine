@@ -76,6 +76,7 @@ pub fn respondUnsupportedOpenAIEndpoint(gpa: std.mem.Allocator, request: *http.S
 }
 
 pub fn isKnownUnsupportedOpenAIPath(path: []const u8) bool {
+    if (@import("../api/agent_input.zig").Endpoint.fromPath(path) != null) return false;
     if (isChatCompletionStoragePath(path)) return true;
 
     const prefixes = [_][]const u8{
@@ -128,6 +129,31 @@ fn isChatCompletionStoragePath(path: []const u8) bool {
 
 fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
     return switch (err) {
+        error.UnsupportedResponseStorage => .{
+            .status = .bad_request,
+            .code = "unsupported_response_storage",
+            .message = "Peregrine is stateless. Send store=false and replay prior output items in input without previous_response_id, conversation or background mode.",
+        },
+        error.UnsupportedResponseInput => .{
+            .status = .bad_request,
+            .code = "unsupported_response_input",
+            .message = "Use text messages, plain reasoning, function calls and function results. Hosted items, encrypted reasoning and structured output are unsupported.",
+        },
+        error.UnsupportedAgentTool => .{
+            .status = .bad_request,
+            .code = "unsupported_tool",
+            .message = "Use custom functions with a name and a JSON object schema. Hosted tools and forced calls are unsupported.",
+        },
+        error.UnmatchedToolCall => .{
+            .status = .bad_request,
+            .code = "unmatched_tool_call",
+            .message = "Each tool call needs a unique ID and exactly one matching result before the next turn.",
+        },
+        error.InvalidToolArguments => .{
+            .status = .bad_request,
+            .code = "invalid_tool_arguments",
+            .message = "Tool arguments must be a JSON object.",
+        },
         error.MaxNewTokensTooLarge => .{
             .status = .bad_request,
             .code = "max_new_tokens_too_large",

@@ -1,0 +1,243 @@
+//! Convert stateless agent histories to the same message and function shapes
+//! that both Qwen templates already support. All values live in the request's
+//! JSON arena. Nothing from the history is kept after rendering.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const Object = std.json.ObjectMap;
+const Array = std.json.Array;
+
+pub const Endpoint = enum {
+    chat,
+    responses,
+    response_tokens,
+
+    pub fn fromPath(path: []const u8) ?Endpoint {
+        if (eq(path, "/v1/chat/completions")) return .chat;
+        if (eq(path, "/v1/responses")) return .responses;
+        if (eq(path, "/v1/responses/input_tokens")) return .response_tokens;
+        return null;
+    }
+
+    pub fn countOnly(self: Endpoint) bool {
+        return self == .response_tokens;
+    }
+};
+
+/// Only Responses echoes the flat tool definitions. Keep their wire form
+/// separate from the nested definitions used by the chat template.
+pub const ResponseOptions = struct {
+    tools: ?[]u8 = null,
+    parallel_tool_calls: bool = true,
+    tool_choice: enum { auto, none } = .auto,
+
+    pub fn init(gpa: Allocator, src: Object) !ResponseOptions {
+        const parallel = get(src, "parallel_tool_calls");
+        const choice = get(src, "tool_choice");
+        return .{
+            .parallel_tool_calls = parallel != .bool or parallel.bool,
+            .tool_choice = if (choice == .string and eq(choice.string, "none")) .none else .auto,
+            .tools = if (get(src, "tools") == .array) try std.json.Stringify.valueAlloc(gpa, get(src, "tools"), .{}) else null,
+        };
+    }
+};
+
+fn eq(s: []const u8, other: []const u8) bool {
+    return std.mem.eql(u8, s, other);
+}
+
+fn get(o: Object, key: []const u8) Value {
+    return o.get(key) orelse .null;
+}
+
+fn string(s: []const u8) Value {
+    return .{ .string = s };
+}
+
+fn text(v: Value) ![]const u8 {
+    return if (v == .string) v.string else error.InvalidRequestJson;
+}
+
+fn required(o: Object, key: []const u8) ![]const u8 {
+    const s = try text(get(o, key));
+    if (s.len == 0) return error.InvalidRequestJson;
+    return s;
+}
+
+fn obj(a: Allocator, fields: anytype) !Value {
+    var o: Object = .empty;
+    inline for (std.meta.fields(@TypeOf(fields))) |f| try o.put(a, f.name, @field(fields, f.name));
+    return .{ .object = o };
+}
+
+/// Never silently lose an image, file, or other non-text input.
+fn parts(a: Allocator, v: Value, kind: []const u8, separator: []const u8) ![]const u8 {
+    if (v == .string) return v.string;
+    if (v != .array) return error.UnsupportedMessageContent;
+    var result: std.ArrayList(u8) = .empty;
+    for (v.array.items, 0..) |item, i| {
+        if (item != .object or !eq(try required(item.object, "type"), kind)) return error.UnsupportedMessageContent;
+        if (i != 0) try result.appendSlice(a, separator);
+        try result.appendSlice(a, try text(get(item.object, "text")));
+    }
+    return result.items;
+}
+
+/// A single assistant turn can be several reasoning, text and call items.
+/// Keep calls together so the template can match parallel results by id.
+const History = struct {
+    a: Allocator,
+    messages: Array,
+    calls: std.StringHashMapUnmanaged(bool) = .empty,
+    pending: usize = 0,
+    assistant_open: bool = false,
+
+    fn add(self: *History, role: []const u8, content: []const u8) !void {
+        if (self.pending != 0) return error.UnmatchedToolCall;
+        try self.messages.append(try obj(self.a, .{ .role = string(role), .content = string(content) }));
+        self.assistant_open = eq(role, "assistant");
+    }
+
+    fn assistant(self: *History) !*Object {
+        if (!self.assistant_open) try self.add("assistant", "");
+        return &self.messages.items[self.messages.items.len - 1].object;
+    }
+
+    fn call(self: *History, id: []const u8, name: []const u8, args: Value) !void {
+        const o = try self.assistant();
+        const entry = try self.calls.getOrPut(self.a, id);
+        if (entry.found_existing) return error.UnmatchedToolCall;
+        entry.value_ptr.* = true;
+        self.pending += 1;
+        const arguments = if (args == .string) try std.json.parseFromSliceLeaky(Value, self.a, args.string, .{}) else args;
+        if (arguments != .object) return error.InvalidToolArguments;
+        if (!o.contains("tool_calls")) try o.put(self.a, "tool_calls", .{ .array = Array.init(self.a) });
+        const function = try obj(self.a, .{ .name = string(name), .arguments = arguments });
+        try o.getPtr("tool_calls").?.array.append(try obj(self.a, .{ .id = string(id), .type = string("function"), .function = function }));
+    }
+
+    fn result(self: *History, id: []const u8, content: []const u8) !void {
+        const pending = self.calls.getPtr(id) orelse return error.UnmatchedToolCall;
+        if (!pending.*) return error.UnmatchedToolCall;
+        pending.* = false;
+        self.pending -= 1;
+        self.assistant_open = false;
+        try self.messages.append(try obj(self.a, .{ .role = string("tool"), .content = string(content), .tool_call_id = string(id) }));
+    }
+};
+
+/// Normalize function definitions to Chat's nested form. Provider transport
+/// fields (e.g. streaming hints) are not part of the model's tool schema.
+fn tools(a: Allocator, definitions: Value) !Value {
+    if (definitions != .array) return error.UnsupportedAgentTool;
+    var functions = Array.init(a);
+    for (definitions.array.items) |v| {
+        if (v != .object) return error.UnsupportedAgentTool;
+        const tool = v.object;
+        if (!eq(try required(tool, "type"), "function")) return error.UnsupportedAgentTool;
+        var function = try obj(a, .{ .name = string(try required(tool, "name")) });
+        const description = get(tool, "description");
+        if (description != .null) try function.object.put(a, "description", string(try text(description)));
+        const schema = get(tool, "parameters");
+        if (schema != .null) {
+            if (schema != .object) return error.UnsupportedAgentTool;
+            try function.object.put(a, "parameters", schema);
+        }
+        try functions.append(try obj(a, .{ .type = string("function"), .function = function }));
+    }
+    return .{ .array = functions };
+}
+
+fn responseItem(h: *History, o: Object) !void {
+    const kind = if (o.get("type")) |v| try text(v) else "message";
+    if (eq(kind, "message")) {
+        const role = try required(o, "role");
+        const assistant = eq(role, "assistant");
+        if (!assistant and !eq(role, "user") and !eq(role, "system") and !eq(role, "developer")) return error.UnsupportedMessageRole;
+        const content = get(o, "content");
+        // Easy input messages can also use input_text for assistant text.
+        const output = assistant and content == .array and content.array.items.len > 0 and
+            content.array.items[0] == .object and eq(try required(content.array.items[0].object, "type"), "output_text");
+        const body = try parts(h.a, content, if (output) "output_text" else "input_text", "");
+        if (assistant and h.assistant_open) {
+            const last = try h.assistant();
+            if ((try text(get(last.*, "content"))).len == 0) return last.put(h.a, "content", string(body));
+        }
+        return h.add(role, body);
+    }
+    if (eq(kind, "function_call")) {
+        return h.call(try required(o, "call_id"), try required(o, "name"), get(o, "arguments"));
+    }
+    if (eq(kind, "function_call_output")) {
+        return h.result(try required(o, "call_id"), try parts(h.a, get(o, "output"), "input_text", ""));
+    }
+    if (eq(kind, "reasoning")) {
+        if (get(o, "encrypted_content") != .null) return error.UnsupportedResponseInput;
+        const reasoning = if (get(o, "content") != .null)
+            try parts(h.a, get(o, "content"), "reasoning_text", "\n")
+        else
+            try parts(h.a, get(o, "summary"), "summary_text", "\n");
+        if (reasoning.len != 0) try (try h.assistant()).put(h.a, "reasoning_content", string(reasoning));
+        return;
+    }
+    return error.UnsupportedResponseInput;
+}
+
+fn responses(h: *History, src: Object, root: *Object) !void {
+    const a = h.a;
+    for ([_][]const u8{ "previous_response_id", "conversation", "prompt" }) |name| {
+        if (get(src, name) != .null) return error.UnsupportedResponseStorage;
+    }
+    for ([_][]const u8{ "store", "background" }) |name| {
+        const v = get(src, name);
+        if (v != .null and (v != .bool or v.bool)) return error.UnsupportedResponseStorage;
+    }
+    if (get(src, "truncation") != .null and !eq(try text(get(src, "truncation")), "disabled")) return error.UnsupportedResponseInput;
+    if (get(src, "max_tool_calls") != .null) return error.UnsupportedAgentTool;
+    if (get(src, "text") != .null) {
+        const spec = get(src, "text");
+        if (spec != .object) return error.InvalidRequestJson;
+        if (spec.object.get("format")) |f| {
+            if (f != .object or !eq(try required(f.object, "type"), "text")) return error.UnsupportedResponseInput;
+        }
+    }
+    if (get(src, "reasoning") != .null) {
+        const spec = get(src, "reasoning");
+        if (spec != .object) return error.InvalidRequestJson;
+        if (get(spec.object, "effort") != .null) {
+            const effort = try required(spec.object, "effort");
+            const level = if (eq(effort, "none")) "off" else if (eq(effort, "minimal")) "low" else if (eq(effort, "medium")) "high" else effort;
+            try root.put(a, "reasoning_effort", string(level));
+            try root.put(a, "enable_thinking", .{ .bool = !eq(level, "off") });
+        }
+    }
+    for ([_][]const u8{ "max_output_tokens", "tool_choice", "parallel_tool_calls" }) |name| {
+        if (src.get(name)) |v| try root.put(a, name, v);
+    }
+    if (get(src, "instructions") != .null) try h.add("system", try text(get(src, "instructions")));
+    switch (get(src, "input")) {
+        .string => |s| try h.add("user", s),
+        .array => |items| {
+            if (items.items.len == 0) return error.MissingPrompt;
+            for (items.items) |item| {
+                if (item != .object) return error.UnsupportedResponseInput;
+                try responseItem(h, item.object);
+            }
+        },
+        else => return error.MissingPrompt,
+    }
+}
+
+pub fn normalize(a: Allocator, endpoint: Endpoint, src: Object) !Object {
+    if (endpoint == .chat) return src;
+    var root: Object = .empty;
+    for ([_][]const u8{ "model", "stream", "temperature", "top_p", "top_logprobs", "metadata" }) |name| {
+        if (src.get(name)) |v| try root.put(a, name, v);
+    }
+    if (get(src, "tools") != .null) try root.put(a, "tools", try tools(a, get(src, "tools")));
+    var history: History = .{ .a = a, .messages = Array.init(a) };
+    try responses(&history, src, &root);
+    if (history.pending != 0) return error.UnmatchedToolCall;
+    try root.put(a, "messages", .{ .array = history.messages });
+    return root;
+}
