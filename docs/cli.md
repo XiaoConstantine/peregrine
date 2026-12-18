@@ -76,8 +76,9 @@ different port. Pass Pi flags after `--`, for example
 `setup` builds the server and prepares the weights without opening a port.
 `--offline` requires local tools and complete weights. It also applies when
 `HF_HUB_OFFLINE=1`. The [setup code](../scripts/peregrine_setup.py) pins new
-downloads, respects `HF_HUB_CACHE` and `HF_HOME`, and uses `~/.cache/peregrine`
-for Zig, an optional isolated Python environment and converted yev3 weights.
+downloads. For Hub files it checks `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`,
+`HF_HOME` and `XDG_CACHE_HOME` in that order. Zig, the optional Python
+environment and converted yev3 weights live under `~/.cache/peregrine`.
 
 The original `scripts/run-qwen4`, `scripts/run-yev3` and `scripts/run-qwen35`
 commands remain available. The Qwen3.5 shortcut is local-only.

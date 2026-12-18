@@ -45,8 +45,13 @@ class Launcher(unittest.TestCase):
             repo = "models--" + setup.REPOS[name].replace("/", "--")
             folder = self.home / "hub" / repo / "snapshots" / revision
         folder.mkdir(parents=True)
+        if name == "dflash":
+            # Sparse fixture for the native single-file draft layout.
+            with (folder / "model.safetensors").open("wb") as f:
+                f.truncate(setup.DFLASH_BYTES)
+            return folder
         configs = {"qwen35": {"text_config": {"model_type": "qwen3_5_text"}},
-                   "mtp": {"model_type": "qwen3_5_mtp"}, "dflash": {"dflash_config": {}}}
+                   "mtp": {"model_type": "qwen3_5_mtp"}}
         config = configs.get(name, {"text_config": {"model_type": "qwen4_moe_text"}})
         (folder / "config.json").write_text(json.dumps(config))
         if name == "yev3":
@@ -108,6 +113,17 @@ class Launcher(unittest.TestCase):
         self.assertIn(str(folder), self.cli("models", "--paths"))
         self.assertIn("Would use", self.cli("setup", "--model", setup.REPOS["qwen4"], "--dry-run"))
 
+    def test_hub_discovery_and_download_use_the_same_path(self):
+        with patch.dict(os.environ, {"HOME": str(self.home)}, clear=True):
+            for key, subdir in [
+                    ("XDG_CACHE_HOME", "xdg/huggingface/hub"), ("HF_HOME", "hf/hub"),
+                    ("HUGGINGFACE_HUB_CACHE", "legacy"), ("HF_HUB_CACHE", "my cache")]:
+                os.environ[key] = "$HOME/" + subdir.split("/")[0]
+                self.assertEqual(setup.hub(), self.home / subdir)
+            with patch.object(setup, "hf_cli", return_value="hf"), patch.object(setup, "run") as run:
+                setup.download("qwen4")
+                self.assertEqual(run.call_args.args[-2:], ("--cache-dir", self.home / "my cache"))
+
     def test_check_qwen4_before_automatic_download(self):
         for mode in ("metal", "m5_ultra", "unsupported"):
             report = dict(qwen4_prefill=mode, architecture="test", metal_budget_bytes=32 << 30)
@@ -139,6 +155,8 @@ class Launcher(unittest.TestCase):
         self.assertIn("1 --batch 8 128", self.cli("bench", "--dry-run", "--batch", "8", "1", "128",
                                                   command=ROOT / "scripts/run-qwen4"))
         self.assertIn(str(self.snapshot("yev3")), self.cli("--dry-run", command=ROOT / "scripts/run-yev3"))
+        (draft / "model.safetensors").write_bytes(bytes(16))
+        self.assertIn("incomplete", self.cli("serve", "--model", "qwen4", *args, fails=True))
 
     def test_shell_completions(self):
         for shell in ("bash", "zsh"):

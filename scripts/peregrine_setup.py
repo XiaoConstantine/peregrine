@@ -43,6 +43,9 @@ DOWNLOAD_REVISIONS = {
     "mtp": "222dfd2c23fc9518d7b817e4f8e0cb0571787489",
 }
 YEV = CACHE / ("yev3-35b-a3b-4bit-" + REVISIONS["yev3"][:7])
+# The draft loader accepts exactly one SHA-256. Check its size during
+# discovery without having to read the whole file on every "models".
+DFLASH_BYTES = 790_326_328
 OVERRIDES = {
     "qwen4": "PEREGRINE_QWEN4_REPO",
     "qwen35": "PEREGRINE_QWEN35_REPO",
@@ -159,8 +162,11 @@ def exclusive_setup():
 
 
 def hub():
-    home = Path(os.environ.get("HF_HOME") or Path.home() / ".cache/huggingface")
-    return Path(os.environ.get("HF_HUB_CACHE") or home / "hub").expanduser().absolute()
+    """Match huggingface_hub's precedence without importing it on first use."""
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    home = Path(os.environ.get("HF_HOME") or cache / "huggingface")
+    folder = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE") or home / "hub"
+    return Path(os.path.expandvars(os.path.expanduser(folder))).absolute()
 
 
 def override(name):
@@ -200,23 +206,32 @@ def problem(name, path):
     still validates tensor shapes, quantization and draft fingerprints."""
     if not path.is_dir():
         return "directory not found"
+    if name == "dflash":
+        # A local standalone draft needs only the weights, just as in the
+        # native loader. It can have no config.json or shard index.
+        weights = path / "model.safetensors"
+        try:
+            if not weights.is_file():
+                return "missing model.safetensors"
+            if weights.stat().st_size != DFLASH_BYTES:
+                return f"incomplete or unsupported model.safetensors (expected {DFLASH_BYTES:,} bytes)"
+            return None
+        except OSError:
+            return "unreadable model.safetensors"
     try:
         if identify(path) != ("qwen4" if name == "yev3" else name):
             return f"config.json does not match {name}"
     except (OSError, ValueError, AttributeError, TypeError):
         return "missing or invalid config.json"
-    required = []
-    if name not in ("dflash", "mtp"):
+    required = ["model.safetensors.index.json"]
+    if name != "mtp":
         required.append("tokenizer.json")
     if name == "yev3":
         required.append("calibration.json")
-    required.append("model.safetensors" if name == "dflash" else "model.safetensors.index.json")
     try:
         for filename in required:
             if not (path / filename).is_file() or not (path / filename).stat().st_size:
                 return f"missing {filename}"
-        if name == "dflash":
-            return "truncated model.safetensors" if (path / "model.safetensors").stat().st_size < 8 else None
         index = json.loads((path / "model.safetensors.index.json").read_text())
         shards = set(index["weight_map"].values())
         if not shards:
@@ -260,6 +275,8 @@ def download(name, *files, dest=None):
     args.extend(["--revision", DOWNLOAD_REVISIONS[name]])
     if dest:
         args.extend(["--local-dir", dest])
+    else:
+        args.extend(["--cache-dir", hub()])
     run(*args, hint="Retry the same command to resume, or use --model-dir with a local checkpoint.")
 
 
