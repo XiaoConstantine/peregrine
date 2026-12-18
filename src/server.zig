@@ -722,7 +722,7 @@ fn respondChatSseStreaming(
 
     const gen = try gpa.alloc(u32, effective_max_new);
     defer gpa.free(gen);
-    const stop_tokens = try stop_sequences.encode(gpa, ctx.tok, params.stop);
+    const stop_tokens = try params.encodeStops(gpa, ctx.tok);
     defer stop_sequences.freeTokenSequences(gpa, stop_tokens);
 
     var encoder = try api_response.Stream.init(gpa, params, ids.len);
@@ -744,7 +744,7 @@ fn respondChatSseStreaming(
         .destination = .{ .live = .{ .tok = ctx.tok, .stream = &stream, .metadata = metadata } },
         .stop_sequences = params.stop,
         .expose_reasoning = expose_reasoning,
-        .recognize_tools = params.recognize_tools,
+        .tool_mode = params.tool_mode,
     };
     defer sink.deinit();
     const result = generateWithStaticPrefixCache(ctx, ids, params, gen, .{
@@ -1704,7 +1704,7 @@ fn complete(ctx: *Context, params: *const api_request.ChatParams) !Completion {
 
     const gen = try gpa.alloc(u32, effective_max_new);
     defer gpa.free(gen);
-    const stop_tokens = try stop_sequences.encode(gpa, ctx.tok, stop);
+    const stop_tokens = try params.encodeStops(gpa, ctx.tok);
     defer stop_sequences.freeTokenSequences(gpa, stop_tokens);
 
     const result = try generateWithStaticPrefixCache(ctx, ids, params, gen, null, stop_tokens);

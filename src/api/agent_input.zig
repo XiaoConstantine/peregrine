@@ -313,7 +313,10 @@ fn messages(h: *History, src: Object, root: *Object, count: bool) !void {
         const mode = try required(choice.object, "type");
         if (!eq(mode, "none") and !eq(mode, "auto")) return error.UnsupportedAgentTool;
         const single = get(choice.object, "disable_parallel_tool_use");
-        if (single != .null and (single != .bool or single.bool)) return error.UnsupportedAgentTool;
+        if (single != .null) {
+            if (single != .bool) return error.UnsupportedAgentTool;
+            try root.put(a, "parallel_tool_calls", .{ .bool = !single.bool });
+        }
         try root.put(a, "tool_choice", string(mode));
     }
     const system = get(src, "system");

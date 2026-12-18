@@ -15,6 +15,8 @@ pub const Endpoint = agent_input.Endpoint;
 pub const Template = enum { qwen35, qwen4 };
 
 pub const ChatParams = struct {
+    pub const ToolMode = enum { none, single, parallel };
+
     endpoint: Endpoint = .chat,
     response_options: agent_input.ResponseOptions = .{},
     prompt: []u8,
@@ -23,12 +25,22 @@ pub const ChatParams = struct {
     stream: bool,
     stream_include_usage: bool,
     thinking_disabled: bool,
-    /// Only recognize agent tool XML when the request offers tools.
-    recognize_tools: bool = true,
+    tool_mode: ToolMode = .parallel,
     response_format_validation: response_format.Validation,
     stop: [][]u8,
     /// The offered tools as JSON (Qwen4), for typing the calls' arguments.
     tools: ?[]u8 = null,
+
+    /// Both tokenizers have a dedicated tool closer. Stop after emitting
+    /// it so the reader sees a complete call. Don't cut a quoted marker
+    /// in reasoning. The output readers also enforce the single-call limit.
+    pub fn encodeStops(self: *const ChatParams, gpa: std.mem.Allocator, tok: *const Tokenizer) ![][]u32 {
+        if (self.tool_mode != .single or !self.thinking_disabled) return stop_sequences.encode(gpa, tok, self.stop);
+        var seq: [stop_sequences.max_count + 2][]const u8 = undefined; // user stops, chat end, tool end
+        for (self.stop, 0..) |s, i| seq[i] = s;
+        seq[self.stop.len] = "</tool_call>";
+        return stop_sequences.encode(gpa, tok, seq[0 .. self.stop.len + 1]);
+    }
 
     pub fn deinit(self: *const ChatParams, gpa: std.mem.Allocator) void {
         if (self.response_options.tools) |t| gpa.free(t);
@@ -51,13 +63,17 @@ pub fn parseQwen4ChatParams(gpa: std.mem.Allocator, body: []const u8, default_ne
 pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32, comptime template: Template, endpoint: Endpoint) !ChatParams {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
     defer parsed.deinit();
-    const root = switch (parsed.value) {
+    var root = switch (parsed.value) {
         .object => |o| try agent_input.normalize(parsed.arena.allocator(), endpoint, o),
         else => return error.MalformedChatRequest,
     };
     try validateRequestModel(&root);
     try validateGreedyGenerationOptions(&root);
     try validateChatTextOnlyOptions(&root);
+    const mode = toolMode(endpoint, &root);
+    // Agent readers handle single-call turns. The Qwen4 chat template
+    // rejects this option for legacy chat, whose behavior stays unchanged.
+    if (endpoint != .chat) _ = root.orderedRemove("parallel_tool_calls");
     const stop = try stop_sequences.parse(gpa, &root);
     errdefer stop_sequences.free(gpa, stop);
 
@@ -75,7 +91,6 @@ pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tok
 
     const options = if (endpoint == .responses) try agent_input.ResponseOptions.init(gpa, parsed.value.object) else agent_input.ResponseOptions{};
     errdefer if (options.tools) |t| gpa.free(t);
-    const offered = root.get("tools") orelse std.json.Value.null;
     return .{
         .endpoint = endpoint,
         .response_options = options,
@@ -85,12 +100,20 @@ pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tok
         .stream = try jsonBool(&root, "stream"),
         .stream_include_usage = try jsonStreamIncludeUsage(&root),
         .thinking_disabled = rendered.thinking_disabled,
-        .recognize_tools = endpoint == .chat or (offered == .array and offered.array.items.len != 0 and
-            !std.mem.eql(u8, jsonStringField(&root, "tool_choice") orelse "", "none")),
+        .tool_mode = mode,
         .response_format_validation = rendered.response_format_validation,
         .stop = stop,
         .tools = tools,
     };
+}
+
+fn toolMode(endpoint: Endpoint, root: *const std.json.ObjectMap) ChatParams.ToolMode {
+    if (endpoint == .chat) return .parallel; // Preserve legacy chat parsing.
+    const offered = root.get("tools") orelse return .none;
+    if (offered != .array or offered.array.items.len == 0) return .none;
+    if (std.mem.eql(u8, jsonStringField(root, "tool_choice") orelse "", "none")) return .none;
+    const parallel = root.get("parallel_tool_calls") orelse return .parallel;
+    return if (parallel == .bool and !parallel.bool) .single else .parallel;
 }
 
 /// Count the complete rendered prompt. Do not submit a generation job or
@@ -471,6 +494,36 @@ test "Responses replay renders the same prompt and tools as chat on both templat
         const count = try parseGeneration(gpa, input, 64, 256, t, .response_tokens);
         defer count.deinit(gpa);
         try std.testing.expectEqualStrings(got.prompt, count.prompt);
+    }
+}
+
+test "agent tool settings distinguish one call, parallel calls and disabled tools" {
+    const gpa = std.testing.allocator;
+    const single =
+        \\{"tools":[{"type":"function","name":"read","parameters":{"type":"object"}}],
+        \\"parallel_tool_calls":false,"input":"hello"}
+    ;
+    const messages =
+        \\{"tools":[{"name":"read","input_schema":{"type":"object"}}],
+        \\"tool_choice":{"type":"auto","disable_parallel_tool_use":true},
+        \\"messages":[{"role":"user","content":"hello"}],"max_tokens":10}
+    ;
+    const disabled =
+        \\{"tools":[{"type":"function","name":"read","parameters":{"type":"object"}}],
+        \\"parallel_tool_calls":false,"tool_choice":"none","input":"hello"}
+    ;
+    inline for (.{ Template.qwen35, Template.qwen4 }) |t| {
+        const r = try parseGeneration(gpa, single, 64, 256, t, .responses);
+        defer r.deinit(gpa);
+        const m = try parseGeneration(gpa, messages, 64, 256, t, .messages);
+        defer m.deinit(gpa);
+        const d = try parseGeneration(gpa, disabled, 64, 256, t, .responses);
+        defer d.deinit(gpa);
+        try std.testing.expect(r.tool_mode == .single and m.tool_mode == .single);
+        try std.testing.expect(!r.response_options.parallel_tool_calls);
+        try std.testing.expect(d.tool_mode == .none);
+        try std.testing.expectEqualStrings(r.prompt, m.prompt);
+        try std.testing.expectEqual(1, r.stop.len);
     }
 }
 

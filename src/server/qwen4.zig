@@ -626,6 +626,7 @@ const Output = struct {
     tools: std.json.Value,
     reader: Reader,
     endpoint: api_request.Endpoint = .chat,
+    single_tool: bool = false,
     thinking: bool = false,
     sse: ?struct { stream: *http.BodyWriter, metadata: *api_response.Stream } = null,
     pending: std.ArrayList(u8) = .empty,
@@ -702,6 +703,7 @@ const Output = struct {
     }
 
     fn publish(self: *Output, piece: *const Reader.Out) !void {
+        if (self.single_tool and self.calls.items.len != 0) return;
         try self.content.appendSlice(self.gpa, piece.content.items);
         try self.reasoning.appendSlice(self.gpa, piece.reasoning.items);
         const first = self.calls.items.len;
@@ -709,6 +711,10 @@ const Output = struct {
             var call = try qwen4_chat.parseToolCall(self.gpa, text, self.tools, self.calls.items.len) orelse continue;
             errdefer call.deinit(self.gpa);
             try self.calls.append(self.gpa, call);
+            if (self.single_tool) {
+                self.stop_seen = true;
+                break;
+            }
         }
         const sse = self.sse orelse return;
         if (piece.reasoning.items.len > 0) try api_response.writeSseReasoning(self.gpa, sse.stream, sse.metadata, piece.reasoning.items);
@@ -767,7 +773,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     metric.record.max_new_tokens = max_new;
     const gen = try gpa.alloc(u32, max_new);
     defer gpa.free(gen);
-    const stop_tokens = try stop_sequences.encode(gpa, ctx.tok, params.stop);
+    const stop_tokens = try params.encodeStops(gpa, ctx.tok);
     defer stop_sequences.freeTokenSequences(gpa, stop_tokens);
     const thinking = !params.thinking_disabled;
     var tools: ?std.json.Parsed(std.json.Value) = if (params.tools) |t| try std.json.parseFromSlice(std.json.Value, gpa, t, .{}) else null;
@@ -779,6 +785,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
         .tools = if (tools) |t| t.value else .null,
         .reader = .{ .tools = tools != null, .state = if (thinking) .reasoning else .content },
         .endpoint = params.endpoint,
+        .single_tool = params.tool_mode == .single,
         .thinking = thinking,
     };
     defer out.deinit();

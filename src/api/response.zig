@@ -197,7 +197,7 @@ pub const ChatTokenSink = struct {
     stop_sequences: []const []const u8 = &.{},
     stop_seen: bool = false,
     expose_reasoning: bool = false,
-    recognize_tools: bool = true,
+    tool_mode: ChatParams.ToolMode = .parallel,
     consumed_token_count: usize = 0,
     emitted_tool_call: bool = false,
     assistant_state: AssistantStreamState = .visible,
@@ -322,8 +322,8 @@ pub const ChatTokenSink = struct {
                         if (rest.len == 0) return;
                         self.after_block = false;
                     }
-                    const marker = nextAssistantMarker(self.assistant_bytes.items, self.recognize_tools) orelse {
-                        const hold_len = if (final) 0 else controlMarkerSuffixLen(self.assistant_bytes.items, self.recognize_tools);
+                    const marker = nextAssistantMarker(self.assistant_bytes.items, self.tool_mode != .none) orelse {
+                        const hold_len = if (final) 0 else controlMarkerSuffixLen(self.assistant_bytes.items, self.tool_mode != .none);
                         const emit_len = self.assistant_bytes.items.len - hold_len;
                         if (emit_len > 0) {
                             try self.emitVisibleDelta(self.assistant_bytes.items[0..emit_len]);
@@ -377,6 +377,11 @@ pub const ChatTokenSink = struct {
                     try self.emitToolCall(self.tool_call_bytes.items[0..index]);
                     self.tool_call_bytes.clearRetainingCapacity();
                     self.assistant_state = .visible;
+                    if (self.tool_mode == .single) {
+                        self.stop_seen = true;
+                        self.assistant_bytes.clearRetainingCapacity();
+                        return;
+                    }
                     self.after_block = self.agent();
                 },
             }
@@ -403,7 +408,7 @@ pub fn respondAgentJson(gpa: std.mem.Allocator, req: *http.Server.Request, param
         .gpa = gpa,
         .destination = .{ .collected = .{} },
         .expose_reasoning = !params.thinking_disabled,
-        .recognize_tools = params.recognize_tools,
+        .tool_mode = params.tool_mode,
     };
     defer sink.deinit();
     try sink.assistant_bytes.appendSlice(gpa, c.text);
@@ -1048,7 +1053,7 @@ test "Qwen3.5 agent output keeps parallel calls and ignores an unfinished one" {
 
 test "Qwen3.5 treats quoted tool markup as text without offered functions" {
     const example = "<tool_call><function=read>\n</function></tool_call>";
-    var sink: ChatTokenSink = .{ .gpa = std.testing.allocator, .destination = .{ .collected = .{} }, .recognize_tools = false };
+    var sink: ChatTokenSink = .{ .gpa = std.testing.allocator, .destination = .{ .collected = .{} }, .tool_mode = .none };
     defer sink.deinit();
     try sink.emitDelta(example);
     try sink.flushFinal();

@@ -254,16 +254,27 @@ def check_engine(settings):
         assert 1 < peak <= settings["batch_limit"], peak
         print(f"PASS mixed API batch with {peak} concurrent streams")
 
-    if settings["model"].startswith("qwen3.5"):
-        # This checkpoint emits a blank line between the two XML calls.
-        # Both must survive parsing with no stray message between them.
-        prompt = "Call read on a.txt and b.txt in parallel now. Emit two separate tool calls and nothing else."
-        tool = dict(TOOL, description="Read a file by path.")
-        r = responses(dict(input=prompt, max_output_tokens=160, tools=[dict(tool, type="function", parameters=SCHEMA)]))
-        m = messages(dict(messages=[dict(role="user", content=prompt)], max_tokens=160, tools=[dict(tool, input_schema=SCHEMA)]))
-        assert [json.loads(x["arguments"])["path"] for x in r["output"]] == ["a.txt", "b.txt"]
-        assert [x["input"]["path"] for x in m["content"]] == ["a.txt", "b.txt"]
-        print("PASS Qwen3.5 parallel calls in both APIs, JSON and SSE")
+    # The Qwen3.5 checkpoint emits a blank line between XML calls.
+    # Qwen4 can introduce them with a text item.
+    prompt = "Call read on a.txt and b.txt in parallel now. Emit two separate tool calls and nothing else."
+    tool = dict(TOOL, description="Read a file by path.")
+    response_body = dict(input=prompt, max_output_tokens=160, tools=[dict(tool, type="function", parameters=SCHEMA)])
+    message_body = dict(messages=[dict(role="user", content=prompt)], max_tokens=160, tools=[dict(tool, input_schema=SCHEMA)])
+    for parallel in (True, False):
+        r = responses(dict(response_body, parallel_tool_calls=parallel))
+        m = messages(dict(message_body, tool_choice=dict(type="auto", disable_parallel_tool_use=not parallel)))
+        expected = ["a.txt", "b.txt"] if parallel else ["a.txt"]
+        assert r["parallel_tool_calls"] == parallel and r["status"] == "completed"
+        assert m["stop_reason"] == "tool_use"
+        assert [json.loads(x["arguments"])["path"] for x in r["output"] if x["type"] == "function_call"] == expected
+        assert [x["input"]["path"] for x in m["content"] if x["type"] == "tool_use"] == expected
+        if settings["model"].startswith("qwen3.5"):
+            assert len(r["output"]) == len(m["content"]) == len(expected)
+        if parallel:
+            full = r["usage"]["output_tokens"]
+        else:
+            assert r["usage"]["output_tokens"] < full
+    print("PASS parallel and single calls in both APIs, JSON and SSE")
 
     for path, event in [(resp, b"response.output_text.delta"), (msg, b"content_block_delta")]:
         conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
