@@ -184,19 +184,19 @@ $("thinking").onclick = e => {
 $("settings").onclick = () => {
   $("instruction").value = systemPrompt;
   $("limit").max = server.max_new_tokens;
-  $("limit").value = outputLimit || server.default_new_tokens;
-  $("allowed").textContent = "Server maximum " + server.max_new_tokens.toLocaleString() + " tokens";
+  $("limit").value = outputLimit ?? server.max_new_tokens;
+  $("allowed").textContent = "Up to " + server.max_new_tokens.toLocaleString() + " tokens per reply, including thinking.";
   $("options").showModal();
 };
 $("defaults").onclick = () => {
   $("instruction").value = "";
-  $("limit").value = server.default_new_tokens;
+  $("limit").value = server.max_new_tokens;
 };
 $("generation").onsubmit = event => {
   event.preventDefault();
   systemPrompt = $("instruction").value.trim();
   const limit = $("limit").valueAsNumber;
-  outputLimit = limit === server.default_new_tokens ? undefined : limit;
+  outputLimit = limit === server.max_new_tokens ? undefined : limit;
   $("options").close();
   update();
 };
@@ -281,7 +281,12 @@ function showUsage(meta, usage, start, firstText) {
   meta.after(more);
 }
 
-async function ask(prompt) {
+// Chat explicitly requests the server's full allowance unless the user sets
+// a shorter reply. A longer retry applies only to that request.
+async function ask(prompt, {limit = outputLimit, thinking} = {}) {
+  const maximum = server.max_new_tokens;
+  const maxTokens = Math.min(limit ?? maximum, maximum);
+  const enableThinking = thinking ?? ($("thinking").getAttribute("aria-pressed") === "true");
   const control = new AbortController();
   pending = control;
   const turn = {prompt, answer: "", complete: false};
@@ -298,13 +303,22 @@ async function ask(prompt) {
   const progress = node("div", "progress", "Reading prompt");
   const meta = node("div", "meta");
   const issue = node("div", "issue");
+  const recovery = node("div", "recovery");
   issue.hidden = thought.hidden = answer.hidden = true;
-  section.append(node("div", "user", prompt), byline, thought, progress, answer, issue, meta);
+  section.append(node("div", "user", prompt), byline, thought, progress, answer, issue, recovery, meta);
   $("messages").append(section);
   $("announce").textContent = "Generating reply";
   follow = true;
   resize();
   scrollDown();
+
+  async function retry(options) {
+    if (!online) await refresh();
+    if (!online || pending || turn !== turns.at(-1)) return;
+    turns.pop();
+    section.remove();
+    ask(prompt, options);
+  }
 
   const start = performance.now();
   let usage, finish, firstText, frame = 0;
@@ -313,9 +327,9 @@ async function ask(prompt) {
       method: "POST", signal: control.signal,
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
-        model: server.model, messages, max_tokens: outputLimit, stream: true,
+        model: server.model, messages, max_tokens: maxTokens, stream: true,
         stream_options: {include_usage: true},
-        enable_thinking: $("thinking").getAttribute("aria-pressed") === "true",
+        enable_thinking: enableThinking,
       }),
     });
     await stream(response, event => {
@@ -339,10 +353,25 @@ async function ask(prompt) {
     });
     if (finish === "length" && usage?.total_tokens >= server.max_total_tokens) {
       issue.textContent = "Context full. Start a new chat or shorten your prompt.";
-    } else if (finish === "length" && (outputLimit || server.default_new_tokens) >= server.max_new_tokens) {
-      issue.textContent = "Server output limit reached. Ask for a shorter answer or restart with a higher --max-new-tokens.";
     } else if (finish === "length") {
-      issue.textContent = "Output limit reached. Raise the limit in generation settings or ask for a shorter answer.";
+      const kind = maxTokens === maximum ? "server" : "reply";
+      issue.textContent = "Reached the " + maxTokens.toLocaleString() + "-token " + kind + " limit.";
+      if (turn.answer) {
+        recovery.append(action("arrow", "Continue", async () => {
+          if (!online) await refresh();
+          if (online && !pending && turn === turns.at(-1)) {
+            ask("Continue where you left off without repeating the previous text.");
+          }
+        }));
+      } else if (enableThinking) {
+        recovery.append(action("again", "Retry without thinking", () => retry({thinking: false})));
+      }
+      if (maxTokens < maximum) {
+        recovery.append(action("again", "Retry with " + maximum.toLocaleString() + " tokens",
+          () => retry({limit: maximum})));
+      } else if (!turn.answer && !enableThinking) {
+        issue.textContent += " Restart with a higher --max-new-tokens to allow a longer answer.";
+      }
     } else if (!turn.answer) {
       issue.textContent = "No answer returned. Try more output tokens or disable thinking.";
     }
@@ -364,15 +393,9 @@ async function ask(prompt) {
       format(answer, turn.answer);
       meta.append(action("copy", "Copy", e => copy(e.currentTarget, turn.answer)));
     }
-    const retry = action("again", "Retry", async () => {
-      if (!online) await refresh();
-      if (!online || pending || turn !== turns.at(-1)) return;
-      turns.pop();
-      section.remove();
-      ask(prompt);
-    });
-    retry.className = "retry";
-    meta.append(retry);
+    const retryButton = action("again", "Retry", () => retry());
+    retryButton.className = "retry";
+    meta.append(retryButton);
     $("announce").textContent = issue.textContent || "Reply complete";
     update();
     scrollDown();

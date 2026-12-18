@@ -150,6 +150,10 @@ section:last-child { margin-bottom: 0; }
 .byline img { width: 22px; height: auto; }
 .answer, details, .issue { margin-top: 11px; }
 .issue, #notice { color: var(--accent); font-size: 14px; }
+.recovery:not(:empty) { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 9px; }
+.recovery button { background: var(--panel); border-color: var(--border); }
+.recovery svg { width: 16px; height: 16px; }
+.recovery use[href="#arrow"] { transform-origin: center; transform: rotate(90deg); }
 #notice { background: var(--glow); border-radius: 12px; margin-bottom: 12px; padding: 10px 16px; display: flex; align-items: center; gap: 8px; }
 #reconnect { margin-left: auto; text-decoration: underline; }
 details, .progress, .meta { color: var(--muted); font-size: 13px; }
@@ -164,7 +168,7 @@ summary { cursor: pointer; }
 .meta [aria-expanded=true] svg { transform: rotate(180deg); }
 .meta button, .snippet button, .url button { font-size: 13px; padding: 5px 7px; }
 .meta svg, .snippet svg { width: 16px; height: 16px; }
-section:not(:last-child) .retry { display: none; }
+section:not(:last-child) .retry, section:not(:last-child) .recovery { display: none; }
 code, pre { font: .9em/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .answer > code { border-radius: 4px; padding: 2px 4px; background: var(--hover); }
 .snippet { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; margin: 12px 0; }

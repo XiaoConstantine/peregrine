@@ -40,6 +40,11 @@ requires one. The server has no authentication. Keep the default
 `127.0.0.1` binding for local use.
 
 - Chat supports streaming, Stop, Retry, thinking and a custom system prompt.
+  Chat requests the server's maximum output (normally 4,096 tokens, including
+  thinking). Use the sliders next to **Thinking** for a shorter limit.
+  If a reply stops at the limit, **Continue** sends a follow-up with the
+  partial reply in context. A longer retry applies to that reply only.
+  API clients that omit a limit still get `--default-new-tokens` (512).
   Click a reply’s token count to see input and cached tokens, time to first
   text and output tokens per second including prompt time.
   The page keeps the conversation in the tab until New chat or reload.

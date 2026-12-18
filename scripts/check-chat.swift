@@ -34,7 +34,66 @@ const text = document.createElement("div")
 format(text, "**bold** <em>literal</em>")
 if (text.querySelector("em") || !text.textContent.includes("<em>literal</em>")) throw Error("Rendered model HTML")
 
+// Force length stops without spending thousands of tokens. Verify the actual
+// chat payloads and transcript, then restore the live endpoint for the UI test.
+const {max_new_tokens: maximum, max_total_tokens: context} = (await (await fetch("/status")).json()).settings
+const originalFetch = window.fetch, requests = []
+let full = false
+window.fetch = (url, options) => {
+  if (url !== "/v1/chat/completions") return originalFetch(url, options)
+  const body = JSON.parse(options.body)
+  requests.push(body)
+  const delta = body.enable_thinking ? {reasoning_content: "thinking"} : {content: "partial"}
+  const event = {choices: [{delta, finish_reason: "length"}]}
+  if (full) event.usage = {total_tokens: context, prompt_tokens: context - 1, completion_tokens: 1}
+  return Promise.resolve(new Response("data: " + JSON.stringify(event) + "\n\ndata: [DONE]\n\n"))
+}
+const last = selector => find("section:last-child " + selector)
+const finished = () => waitFor(() => last(".retry"), "Waiting for truncated reply")
+try {
+  find("#settings").click()
+  if (find("#limit").valueAsNumber !== maximum) throw Error("Wrong default reply limit")
+  find("#options .close").click()
+  find("#examples button").click()
+  find("#send").click()
+  await finished()
+  if (requests[0].max_tokens !== maximum) throw Error("Chat used the API fallback")
+  last(".recovery button").click()
+  await finished()
+  const followup = requests[1].messages
+  if (followup.length !== 3 || followup[1].content !== "partial" || followup[2].role !== "user") throw Error("Lost partial reply")
+  find("#fresh").click()
+  find("#settings").click()
+  find("#limit").value = 1
+  find("#generation").requestSubmit()
+  find("#examples button").click()
+  find("#send").click()
+  await finished()
+  if (maximum > 1) {
+    last(".recovery button:last-child").click()
+    await finished()
+    if (requests.at(-1).max_tokens !== maximum || requests.at(-1).messages.length !== 1) throw Error("Longer retry failed")
+  }
+  find("#thinking").click()
+  last(".retry").click()
+  await finished()
+  if (requests.at(-1).max_tokens !== 1 || !requests.at(-1).enable_thinking) throw Error("Retry changed settings")
+  last(".recovery button").click()
+  await finished()
+  if (requests.at(-1).enable_thinking || find(".answer").textContent !== "partial") throw Error("Thinking retry failed")
+  find("#thinking").click()
+  full = true
+  last(".retry").click()
+  await finished()
+  if (last(".recovery button") || !last(".issue").textContent.includes("Context full")) throw Error("Wrong context warning")
+  find("#fresh").click()
+} finally {
+  window.fetch = originalFetch
+}
+
 find("#settings").click()
+find("#defaults").click()
+if (find("#limit").valueAsNumber !== maximum) throw Error("Reset restored the API fallback")
 find("#limit").value = Math.min(32, Number(find("#limit").max))
 find("#generation").requestSubmit()
 find("#examples button").click()
@@ -56,7 +115,7 @@ for (let i = 0; i < 2; i++) {
   if (find("#messages").childElementCount !== 1) throw Error("Retry duplicated the prompt")
   if (i === 0) find(".retry").click()
 }
-return "PASS WebKit chat, streaming, stop, new chat, send and retry"
+return "PASS WebKit chat, reply limits, continue, streaming, stop, new chat, send and retry"
 """#
 
 final class Check: NSObject, WKNavigationDelegate {

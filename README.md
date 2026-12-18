@@ -16,7 +16,8 @@ cd peregrine
 
 The first run installs Zig 0.16.0 and the Metal compiler if needed, builds
 Peregrine and downloads the model. Wait for **Ready**, then open
-[Chat](http://127.0.0.1:8080/chat). Press **Ctrl+C** in the terminal to stop.
+[Chat](http://127.0.0.1:8080/chat). Chat allows up to 4,096 tokens per reply
+by default. Press **Ctrl+C** in the terminal to stop.
 
 | Model | Launch command | First run |
 | --- | --- | --- |
@@ -47,7 +48,7 @@ for installation, local checkpoints, offline use and troubleshooting.
 | Flag | What it controls | Default |
 | --- | --- | --- |
 | `--max-total-tokens N` | [Context](docs/qwen4-long-context.md) including output | 131,072 |
-| `--default-new-tokens N` | Output limit when a request omits it | 512 |
+| `--default-new-tokens N` | Output limit when an API client omits it | 512 |
 | `--max-new-tokens N` | Maximum output per request | 4,096 |
 | `--qwen4-max-batch N` | Simultaneous decode streams (1–128) | Up to 8 |
 | `--max-active-connections N` | Connection limit, also caps batch size | 32 |
