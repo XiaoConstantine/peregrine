@@ -179,7 +179,11 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     inst.add_argument("--prefix", type=Path, default=Path.home()/".local", metavar="DIR",
                       help="install as DIR/bin/peregrine without changing shell files")
     completion = sub.add_parser("completion", help="print a shell completion script",
-                                epilog="In an interactive shell, run source <(%(prog)s zsh) or use bash.")
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog='In an interactive shell with completion enabled, run\n'
+                                       '  eval "$(%(prog)s zsh)"\n'
+                                       'or for Bash\n'
+                                       '  eval "$(%(prog)s bash)"')
     completion.add_argument("shell", choices=["zsh", "bash"])
     bench = sub.add_parser("bench", help="measure Qwen4 prefill and decode")
     bench.add_argument("--repo", "--model-dir", dest="model_dir", type=Path, metavar="DIR")

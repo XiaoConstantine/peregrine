@@ -165,13 +165,17 @@ class Launcher(unittest.TestCase):
             script = self.cli("completion", shell)
             self.assertIn("--prefix-cache-tokens", script)
             self.assertNotIn("--setup-only", script)
+            # Run the documented command. macOS Bash 3.2 can read EOF before
+            # the generator finishes when using source with a pipe.
+            script = f'eval "$(peregrine completion {shell})"\n'
             if shell == "zsh":
                 script = "compdef() { :; }; compadd() { echo \"$@\"; }\n" + script
                 script += "words=(peregrine serve --model q); CURRENT=4; _peregrine\n"
             else:
                 script += "COMP_WORDS=(peregrine serve --model q); COMP_CWORD=3; _peregrine\n"
                 script += "declare -p COMPREPLY\n"
-            output = subprocess.check_output([shell, "-f"], input=script, text=True, env=self.env)
+            env = dict(self.env, PATH=str(ROOT) + os.pathsep + self.env["PATH"])
+            output = subprocess.check_output([shell, "-f"], input=script, text=True, env=env, cwd=self.home)
             self.assertIn("qwen4", output)
             self.assertIn("qwen35", output)
 

@@ -6,8 +6,8 @@ and prints a `PATH` command if needed. Keep the checkout in place. It leaves
 existing commands and shell startup files alone. Use `--prefix DIR` to
 install under `DIR/bin`.
 
-For tab completion, run `source <(peregrine completion zsh)` in a Zsh shell
-with completion enabled. For Bash, run `source <(peregrine completion bash)`.
+For tab completion, run `eval "$(peregrine completion zsh)"` in a Zsh shell
+with completion enabled. For Bash, run `eval "$(peregrine completion bash)"`.
 The script completes commands, flags and model names without querying a server.
 
 ## First launch
