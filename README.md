@@ -1,4 +1,4 @@
-# Peregrine
+# <img src="src/server/chat/falcon.svg" alt="" width="48" height="48" align="absmiddle"> Peregrine
 
 Run Qwen locally on Apple Silicon with Zig and Metal. Chat in your browser,
 connect [mu](docs/agent-apis.md#connect-mu) or [Pi](docs/cli.md#connect-pi),
