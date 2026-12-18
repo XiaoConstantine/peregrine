@@ -82,6 +82,10 @@ def check(port, webui):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--no-webui", action="store_true", help="expect an API-only launch")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--no-webui", action="store_true", help="expect an API-only launch")
+    mode.add_argument("--browser", action="store_true", help="also exercise chat in a private WebKit view on macOS")
     args = parser.parse_args()
     check(args.port, not args.no_webui)
+    if args.browser:
+        subprocess.run(["/usr/bin/swift", ROOT / "scripts/check-chat.swift", str(args.port)], check=True)
