@@ -10,23 +10,23 @@ and the target checkpoint stay the same.
 Use full Xcode 27 with its Metal toolchain, Zig 0.16.0 and the native
 M5 Ultra path (`applegpu_g17d`). The supported target is
 `mlx-community/Qwen4-35B-A3B-4bit-text` at
-`a273992c21ffb7ce7fdfd67c360a6497d5bb364f`. The wrapper can fetch the
-target. Obtain the draft separately, for example with the Hugging Face CLI.
+`a273992c21ffb7ce7fdfd67c360a6497d5bb364f`. The launcher can also fetch the
+790 MB `incoai/Qwen4-35B-A3B-DFlash2` draft at
+`c5a9152602aa9af9165e518f1df3aa09688217fe`.
 
 ```sh
 unset MLX_METAL_GPU_ARCH PEREGRINE_QWEN4_CPU_LOOKUP
-DRAFT="$(hf download --quiet incoai/Qwen4-35B-A3B-DFlash2 \
-  --revision c5a9152602aa9af9165e518f1df3aa09688217fe \
-  model.safetensors config.json)"
-./scripts/run-qwen4 --dflash-dir "$DRAFT"
+./peregrine serve --model qwen4 --dflash
 ```
 
-With an existing download, set `DRAFT` to its absolute snapshot directory.
+Use `./peregrine models --paths` to find the downloaded snapshot directories
+for `MODEL` and `DRAFT` below. For an existing draft, replace `--dflash`
+with `--dflash-dir "$DRAFT"`.
 The loader checks the single file `model.safetensors`, including its
 SHA-256 `9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1`.
 An incompatible file fails startup. Omit the flag for ordinary decoding.
 
-Check the log for `Qwen4 DFlash2 enabled for single streams`. On the
+Look for `Draft DFlash2` under **Ready**. On the
 64-core M5 Ultra the initial tracked GPU allocation was about 29.73 GiB
 with DFlash2 and 29.11 GiB without it. Activations, caches and transient
 allocations need additional room. The CPU table lookup path and GPUs
@@ -88,7 +88,7 @@ rows, groups repeated expert projections and reuses key and value
 reads between consecutive queries on the dense two-pass route.
 
 At startup the server tests the dot products, repair masks and the
-production projection against scalar and vector references. Look for
+production projection against scalar and vector references. Use `--verbose` and look for
 `Qwen4 wide verifier passed startup checks`. A failed check logs a
 warning and leaves the vector path available for every width.
 

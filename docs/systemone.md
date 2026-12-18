@@ -1,7 +1,7 @@
 # System One decisions and yev3
 
 ```sh
-./scripts/run-yev3
+./peregrine serve --model yev3
 ```
 
 [yev3-35b-a3b](https://huggingface.co/choyiny/yev3-35b-a3b) is Qwen4-35B-A3B
@@ -29,15 +29,15 @@ curl -sS http://127.0.0.1:8080/v1/systemone \
 
 ## Setup
 
-yev3 ships bf16 weights only. On first run the script sets up Qwen4 with
-`scripts/run-qwen4 --setup-only`, downloads the yev3 layers the fine-tune
-changed (about 21 GB), and swaps them, re-quantized to 4-bit, into a copy of
-the stock checkpoint at `~/.cache/peregrine/yev3-35b-a3b-4bit-aed2538`
-(about 31 GB). The conversion needs about 85 GB of free disk and installs
-`mlx` into `~/.cache/peregrine/venv`. Later runs serve that checkpoint
-directly, without the stock one, which you can delete from the Hugging Face
-cache to free 31 GB if you only serve yev3. Other flags go to
-`scripts/run-qwen4`.
+yev3 ships bf16 weights only. On first run [Peregrine](cli.md) prepares stock
+Qwen4 and downloads the changed yev3 layers (about 21 GB). It quantizes the
+layers to 4-bit and swaps them into a copy of Qwen4 at
+`~/.cache/peregrine/yev3-35b-a3b-4bit-aed2538` (about 31 GB). Allow about
+85 GB of free disk for a fresh installation. The conversion installs `mlx`
+in `~/.cache/peregrine/venv`.
+
+Later runs use the converted checkpoint directly. Use `--offline` to require
+local files. The `./scripts/run-yev3` shortcut accepts the same serve flags.
 
 ## Batching and reuse
 

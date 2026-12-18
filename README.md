@@ -1,33 +1,34 @@
 # Peregrine
 
-Peregrine is a local inference server for Apple Silicon, written in Zig and
-Metal. It serves MLX checkpoints through an OpenAI-compatible chat API.
+Run Qwen locally on Apple Silicon with Zig and Metal. Chat in your browser,
+connect Pi, or use the OpenAI-compatible chat API.
 
-| Model | Start the server | Features |
-| --- | --- | --- |
-| [Qwen4-35B-A3B](docs/qwen4-serving.md) | `./scripts/run-qwen4` | Chat, tools, batched decoding and up to 1,048,576 tokens of context |
-| [yev3-35b-a3b](docs/systemone.md) | `./scripts/run-yev3` | Qwen4 fine-tuned for classification and scoring |
-| [Qwen3.5-9B](docs/qwen35.md) | `./scripts/run-qwen35` | Chat, optional MTP speculative decoding and a metrics dashboard |
+## Quick start
 
-## Requirements
-
-- An Apple Silicon Mac with full Xcode. Check
-  [GPU compatibility](docs/qwen4-serving.md#m5-ultra-kernels) before downloading Qwen4.
-- Zig 0.16.0 and the Metal toolchain. The Qwen4 and yev3 scripts install
-  both if needed. Automatic setup uses Python 3.
-- Qwen4 keeps about 29 GiB of weights on the GPU, or 18 GiB with CPU
-  lookup. Context and scratch buffers need additional memory.
-
-## Qwen4-35B-A3B
+You need an Apple Silicon Mac with full Xcode and Python 3.9 or later.
+Check [Qwen4 GPU support](docs/qwen4-serving.md#m5-ultra-kernels) before downloading.
 
 ```sh
-./scripts/run-qwen4
+git clone https://github.com/XiaoConstantine/peregrine.git
+cd peregrine
+./peregrine serve --model qwen4
 ```
 
-On first run, the script downloads `mlx-community/Qwen4-35B-A3B-4bit-text`
-(about 31 GB), builds `ReleaseFast` and serves `qwen4-35b-a3b-4bit` at
-`http://127.0.0.1:8080/v1`. All three launchers use port 8080 by default.
-In another terminal, try a chat request.
+The first run installs Zig 0.16.0 and the Metal compiler if needed, builds
+Peregrine and downloads the model. Wait for **Ready**, then open
+[Chat](http://127.0.0.1:8080/chat). Press **Ctrl+C** in the terminal to stop.
+
+| Model | Launch command | First run |
+| --- | --- | --- |
+| [Qwen4-35B-A3B](docs/qwen4-serving.md) | `./peregrine serve --model qwen4` | 31 GB download |
+| [Qwen3.5-9B](docs/qwen35.md) | `./peregrine serve --model qwen35` | 6 GB download |
+| [yev3-35b-a3b](docs/systemone.md) | `./peregrine serve --model yev3` | 85 GB free for conversion |
+
+Qwen4 keeps about 29 GiB of weights on the GPU, or 18 GiB with CPU lookup.
+Allow additional memory for context and scratch buffers.
+
+In another terminal, run `./peregrine status`, connect an installed Pi client
+with `./peregrine pi`, or send a request directly.
 
 ```sh
 curl -sS http://127.0.0.1:8080/v1/chat/completions \
@@ -38,10 +39,10 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 The `model` field is optional. Thinking is off by default. Set
 `"enable_thinking": true` for reasoning. Pass functions in `tools`.
 
-### Server options
+## Qwen4 options
 
-Pass these flags to `./scripts/run-qwen4`. Use `--repo DIR` for a local
-checkpoint or `--setup-only` to stop after the build.
+Use `./peregrine serve --help` for all options. See the [CLI guide](docs/cli.md)
+for installation, local checkpoints, offline use and troubleshooting.
 
 | Flag | What it controls | Default |
 | --- | --- | --- |
@@ -52,7 +53,7 @@ checkpoint or `--setup-only` to stop after the build.
 | `--max-active-connections N` | Connection limit, also caps batch size | 32 |
 | `--prefix-cache-tokens N` | [RAM cache](docs/qwen4-prefix-cache.md) (`1` disables reuse) | Sized at startup |
 | `--prefix-cache-dir DIR` | Spill evicted prefixes to an existing writable directory | Off |
-| `--dflash-dir DIR` | [DFlash2](docs/qwen4-speculation.md) for single-stream greedy decoding | Off |
+| `--dflash` | [DFlash2](docs/qwen4-speculation.md) for single-stream greedy decoding | Off |
 
 Batching and DFlash2 require native M5 Ultra kernels and GPU lookup.
 CPU lookup serves one generation at a time.
@@ -82,13 +83,6 @@ and [System One rates](docs/systemone.md#measuring-throughput) come from `46e353
 shared `state` without generating text. On DecideBench v2, [yev3](docs/systemone.md)
 scored 87.8% with worked examples in the instructions. Stock Qwen4 scored 79.8%.
 
-The first run [converts yev3 to 4-bit](docs/systemone.md#setup) and needs
-about 85 GB of free disk.
-
-```sh
-./scripts/run-yev3
-```
-
 Try this ticket with yev3 or stock Qwen4.
 
 ```sh
@@ -98,28 +92,17 @@ curl -sS http://127.0.0.1:8080/v1/systemone \
        "questions":{"team":{"type":"choice","criteria":{"billing":null,"shipping":null}}}}'
 ```
 
-## Qwen3.5-9B
-
-Download the checkpoint with the Hugging Face CLI. The server automatically
-enables [MTP speculative decoding](docs/qwen35.md#mtp-speculative-decode)
-when it finds a compatible sidecar.
-
-```sh
-hf download mlx-community/Qwen3.5-9B-4bit --local-dir /tmp/qwen3.5-9b-q4
-./scripts/run-qwen35
-```
-
 ## API
 
 | Available on | GET | POST |
 | --- | --- | --- |
-| All models | `/`, `/health`, `/v1/models`, `/v1/models/{id}` | `/v1/chat/completions` (JSON or SSE) |
+| All models | `/chat`, `/health`, `/ready`, `/status`, `/metrics`, `/v1/models`, `/v1/models/{id}` | `/v1/chat/completions` (JSON or SSE) |
 | Qwen4 and yev3 | — | `/v1/systemone` |
 | Qwen3.5 | `/v1/me`, `/v1/prefix/status`, `/dashboard`, `/v1/metrics`, `/v1/metrics/history` | `/v1/prefix/warmup` |
 
 ## Development
 
-These commands need Zig 0.16.0 on `PATH`.
+Run `./peregrine doctor` to check your setup. Direct builds need Zig 0.16.0 on `PATH`.
 
 ```sh
 zig build test

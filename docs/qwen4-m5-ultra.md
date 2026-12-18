@@ -1,6 +1,6 @@
 # Qwen4 on M5 Ultra
 
-Start the server with `./scripts/run-qwen4`. The startup log should show
+Start the server with `./peregrine serve --model qwen4 --verbose`. The startup log should show
 `GPU applegpu_g17d` and `qwen4 prefill uses M5 Ultra native Metal kernels (NAX)`.
 An existing server keeps its original code until restarted. A nonempty
 `MLX_METAL_GPU_ARCH` overrides device detection, so unset any old

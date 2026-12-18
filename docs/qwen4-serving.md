@@ -3,21 +3,23 @@
 ## Setup
 
 ```sh
-./scripts/run-qwen4
+./peregrine serve --model qwen4
 ```
 
 Install full Xcode first. If `xcode-select` points to the Command Line Tools,
 the script and `zig build` use `/Applications/Xcode.app`. For a custom Xcode
 installation, set `DEVELOPER_DIR` to its `Contents/Developer` directory.
 
-The script installs Zig 0.16.0 and the Metal toolchain if needed. It downloads
-the [pinned revision](../scripts/run-qwen4) of `mlx-community/Qwen4-35B-A3B-4bit-text`
-(about 31 GB), builds `ReleaseFast` and serves `qwen4-35b-a3b-4bit` at
-`http://127.0.0.1:8080/v1`. The default context is
-131,072 tokens including output. Set `--max-total-tokens 1048576` for the
-full context on a machine with enough memory. `--setup-only` stops after
-building, `--repo DIR` uses a local checkpoint, and other serve flags go to
-`peregrine serve`.
+The [launcher](cli.md) sets up Zig 0.16.0 and the Metal toolchain, builds
+`ReleaseFast` and downloads the [pinned revision](../scripts/peregrine_setup.py)
+of `mlx-community/Qwen4-35B-A3B-4bit-text` (about 31 GB). At **Ready**, open
+`http://127.0.0.1:8080/chat` or use `http://127.0.0.1:8080/v1` with model
+`qwen4-35b-a3b-4bit`. The default context is 131,072 tokens including output.
+Use `--max-context 1M` for the full context if memory allows.
+
+To prepare without serving, run `./peregrine setup --model qwen4`.
+Use `./peregrine serve --model-dir DIR` for a local checkpoint.
+The `./scripts/run-qwen4` shortcut still accepts `--repo DIR` and `--setup-only`.
 
 Chat requests can omit `model`. Thinking defaults to `off`. Set
 `reasoning_effort` to `low`, `high` or `xhigh`, or use `"enable_thinking": true`
@@ -31,10 +33,12 @@ to use `zig build` directly in the same terminal.
 
 On M5 Ultra (`applegpu_g17d`), Qwen4 uses native Metal Neural Accelerator
 (NAX) kernels for prefill by default. Other NAX GPUs currently return
-HTTP 501 for prompts that need more than one row of prefill. GPUs without
-NAX use the older Metal kernels and CPU lookup.
+HTTP 501 for prompts that need more than one row of prefill. On these GPUs,
+`serve` skips an automatic Qwen4 or yev3 download and suggests Qwen3.5.
+An explicit `setup` can still download the files. GPUs without NAX use
+the older Metal kernels and CPU lookup.
 
-The startup log confirms the selected path.
+Add `--verbose` to see the selected Metal kernels.
 If you previously set `MLX_METAL_GPU_ARCH=air64_v27`, run
 `unset MLX_METAL_GPU_ARCH` before starting the server. The override remains
 available for comparison. Its floating-point reductions can differ from
@@ -77,16 +81,17 @@ for sizing, eviction and long-session measurements.
 
 ## Speculative decoding
 
-For faster single-stream greedy decode, the native M5 Ultra GPU path
-can verify proposals from a local Inco DFlash2 checkpoint. Enable it with
-`./scripts/run-qwen4 --dflash-dir "$DRAFT"`, using the absolute snapshot
-directory. The normal batching path takes over when another stream joins.
+For a single greedy generation, the native M5 Ultra GPU path can verify proposals
+from Inco DFlash2. Run `./peregrine serve --model qwen4 --dflash` to download
+the draft, or pass `--dflash-dir DIR` for an existing snapshot.
+The normal batching path takes over when another stream joins.
 See [Qwen4 speculative decoding](qwen4-speculation.md) for the
 pinned draft, validation commands and limits.
 
 ## Checks
 
-Run `./scripts/check-qwen4-batching` against a local server with the
+From another terminal, run `./scripts/check-server` to check the chat page,
+API and status. Run `./scripts/check-qwen4-batching` with the server's
 default settings to compare simultaneous JSON and streaming responses with
 isolated runs. Use `--serial` for the CPU lookup path. On a wide server
 use `--wide` for disconnects during a burst or `--burst "$MODEL"` to time
@@ -110,10 +115,10 @@ memory. Use `--batch N` to time N simultaneous GPU decode streams and
 compare their tokens and final logits with isolated runs.
 
 ```sh
-./scripts/run-qwen4 bench
-./scripts/run-qwen4 bench 5 128 512 2048 8192
-./scripts/run-qwen4 bench --batch 4 5 128 2048
-./scripts/run-qwen4 bench --prompt-file src/model/qwen4/inventory.zig
+./peregrine bench
+./peregrine bench 5 128 512 2048 8192
+./peregrine bench --batch 4 5 128 2048
+./peregrine bench --prompt-file src/model/qwen4/inventory.zig
 ```
 
 See [Qwen4 on M5 Ultra](qwen4-m5-ultra.md) for measured speedups,

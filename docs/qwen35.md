@@ -1,42 +1,25 @@
 # Serving Qwen3.5-9B
 
 ```sh
-./scripts/run-qwen35
+./peregrine serve --model qwen35
 ```
-
-The wrapper builds `ReleaseFast`, finds the checkpoint from
-`$PEREGRINE_QWEN35_REPO`, the Hugging Face cache, or `/tmp/qwen3.5-9b-q4`, then
-starts the local OpenAI-compatible server.
 
 ## Model Download
 
-`scripts/run-qwen35` expects a local checkpoint and Zig 0.16.0 on `PATH`.
-Download the model once with the Hugging Face CLI.
+The [launcher](cli.md) builds `ReleaseFast` and fetches
+`mlx-community/Qwen3.5-9B-4bit` (about 6 GB) on first use. It looks for a local
+checkpoint in `$PEREGRINE_QWEN35_REPO`, the Hugging Face cache, then
+`/tmp/qwen3.5-9b-q4`. To prepare a machine for later offline use, run
+`./peregrine setup --model qwen35`.
 
 ```sh
-hf download mlx-community/Qwen3.5-9B-4bit --local-dir /tmp/qwen3.5-9b-q4
+./peregrine serve --model-dir /path/to/Qwen3.5-9B-4bit
 ```
 
-If you store the checkpoint somewhere else, pass it explicitly:
+The `./scripts/run-qwen35` shortcut stays local-only. It accepts `--repo DIR`
+and looks for Zig 0.16.0 on `PATH` or in `~/.cache/peregrine`.
 
-```sh
-./scripts/run-qwen35 serve --repo /path/to/Qwen3.5-9B-4bit
-```
-
-Or export it for repeated runs:
-
-```sh
-export PEREGRINE_QWEN35_REPO=/path/to/Qwen3.5-9B-4bit
-./scripts/run-qwen35
-```
-
-Equivalent explicit form:
-
-```sh
-./scripts/run-qwen35 serve --host 127.0.0.1 --port 8080
-```
-
-Default serving profile:
+## Default serving profile
 
 ```text
 mode:                 serve
@@ -50,10 +33,10 @@ prefill group:        10 chunks
 socket timeout:       30 seconds
 ```
 
-Override limits when needed:
+For a shorter context and output cap, run
 
 ```sh
-./scripts/run-qwen35 serve \
+./peregrine serve --model qwen35 \
   --max-total-tokens 16384 \
   --default-new-tokens 512 \
   --max-new-tokens 1024 \
@@ -65,26 +48,20 @@ starting the server.
 
 ## MTP Speculative Decode
 
-Peregrine runs a Qwen3.5 MTP sidecar for speculative decode: the sidecar
-drafts one token and the verifier accepts it plus a bonus token, yielding up
+The optional Qwen3.5 MTP sidecar drafts one token. The verifier can accept it
+and emit a bonus token, yielding up
 to 2 tokens per verifier pass (1.5–1.9x decode throughput on warm agent
 prompts).
 
-MTP is **auto-enabled** when the sidecar is present — `scripts/run-qwen35`
-detects it from `$PEREGRINE_QWEN35_MTP_REPO`, the Hugging Face cache, or
-`/tmp/qwen3.5-9b-mtp-q4`. Download it once:
+Peregrine enables MTP when it finds a complete sidecar in
+`$PEREGRINE_QWEN35_MTP_REPO`, the Hugging Face cache or
+`/tmp/qwen3.5-9b-mtp-q4`. To fetch the pinned sidecar (about 164 MB), run
 
 ```sh
-hf download mlx-community/Qwen3.5-9B-MTP-4bit --local-dir /tmp/qwen3.5-9b-mtp-q4
-./scripts/run-qwen35 serve
+./peregrine serve --model qwen35 --mtp
 ```
 
-To force it on with an explicit path, or off when present:
-
-```sh
-./scripts/run-qwen35 serve --mtp-dir /path/to/compatible-qwen3.5-9b-mtp-q4
-./scripts/run-qwen35 serve --no-mtp
-```
+Use `--mtp-dir DIR` to supply a local sidecar or `--no-mtp` to disable it.
 
 The sidecar must match the target model fingerprint. When MTP is disabled
 (or a cached prefix lacks real hidden states), serving falls back to normal
@@ -104,28 +81,32 @@ under MTP. The hidden buffer adds a bounded ~192 MiB
 
 ## API Surface
 
-Metadata:
+### Metadata and chat
 
 ```text
 GET  /
 GET  /health
+GET  /ready
+GET  /status
+GET  /chat
 GET  /v1/me
 GET  /v1/models
 GET  /v1/models/{id}
 GET  /v1/prefix/status
 ```
 
-Serving:
+### Requests
 
 ```text
 POST /v1/chat/completions
 POST /v1/prefix/warmup
 ```
 
-Metrics and dashboard:
+### Metrics and dashboard
 
 ```text
 GET  /dashboard
+GET  /metrics
 GET  /v1/metrics
 GET  /v1/metrics/history
 ```
@@ -170,7 +151,11 @@ var is not set. The trace logs remain a separate profiling surface.
 
 ## Pi Client Configuration
 
-Pi reads local providers from `~/.pi/agent/models.json`. Add a `peregrine`
+Start the server, then run `./peregrine pi` in another terminal. The
+[Pi shortcut](cli.md#connect-pi) uses the live context and output limits
+without editing your configuration.
+
+For a persistent manual setup, Pi reads local providers from `~/.pi/agent/models.json`. Add a `peregrine`
 provider like this:
 
 ```json

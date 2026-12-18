@@ -6,7 +6,7 @@ after loading the checkpoint. The same rule applies with
 `--agent-optimized`. To override it, set `--prefix-cache-tokens N` for
 the whole server. A positive value below 2,048 disables caching.
 
-The startup log reports the chosen budget and memory reservation.
+The startup summary shows the cache budget. Use `--verbose` for memory reservations.
 Check `usage.prompt_tokens_details.cached_tokens` for the number of
 restored prompt tokens. Set `stream_options.include_usage` for streaming
 requests. Snapshots live in the server process and disappear on restart.
