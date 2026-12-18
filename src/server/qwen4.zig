@@ -690,6 +690,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     if (!params.stream) {
         const n = try job.consume(out.sink());
         const c = try out.finish(gen[0..n], ids.len, max_new, stop_tokens);
+        ctx.status.chatUsage(c.prompt_tokens, c.completion_tokens);
         return api_response.respondChatJsonOutput(gpa, req, c, .{
             .content = out.content.items,
             .reasoning_content = if (thinking) out.reasoning.items else null,
@@ -702,7 +703,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     var body_buf: [16 * 1024]u8 = undefined;
     var stream = try req.respondStreaming(&body_buf, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &api_response.sse_ct } });
     out.sse = .{ .stream = &stream, .metadata = metadata };
-    streamChat(&out, &job, params.stream_include_usage) catch |e| {
+    streamChat(&out, &job, params.stream_include_usage, &ctx.status) catch |e| {
         if (e == error.WriteFailed or e == error.ConnectionResetByPeer) return e;
         try api_response.writeSseError(&stream, e);
     };
@@ -718,6 +719,7 @@ fn decide(req: *http.Server.Request, ctx: *Context, request: *const systemone.Re
     const gpa = ctx.gpa;
     var answers = try answer(ctx, request, socket);
     defer answers.deinit(gpa);
+    ctx.status.decisionUsage(answers.input_tokens);
     const body = try systemone.writeResponse(gpa, api_response.served.id, request, answers.probabilities, answers.input_tokens);
     defer gpa.free(body);
     try req.respond(body, .{ .keep_alive = true, .extra_headers = &api_response.json_ct });
@@ -839,7 +841,7 @@ fn labelIds(gpa: std.mem.Allocator, tok: *const Tokenizer) ![systemone.label_tex
     return out;
 }
 
-fn streamChat(out: *Output, job: *batch.Request, include_usage: bool) !void {
+fn streamChat(out: *Output, job: *batch.Request, include_usage: bool, status: *Status) !void {
     const sse = out.sse.?;
     try api_response.writeSseRole(out.gpa, sse.stream, sse.metadata);
     try api_response.flushSse(sse.stream);
@@ -847,6 +849,7 @@ fn streamChat(out: *Output, job: *batch.Request, include_usage: bool) !void {
     const c = try out.finish(job.out[0..n], job.ids.len, @intCast(job.out.len), job.stop_tokens);
     try api_response.writeSseFinish(out.gpa, sse.stream, sse.metadata, api_response.finishReason(c));
     if (include_usage) try api_response.writeSseUsage(out.gpa, sse.stream, sse.metadata, c);
+    status.chatUsage(c.prompt_tokens, c.completion_tokens);
 }
 
 test "Qwen4 tokenizes tags quoted in user source like mlx-lm" {

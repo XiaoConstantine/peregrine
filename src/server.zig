@@ -488,6 +488,7 @@ fn handleChat(req: *http.Server.Request, ctx: *Context, body: []const u8) !void 
     };
     defer gpa.free(c.text);
 
+    ctx.status.chatUsage(c.prompt_tokens, c.completion_tokens);
     return api_response.respondChatJson(gpa, req, c, !params.thinking_disabled, params.response_format_validation);
 }
 
@@ -881,6 +882,7 @@ fn finishChatSse(
         try api_response.writeSseFinish(gpa, stream, metadata, api_response.finishReason(c));
     }
     if (include_usage) try api_response.writeSseUsage(gpa, stream, metadata, c);
+    ctx.status.chatUsage(c.prompt_tokens, c.completion_tokens);
     try api_response.writeSseDone(stream);
     try stream.end();
     if (ctx.trace_prefill) {

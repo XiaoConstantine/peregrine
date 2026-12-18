@@ -33,6 +33,9 @@ started: u64,
 chats: Counter = .init(0),
 decisions: Counter = .init(0),
 active: Counter = .init(0),
+chat_input: Counter = .init(0),
+chat_output: Counter = .init(0),
+decision_input: Counter = .init(0),
 
 /// Reserve before uploading weights. Io.net.listen(reuse_address=true)
 /// also enables SO_REUSEPORT on Darwin, which can send successive requests
@@ -109,6 +112,17 @@ pub fn end(self: *Status) void {
     _ = self.active.fetchSub(1, .monotonic);
 }
 
+/// Count usage once per finished generation, including prompt cache hits.
+/// Updating here keeps counters off the per-token and GPU paths.
+pub fn chatUsage(self: *Status, input: usize, output: usize) void {
+    _ = self.chat_input.fetchAdd(input, .monotonic);
+    _ = self.chat_output.fetchAdd(output, .monotonic);
+}
+
+pub fn decisionUsage(self: *Status, input: usize) void {
+    _ = self.decision_input.fetchAdd(input, .monotonic);
+}
+
 fn json(self: *const Status, gpa: std.mem.Allocator) ![]u8 {
     return std.json.Stringify.valueAlloc(gpa, .{
         .service = "peregrine",
@@ -119,6 +133,11 @@ fn json(self: *const Status, gpa: std.mem.Allocator) ![]u8 {
             .in_flight = self.active.load(.monotonic),
             .chat = self.chats.load(.monotonic),
             .systemone = self.decisions.load(.monotonic),
+        },
+        .tokens = .{
+            .chat_input = self.chat_input.load(.monotonic),
+            .chat_output = self.chat_output.load(.monotonic),
+            .systemone_input = self.decision_input.load(.monotonic),
         },
     }, .{});
 }
@@ -134,8 +153,16 @@ fn metrics(self: *const Status, gpa: std.mem.Allocator) ![]u8 {
         \\peregrine_context_tokens {d}
         \\# TYPE peregrine_batch_limit gauge
         \\peregrine_batch_limit {d}
+        \\# TYPE peregrine_tokens_total counter
+        \\peregrine_tokens_total{{route="chat",direction="input"}} {d}
+        \\peregrine_tokens_total{{route="chat",direction="output"}} {d}
+        \\peregrine_tokens_total{{route="systemone",direction="input"}} {d}
         \\
-    , .{ self.chats.load(.monotonic), self.decisions.load(.monotonic), self.active.load(.monotonic), self.settings.max_total_tokens, self.settings.batch_limit });
+    , .{
+        self.chats.load(.monotonic),       self.decisions.load(.monotonic),      self.active.load(.monotonic),
+        self.settings.max_total_tokens,    self.settings.batch_limit,            self.chat_input.load(.monotonic),
+        self.chat_output.load(.monotonic), self.decision_input.load(.monotonic),
+    });
 }
 
 pub fn serveGet(self: *const Status, gpa: std.mem.Allocator, req: *http.Server.Request, path: []const u8) !bool {
@@ -149,7 +176,9 @@ pub fn serveGet(self: *const Status, gpa: std.mem.Allocator, req: *http.Server.R
         .{ .name = "content-type", .value = if (is_metrics) "text/plain; version=0.0.4; charset=utf-8" else "application/json" },
         .{ .name = "cache-control", .value = "no-store" },
     };
-    try req.respond(body, .{ .keep_alive = true, .extra_headers = &headers });
+    // Each open connection consumes a serving slot. An idle browser polling
+    // /status must not monopolize the only slot on a one-connection server.
+    try req.respond(body, .{ .keep_alive = false, .extra_headers = &headers });
     return true;
 }
 
@@ -170,6 +199,7 @@ test "inspection uses effective settings and counts only inference requests" {
     } };
     status.begin(true);
     status.begin(false);
+    status.decisionUsage(16);
     status.end();
     const result = try status.json(gpa);
     defer gpa.free(result);
@@ -179,11 +209,14 @@ test "inspection uses effective settings and counts only inference requests" {
     try std.testing.expect(root.get("ready").?.bool);
     try std.testing.expectEqual(3, root.get("settings").?.object.get("batch_limit").?.integer);
     try std.testing.expectEqual(1, root.get("requests").?.object.get("in_flight").?.integer);
+    try std.testing.expectEqual(16, root.get("tokens").?.object.get("systemone_input").?.integer);
+    status.chatUsage(8, 3);
     status.end();
     const text = try status.metrics(gpa);
     defer gpa.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "peregrine_requests_total{route=\"systemone\"} 1\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "peregrine_requests_in_flight 0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "peregrine_tokens_total{route=\"chat\",direction=\"output\"} 3\n") != null);
 }
 
 test "a reserved TCP port belongs to exactly one model, even during startup" {

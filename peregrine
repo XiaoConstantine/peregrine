@@ -251,9 +251,12 @@ def server_status(args):
             raise ValueError()
         if not all(isinstance(s[k], str) and s[k].isprintable() for k in ("name", "lookup", "draft")):
             raise ValueError()
-        if not all(type(n) is int and n >= 0 for n in (
+        if not all(type(n) is int and 0 <= n < 2**64 for n in (
                 s["max_total_tokens"], s["max_new_tokens"], s["batch_limit"], s["metal_bytes_at_start"],
                 data["uptime_seconds"], r["in_flight"], r["chat"], r["systemone"])):
+            raise ValueError()
+        if "tokens" in data and not all(type(data["tokens"][k]) is int and data["tokens"][k] >= 0
+                                        for k in ("chat_input", "chat_output", "systemone_input")):
             raise ValueError()
         return data
     except (OSError, http.client.HTTPException) as e:
@@ -285,7 +288,12 @@ def status(args):
     print(f"  Model     {s['model']}")
     print(f"  Context   {s['max_total_tokens']:,} tokens   Output up to {s['max_new_tokens']:,}   Batch up to {s['batch_limit']}")
     print(f"  Metal     {s['metal_bytes_at_start']/2**30:.2f} GiB at startup   {s['lookup']} lookup   Draft {s['draft']}")
-    print(f"  Requests  {r['in_flight']} active   {r['chat']} chat   {r['systemone']} System One")
+    decisions = s.get("systemone", "off") != "off"
+    extra = f"   {r['systemone']:,} System One" if decisions else ""
+    print(f"  Requests  {r['in_flight']:,} active   {r['chat']:,} chat{extra}")
+    if tokens := data.get("tokens"):
+        extra = f"   {tokens['systemone_input']:,} System One input" if decisions else ""
+        print(f"  Tokens    {tokens['chat_input']:,} chat input   {tokens['chat_output']:,} chat output{extra}")
 
 
 def pi(args):

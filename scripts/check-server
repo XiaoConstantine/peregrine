@@ -30,7 +30,9 @@ def check(port, webui):
     health = request("/health")[0]
     assert request("/")[0] == request("/", accept="application/json")[0] == health
     assert get("/ready") == {"ready": True}
-    info = get("/status")
+    raw_status, status_headers = request("/status")
+    assert status_headers["connection"] == "close"
+    info = json.loads(raw_status)
     s = info["settings"]
     assert info["service"] == "peregrine" and info["ready"] and s["webui"] == webui
     assert s["model"] == get("/v1/models")["data"][0]["id"]
@@ -57,7 +59,8 @@ def check(port, webui):
     payload = {"messages": [{"role": "user", "content": "Write a single greeting."}],
                "max_tokens": min(16, s["max_new_tokens"])}
     path = "/v1/chat/completions"
-    expected = json.loads(request(path, data=payload)[0])["choices"][0]["message"]["content"]
+    answer = json.loads(request(path, data=payload)[0])
+    expected = answer["choices"][0]["message"]["content"]
     payload.update(stream=True, stream_options={"include_usage": True})
     stream = request(path, data=payload)[0]
     assert stream.rstrip().endswith(b"data: [DONE]")
@@ -66,7 +69,10 @@ def check(port, webui):
     assert any(chunk.get("usage") for chunk in chunks)
     assert expected == "".join(choice["delta"].get("content", "")
                                for chunk in chunks for choice in chunk["choices"])
-    assert get("/status")["requests"]["chat"] >= info["requests"]["chat"] + 2
+    after = get("/status")
+    assert after["requests"]["chat"] >= info["requests"]["chat"] + 2
+    for key, field in (("chat_input", "prompt_tokens"), ("chat_output", "completion_tokens")):
+        assert after["tokens"][key] >= info["tokens"][key] + 2 * answer["usage"][field]
     metrics, headers = request("/metrics")
     assert headers.get_content_type() == "text/plain"
     assert f"peregrine_batch_limit {s['batch_limit']}\n".encode() in metrics
