@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Peregrine's source launcher. Discovery and help do not need a compiler."""
+
+import argparse
+import difflib
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import socket
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
+import peregrine_setup as setup
+
+ROOT = setup.ROOT
+PRESETS = ("qwen4", "yev3", "qwen35")
+
+
+def program():
+    installed = shutil.which("peregrine")
+    if installed and Path(installed).resolve() == ROOT / "peregrine":
+        return "peregrine"
+    return "./peregrine" if Path.cwd() == ROOT else str(ROOT / "peregrine")
+
+
+PROGRAM = program()
+
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        if message.startswith("unrecognized arguments: "):
+            arg = message.partition(": ")[2].split()[0]
+            options = re.findall(r"--[\w-]+", self.format_help())
+            near = difflib.get_close_matches(arg, options, n=1, cutoff=0.7)
+            if near:
+                message += f". Did you mean {near[0]}?"
+        self.exit(2, f"{self.prog}: {message}\nTry '{self.prog} --help'.\n")
+
+
+def number(low, high, units=None):
+    def parse(raw):
+        match = re.fullmatch(r"([0-9]+(?:_[0-9]+)*)([a-zA-Z]?)", raw)
+        if match:
+            suffix = match[2].lower()
+            scale = (units or {}).get(suffix) if suffix else 1
+            if scale and len(match[1]) < 32:
+                value = int(match[1]) * scale
+                if low <= value <= high:
+                    return value
+        expected = f"{low}–{high}" if high <= 1048576 else "a positive integer"
+        if units:
+            expected += " (optional " + " or ".join(units) + " suffix)"
+        raise argparse.ArgumentTypeError(f"expected {expected}, got {raw!r}")
+    return parse
+
+
+def address(raw):
+    if raw == "localhost":
+        return "127.0.0.1"
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an IP address or localhost, got {raw!r}")
+
+
+def preset(raw):
+    for name in PRESETS:
+        if raw in (name, setup.REPOS[name]) or (name == "qwen35" and raw == "qwen3.5"):
+            return name
+    raise argparse.ArgumentTypeError(f"unknown model {raw!r}. Choose qwen4, yev3 or qwen35, or use --model-dir DIR")
+
+
+def network(parser, serve=False):
+    parser.add_argument("--host", type=address, default="127.0.0.1", metavar="IP",
+                        help="IP address (127.0.0.1)")
+    parser.add_argument("--port", type=number(0 if serve else 1, 65535), metavar="N", default=8080,
+                        help="HTTP port (8080)" + (", 0 picks a free port" if serve else ""))
+
+
+def parser():
+    p = Parser(prog=PROGRAM, description="Run local MLX models on Apple Silicon.",
+               formatter_class=argparse.RawDescriptionHelpFormatter,
+               epilog="""Quick start
+  %(prog)s models
+  %(prog)s serve --model qwen4
+  %(prog)s status                  # in another terminal after Ready
+
+Open the printed chat URL or use the OpenAI-compatible API.
+Serve runs in the foreground. Ctrl+C stops it.""")
+    p.add_argument("-V", "--version", action="store_true", help="show the build ID")
+    sub = p.add_subparsers(dest="command", title="commands", metavar="COMMAND")
+    serve = sub.add_parser("serve", help="prepare a model and serve it on localhost",
+                           usage="%(prog)s (--model NAME | --model-dir DIR) [options]",
+                           formatter_class=argparse.RawDescriptionHelpFormatter,
+                           epilog="""Examples
+  %(prog)s --model qwen4 --dflash
+  %(prog)s --model yev3 --port 8081
+  %(prog)s --model qwen35 --offline
+  %(prog)s --model-dir ./checkpoint --max-total-tokens 64K
+
+K = 1024 tokens, M = 1048576 tokens. Longer contexts may reduce the
+batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
+    prepare = sub.add_parser("setup", help="install dependencies, build and get weights without serving",
+                             usage="%(prog)s (--model NAME | --model-dir DIR) [options]")
+    for cmd in (serve, prepare):
+        g = cmd.add_argument_group("model")
+        g.add_argument("directory", metavar="DIR", nargs="?", help=argparse.SUPPRESS)
+        g.add_argument("--model", metavar="NAME", type=preset,
+                       help="qwen4 (31 GB), yev3 (85 GB to convert), qwen35 (6 GB) or the matching Hub ID")
+        g.add_argument("--model-dir", "--repo", metavar="DIR", type=Path, help="use local weights")
+        g.add_argument("--offline", action="store_true", help="never download tools or weights")
+        g.add_argument("--dry-run", action="store_true", help="show the plan without making changes")
+        g = cmd.add_argument_group("optional drafts")
+        draft = g.add_mutually_exclusive_group()
+        draft.add_argument("--dflash", action="store_true", help="get DFlash2 for Qwen4 (790 MB, off by default)")
+        draft.add_argument("--dflash-dir", metavar="DIR", type=Path, help="local DFlash2 snapshot")
+        mtp = g.add_mutually_exclusive_group()
+        mtp.add_argument("--mtp", action="store_true", help="get the Qwen3.5 MTP sidecar (default uses a local one if found)")
+        mtp.add_argument("--mtp-dir", metavar="DIR", type=Path, help="local MTP sidecar")
+        mtp.add_argument("--no-mtp", action="store_true", help="disable MTP")
+    serve.add_argument("--setup-only", action="store_true", help=argparse.SUPPRESS)
+    serve.add_argument("--verbose", action="store_true", help="show detailed startup logs")
+    g = serve.add_argument_group("network")
+    network(g, serve=True)
+    g.add_argument("--max-active-connections", type=number(1, 2**32-1), metavar="N", help="connection limit (32)")
+    g.add_argument("--socket-timeout-s", type=number(1, 3600, {"s": 1, "m": 60}), metavar="N",
+                   help="socket timeout (30s, up to 60m)")
+    g = serve.add_argument_group("generation and caching")
+    tokens = number(1, 1048576, {"k": 1024, "m": 1048576})
+    g.add_argument("--max-total-tokens", "--max-context", type=tokens, metavar="N",
+                   help="input + output (Qwen4 128K up to 1M, Qwen3.5 64K)")
+    g.add_argument("--default-new-tokens", type=tokens, metavar="N", help="output limit if omitted (512)")
+    g.add_argument("--max-new-tokens", type=tokens, metavar="N", help="maximum output per request (4096)")
+    g.add_argument("--prefix-cache-tokens", type=number(1, 2**63-1, {"k": 1024, "m": 1048576}), metavar="N",
+                   help="RAM cache (Qwen4 auto, 1 disables it, Qwen3.5 24K)")
+    g = serve.add_argument_group("Qwen4 and yev3")
+    g.add_argument("--qwen4-max-batch", type=number(1, 128), metavar="N", help="decode streams (auto up to 8)")
+    g.add_argument("--prefix-cache-dir", type=Path, metavar="DIR", help="spill to a writable SSD directory (off)")
+    g.add_argument("--prefix-cache-disk-gib", type=number(1, 2**32-1, {"g": 1}), metavar="N",
+                   help="SSD quota when enabled (32G)")
+    g = serve.add_argument_group("Qwen3.5")
+    g.add_argument("--no-agent-optimized", dest="agent", action="store_false", help="use 8K context and 512 output cap")
+    g.add_argument("--agent-optimized", dest="agent", action="store_true", help=argparse.SUPPRESS)
+    g.add_argument("--prefill-chunk-tokens", type=number(1, 1600), metavar="N", help="tokens per chunk (1600)")
+    g.add_argument("--prefill-chunk-group", type=number(1, 10), metavar="N", help="chunks per group (10)")
+    g.add_argument("--prewarm-prompt-file", type=Path, metavar="FILE", help="warm up with a text prompt")
+    g.add_argument("--prewarm-request-file", type=Path, metavar="FILE", help="warm up with a chat request")
+    g.add_argument("--no-auto-prewarm", action="store_true", help="ignore Pi prewarm files")
+    g.add_argument("--prefix-state-file", type=Path, metavar="FILE", help="saved warmup state (in ~/.cache/peregrine)")
+    g.add_argument("--no-prefix-state", action="store_true", help="disable warmup persistence")
+    serve.set_defaults(agent=None)
+    listing = sub.add_parser("models", help="list supported models and check local files")
+    listing.add_argument("--paths", action="store_true", help="also show local directories")
+    doctor = sub.add_parser("doctor", help="check this Mac, compiler and port without installing anything")
+    doctor.add_argument("--port", type=number(1, 65535), default=8080, metavar="N", help="check a port (8080)")
+    status = sub.add_parser("status", help="show a running server's settings and activity")
+    network(status)
+    status.add_argument("--json", action="store_true", help="print JSON")
+    inst = sub.add_parser("install", help="link this checkout into ~/.local/bin")
+    inst.add_argument("--prefix", type=Path, default=Path.home()/".local", metavar="DIR",
+                      help="install as DIR/bin/peregrine without changing shell files")
+    bench = sub.add_parser("bench", help="measure Qwen4 prefill and decode")
+    bench.add_argument("--repo", "--model-dir", dest="model_dir", type=Path, metavar="DIR")
+    bench.add_argument("--dry-run", action="store_true")
+    bench.add_argument("--offline", action="store_true")
+    g = bench.add_mutually_exclusive_group()
+    g.add_argument("--batch", type=number(1, 128), metavar="N", help="stream count")
+    g.add_argument("--prompt-file", type=Path, metavar="FILE", help="tokenize plain UTF-8 text")
+    bench.add_argument("rows", nargs="*", type=number(1, 2**32-1), metavar="N", help="RUNS ROWS... (5 128 512 2048 8192)")
+    bench.set_defaults(model="qwen4", directory=None, dflash=False, dflash_dir=None, mtp=False, mtp_dir=None, no_mtp=False)
+    return p, sub.choices
+
+
+def models(paths):
+    print("Model     Local files      Hugging Face checkpoint")
+    for name, repo in setup.REPOS.items():
+        path = setup.cached(name)
+        issue = setup.problem(name, path)
+        state = "available" if not issue else "incomplete" if path.exists() else "not installed"
+        print(f"{name:<9} {state:<16} {repo}")
+        if paths or (issue and (path.exists() or setup.override(name))):
+            print(f"          {path}" + (f" ({issue})" if issue else ""))
+    print(f"\nServe qwen4, yev3 or qwen35 with '{PROGRAM} serve --model NAME'.")
+    print("Optional drafts: --dflash for Qwen4 and --mtp for Qwen3.5.")
+
+
+def check_port(host, port):
+    if port == 0:
+        return
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+    except OSError as e:
+        raise setup.SetupError(f"Cannot use {host} port {port} ({e.strerror}). "
+                               f"Check '{PROGRAM} status --port {port}' or choose another --port.") from e
+
+
+def doctor(port):
+    import platform
+    mac = platform.system() == "Darwin" and platform.machine() == "arm64"
+    xcode = setup.select_xcode()
+    metal = setup.probe("xcrun", "-sdk", "macosx", "metal", "--version") if xcode else ""
+    zig = setup.zig_path()
+    print(f"Platform  {platform.system()} {platform.machine()}")
+    print("Xcode    ", xcode[0] if xcode else "full Xcode required, check DEVELOPER_DIR")
+    print("Metal    ", metal.splitlines()[0] if metal else "missing compiler")
+    print(f"Zig       {setup.ZIG} at {zig}" if zig else f"Zig       {setup.ZIG} required")
+    print(f"Disk      {shutil.disk_usage(ROOT).free / 1e9:.1f} GB free on the checkout volume")
+    try:
+        check_port("127.0.0.1", port)
+        print(f"Port      127.0.0.1:{port} available")
+    except setup.SetupError as e:
+        print("Port     ", e)
+    if not mac:
+        raise setup.SetupError("Use an Apple Silicon Mac with a native arm64 terminal.")
+    if not (xcode and metal and zig):
+        raise setup.SetupError(f"Install full Xcode first. '{PROGRAM} setup --model NAME' can get missing tools and weights.")
+    print(f"Build tools ready. Run '{PROGRAM} models' to check local weights.")
+
+
+def status(args):
+    conn = http.client.HTTPConnection(args.host, args.port, timeout=5)
+    try:
+        conn.request("GET", "/status")
+        response = conn.getresponse()
+        if response.status != 200:
+            raise setup.SetupError(f"GET /status returned HTTP {response.status}. Check the port and server version.")
+        data = json.loads(response.read(65536))
+        if data["service"] != "peregrine":
+            raise ValueError()
+        s, r = data["settings"], data["requests"]
+        if args.json:
+            print(json.dumps(data))
+            return
+        print(f"Ready  {s['name']}   {data['uptime_seconds']}s uptime")
+        print(f"  API       http://{conn_host(args.host)}:{args.port}/v1")
+        print(f"  Model     {s['model']}")
+        print(f"  Context   {s['max_total_tokens']:,} tokens   Output up to {s['max_new_tokens']:,}   Batch up to {s['batch_limit']}")
+        print(f"  Metal     {s['metal_bytes_at_start']/2**30:.2f} GiB at startup   {s['lookup']} lookup   Draft {s['draft']}")
+        print(f"  Requests  {r['in_flight']} active   {r['chat']} chat   {r['systemone']} System One")
+    except (OSError, http.client.HTTPException) as e:
+        raise setup.SetupError(f"No response from {args.host} port {args.port} ({e}). "
+                               f"Start '{PROGRAM} serve --model NAME' and wait for Ready.") from e
+    except (ValueError, KeyError, TypeError):
+        raise setup.SetupError("Unexpected /status response. Check the port and server version.")
+    finally:
+        conn.close()
+
+
+def conn_host(host):
+    return f"[{host}]" if ":" in host else host
+
+
+def install(prefix):
+    target = prefix.expanduser().absolute() / "bin/peregrine"
+    source = ROOT / "peregrine"
+    target.parent.mkdir(exist_ok=True, parents=True)
+    if target.is_symlink() and target.resolve() == source:
+        print(f"Already linked at {target}")
+    elif target.exists() or target.is_symlink():
+        raise setup.SetupError(f"{target} already exists. Choose another --prefix.")
+    else:
+        target.symlink_to(source)
+        print(f"Linked {target} to {source}. Keep this checkout in place.")
+    if shutil.which("peregrine") != str(target):
+        print("To use this command in your shell, run")
+        print(f'  export PATH={shlex.quote(str(target.parent))}:"$PATH"')
+
+
+def choose(args):
+    if args.directory and args.model_dir:
+        raise setup.SetupError("Pass the model directory once, as DIR or --model-dir DIR.")
+    name = args.model
+    path = args.model_dir or (Path(args.directory) if args.directory else None)
+    if path:
+        path = path.expanduser().absolute()
+        if not path.is_dir():
+            raise setup.SetupError(f"Model directory '{path}' not found. Check --model-dir.")
+        try:
+            family = setup.identify(path)
+        except (OSError, ValueError, TypeError, AttributeError):
+            raise setup.SetupError(f"Missing or invalid config.json in '{path}'. Choose an MLX checkpoint directory.")
+        if family not in PRESETS or (name and family != ("qwen4" if name == "yev3" else name)):
+            raise setup.SetupError(f"Model in '{path}' does not match {name or 'a supported Qwen checkpoint'}.")
+        name = name or family
+        setup.local(name, path)
+    if not name:
+        raise setup.SetupError("Choose --model qwen4, --model yev3, --model qwen35 or --model-dir DIR. "
+                               f"Run '{PROGRAM} models' to see local files.")
+    return name, path
+
+
+def draft_for(name, args):
+    if args.dflash or args.dflash_dir:
+        if name == "qwen35":
+            raise setup.SetupError("DFlash2 requires Qwen4. Use --mtp for Qwen3.5.")
+        if args.mtp or args.mtp_dir:
+            raise setup.SetupError("Choose one draft, --dflash or --mtp.")
+        return "dflash", args.dflash_dir
+    if args.mtp or args.mtp_dir:
+        if name != "qwen35":
+            raise setup.SetupError("MTP requires Qwen3.5. Use --dflash for Qwen4.")
+        return "mtp", args.mtp_dir
+    if name == "qwen35" and not args.no_mtp:
+        path = setup.cached("mtp")
+        if setup.override("mtp") or not setup.problem("mtp", path):
+            return "mtp", path
+    return None, None
+
+
+def flag(key):
+    return "--" + key.replace("_", "-")
+
+
+def serve_flags(name, args):
+    q35 = name == "qwen35"
+    agent = q35 if args.agent is None else args.agent
+    common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
+              "max_active_connections", "socket_timeout_s")
+    batching = ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib")
+    prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
+               "prewarm_request_file", "prefix_state_file", "no_prefix_state")
+    for key in batching if q35 else prewarm:
+        if getattr(args, key):
+            raise setup.SetupError(f"{flag(key)} does not apply to {name}.")
+    if args.prefix_cache_disk_gib and not args.prefix_cache_dir:
+        raise setup.SetupError("--prefix-cache-disk-gib requires --prefix-cache-dir DIR.")
+    if args.prefix_cache_dir:
+        folder = args.prefix_cache_dir.expanduser()
+        if not folder.is_dir() or not os.access(folder, os.W_OK | os.X_OK):
+            raise setup.SetupError(f"Choose an existing writable --prefix-cache-dir. Cannot use '{folder}'.")
+    if q35 and not args.no_auto_prewarm and not (args.prewarm_prompt_file or args.prewarm_request_file):
+        request = os.environ.get("PEREGRINE_PI_PREWARM_REQUEST")
+        if request or Path("/tmp/pi-peregrine-request.json").is_file():
+            args.prewarm_request_file = Path(request or "/tmp/pi-peregrine-request.json")
+    for key in ("prewarm_prompt_file", "prewarm_request_file"):
+        path = getattr(args, key)
+        if path and not path.expanduser().is_file():
+            raise setup.SetupError(f"{flag(key)} file '{path}' not found.")
+    total = args.max_total_tokens or (131072 if not q35 else 65536 if agent else 8192)
+    if q35 and total > 65536:
+        raise setup.SetupError("Qwen3.5 supports --max-total-tokens up to 64K.")
+    if not args.max_new_tokens:
+        args.max_new_tokens = min(4096 if agent or not q35 else 512, total)
+    if args.max_new_tokens > total:
+        raise setup.SetupError("--max-new-tokens cannot exceed --max-total-tokens.")
+    if args.default_new_tokens and args.default_new_tokens > args.max_new_tokens:
+        raise setup.SetupError("--default-new-tokens cannot exceed --max-new-tokens.")
+    flags = ["--host", args.host, "--port", str(args.port)]
+    if agent:
+        flags.append("--agent-optimized")
+    for key in common + batching + prewarm + ("verbose",):
+        value = getattr(args, key)
+        if value:
+            flags.append(flag(key))
+            if value is not True:
+                flags.append(str(value.expanduser().absolute() if isinstance(value, Path) else value))
+    return flags
+
+
+def bench_args(args):
+    if args.prompt_file:
+        if len(args.rows) > 1 or not args.prompt_file.is_file():
+            raise setup.SetupError("--prompt-file expects an existing file and at most a run count.")
+        return [str(args.rows[0] if args.rows else 5), "--prompt-file", str(args.prompt_file.absolute())]
+    if len(args.rows) == 1:
+        raise setup.SetupError("bench needs a run count and row counts, e.g. peregrine bench 5 128 2048")
+    runs, *rows = args.rows or [5, 128, 512, 2048, 8192]
+    batch = ["--batch", str(args.batch)] if args.batch else []
+    return [str(runs), *batch, *map(str, rows)]
+
+
+def launch(args):
+    name, directory = choose(args)
+    draft, draft_path = draft_for(name, args)
+    if draft_path:
+        draft_path = setup.local(draft, draft_path.expanduser().absolute())
+    bench = args.command == "bench"
+    preparing = args.command == "setup" or getattr(args, "setup_only", False)
+    flags = bench_args(args) if bench else serve_flags(name, args) if args.command == "serve" else []
+    offline = args.offline or os.environ.get("HF_HUB_OFFLINE", "").upper() in {"1", "ON", "YES", "TRUE"}
+    if not preparing and not bench and not args.dry_run:
+        check_port(args.host, args.port)
+    for model, path in ((name, directory), (draft, draft_path)):
+        if not model or path:
+            continue
+        cache = setup.cached(model)
+        missing = setup.problem(model, cache)
+        if missing and setup.override(model):
+            setup.local(model, cache)
+        if missing and offline:
+            recipe = f"{PROGRAM} setup --model {name}" + (f" --{draft}" if draft else "")
+            raise setup.SetupError(f"Offline: {model} at '{cache}': {missing}. "
+                                   f"Run '{recipe}' online or use a complete local directory.")
+        if args.dry_run:
+            action = "use" if not missing else "convert" if model == "yev3" else "download"
+            print(f"Would {action} {setup.REPOS[model]} ({cache})")
+
+    if args.dry_run:
+        directory = directory or setup.cached(name)
+        if draft:
+            draft_path = draft_path or setup.cached(draft)
+        if not bench:
+            print("Would check build tools and build ReleaseFast.")
+    else:
+        with setup.exclusive_setup():
+            zig = setup.ensure_tools(offline)
+            if not bench:
+                setup.note("Building Peregrine (ReleaseFast)…")
+                setup.run(zig, "build", "-Doptimize=ReleaseFast", cwd=ROOT, hint="Check 'peregrine doctor'.")
+            directory = directory or setup.prepare(name, offline)
+            if draft:
+                draft_path = draft_path or setup.prepare(draft, offline)
+    if preparing:
+        if not args.dry_run:
+            print(f"Prepared {name} at {directory}")
+            start = [PROGRAM, "serve", "--model", name, "--offline"]
+            if args.directory or args.model_dir:
+                start.extend(["--model-dir", str(directory)])
+            if draft and getattr(args, draft + "_dir"):
+                start.extend([f"--{draft}-dir", str(draft_path)])
+            elif draft:
+                start.append(f"--{draft}")
+            elif args.no_mtp:
+                start.append("--no-mtp")
+            print(f"Start with {shlex.join(start)}")
+        return
+    if draft:
+        flags.extend([f"--{draft}-dir", str(draft_path)])
+    cmd = (["zig", "build", "bench-qwen4", "-Doptimize=ReleaseFast", "--", str(directory)]
+           if bench else [str(setup.APP), "serve", str(directory)]) + flags
+    if args.dry_run:
+        print("peregrine: dry-run command:", shlex.join(cmd))
+        return
+    if bench:
+        os.chdir(ROOT)
+    os.execvp(cmd[0], cmd)
+
+
+def main():
+    p, commands = parser()
+    # Keep syntax errors and suggestions in the relevant command's help.
+    args, unknown = p.parse_known_args()
+    if unknown:
+        commands.get(args.command, p).error("unrecognized arguments: " + " ".join(unknown))
+    if args.version:
+        release = re.search(r'\.version\s*=\s*"([^"]+)"', (ROOT / "build.zig.zon").read_text())[1]
+        revision = setup.probe("git", "-C", ROOT, "rev-parse", "--short=7", "HEAD")
+        print("Peregrine", "dev" if release == "0.0.0" else release, f"({revision})" if revision else "")
+    elif not args.command:
+        p.print_help()
+    elif args.command == "models":
+        models(args.paths)
+    elif args.command == "doctor":
+        doctor(args.port)
+    elif args.command == "status":
+        status(args)
+    elif args.command == "install":
+        install(args.prefix)
+    else:
+        launch(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (setup.SetupError, OSError) as e:
+        sys.exit(f"peregrine: {e}")
+    except KeyboardInterrupt:
+        sys.exit(130)

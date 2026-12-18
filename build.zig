@@ -162,14 +162,16 @@ pub fn build(b: *std.Build) void {
     }
 
     // `zig build script-check`
-    const shell_check = b.addSystemCommand(&.{ "bash", "-n" });
-    shell_check.addFileArg(b.path("scripts/run-qwen35"));
-    const shell_check_qwen4 = b.addSystemCommand(&.{ "bash", "-n" });
-    shell_check_qwen4.addFileArg(b.path("scripts/run-qwen4"));
-    const script_check_step = b.step("script-check", "Syntax-check shell and Python helper scripts");
-    script_check_step.dependOn(&shell_check.step);
-    script_check_step.dependOn(&shell_check_qwen4.step);
-    for ([_][]const u8{ "scripts/check-qwen4-spec", "scripts/check-qwen4-batching", "scripts/check-qwen4-wide", "scripts/check-systemone" }) |path| {
+    const script_check_step = b.step("script-check", "Test the launcher and syntax-check helper scripts");
+    for ([_][]const u8{ "scripts/run-qwen35", "scripts/run-qwen4", "scripts/run-yev3" }) |path| {
+        const check = b.addSystemCommand(&.{ "bash", "-n" });
+        check.addFileArg(b.path(path));
+        script_check_step.dependOn(&check.step);
+    }
+    const launcher = b.addSystemCommand(&.{ "python3", "-IB" });
+    launcher.addFileArg(b.path("scripts/check-launcher"));
+    script_check_step.dependOn(&launcher.step);
+    for ([_][]const u8{ "scripts/check-qwen4-spec", "scripts/check-qwen4-batching", "scripts/check-qwen4-wide", "scripts/check-systemone", "scripts/yev3_to_mlx4.py" }) |path| {
         const check = b.addSystemCommand(&.{ "python3", "-IB", "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())" });
         check.addFileArg(b.path(path));
         script_check_step.dependOn(&check.step);

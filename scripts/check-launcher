@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Offline, no-model regression tests for the commands in the quick start."""
+import json
+import os
+from pathlib import Path
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "scripts"))
+import peregrine_setup as setup
+
+
+class Launcher(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="peregrine test ")
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        # Apple's Python caches even standard library bytecode under ~/Library.
+        self.env = dict(HOME=str(self.home), PATH=os.environ["PATH"], PYTHONDONTWRITEBYTECODE="1",
+                        HF_HUB_CACHE=str(self.home / "hub"), HF_HUB_OFFLINE="1")
+
+    def cli(self, *args, command=ROOT / "peregrine", fails=False):
+        result = subprocess.run([command, *args], cwd=self.home, env=self.env, text=True,
+                                capture_output=True, timeout=10)
+        text = result.stdout + result.stderr
+        self.assertNotIn("Traceback", text)
+        self.assertEqual(bool(result.returncode), fails, text)
+        return text
+
+    def snapshot(self, name="qwen4"):
+        revision = setup.DOWNLOAD_REVISIONS[name]
+        if name == "yev3":
+            folder = self.home / ".cache/peregrine" / setup.YEV.name
+        else:
+            repo = "models--" + setup.REPOS[name].replace("/", "--")
+            folder = self.home / "hub" / repo / "snapshots" / revision
+        folder.mkdir(parents=True)
+        configs = {"qwen35": {"text_config": {"model_type": "qwen3_5_text"}},
+                   "mtp": {"model_type": "qwen3_5_mtp"}, "dflash": {"dflash_config": {}}}
+        config = configs.get(name, {"text_config": {"model_type": "qwen4_moe_text"}})
+        (folder / "config.json").write_text(json.dumps(config))
+        if name == "yev3":
+            (folder / "calibration.json").write_text("{}")
+        (folder / "tokenizer.json").write_text("{}")
+        (folder / "model.safetensors").write_bytes(bytes(32))
+        (folder / "model.safetensors.index.json").write_text(json.dumps(
+            {"metadata": {"total_size": 32}, "weight_map": {"w": "model.safetensors"}}))
+        return folder
+
+    def test_discovery_has_no_install_side_effects(self):
+        self.assertIn("Quick start", self.cli())
+        self.assertIn("Peregrine", self.cli("--version"))
+        self.assertIn("--max-total-tokens", self.cli("serve", "--help"))
+        self.assertIn("not installed", self.cli("models"))
+        self.assertIn("setup --model qwen4", self.cli("serve", "--model", "qwen4", fails=True))
+        self.env.pop("HF_HUB_OFFLINE")
+        plan = self.cli("serve", "--model", "qwen4", "--dflash", "--dry-run")
+        for name in ("qwen4", "dflash"):
+            self.assertIn("Would download " + setup.REPOS[name], plan)
+            self.assertIn(setup.DOWNLOAD_REVISIONS[name], plan)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_errors_before_setup(self):
+        for args, message in [
+            ("", "Choose --model"), ("--model nowhere", "unknown model"),
+            ("--model-dir missing", "missing"), ("--model qwen4 --poart 80", "--port"),
+            ("--model qwen4 --port 8K", "--port"), ("--model qwen4 --host nope", "--host"),
+            ("--model qwen4 --prefix-cache-tokens 0", "positive"),
+            ("--model qwen4 --max-context 2M", "--max-context"),
+            ("--model qwen4 --qwen4-max-batch 129", "128"),
+            ("--model qwen4 --max-context 1K --max-new-tokens 2048", "cannot exceed"),
+            ("--model qwen4 --mtp", "Qwen3.5"), ("--model qwen35 --dflash", "Qwen4"),
+            ("--model qwen35 --qwen4-max-batch 2", "does not apply"),
+            ("--model qwen35 --max-context 128K", "64K"),
+            ("--model qwen4 --prefix-cache-disk-gib 1", "--prefix-cache-dir"),
+        ]:
+            with self.subTest(args=args):
+                self.assertIn(message, self.cli("serve", *args.split(), fails=True))
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            port = str(occupied.getsockname()[1])
+            self.assertIn("in use", self.cli("serve", "--model", "qwen4", "--port", port, fails=True))
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_sparse_hub_snapshot_does_not_count_as_installed(self):
+        folder = self.snapshot()
+        weights = folder / "model.safetensors"
+        weights.unlink()
+        weights.symlink_to(folder / "gone")
+        self.assertIn("incomplete", self.cli("models"))
+        self.assertIn(weights.name, self.cli("serve", "--model", "qwen4", fails=True))
+        weights.unlink()
+        weights.write_bytes(bytes(16))
+        self.assertIn("incomplete weight shards", self.cli("serve", "--model", "qwen4", fails=True))
+        weights.write_bytes(bytes(32))
+        self.assertIn(str(folder), self.cli("models", "--paths"))
+        self.assertIn("Would use", self.cli("setup", "--model", setup.REPOS["qwen4"], "--dry-run"))
+
+    def test_compatibility_and_units(self):
+        folder = self.snapshot()
+        draft = self.snapshot("dflash")
+        args = ["--dry-run", "--max-context", "128K", "--prefix-cache-tokens", "1M",
+                "--socket-timeout-s", "2m", "--dflash", "--port", "0"]
+        cmd = self.cli("serve", "--model", "qwen4", *args)
+        self.assertEqual(cmd, self.cli("serve", *args, command=ROOT / "scripts/run-qwen4"))
+        argv = shlex.split(cmd.split("dry-run command: ")[1])
+        self.assertEqual(argv[1:3], ["serve", str(folder)])
+        for flag, expected in [("--dflash-dir", str(draft)), ("--max-total-tokens", "131072"),
+                               ("--prefix-cache-tokens", "1048576"), ("--socket-timeout-s", "120"),
+                               ("--port", "0"), ("--max-new-tokens", "4096")]:
+            self.assertEqual(argv[argv.index(flag) + 1], expected)
+        self.assertIn("dry-run command", self.cli("serve", str(folder), "--dry-run"))
+        self.assertNotIn("dry-run command", self.cli("--setup-only", "--dry-run", command=ROOT / "scripts/run-qwen4"))
+        self.assertIn("1 --batch 8 128", self.cli("bench", "--dry-run", "--batch", "8", "1", "128",
+                                                  command=ROOT / "scripts/run-qwen4"))
+        self.assertIn(str(self.snapshot("yev3")), self.cli("--dry-run", command=ROOT / "scripts/run-yev3"))
+
+    def test_qwen35_local_mtp_and_overrides(self):
+        q35 = self.snapshot("qwen35")
+        mtp = self.snapshot("mtp")
+        wrapper = ROOT / "scripts/run-qwen35"
+        args = ["--no-auto-prewarm", "--dry-run"]
+        plan = self.cli(*args, command=wrapper)
+        self.assertIn(str(q35), plan)
+        self.assertIn(str(mtp), plan)
+        self.assertIn("--agent-optimized", plan)
+        bare = self.cli(*args, "--no-mtp", "--no-agent-optimized", command=wrapper)
+        self.assertNotIn("--mtp-dir", bare)
+        self.assertIn("--max-new-tokens 512", bare)
+        self.env["PEREGRINE_QWEN35_REPO"] = str(self.home / "bad")
+        self.assertIn("bad", self.cli(*args, command=wrapper, fails=True))
+        self.assertIn(str(q35), self.cli(*args, "--repo", str(q35), command=wrapper))
+
+    def test_install_does_not_clobber_files(self):
+        prefix = self.home / "my prefix"
+        command = prefix / "bin/peregrine"
+        self.cli("install", "--prefix", prefix)
+        self.assertEqual(command.resolve(), ROOT / "peregrine")
+        self.assertIn("Already linked", self.cli("install", "--prefix", prefix))
+        self.assertIn("Peregrine", self.cli("--version", command=command))
+        command.unlink()
+        command.write_text("user's command")
+        self.assertIn("already exists", self.cli("install", "--prefix", prefix, fails=True))
+        self.assertEqual(command.read_text(), "user's command")
+
+
+if __name__ == "__main__":
+    unittest.main()
