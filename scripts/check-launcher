@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline, no-model regression tests for the commands in the quick start."""
 import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
 import shlex
@@ -8,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -149,6 +151,48 @@ class Launcher(unittest.TestCase):
         command.write_text("user's command")
         self.assertIn("already exists", self.cli("install", "--prefix", prefix, fails=True))
         self.assertEqual(command.read_text(), "user's command")
+
+    def test_pi_reads_live_limits_and_preserves_client_arguments(self):
+        config = dict(model="qwen4-35b-a3b-4bit", name="Qwen4", max_total_tokens=32768,
+                      max_new_tokens=256, batch_limit=4, metal_bytes_at_start=1, lookup="GPU", draft="off")
+        data = dict(service="peregrine", ready=True, uptime_seconds=1, settings=config,
+                    requests=dict(in_flight=0, chat=0, systemone=0))
+
+        class Status(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200 if self.path == "/status" else 404)
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+
+            def log_message(self, *_):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Status)
+        self.addCleanup(server.server_close)
+        thread = Thread(target=server.serve_forever, args=(0.05,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        port = str(server.server_port)
+        fake = self.home / "pi"
+        fake.write_text('#!/usr/bin/env python3\nimport json, os, sys\n'
+                        'print(json.dumps([json.loads(os.environ["PEREGRINE_PI_MODEL"]), sys.argv[1:]]))\n')
+        fake.chmod(0o755)
+        self.env["PATH"] = str(self.home) + os.pathsep + self.env["PATH"]
+        self.assertEqual(json.loads(self.cli("status", "--port", port, "--json")), data)
+        self.assertIn("32,768", self.cli("pi", "--port", port, "--dry-run"))
+        extra = ["--thinking", "low", "--no-session", "--port", "1234", "two words"]
+        model, args = json.loads(self.cli("pi", "--port", port, "--", *extra))
+        self.assertEqual(model["contextWindow"], 32768)
+        self.assertEqual(model["maxTokens"], 256)
+        self.assertEqual(model["baseUrl"], "http://127.0.0.1:" + port + "/v1")
+        self.assertEqual(args[2:], ["--provider", "peregrine-local", "--model", config["model"], *extra])
+        self.assertTrue(Path(args[1]).is_file())
+        _, args = json.loads(self.cli("pi", "--port", port, "--list-models", "peregrine-local"))
+        self.assertEqual(args[-4:], ["--thinking", "off", "--list-models", "peregrine-local"])
+        self.assertFalse((self.home / ".pi").exists())
+        data["service"] = "other"
+        self.assertIn("Unexpected /status", self.cli("pi", "--port", port, fails=True))
 
 
 if __name__ == "__main__":

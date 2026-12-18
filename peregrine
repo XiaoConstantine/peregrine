@@ -166,6 +166,13 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     status = sub.add_parser("status", help="show a running server's settings and activity")
     network(status)
     status.add_argument("--json", action="store_true", help="print JSON")
+    pi = sub.add_parser("pi", help="connect an installed Pi client to this server",
+                        usage="%(prog)s [--port N] [--dry-run] [-- PI_ARGS...]",
+                        description="Use the running model in Pi without editing Pi's provider files.",
+                        epilog="Pass Pi's own flags after --, e.g. %(prog)s --port 8081 -- --no-session")
+    pi.set_defaults(host="127.0.0.1")
+    pi.add_argument("--port", type=number(1, 65535), default=8080, metavar="N", help="local server port (8080)")
+    pi.add_argument("--dry-run", action="store_true", help="show the connection without launching Pi")
     inst = sub.add_parser("install", help="link this checkout into ~/.local/bin")
     inst.add_argument("--prefix", type=Path, default=Path.home()/".local", metavar="DIR",
                       help="install as DIR/bin/peregrine without changing shell files")
@@ -229,7 +236,7 @@ def doctor(port):
     print(f"Build tools ready. Run '{PROGRAM} models' to check local weights.")
 
 
-def status(args):
+def server_status(args):
     conn = http.client.HTTPConnection(args.host, args.port, timeout=5)
     try:
         conn.request("GET", "/status")
@@ -237,24 +244,22 @@ def status(args):
         if response.status != 200:
             raise setup.SetupError(f"GET /status returned HTTP {response.status}. Check the port and server version.")
         data = json.loads(response.read(65536))
-        if data["service"] != "peregrine":
+        if data["service"] != "peregrine" or data["ready"] is not True:
             raise ValueError()
         s, r = data["settings"], data["requests"]
-        if args.json:
-            print(json.dumps(data))
-            return
-        print(f"Ready  {s['name']}   {data['uptime_seconds']}s uptime")
-        if s.get("webui"):
-            print(f"  Chat      http://{conn_host(args.host)}:{args.port}/chat")
-        print(f"  API       http://{conn_host(args.host)}:{args.port}/v1")
-        print(f"  Model     {s['model']}")
-        print(f"  Context   {s['max_total_tokens']:,} tokens   Output up to {s['max_new_tokens']:,}   Batch up to {s['batch_limit']}")
-        print(f"  Metal     {s['metal_bytes_at_start']/2**30:.2f} GiB at startup   {s['lookup']} lookup   Draft {s['draft']}")
-        print(f"  Requests  {r['in_flight']} active   {r['chat']} chat   {r['systemone']} System One")
+        if not re.fullmatch(r"[a-zA-Z0-9._][a-zA-Z0-9._-]*", s["model"]):
+            raise ValueError()
+        if not all(isinstance(s[k], str) and s[k].isprintable() for k in ("name", "lookup", "draft")):
+            raise ValueError()
+        if not all(type(n) is int and n >= 0 for n in (
+                s["max_total_tokens"], s["max_new_tokens"], s["batch_limit"], s["metal_bytes_at_start"],
+                data["uptime_seconds"], r["in_flight"], r["chat"], r["systemone"])):
+            raise ValueError()
+        return data
     except (OSError, http.client.HTTPException) as e:
         raise setup.SetupError(f"No response from {args.host} port {args.port} ({e}). "
                                f"Start '{PROGRAM} serve --model NAME' and wait for Ready.") from e
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, OverflowError):
         raise setup.SetupError("Unexpected /status response. Check the port and server version.")
     finally:
         conn.close()
@@ -262,6 +267,44 @@ def status(args):
 
 def conn_host(host):
     return f"[{host}]" if ":" in host else host
+
+
+def status(args):
+    data = server_status(args)
+    if args.json:
+        print(json.dumps(data))
+        return
+    s, r = data["settings"], data["requests"]
+    base = f"http://{conn_host(args.host)}:{args.port}"
+    print(f"Ready  {s['name']}   {data['uptime_seconds']}s uptime")
+    if s.get("webui"):
+        print(f"  Chat      {base}/chat")
+    if s.get("dashboard"):
+        print(f"  Dashboard {base}/dashboard")
+    print(f"  API       {base}/v1")
+    print(f"  Model     {s['model']}")
+    print(f"  Context   {s['max_total_tokens']:,} tokens   Output up to {s['max_new_tokens']:,}   Batch up to {s['batch_limit']}")
+    print(f"  Metal     {s['metal_bytes_at_start']/2**30:.2f} GiB at startup   {s['lookup']} lookup   Draft {s['draft']}")
+    print(f"  Requests  {r['in_flight']} active   {r['chat']} chat   {r['systemone']} System One")
+
+
+def pi(args):
+    client = shutil.which("pi")
+    if not args.dry_run and not client:
+        raise setup.SetupError("Pi is not on PATH. Install Pi first, or use the chat URL printed by the server.")
+    s = server_status(args)["settings"]
+    base = f"http://127.0.0.1:{args.port}/v1"
+    if args.dry_run:
+        print(f"Pi → {base}  {s['model']}  {s['max_total_tokens']:,} context  {s['max_new_tokens']:,} output")
+        return
+    # No provider or settings files. Pi loads the extension for this process.
+    os.environ["PEREGRINE_PI_MODEL"] = json.dumps(dict(
+        baseUrl=base, id=s["model"], name=s["name"],
+        contextWindow=s["max_total_tokens"], maxTokens=s["max_new_tokens"]))
+    extra = args.pi_args
+    thinking = [] if any(arg.split("=")[0] == "--thinking" for arg in extra) else ["--thinking", "off"]
+    os.execv(client, [client, "--extension", str(ROOT / "scripts/peregrine_pi.mjs"),
+                      "--provider", "peregrine-local", "--model", s["model"], *thinking, *extra])
 
 
 def install(prefix):
@@ -454,7 +497,9 @@ def main():
     p, commands = parser()
     # Keep syntax errors and suggestions in the relevant command's help.
     args, unknown = p.parse_known_args()
-    if unknown:
+    if args.command == "pi":
+        args.pi_args = unknown[1:] if unknown[:1] == ["--"] else unknown
+    elif unknown:
         commands.get(args.command, p).error("unrecognized arguments: " + " ".join(unknown))
     if args.version:
         release = re.search(r'\.version\s*=\s*"([^"]+)"', (ROOT / "build.zig.zon").read_text())[1]
@@ -468,6 +513,8 @@ def main():
         doctor(args.port)
     elif args.command == "status":
         status(args)
+    elif args.command == "pi":
+        pi(args)
     elif args.command == "install":
         install(args.prefix)
     else:
