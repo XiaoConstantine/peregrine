@@ -247,6 +247,31 @@ def check_engine(settings):
         assert sum(r["reuse_tokens"] >= 2048 for r in rows) >= 3
         print(f"PASS cross-API cache, {details['cached_tokens']}/{ref[1]} tokens reused")
 
+        if settings["model"].startswith("qwen3.5"):
+            # Prewarming the static prefix and generating its suffix share
+            # one request. The fresh prefix is a write on its first use.
+            system = "Use short answers. " + "Use the same system prompt. " * 40
+            body = dict(instructions=system, input="Say yes.", max_output_tokens=6)
+            extended = dict(body, input=[dict(role="user", content="Say yes."),
+                                         dict(role="assistant", content="Yes."),
+                                         dict(role="user", content="Say green.")])
+            saved = 0
+            for payload in [body, body, extended, extended]:
+                before = request("/v1/metrics")
+                old = before["prefix_cache"]
+                reply = request(resp, payload)
+                row, = since(before["requests_total"], 1)
+                new = request("/v1/metrics")["prefix_cache"]
+                d = reply["usage"]["input_tokens_details"]
+                assert row["reuse_tokens"] == d["cached_tokens"] == saved
+                assert new["hit_tokens"] - old["hit_tokens"] == saved
+                assert new["computed_tokens"] - old["computed_tokens"] == row["computed_tokens"]
+                assert new["hits"] - old["hits"] == int(saved > 0)
+                assert new["misses"] - old["misses"] == int(saved == 0)
+                saved += d["cache_write_tokens"]
+                assert 0 < saved < row["prompt_tokens"]
+            print("PASS static prefix writes and hits agree across history, usage and counters")
+
     prompts = [f"List the 100 integers starting at {i * 200 + 7}, separated by commas." for i in range(6)]
     routes = [chat, msg, resp] * 2
     refs = [generate(chat, p) for p in prompts]

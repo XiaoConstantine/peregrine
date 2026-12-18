@@ -427,7 +427,7 @@ pub const MetricsState = struct {
                 decisions += 1;
                 continue;
             }
-            if (r.generated_tokens > 0 and r.tok_s > 0) {
+            if (r.generated_tokens > 1 and r.tok_s > 0) {
                 tok_s_sum += r.tok_s;
                 tok_s_n += 1;
             }
@@ -446,8 +446,10 @@ pub const MetricsState = struct {
                 accepted_sum += r.accepted;
                 attempted_sum += r.attempted;
             }
-            gen_sum += r.generated_tokens;
-            steps_sum += r.decode_steps;
+            if (r.decode_steps > 0) {
+                gen_sum += r.generated_tokens;
+                steps_sum += r.decode_steps;
+            }
         }
         return .{
             .window_capacity = HISTORY_CAPACITY,
@@ -653,6 +655,11 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
     if (r.mode == .systemone) {
         try out.print(gpa, "\"questions\":{d},\"cached_questions\":{d},", .{ r.questions, r.cached_questions });
         try out.appendSlice(gpa, "\"ttft_ms\":null,\"decode_ms\":null,\"tok_s\":null,\"itl_ms\":null,\"emit_tok_s\":null,");
+    } else if (r.generated_tokens < 2) {
+        // Prefill can supply the only token. Dividing by the few
+        // microseconds of bookkeeping would report a fictitious rate.
+        try writeNullableF64(out, gpa, "ttft_ms", if (r.ttft_ms > 0) r.ttft_ms else null, true);
+        try out.appendSlice(gpa, "\"decode_ms\":null,\"tok_s\":null,\"itl_ms\":null,\"emit_tok_s\":null,");
     } else {
         try out.print(gpa, "\"ttft_ms\":{d:.3},\"decode_ms\":{d:.3},\"tok_s\":{d:.3},\"itl_ms\":{d:.3},\"emit_tok_s\":{d:.3},", .{ r.ttft_ms, r.decode_ms, r.tok_s, r.itl_ms, r.emit_tok_s });
     }
@@ -791,6 +798,29 @@ test "MetricsState recent aggregates average over successful records" {
     try std.testing.expectApproxEqAbs(@as(f64, 0.8125), r.mtp_acceptance.?, 1e-6);
     // tokens_per_step = (180+120)/(100+60) = 300/160 = 1.875
     try std.testing.expectApproxEqAbs(@as(f64, 1.875), r.tokens_per_step.?, 1e-6);
+}
+
+test "one token provides a first-token time but no decode rate" {
+    var state = MetricsState.init(testIo());
+    var one = state.beginRequest(1);
+    one.setDecodeMetrics(5, 1, 6, 0.01, 100000, 0, 0, 0, 0, 0, 0, 0, null, 1);
+    one.finish();
+    const recent = state.recent();
+    try std.testing.expectEqual(@as(f64, 6), recent.ttft_ms_avg.?);
+    try std.testing.expect(recent.decode_tok_s_avg == null);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try renderMetricsHistory(&out, std.testing.allocator, &.{one.record});
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.items, .{});
+    defer parsed.deinit();
+    const r = parsed.value.object.get("records").?.array.items[0].object;
+    try std.testing.expect(r.get("tok_s").? == .null);
+    try std.testing.expect(r.get("ttft_ms").? != .null);
+    var many = state.beginRequest(16);
+    many.setDecodeMetrics(5, 1, 6, 160, 100, 10, 100, 8, 2, 0, 0, 0, null, 16);
+    many.finish();
+    try std.testing.expectEqual(@as(f64, 100), state.recent().decode_tok_s_avg.?);
+    try std.testing.expectEqual(@as(f64, 2), state.recent().tokens_per_step.?);
 }
 
 test "MetricsState recent returns nulls when no successful records" {

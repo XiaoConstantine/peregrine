@@ -114,12 +114,17 @@ def check(port, webui):
         assert r["api"] in ("chat", "responses", "messages", "systemone")
     served = {(r["api"], r["stream"]) for r in rows if r["ok"]}
     assert {("chat", False), ("chat", True), ("responses", False), ("messages", True)} <= served
+    for r in rows:
+        if r["generated_tokens"] < 2:
+            assert r["tok_s"] is None
     chats = [r for r in rows if r["api"] == "chat" and r["ok"]]
     assert len(chats) >= 2
     for r in chats[:2]:
         assert r["prompt_tokens"] == r["reuse_tokens"] + r["computed_tokens"] == answer["usage"]["prompt_tokens"]
         assert r["generated_tokens"] == answer["usage"]["completion_tokens"]
-        assert 0 < r["ttft_ms"] <= r["duration_ms"] and r["tok_s"] > 0
+        assert 0 < r["ttft_ms"] <= r["duration_ms"]
+        if r["generated_tokens"] > 1:
+            assert r["tok_s"] > 0
         if q4:
             assert 1 <= r["batch_size"] <= s["batch_limit"] and r["queue_ms"] >= 0
     if q4:

@@ -129,6 +129,10 @@ and fixed categories. It never stores prompts, replies, questions or answers.
 The charts and averages exclude failed requests. Concurrent requests can
 finish in a different order from their IDs.
 
+A one-token answer has a first-token time but no decode rate. A prefix
+computed during a request counts as new input. It can count as reused on
+a later request.
+
 On Qwen4 and yev3, time to first token includes queueing and prefill. Decode
 speed measures one stream during decode. `batch.active_streams` is live and
 `batch_size` is the peak number of overlapping decode streams for a request.

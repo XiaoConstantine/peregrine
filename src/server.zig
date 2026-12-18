@@ -857,17 +857,13 @@ fn generateWithStaticPrefixCache(
     mreq.record.endpoint = params.endpoint;
     mreq.record.stream = params.stream;
     const request_start_ns = monotonicNowNs();
-    // A static prefix warmed by this request is a write, not a hit. Look
-    // before prewarming and after publishing under the same decode lock.
-    const accounting = params.endpoint == .responses;
-    const before = if (accounting) ctx.prefix_cache.findPrefix(prompt_ids) else null;
-    const cache_store_limit = prewarmStaticPromptTokenPrefixLocked(ctx, prompt_ids, params.cache_prefix_prompt, callback) catch |e| {
+    const prewarm = prewarmStaticPromptTokenPrefixLocked(ctx, prompt_ids, params.cache_prefix_prompt, callback) catch |e| {
         mreq.finishError(metrics_mod.errorKind(e));
         return e;
     };
-    const n = try generateWithPrefixCacheLocked(ctx, prompt_ids, out, callback, cache_store_limit, stop_token_sequences, request_start_ns, &mreq);
-    if (!accounting) return .{ .n = n };
-    const reused = if (before) |p| @min(p.len, mreq.record.reuse_tokens) else 0;
+    const n = try generateWithPrefixCacheLocked(ctx, prompt_ids, out, callback, prewarm, stop_token_sequences, request_start_ns, &mreq);
+    if (params.endpoint != .responses) return .{ .n = n };
+    const reused = mreq.record.reuse_tokens;
     const stored = if (ctx.prefix_cache.findPrefix(prompt_ids)) |p| p.len else 0;
     return .{ .n = n, .reused = reused, .written = stored -| reused };
 }
@@ -888,7 +884,7 @@ fn generateWithPrefixCacheLocked(
     prompt_ids: []const u32,
     out: []u32,
     callback: ?DeviceModel.GeneratedTokenCallback,
-    cache_store_limit: ?usize,
+    prewarm: StaticPrewarm,
     stop_token_sequences: []const []const u32,
     request_start_ns: u64,
     mreq: *metrics_mod.Request,
@@ -910,18 +906,23 @@ fn generateWithPrefixCacheLocked(
     var decode_metrics = decode_loop.Metrics{ .request_start_ns = request_start_ns, .time_emits = ctx.trace_prefill };
     const metrics_ptr: ?*decode_loop.Metrics = &decode_metrics;
 
+    const cache_store_limit = prewarm.limit;
     const prefix_reuse = resolveReusablePrefix(ctx, prompt_ids, callback, cache_store_limit) catch |e| {
         mreq.finishError(metrics_mod.errorKind(e));
         return e;
     };
     const local_capacity = requested - prefix_reuse.reuse_len;
-    // Track computed tokens (prompt minus reused prefix) for cumulative
-    // cache-efficiency stats. A direct-fill computes the whole prompt into
-    // the empty cache, so count it as fully computed even though reuse_len
-    // == prompt_ids.len (the store records it as a future hit).
-    const reused_tokens = if (prefix_reuse.direct_fill_empty_cache) 0 else prefix_reuse.reuse_len;
+    // The model can use a checkpoint just computed during this request.
+    // Only its previously resident part is a hit. A longer match, if
+    // available, already existed before the static prefix was prepared.
+    const reused_tokens = if (prefix_reuse.direct_fill_empty_cache)
+        0
+    else if (prewarm.limit == prefix_reuse.reuse_len)
+        prefix_reuse.reuse_len - prewarm.computed
+    else
+        prefix_reuse.reuse_len;
     const computed_tokens = prompt_ids.len - reused_tokens;
-    ctx.prefix_cache.recordComputedTokens(computed_tokens);
+    recordPrefixAccess(&ctx.prefix_cache, reused_tokens, computed_tokens);
     mreq.setPromptStats(
         @intCast(prompt_ids.len),
         @intCast(out.len),
@@ -1363,7 +1364,6 @@ fn resolveReusablePrefix(
         cache.max_tokens,
     );
     if (direct_fill_empty_cache) {
-        cache.recordMiss();
         try reportPrefillProgress(callback, 0, prompt_ids.len);
         prefix_match = try prefillStaticPrefixCacheDirect(ctx, prompt_ids, callback, false);
         return .{
@@ -1391,17 +1391,16 @@ fn effectivePromptCacheStoreLimit(
     return if (preserve_unmatched_cache) 0 else cache_store_limit;
 }
 
+fn recordPrefixAccess(cache: *prefix_state_cache.Cache, reused: usize, computed: usize) void {
+    if (reused == 0) cache.recordMiss() else cache.recordHit(reused);
+    cache.recordComputedTokens(computed);
+}
+
 fn copyReusablePrefixState(ctx: *Context, prefix_reuse: PrefixReuse, work_state: *ModelState) !void {
     const cache = &ctx.prefix_cache;
-    if (prefix_reuse.direct_fill_empty_cache) {
-        try work_state.copyLinearStateFrom(cache.entryState(prefix_reuse.match.?));
-    } else if (prefix_reuse.match) |match| {
-        try work_state.copyLinearStateFrom(cache.entryState(match));
-        cache.touch(match);
-        cache.recordHit(match.len);
-    } else {
-        cache.recordMiss();
-    }
+    const match = prefix_reuse.match orelse return;
+    try work_state.copyLinearStateFrom(cache.entryState(match));
+    if (!prefix_reuse.direct_fill_empty_cache) cache.touch(match);
 }
 
 fn initialNextTokenFromPrefix(
@@ -1432,27 +1431,32 @@ fn reportPrefillProgress(callback: ?DeviceModel.GeneratedTokenCallback, complete
     }
 }
 
+const StaticPrewarm = struct {
+    limit: ?usize = null,
+    computed: usize = 0,
+};
+
 fn prewarmStaticPromptTokenPrefixLocked(
     ctx: *Context,
     prompt_ids: []const u32,
     static_prefix_prompt: ?[]const u8,
     callback: ?DeviceModel.GeneratedTokenCallback,
-) !?usize {
-    const prefix_prompt = static_prefix_prompt orelse return null;
+) !StaticPrewarm {
+    const prefix_prompt = static_prefix_prompt orelse return .{};
     const gpa = ctx.request_gpa;
     const static_ids = try ctx.tok.encode(gpa, prefix_prompt);
     defer gpa.free(static_ids);
     const prefix_len = prefix_matching.boundedStaticReuseLen(static_ids, prompt_ids, ctx.prefix_cache.max_tokens, ctx.max_total);
-    if (prefix_len == 0) return null;
-    if (ctx.prefix_cache.containsPromptPrefix(prompt_ids, prefix_len)) return prefix_len;
-    _ = prewarmPromptCacheLockedWithCallback(ctx, prompt_ids[0..prefix_len], prompt_ids.len, callback, false) catch |err| switch (err) {
+    if (prefix_len == 0) return .{};
+    if (ctx.prefix_cache.containsPromptPrefix(prompt_ids, prefix_len)) return .{ .limit = prefix_len };
+    const warm = prewarmPromptCacheLockedWithCallback(ctx, prompt_ids[0..prefix_len], prompt_ids.len, callback, false) catch |err| switch (err) {
         error.SequenceTooLong => {
             log.warn("static prefix cache is full; continuing request without static-prefix prewarm", .{});
-            return null;
+            return .{};
         },
         else => return err,
     };
-    return prefix_len;
+    return .{ .limit = prefix_len, .computed = warm.computed_tokens };
 }
 
 fn shouldPreserveUnmatchedCache(cache_store_limit: ?usize, cached_entry_count: usize) bool {
@@ -1603,7 +1607,9 @@ fn prewarmPromptCacheWithCallback(ctx: *Context, prompt: []const u8, callback: ?
 
     ctx.decode_lock.lockUncancelable(ctx.io);
     defer ctx.decode_lock.unlock(ctx.io);
-    return prewarmPromptCacheLockedWithCallback(ctx, ids[0..cache_len], ids.len, callback, true);
+    const warm = try prewarmPromptCacheLockedWithCallback(ctx, ids[0..cache_len], ids.len, callback, true);
+    recordPrefixAccess(&ctx.prefix_cache, warm.reused_tokens, warm.computed_tokens);
+    return warm;
 }
 
 fn prewarmPromptCacheLockedWithCallback(
@@ -1619,13 +1625,11 @@ fn prewarmPromptCacheLockedWithCallback(
     if (prefix_match) |match| {
         if (reuse_len == prefix_ids.len) {
             cache.touch(match);
-            cache.recordHit(reuse_len);
             return WarmupResult.init(prompt_tokens, prefix_ids.len, reuse_len, cache.cachedNextTokenValid(match));
         }
     }
 
     if (prefix_match == null) {
-        cache.recordMiss();
         const stored = try prefillStaticPrefixCacheDirect(ctx, prefix_ids, callback, pinned);
         return WarmupResult.init(prompt_tokens, prefix_ids.len, reuse_len, cache.cachedNextTokenValid(stored));
     }
@@ -1640,7 +1644,6 @@ fn prewarmPromptCacheLockedWithCallback(
     const match = prefix_match.?;
     try work_state.copyLinearStateFrom(cache.entryState(match));
     cache.touch(match);
-    cache.recordHit(reuse_len);
     const stored = try prefillStaticPrefixCacheOnly(ctx, prefix_ids, match, &work_state, work_next_token, callback, pinned);
     return WarmupResult.init(prompt_tokens, prefix_ids.len, reuse_len, cache.cachedNextTokenValid(stored));
 }
