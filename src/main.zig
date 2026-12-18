@@ -333,6 +333,23 @@ pub fn main(init: std.process.Init) !void {
     if (argv.len < 2 or cli.help(argv[1]) or cli.eq(argv[1], "help")) return out.writeStreamingAll(io, cli.overview);
     if (cli.eq(argv[1], "--version") or cli.eq(argv[1], "-V")) return out.writeStreamingAll(io, cli.version);
 
+    if (cli.eq(argv[1], "device")) {
+        if (argv.len > 2) {
+            if (cli.help(argv[2])) return out.writeStreamingAll(io, "Usage  peregrine device\n\nPrint Metal device information as JSON without loading a model.\n");
+            (cli.Problem{ .flag = argv[2] }).exit("device");
+        }
+        var device = peregrine.metal.Device.create() catch fail("cannot access the Metal GPU", .{});
+        defer device.destroy();
+        var arch: [64]u8 = undefined;
+        const data = try std.json.Stringify.valueAlloc(arena, .{
+            .architecture = device.architecture(&arch),
+            .metal_budget_bytes = device.recommendedWorkingSet(),
+            .qwen4_prefill = peregrine.Qwen4GpuFamily.of(&device).prefill(),
+        }, .{});
+        try out.writeStreamingAll(io, data);
+        return out.writeStreamingAll(io, "\n");
+    }
+
     var problem: cli.Problem = .{};
     if (cli.eq(argv[1], "serve")) {
         for (argv[2..]) |arg| if (cli.help(arg)) return out.writeStreamingAll(io, cli.serve);

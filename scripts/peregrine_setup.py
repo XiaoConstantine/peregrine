@@ -89,6 +89,29 @@ def zig_path():
     return None
 
 
+def device():
+    """An older checkout may have no binary or no device command yet."""
+    try:
+        info = json.loads(probe(APP, "device"))
+        if (info["qwen4_prefill"] in ("m5_ultra", "metal", "unsupported")
+                and isinstance(info["architecture"], str) and type(info["metal_budget_bytes"]) is int):
+            return info
+    except (ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def check_qwen4_download(name, program):
+    """Avoid a large automatic download when every chat prompt would get HTTP 501.
+    An explicit setup or an already local checkpoint is still available."""
+    info = device()
+    if info and info["qwen4_prefill"] == "unsupported":
+        override = " Unset MLX_METAL_GPU_ARCH and retry." if os.environ.get("MLX_METAL_GPU_ARCH") else ""
+        raise SetupError(f"Qwen4 chat prefill is unavailable on the selected GPU (HTTP 501).{override} "
+                         f"Skipped the {name} download. Try '{program} serve --model qwen35' or "
+                         f"'{program} setup --model {name}' to prepare the files anyway.")
+
+
 def ensure_tools(offline):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise SetupError("Peregrine needs an Apple Silicon Mac. Run a native arm64 terminal.")

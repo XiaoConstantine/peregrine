@@ -49,6 +49,14 @@ pub const Family = struct {
     pub fn m5Ultra(self: Family) bool {
         return self.gen == 17 and self.class == 'd';
     }
+
+    /// The server and the pre-download check must agree on which families
+    /// can prefill a chat prompt, including an MLX_METAL_GPU_ARCH override.
+    pub fn prefill(self: Family) enum { m5_ultra, metal, unsupported } {
+        if (self.m5Ultra()) return .m5_ultra;
+        if (self.nax()) return .unsupported;
+        return .metal;
+    }
 };
 
 /// MLX's steel GEMMParams (steel/gemm/params.h) for the steel_gemm_fused
@@ -91,6 +99,7 @@ test "families parse and NAX as MLX reads them" {
         try std.testing.expectEqual(@as(u8, c[2]), f.class);
         try std.testing.expectEqual(c[3], f.nax());
         try std.testing.expectEqual(std.mem.eql(u8, c[0], "applegpu_g17d"), f.m5Ultra());
+        try std.testing.expectEqual(c[3] and !f.m5Ultra(), f.prefill() == .unsupported);
     }
 }
 

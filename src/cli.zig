@@ -8,6 +8,7 @@ pub const overview =
     \\Peregrine   Local inference on Apple Silicon
     \\
     \\  peregrine serve DIR [options]         Serve a local MLX checkpoint
+    \\  peregrine device                      Show Metal and Qwen4 support as JSON
     \\  peregrine mtp-bench DIR MTP_DIR      Benchmark Qwen3.5 speculative decode
     \\
     \\Quick start

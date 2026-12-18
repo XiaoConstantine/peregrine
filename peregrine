@@ -235,6 +235,13 @@ def doctor(port):
         print("Lookup    PEREGRINE_QWEN4_CPU_LOOKUP=1 forces serial Qwen4 decode.")
     print("Xcode    ", xcode[0] if xcode else "full Xcode required, check DEVELOPER_DIR")
     print("Metal    ", metal.splitlines()[0] if metal else "missing compiler")
+    if mac and (info := setup.device()):
+        route = {"m5_ultra": "native M5 Ultra prefill", "metal": "Metal prefill, CPU lookup",
+                 "unsupported": "chat prefill unavailable, use qwen35"}[info["qwen4_prefill"]]
+        print(f"Device    {info['architecture']}   {info['metal_budget_bytes'] / 2**30:.2f} GiB recommended working set")
+        print(f"Qwen4     {route}")
+        if 0 < info["metal_budget_bytes"] < 18 * 2**30:
+            print("Memory    Qwen4 needs about 18 GiB for weights alone. Try qwen35.")
     print(f"Zig       {setup.ZIG} at {zig}" if zig else f"Zig       {setup.ZIG} required")
     volume = setup.hub()
     while not volume.exists() and volume != volume.parent:
@@ -537,6 +544,9 @@ def launch(args):
             if not bench:
                 setup.note("Building Peregrine (ReleaseFast)…")
                 setup.run(zig, "build", "-Doptimize=ReleaseFast", cwd=ROOT, hint="Check 'peregrine doctor'.")
+            if (not preparing and not bench and not directory and name in ("qwen4", "yev3")
+                    and setup.problem(name, setup.cached(name))):
+                setup.check_qwen4_download(name, PROGRAM)
             directory = directory or setup.prepare(name, offline)
             if draft:
                 draft_path = draft_path or setup.prepare(draft, offline)

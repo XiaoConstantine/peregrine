@@ -206,12 +206,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     const family = model.pipelines.linear.family;
     var arch: [64]u8 = undefined;
     log.info("GPU {s}; Qwen4 kernels for generation {d} class {c}", .{ device.architecture(&arch), family.gen, family.class });
-    if (family.m5Ultra()) {
-        log.info("qwen4 prefill uses M5 Ultra native Metal kernels (NAX)", .{});
-    } else if (family.nax()) {
-        log.warn("qwen4 prefill of more than one token is not ported to this GPU; those prompts return 501", .{});
-    } else if (std.mem.eql(u8, device.architecture(&arch), "applegpu_g17d")) {
-        log.warn("MLX_METAL_GPU_ARCH overrides M5 Ultra detection. Unset it to use native prefill.", .{});
+    switch (family.prefill()) {
+        .m5_ultra => log.info("qwen4 prefill uses M5 Ultra native Metal kernels (NAX)", .{}),
+        .unsupported => log.warn("Qwen4 multi-token prompts return HTTP 501 on this GPU. Use Qwen3.5 for chat.", .{}),
+        .metal => if (std.mem.eql(u8, device.architecture(&arch), "applegpu_g17d")) {
+            log.warn("MLX_METAL_GPU_ARCH overrides M5 Ultra detection. Unset it to use native prefill.", .{});
+        },
     }
     const spec = if (options.dflash_dir) |path| blk: {
         if (!family.m5Ultra() or model.resident == null) {

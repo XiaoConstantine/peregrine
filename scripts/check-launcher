@@ -108,6 +108,19 @@ class Launcher(unittest.TestCase):
         self.assertIn(str(folder), self.cli("models", "--paths"))
         self.assertIn("Would use", self.cli("setup", "--model", setup.REPOS["qwen4"], "--dry-run"))
 
+    def test_check_qwen4_before_automatic_download(self):
+        for mode in ("metal", "m5_ultra", "unsupported"):
+            report = dict(qwen4_prefill=mode, architecture="test", metal_budget_bytes=32 << 30)
+            with patch.object(setup, "probe", return_value=json.dumps(report)):
+                if mode == "unsupported":
+                    for name in ("qwen4", "yev3"):
+                        with self.assertRaisesRegex(setup.SetupError, "serve --model qwen35.*setup --model " + name):
+                            setup.check_qwen4_download(name, "peregrine")
+                else:
+                    setup.check_qwen4_download("qwen4", "peregrine")
+        with patch.object(setup, "probe", return_value=""):
+            self.assertIsNone(setup.device())
+
     def test_compatibility_and_units(self):
         folder = self.snapshot()
         draft = self.snapshot("dflash")
