@@ -72,14 +72,19 @@ fn parseServe(argv: []const []const u8) error{ Usage, BadNumber }!ServeArgs {
 }
 
 fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage, BadNumber }!ServeArgs {
-    if (argv.len < 3 or argv[2].len == 0 or argv[2][0] == '-') return problem.fail("serve needs a model directory, e.g. peregrine serve ./my-model");
-    var out = ServeArgs{ .model_dir = argv[2] };
+    var out = ServeArgs{ .model_dir = "" };
     var agent_optimized = false;
     var overrides = AgentOptimizedOverrides{};
-    var i: usize = 3;
+    var i: usize = 2;
     while (i < argv.len) : (i += 1) {
         problem.* = .{ .flag = argv[i] };
-        if (std.mem.eql(u8, argv[i], "--agent-optimized")) {
+        const named_path = cli.eq(argv[i], "--model-dir") or cli.eq(argv[i], "--repo");
+        if (cli.eq(argv[i], "--model")) {
+            return problem.fail("named models need the source launcher, e.g. ./peregrine serve --model qwen4. This binary accepts --model-dir DIR");
+        } else if (named_path or !std.mem.startsWith(u8, argv[i], "-")) {
+            if (out.model_dir.len != 0) return problem.fail("pass the model directory once, as DIR or --model-dir DIR");
+            out.model_dir = if (named_path) try nextArg(argv, &i, problem) else argv[i];
+        } else if (std.mem.eql(u8, argv[i], "--agent-optimized")) {
             agent_optimized = true;
         } else if (cli.eq(argv[i], "--verbose")) {
             out.verbose = true;
@@ -129,6 +134,7 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             out.options.mtp_dir = try nextArg(argv, &i, problem);
         } else return error.Usage;
     }
+    if (out.model_dir.len == 0) return problem.fail("serve needs a model directory, e.g. peregrine serve ./my-model");
     if (agent_optimized) {
         overrides.apply(&out.options);
     }
@@ -138,8 +144,9 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
     if (out.options.problem()) |msg| {
         const flag = std.mem.sliceTo(msg, ' ');
         problem.* = .{ .reason = msg };
-        for (argv[3..], 3..) |arg, pos| {
-            if (cli.eq(arg, flag) and pos + 1 < argv.len) problem.value = argv[pos + 1];
+        for (argv[2..], 2..) |arg, pos| {
+            const alias = cli.eq(flag, "--max-total-tokens") and cli.eq(arg, "--max-context");
+            if ((alias or cli.eq(arg, flag)) and pos + 1 < argv.len) problem.value = argv[pos + 1];
         }
         return error.Usage;
     }
@@ -267,6 +274,24 @@ test "serve diagnoses the exact flag and keeps small output overrides" {
     try std.testing.expectEqual(12, ok.options.default_new_tokens);
 }
 
+test "serve accepts a local model path in either CLI spelling" {
+    const base = [_][]const u8{ "peregrine", "serve" };
+    for ([_][]const u8{ "--model-dir", "--repo" }) |flag| {
+        const args = base ++ .{ "--port", "0", flag, "./model" };
+        const ok = try parseServe(&args);
+        try std.testing.expectEqualStrings("./model", ok.model_dir);
+        try std.testing.expectEqual(0, ok.port);
+        try std.testing.expectError(error.Usage, parseServe(&(args ++ .{"./duplicate"})));
+    }
+    var problem: cli.Problem = .{};
+    try std.testing.expectError(error.Usage, parseServeArgs(&(base ++ .{ "--model", "qwen4" }), &problem));
+    try std.testing.expect(std.mem.indexOf(u8, problem.reason, "./peregrine serve --model") != null);
+    try std.testing.expectError(error.Usage, parseServeArgs(&(base ++ .{ "--max-context", "2M", "./model" }), &problem));
+    try std.testing.expectEqualStrings("2M", problem.value.?);
+    try std.testing.expectError(error.Usage, parseServeArgs(&(base ++ .{ "--model-dir", "--port" }), &problem));
+    try std.testing.expectEqualStrings("--model-dir", problem.flag);
+}
+
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("peregrine: " ++ fmt ++ "\n", args);
     std.process.exit(1);
@@ -290,6 +315,8 @@ fn serveError(sv: ServeArgs, err: anyerror) noreturn {
         error.FileNotFound, error.NotDir => fail("missing checkpoint or setup file for '{s}'. Check config.json, tokenizer.json, the weight shards and any optional paths.", .{sv.model_dir}),
         error.UnsupportedArchitecture, error.InvalidConfig, error.UnsupportedQuantization, error.NotQwen35_9B, error.NotQwen4_35B_A3B, error.MissingField, error.Syntax => fail("unsupported checkpoint at '{s}'. Expected an MLX 4-bit Qwen4-35B-A3B, yev3 or Qwen3.5-9B directory ({s}).", .{ sv.model_dir, @errorName(err) }),
         error.IncompatibleDraftModel => fail("use --dflash-dir with Qwen4 or --mtp-dir with Qwen3.5", .{}),
+        error.IncompatibleDFlash2 => fail("invalid DFlash2 checkpoint at '{s}'. Use the supported Qwen4 draft or omit --dflash-dir.", .{sv.options.dflash_dir orelse ""}),
+        error.IncompatibleMtp => fail("invalid MTP checkpoint at '{s}'. Use the 4-bit Qwen3.5-9B sidecar or omit --mtp-dir.", .{sv.options.mtp_dir orelse ""}),
         error.BufferCreateFailed, error.OutOfMemory => fail("insufficient memory for '{s}'. Try a shorter --max-total-tokens or fewer streams.", .{sv.model_dir}),
         else => fail("could not start '{s}' ({s})", .{ sv.model_dir, @errorName(err) }),
     }

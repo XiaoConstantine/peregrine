@@ -23,11 +23,13 @@ pub const serve =
     \\Usage  peregrine serve DIR [options]
     \\
     \\Serve a local Qwen4, yev3 or Qwen3.5 MLX checkpoint in the foreground.
+    \\Pass DIR directly or with --model-dir DIR. For named models and downloads
+    \\use the source launcher, e.g. ./peregrine serve --model qwen4.
     \\After Ready, open the printed URL. Press Ctrl+C to stop the server.
     \\
     \\Network
     \\  --verbose                     Include detailed startup diagnostics (off)
-    \\  --no-webui                    Disable browser pages (on by default)
+    \\  --no-webui                    Disable browser pages (normally enabled)
     \\  --host IP                     Bind address (127.0.0.1)
     \\  --port N                      HTTP port (8080, 0 chooses a free port)
     \\  --max-active-connections N    Connection limit (32)

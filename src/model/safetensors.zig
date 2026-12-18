@@ -77,6 +77,12 @@ pub const Repository = struct {
                 file.close(io);
                 return e;
             }).size;
+            // A partial download may leave a zero-length file. mmap requires
+            // a nonempty range, even if we only want to check the header.
+            if (size < 8) {
+                file.close(io);
+                return error.TruncatedHeader;
+            }
             const map = posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0) catch |e| {
                 file.close(io);
                 return e;
@@ -85,7 +91,6 @@ pub const Repository = struct {
             shard_files[shard] = file;
             mapped += 1; // both map + file now owned; outer errdefers clean them
 
-            if (size < 8) return error.TruncatedHeader;
             const header_len = std.mem.readInt(u64, map.ptr[0..8], .little);
             if (header_len > size - 8) return error.TruncatedHeader; // subtract on the trusted side (no overflow)
             shard_data_start[shard] = 8 + header_len;
@@ -167,6 +172,18 @@ pub const Repository = struct {
         };
     }
 };
+
+test "empty and partial checkpoint downloads report a truncated header" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    for ([_][]const u8{ "", "partial" }) |bytes| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = bytes });
+        try std.testing.expectError(error.TruncatedHeader, Repository.openSingle(std.testing.allocator, io, path));
+    }
+}
 
 /// Read the safetensors index and return the unique shard file names, sorted.
 fn discoverShards(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![][]const u8 {

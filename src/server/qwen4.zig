@@ -211,7 +211,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     } else if (family.nax()) {
         log.warn("qwen4 prefill of more than one token is not ported to this GPU; those prompts return 501", .{});
     } else if (std.mem.eql(u8, device.architecture(&arch), "applegpu_g17d")) {
-        log.info("MLX_METAL_GPU_ARCH overrides M5 Ultra detection. Unset it to use native prefill.", .{});
+        log.warn("MLX_METAL_GPU_ARCH overrides M5 Ultra detection. Unset it to use native prefill.", .{});
     }
     const spec = if (options.dflash_dir) |path| blk: {
         if (!family.m5Ultra() or model.resident == null) {
@@ -221,6 +221,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         std.debug.print("Checking the DFlash2 draft…\n", .{});
         const prior = device.memory.current;
         const engine = Spec.create(gpa, io, &model, &device, &queue, library, path, tok.id_to_token) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.MalformedHeader, error.TruncatedHeader => return error.IncompatibleDFlash2,
             error.BufferCreateFailed => {
                 log.warn("DFlash2 buffers unavailable. Continuing with regular decoding.", .{});
                 break :blk null;

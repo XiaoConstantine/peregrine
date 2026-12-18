@@ -162,6 +162,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         return error.InvalidServerOptions;
     }
     if (kind == .qwen4_35b_a3b and options.mtp_dir != null) return error.IncompatibleDraftModel;
+    if (options.mtp_dir) |path| {
+        mtp_mod.verifyFingerprint(gpa, io, path) catch |err| {
+            log.info("MTP config check failed ({s})", .{@errorName(err)});
+            return error.IncompatibleMtp;
+        };
+    }
     if (kind == .qwen35_9b and options.qwen4_max_batch != null) {
         log.err("--qwen4-max-batch requires Qwen4", .{});
         return error.InvalidServerOptions;
@@ -210,9 +216,11 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     }
     var mtp: ?*mtp_mod.Drafter = null;
     if (options.mtp_dir) |mtp_dir| {
-        try mtp_mod.verifyFingerprint(gpa, io, mtp_dir);
         log.info("loading MTP sidecar {s}", .{mtp_dir});
-        var mtp_repo = try safetensors.Repository.open(gpa, io, mtp_dir);
+        var mtp_repo = safetensors.Repository.open(gpa, io, mtp_dir) catch |err| {
+            log.info("Cannot open MTP weights ({s})", .{@errorName(err)});
+            return error.IncompatibleMtp;
+        };
         defer mtp_repo.deinit();
         const drafter = try gpa.create(mtp_mod.Drafter);
         errdefer gpa.destroy(drafter);
