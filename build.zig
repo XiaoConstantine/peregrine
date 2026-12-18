@@ -36,7 +36,7 @@ pub fn build(b: *std.Build) void {
     // the Metal runtime or make a Git checkout necessary for source archives.
     const cli = b.addOptions();
     var git_status: u8 = 0;
-    const rev = b.runAllowFail(&.{ "git", "-C", b.pathFromRoot("."), "rev-parse", "--short=7", "HEAD" }, &git_status, .ignore) catch "";
+    const rev = b.runAllowFail(&.{ "git", "--git-dir", b.pathFromRoot(".git"), "rev-parse", "--short=7", "HEAD" }, &git_status, .ignore) catch "";
     cli.addOption([]const u8, "revision", std.mem.trim(u8, rev, " \r\n"));
     cli.addOption([]const u8, "version", @import("build.zig.zon").version);
     exe_mod.addOptions("cli_options", cli);

@@ -153,7 +153,7 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g = serve.add_argument_group("Qwen3.5")
     g.add_argument("--no-agent-optimized", dest="agent", action="store_false", help="use 8K context and 512 output cap")
     g.add_argument("--agent-optimized", dest="agent", action="store_true", help=argparse.SUPPRESS)
-    g.add_argument("--prefill-chunk-tokens", type=number(1, 1600), metavar="N", help="tokens per chunk (1600)")
+    g.add_argument("--prefill-chunk-tokens", type=number(1, 1600, {"k": 1024}), metavar="N", help="tokens per chunk (1600)")
     g.add_argument("--prefill-chunk-group", type=number(1, 10), metavar="N", help="chunks per group (10)")
     g.add_argument("--prewarm-prompt-file", type=Path, metavar="FILE", help="warm up with a text prompt")
     g.add_argument("--prewarm-request-file", type=Path, metavar="FILE", help="warm up with a chat request")
@@ -214,8 +214,9 @@ def check_port(host, port):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((host, port))
     except OSError as e:
+        target = "" if host in ("127.0.0.1", "0.0.0.0") else " --host " + ("::1" if host == "::" else host)
         raise setup.SetupError(f"Cannot use {host} port {port} ({e.strerror}). "
-                               f"Check '{PROGRAM} status --port {port}' or choose another --port.") from e
+                               f"Check '{PROGRAM} status{target} --port {port}' or choose another --port.") from e
 
 
 def doctor(port):
@@ -396,6 +397,9 @@ def choose(args):
     if path:
         path = path.expanduser().absolute()
         if not path.is_dir():
+            if not name and args.directory in PRESETS:
+                raise setup.SetupError(f"No directory '{args.directory}'. For the preset, "
+                                       f"run '{PROGRAM} {args.command} --model {args.directory}'.")
             raise setup.SetupError(f"Model directory '{path}' not found. Check --model-dir.")
         try:
             family = setup.identify(path)
@@ -503,7 +507,11 @@ def launch(args):
     if not preparing and not bench and not args.dry_run:
         check_port(args.host, args.port)
     for model, path in ((name, directory), (draft, draft_path)):
-        if not model or path:
+        if not model:
+            continue
+        if path:
+            if args.dry_run:
+                print(f"Would use local {model} at {path}")
             continue
         cache = setup.cached(model)
         missing = setup.problem(model, cache)
@@ -568,7 +576,7 @@ def main():
         commands.get(args.command, p).error("unrecognized arguments: " + " ".join(unknown))
     if args.version:
         release = re.search(r'\.version\s*=\s*"([^"]+)"', (ROOT / "build.zig.zon").read_text())[1]
-        revision = setup.probe("git", "-C", ROOT, "rev-parse", "--short=7", "HEAD")
+        revision = setup.probe("git", "--git-dir", ROOT / ".git", "rev-parse", "--short=7", "HEAD")
         version = "dev" if release == "0.0.0" else release
         print(f"Peregrine {version}" + (f" ({revision})" if revision else ""))
     elif not args.command:

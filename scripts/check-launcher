@@ -12,6 +12,7 @@ import sys
 import tempfile
 from threading import Thread
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
@@ -72,6 +73,7 @@ class Launcher(unittest.TestCase):
     def test_errors_before_setup(self):
         for args, message in [
             ("", "Choose --model"), ("--model nowhere", "unknown model"),
+            ("qwen4", "serve --model qwen4"),
             ("--model-dir missing", "missing"), ("--model qwen4 --poart 80", "--port"),
             ("--model qwen4 --port 8K", "--port"), ("--model qwen4 --host nope", "--host"),
             ("--model qwen4 --prefix-cache-tokens 0", "positive"),
@@ -151,12 +153,48 @@ class Launcher(unittest.TestCase):
         self.assertIn(str(q35), plan)
         self.assertIn(str(mtp), plan)
         self.assertIn("--agent-optimized", plan)
+        self.assertIn("--prefill-chunk-tokens 1024", self.cli(
+            *args, "--prefill-chunk-tokens", "1K", command=wrapper))
         bare = self.cli(*args, "--no-mtp", "--no-agent-optimized", command=wrapper)
         self.assertNotIn("--mtp-dir", bare)
         self.assertIn("--max-new-tokens 512", bare)
         self.env["PEREGRINE_QWEN35_REPO"] = str(self.home / "bad")
         self.assertIn("bad", self.cli(*args, command=wrapper, fails=True))
         self.assertIn(str(q35), self.cli(*args, "--repo", str(q35), command=wrapper))
+
+    def test_conversion_preserves_preexisting_files_and_publishes_only_on_success(self):
+        stock = self.snapshot()
+        cache, converted = self.home / "cache", self.home / "converted"
+        staging = cache / ("yev3-src-" + setup.REVISIONS["yev3"][:7])
+        staging.mkdir(parents=True)
+        old = staging / "existing.safetensors"
+        old.write_bytes(b"preserve me")
+        (staging / "notes").touch()
+        fresh = staging / "downloaded.safetensors"
+
+        def download(name, *files, dest):
+            self.assertEqual(name, "yev3")
+            self.assertEqual(dest, staging)
+            if fresh.name in files:
+                fresh.write_bytes(b"new")
+
+        def convert(*args):
+            shutil.copytree(stock, args[-1])
+            (args[-1] / "calibration.json").write_text("{}")
+
+        with patch.multiple(setup, CACHE=cache, YEV=converted, prepare=lambda *_: stock, download=download,
+                            probe=lambda *_: old.name + "\n" + fresh.name, run=convert, note=lambda *_: None):
+            with patch.object(setup, "run", side_effect=setup.SetupError("interrupted")):
+                with self.assertRaises(setup.SetupError):
+                    setup.convert_yev()
+                self.assertFalse(converted.exists())
+                self.assertTrue(fresh.exists())
+            fresh.unlink()
+            setup.convert_yev()
+        self.assertIsNone(setup.problem("yev3", converted))
+        self.assertTrue((staging / "notes").exists())
+        self.assertEqual(old.read_bytes(), b"preserve me")
+        self.assertFalse(fresh.exists())
 
     def test_install_does_not_clobber_files(self):
         prefix = self.home / "my prefix"

@@ -248,7 +248,12 @@ def convert_yev():
     # Preserve interrupted downloads, but never delete unrelated user files
     # found in the staging directory (including data from an older launcher).
     source = CACHE / ("yev3-src-" + REVISIONS["yev3"][:7])
-    source.mkdir(exist_ok=True)
+    if source.is_symlink():
+        raise SetupError(f"Expected a local staging directory at {source}, found a symlink.")
+    marker = source / ".peregrine-staging"
+    if not source.exists():
+        source.mkdir()
+        marker.touch()
     script = ROOT / "scripts/yev3_to_mlx4.py"
     index = "model.safetensors.index.json"
     note("Downloading the changed yev3 layers (about 21 GB)…")
@@ -257,6 +262,9 @@ def convert_yev():
     shards = probe(VENV / "python", "-I", script, "--shards", source / index).splitlines()
     if not shards or any(Path(s).name != s or not s.endswith(".safetensors") for s in shards):
         raise SetupError("Could not identify the required yev3 weight shards.")
+    # A retry can reuse files we downloaded last time. In a directory that
+    # predates this launcher, clean up only shards created during this run.
+    cleanup = [source / s for s in shards if marker.is_file() or not (source / s).exists()]
     download("yev3", *shards, dest=source)
     for shard in shards:
         if not (source / shard).is_file():
@@ -266,8 +274,8 @@ def convert_yev():
         output = Path(temp) / "checkpoint"
         run(VENV / "python", "-I", script, stock, source, output)
         local("yev3", output).rename(YEV)
-    for shard in shards:
-        (source / shard).unlink()
+    for shard in cleanup:
+        shard.unlink()
 
 
 def prepare(name, offline):
