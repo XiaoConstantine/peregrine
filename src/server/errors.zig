@@ -62,13 +62,26 @@ pub fn respondRequestError(
 ) !void {
     var msg: [256]u8 = undefined;
     const response = requestErrorResponse(caps, err, &msg);
-    if (endpoint.anthropic()) return messageError(gpa, request, response.status, switch (err) {
-        error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidRequestJson, error.MalformedChatRequest => "Supply a valid Messages request with text or tool blocks.",
-        error.UnsupportedMessageRole => "Use user and assistant roles. Supply system instructions in the top-level system field.",
-        error.UnsupportedSamplingParameter => "Use greedy decoding (temperature 0 and top_p 1) and at most four nonempty stop sequences.",
-        else => response.message,
-    });
-    try api_error.respondJson(gpa, request, response.status, response.code, response.message);
+    if (endpoint == .chat) return api_error.respondJson(gpa, request, response.status, response.code, response.message);
+    const limit = if (endpoint.anthropic()) "max_tokens" else "max_output_tokens";
+    const message = switch (err) {
+        error.MaxNewTokensTooLarge => try std.fmt.bufPrint(&msg, "Lower {s} to {d} or less, or restart with a larger --max-new-tokens.", .{ limit, caps.max_new_cap }),
+        error.InvalidMaxTokens => try std.fmt.bufPrint(&msg, "Supply a positive integer for {s}.", .{limit}),
+        else => if (endpoint.anthropic()) switch (err) {
+            error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidRequestJson, error.MalformedChatRequest => "Supply a valid Messages request with text or tool blocks.",
+            error.UnsupportedMessageRole => "Use user and assistant roles. Supply system instructions in the top-level system field.",
+            error.UnsupportedMessageContent => "Use text, tool_use and tool_result blocks. Media and signed thinking are unavailable.",
+            error.UnsupportedSamplingParameter => "Use greedy decoding (temperature 0 and top_p 1) and at most four nonempty stop sequences.",
+            else => response.message,
+        } else switch (err) {
+            error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidRequestJson, error.MalformedChatRequest, error.MissingPrompt => "Supply input as a string or a nonempty array of Responses items.",
+            error.UnsupportedMessageContent => "Use input_text for input and output_text for assistant replies. Media is unavailable.",
+            error.UnsupportedSamplingParameter => "Use greedy decoding (temperature 0 and top_p 1). Omit logprobs and penalties.",
+            else => response.message,
+        },
+    };
+    if (endpoint.anthropic()) return messageError(gpa, request, response.status, message);
+    try api_error.respondJson(gpa, request, response.status, response.code, message);
 }
 
 pub fn respondGenError(
@@ -106,6 +119,9 @@ pub fn respondModelNotFound(gpa: std.mem.Allocator, request: *http.Server.Reques
 }
 
 pub fn respondUnsupportedOpenAIEndpoint(gpa: std.mem.Allocator, request: *http.Server.Request) !void {
+    if (std.mem.startsWith(u8, request.head.target, "/v1/responses/")) {
+        return api_error.respondJson(gpa, request, .not_implemented, "unsupported_response_storage", "Responses are stateless. Replay earlier output items in input with POST /v1/responses.");
+    }
     try api_error.respondJson(gpa, request, .not_implemented, "unsupported_endpoint", "Peregrine does not implement this endpoint. Use /v1/chat/completions for chat.");
 }
 
@@ -163,6 +179,11 @@ fn isChatCompletionStoragePath(path: []const u8) bool {
 
 fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
     return switch (err) {
+        error.UnsupportedReasoningEffort => .{
+            .status = .bad_request,
+            .code = "unsupported_reasoning_effort",
+            .message = "Use none, minimal, low, medium, high or xhigh for reasoning.effort.",
+        },
         error.UnsupportedThinking => .{
             .status = .bad_request,
             .code = "unsupported_thinking",

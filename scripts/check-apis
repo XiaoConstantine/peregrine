@@ -109,7 +109,15 @@ def check_responses(model):
                     dict(tools=[dict(type="web_search")]), dict(model="wrong")]:
         assert request("/v1/responses", {**base, "input": GREETING, **invalid}, 400)["error"]["message"]
     request("/v1/responses", status=405)
-    request("/v1/responses/nonexistent", status=501)
+    assert "stateless" in request("/v1/responses/nonexistent", status=501)["error"]["message"]
+    for field, value, hint in [("max_output_tokens", 0, "max_output_tokens"),
+                               ("reasoning", dict(effort="invalid"), "reasoning.effort"),
+                               ("tool_choice", "required", "forced")]:
+        bad = {**base, "input": GREETING, field: value}
+        assert hint in request("/v1/responses", bad, 400)["error"]["message"]
+    oversized = dict(base, input=GREETING, max_output_tokens=2**32)
+    assert "max_output_tokens" in request("/v1/responses", oversized, 400)["error"]["message"]
+    assert counted("/v1/responses/input_tokens", oversized) == text["usage"]["input_tokens"]
     print("PASS Responses JSON, events, usage, replay, limits, errors and shared chat counters")
 
 
@@ -186,6 +194,9 @@ def check_messages(model):
         error = request("/v1/messages", {**base, **invalid}, 400)
         assert error["type"] == "error" and error["error"]["type"] == "invalid_request_error"
     assert request("/v1/messages/count_tokens", dict(messages=[]), 400)["type"] == "error"
+    oversized = dict(base, max_tokens=2**32)
+    assert "max_tokens" in request("/v1/messages", oversized, 400)["error"]["message"]
+    assert counted("/v1/messages/count_tokens", oversized) == text["usage"]["input_tokens"]
     assert request("/v1/messages", status=405)["type"] == "error"
     print("PASS Messages JSON, block events, counts, replay, custom stops, limits and errors")
 

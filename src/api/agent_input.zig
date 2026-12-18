@@ -203,7 +203,7 @@ fn responseItem(h: *History, o: Object) !void {
     return error.UnsupportedResponseInput;
 }
 
-fn responses(h: *History, src: Object, root: *Object) !void {
+fn responses(h: *History, src: Object, root: *Object, count: bool) !void {
     const a = h.a;
     for ([_][]const u8{ "previous_response_id", "conversation", "prompt" }) |name| {
         if (get(src, name) != .null) return error.UnsupportedResponseStorage;
@@ -227,12 +227,19 @@ fn responses(h: *History, src: Object, root: *Object) !void {
         if (get(spec.object, "effort") != .null) {
             const effort = try required(spec.object, "effort");
             const level = if (eq(effort, "none")) "off" else if (eq(effort, "minimal")) "low" else if (eq(effort, "medium")) "high" else effort;
+            if (!eq(level, "off") and !eq(level, "low") and !eq(level, "high") and !eq(level, "xhigh")) return error.UnsupportedReasoningEffort;
             try root.put(a, "reasoning_effort", string(level));
             try root.put(a, "enable_thinking", .{ .bool = !eq(level, "off") });
         }
     }
-    for ([_][]const u8{ "max_output_tokens", "tool_choice", "parallel_tool_calls" }) |name| {
-        if (src.get(name)) |v| try root.put(a, name, v);
+    const choice = get(src, "tool_choice");
+    if (choice != .null) {
+        if (choice != .string or (!eq(choice.string, "auto") and !eq(choice.string, "none"))) return error.UnsupportedAgentTool;
+        try root.put(a, "tool_choice", choice);
+    }
+    if (src.get("parallel_tool_calls")) |v| try root.put(a, "parallel_tool_calls", v);
+    if (!count) {
+        if (src.get("max_output_tokens")) |v| try root.put(a, "max_output_tokens", v);
     }
     if (get(src, "instructions") != .null) try h.add("system", try text(get(src, "instructions")));
     switch (get(src, "input")) {
@@ -341,7 +348,7 @@ pub fn normalize(a: Allocator, endpoint: Endpoint, src: Object) !Object {
     if (endpoint.anthropic())
         try messages(&history, src, &root, endpoint.countOnly())
     else
-        try responses(&history, src, &root);
+        try responses(&history, src, &root, endpoint.countOnly());
     if (history.pending != 0) return error.UnmatchedToolCall;
     try root.put(a, "messages", .{ .array = history.messages });
     return root;
