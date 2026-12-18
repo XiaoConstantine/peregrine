@@ -5,6 +5,22 @@ const http = std.http;
 
 const api_error = @import("../api/error.zig");
 
+/// The generic I/O interfaces return ReadFailed or WriteFailed. Recover the
+/// socket error to distinguish client cancellations from internal failures.
+pub fn socketError(err: anyerror, reader: *const std.Io.net.Stream.Reader, writer: *const std.Io.net.Stream.Writer) anyerror {
+    if (err == error.WriteFailed) return writer.err orelse err;
+    if (err == error.ReadFailed) return reader.err orelse err;
+    return err;
+}
+
+pub fn logConnectionError(err: anyerror) void {
+    const log = std.log.scoped(.peregrine_serve);
+    switch (err) {
+        error.ConnectionResetByPeer, error.SocketUnconnected, error.Timeout => log.info("connection closed ({s})", .{@errorName(err)}),
+        else => log.warn("connection error: {s}", .{@errorName(err)}),
+    }
+}
+
 pub const TokenCaps = struct {
     default_new: u32,
     max_new_cap: u32,
@@ -56,7 +72,7 @@ pub fn respondModelNotFound(gpa: std.mem.Allocator, request: *http.Server.Reques
 }
 
 pub fn respondUnsupportedOpenAIEndpoint(gpa: std.mem.Allocator, request: *http.Server.Request) !void {
-    try api_error.respondJson(gpa, request, .not_implemented, "unsupported_endpoint", "this OpenAI endpoint is recognized but not implemented by the Qwen3.5 q4 server");
+    try api_error.respondJson(gpa, request, .not_implemented, "unsupported_endpoint", "Peregrine does not implement this endpoint. Use /v1/chat/completions for chat.");
 }
 
 pub fn isKnownUnsupportedOpenAIPath(path: []const u8) bool {

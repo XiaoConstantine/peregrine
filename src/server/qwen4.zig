@@ -350,10 +350,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
 
 fn connectionWorker(stream: net.Stream, ctx: *Context) void {
     defer ctx.connection_slots.post(ctx.io);
-    handleConnection(stream, ctx) catch |e| switch (e) {
-        error.ConnectionResetByPeer => {},
-        else => log.warn("connection error: {}", .{e}),
-    };
+    handleConnection(stream, ctx) catch |e| errors.logConnectionError(e);
 }
 
 fn handleConnection(stream: net.Stream, ctx: *Context) !void {
@@ -369,9 +366,9 @@ fn handleConnection(stream: net.Stream, ctx: *Context) !void {
     while (true) {
         var req = srv.receiveHead() catch |e| switch (e) {
             error.HttpConnectionClosing => return,
-            else => return e,
+            else => return errors.socketError(e, &reader, &writer),
         };
-        try serveRequest(&req, ctx, s.socket.handle);
+        serveRequest(&req, ctx, s.socket.handle) catch |e| return errors.socketError(e, &reader, &writer);
     }
 }
 

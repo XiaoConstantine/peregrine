@@ -303,9 +303,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
 }
 fn connectionWorker(io: Io, stream: net.Stream, ctx: *Context) void {
     defer ctx.connection_slots.post(io);
-    handleConnection(io, stream, ctx) catch |e| {
-        std.log.warn("connection error: {}", .{e});
-    };
+    handleConnection(io, stream, ctx) catch |e| errors.logConnectionError(e);
 }
 
 fn handleConnection(io: Io, stream: net.Stream, ctx: *Context) !void {
@@ -321,9 +319,9 @@ fn handleConnection(io: Io, stream: net.Stream, ctx: *Context) !void {
     while (true) {
         var request = srv.receiveHead() catch |e| switch (e) {
             error.HttpConnectionClosing => return,
-            else => return e,
+            else => return errors.socketError(e, &reader, &writer),
         };
-        try serveRequest(&request, ctx);
+        serveRequest(&request, ctx) catch |e| return errors.socketError(e, &reader, &writer);
     }
 }
 
@@ -473,7 +471,10 @@ fn handleChat(req: *http.Server.Request, ctx: *Context, body: []const u8) !void 
     defer params.deinit(gpa);
 
     if (params.stream) {
-        respondChatSseStreaming(req, ctx, &params) catch |e| return respondGenError(req, ctx, e);
+        respondChatSseStreaming(req, ctx, &params) catch |e| switch (e) {
+            error.WriteFailed, error.ConnectionResetByPeer => return e,
+            else => return respondGenError(req, ctx, e),
+        };
         return;
     }
 
@@ -755,11 +756,13 @@ fn startupPrewarmFile(io: Io, ctx: *Context, path: []const u8, kind: StartupPrew
     return result.computed_tokens;
 }
 
-fn finishChatSseWithError(stream: *http.BodyWriter, ended: *bool, e: anyerror) !void {
+fn finishChatSseWithError(stream: *http.BodyWriter, e: anyerror) !void {
+    // A client may press Stop during generation or while end() flushes.
+    // Do not retry a failed write or send a second response on that socket.
+    if (e == error.WriteFailed or e == error.ConnectionResetByPeer) return e;
     try api_response.writeSseError(stream, e);
     try api_response.writeSseDone(stream);
     try stream.end();
-    ended.* = true;
 }
 
 fn respondChatSseStreaming(
@@ -778,6 +781,8 @@ fn respondChatSseStreaming(
     const stop_tokens = try stop_sequences.encode(gpa, ctx.tok, params.stop);
     defer stop_sequences.freeTokenSequences(gpa, stop_tokens);
 
+    var metadata = try api_response.initChatSseMetadata(gpa);
+    defer metadata.deinit(gpa);
     var body_buf: [16 * 1024]u8 = undefined;
     var stream = try req.respondStreaming(&body_buf, .{
         .respond_options = .{
@@ -785,14 +790,7 @@ fn respondChatSseStreaming(
             .extra_headers = &api_response.sse_ct,
         },
     });
-    var ended = false;
-    defer if (!ended) {
-        stream.end() catch |e| log.warn("failed to end unfinished chat SSE stream: {}", .{e});
-    };
-
-    var metadata = try api_response.initChatSseMetadata(gpa);
-    defer metadata.deinit(gpa);
-    try api_response.writeSseRole(gpa, &stream, metadata);
+    api_response.writeSseRole(gpa, &stream, metadata) catch |e| return finishChatSseWithError(&stream, e);
     try api_response.flushSse(&stream);
 
     const expose_reasoning = !params.thinking_disabled;
@@ -802,10 +800,7 @@ fn respondChatSseStreaming(
         .context = &sink,
         .emit = api_response.ChatTokenSink.emitOpaque,
         .progress = api_response.ChatTokenSink.progressOpaque,
-    }, stop_tokens) catch |e| {
-        try finishChatSseWithError(&stream, &ended, e);
-        return;
-    };
+    }, stop_tokens) catch |e| return finishChatSseWithError(&stream, e);
     if (ctx.trace_prefill) {
         log.info(
             "trace: chat stream generated tokens={d} emitted_len={d} pending_bytes={d} assistant_bytes={d}",
@@ -817,7 +812,6 @@ fn respondChatSseStreaming(
         gpa,
         ctx,
         &stream,
-        &ended,
         metadata,
         &sink,
         gen[0..n],
@@ -827,17 +821,13 @@ fn respondChatSseStreaming(
         expose_reasoning,
         params.stop,
         stop_tokens,
-    ) catch |e| {
-        try finishChatSseWithError(&stream, &ended, e);
-        return;
-    };
+    ) catch |e| return finishChatSseWithError(&stream, e);
 }
 
 fn finishChatSse(
     gpa: std.mem.Allocator,
     ctx: *Context,
     stream: *http.BodyWriter,
-    ended: *bool,
     metadata: api_response.ChatSseMetadata,
     sink: *api_response.ChatTokenSink,
     generated: []const u32,
@@ -891,7 +881,6 @@ fn finishChatSse(
     if (ctx.trace_prefill) {
         log.info("trace: chat stream ended", .{});
     }
-    ended.* = true;
 }
 
 fn generateWithStaticPrefixCache(
