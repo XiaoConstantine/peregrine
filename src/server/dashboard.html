@@ -303,7 +303,7 @@
     .cache-panel { grid-template-columns: 1fr; }
   }
   @media (max-width: 640px) {
-    tr > :nth-child(5) { display: none; }
+    tr > :nth-child(6) { display: none; }
     td, th { padding: 6px; }
     tbody button { min-height: 32px; }
     .section-label select { min-height: 32px; }
@@ -350,7 +350,10 @@
     <small>Newest first · Select a row for details</small>
     <select id="filter" aria-label="Filter requests">
       <option value="all">All requests</option>
-      <option value="chat">Chat</option>
+      <option value="all-chat">All chat</option>
+      <option value="chat">Chat Completions</option>
+      <option value="responses">Responses</option>
+      <option value="messages">Messages</option>
       <option value="systemone">System One</option>
       <option value="failed">Failed</option>
     </select>
@@ -391,7 +394,8 @@ const fmtInt = (v) => isNum(v) ? v.toLocaleString() : dash;
 const pct = (v) => isNum(v) ? Math.round(100 * v) + "%" : dash;
 const byId = (id) => document.getElementById(id);
 const time = (ms) => new Date(ms).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
-const modes = {mtp: "MTP", greedy: "Greedy", dflash: "DFlash2", speculative: "Local draft", systemone: "System One"};
+const modes = {mtp: "MTP", greedy: "Greedy", dflash: "DFlash2", speculative: "Local draft", systemone: "Scoring"};
+const apis = {chat: "Chat", responses: "Responses", messages: "Messages", systemone: "System One"};
 
 function fmtAxis(v, opts = {}) {
   if (!isNum(v)) return "–";
@@ -657,10 +661,10 @@ function showCache(m, last) {
 
 function showRows() {
   const pick = byId("filter").value;
-  const rows = records.filter(r => pick === "all" || (pick === "failed" ? !r.ok :
-    (r.mode === "systemone") === (pick === "systemone"))).reverse();
+  const rows = records.filter(r => pick === "all" || pick === r.api ||
+    (pick === "failed" && !r.ok) || (pick === "all-chat" && r.mode !== "systemone")).reverse();
   const q4 = settings?.systemone !== "off";
-  const cols = ["ID", "Mode", "Result", "Total", "Time", "Input", "Reused", "Output", "TTFT", "Tok/s"];
+  const cols = ["ID", "API", "Mode", "Result", "Total", "Time", "Input", "Reused", "Output", "TTFT", "Tok/s"];
   if (q4) cols.push("Batch", "Queue", "Answers hit");
   cols.push("Prefill", "Tok/step", "Accept");
   byId("columns").innerHTML = cols.map(label => `<th scope="col">${label}</th>`).join("");
@@ -674,7 +678,7 @@ function showRows() {
     const row = r.ok ? (decision ? "" : r.reuse_tokens === 0 ? "cache-miss" :
       r.reuse_tokens < r.prompt_tokens ? "cache-partial" : "cache-hit") : "failed";
     const values = [`<button aria-haspopup="dialog" aria-label="Request ${r.request_id} details">#${r.request_id}</button>`,
-      `<span class="mode-badge ${mode}">${modes[mode]}</span>`,
+      apis[r.api] || dash, `<span class="mode-badge ${mode}">${modes[mode]}</span>`,
       `<span class="ok-cell ${r.ok ? "ok" : "err"}">${outcome}</span>`,
       fmtMs(r.duration_ms), time(r.completed_unix_ms), fmtInt(r.prompt_tokens), fmtInt(r.reuse_tokens),
       decision ? dash : fmtInt(r.generated_tokens), fmtMs(r.ttft_ms || null), fmt(r.tok_s || null)];
@@ -690,9 +694,10 @@ const failures = {client_disconnect: "Disconnected", validation: "Invalid", gene
 function showDetail(r) {
   if (!r) return;
   byId("request-title").textContent = `Request #${r.request_id}`;
-  byId("request-summary").textContent = [modes[r.mode], r.ok ? "Completed" : failures[r.error_kind],
+  byId("request-summary").textContent = [apis[r.api], modes[r.mode], r.ok ? "Completed" : failures[r.error_kind],
     new Date(r.completed_unix_ms).toLocaleString()].join(" · ");
   const fields = [
+    ["Response format", r.stream == null ? dash : r.stream ? "Streaming (SSE)" : "JSON"],
     ["Total duration", fmtMs(r.duration_ms)], ["Queue time", fmtMs(r.queue_ms)],
     ["Input tokens", fmtInt(r.prompt_tokens)], ["Reused", fmtInt(r.reuse_tokens)],
     ["Computed", fmtInt(r.computed_tokens)]

@@ -464,12 +464,14 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
     ctx.status.begin(decision);
     defer ctx.status.end();
     var metric = ctx.metrics.beginRequest(0);
+    metric.record.endpoint = ep;
     defer {
         const failure = metric.record.error_kind;
         if (failure == .none) metric.finish() else metric.finishError(failure);
     }
     if (decision) {
         metric.setMode(.systemone);
+        metric.record.stream = false;
         var request = systemone.parse(gpa, body, api_response.isServedModelId, ctx.specials, ctx.decision_format) catch |e| {
             metric.record.error_kind = .validation;
             return errors.respondRequestError(gpa, req, ctx.caps(), ep, e);
@@ -487,6 +489,7 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
         return errors.respondRequestError(gpa, req, ctx.caps(), ep, e);
     };
     defer params.deinit(gpa);
+    metric.record.stream = params.stream;
     chat(req, ctx, &params, socket, &metric) catch |e| {
         metric.record.error_kind = metrics_mod.errorKind(e);
         if (e == error.WriteFailed or e == error.ConnectionResetByPeer) return e;

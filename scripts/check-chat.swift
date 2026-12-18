@@ -137,6 +137,13 @@ function select(value) {
   find("#detail button").click()
 }
 select("chat")
+for (const [api, label] of [["responses", "Responses"], ["messages", "Messages"]]) {
+  select(api)
+  if (!find("#request-summary").textContent.includes(label) || !find("#breakdown").textContent.includes("Response format"))
+    throw Error("Missing API details")
+  if (Array.from(document.querySelectorAll("#req-body tr")).some(row => row.cells[1].textContent !== label))
+    throw Error("Wrong API in filtered history")
+}
 if (!filter.querySelector('[value="systemone"]').hidden) {
   select("systemone")
   if (!find("#breakdown").textContent.includes("Questions") || find("#breakdown").textContent.includes("Decode")) throw Error("Wrong decision metrics")

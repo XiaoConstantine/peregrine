@@ -854,6 +854,8 @@ fn generateWithStaticPrefixCache(
     // Structured metrics are always collected (independent of trace_prefill)
     // so the dashboard has data even when the env var is not set.
     var mreq = ctx.metrics.beginRequest(@intCast(out.len));
+    mreq.record.endpoint = params.endpoint;
+    mreq.record.stream = params.stream;
     const request_start_ns = monotonicNowNs();
     // A static prefix warmed by this request is a write, not a hit. Look
     // before prewarming and after publishing under the same decode lock.

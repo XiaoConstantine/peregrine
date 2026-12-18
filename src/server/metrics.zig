@@ -6,7 +6,7 @@
 //! and request logs can show per-request trends without holding the decode
 //! lock.
 //!
-//! Only counts, timings, and fixed mode and outcome categories are stored.
+//! Only counts, timings, and fixed API, mode and outcome categories are stored.
 //! Prompts, completions, tool arguments, and decoded text are never recorded.
 
 const std = @import("std");
@@ -73,6 +73,9 @@ pub const RequestMetricsRecord = struct {
     ok: bool,
     error_kind: ErrorKind,
     mode: DecodeMode,
+    endpoint: @import("../api/agent_input.zig").Endpoint = .chat,
+    /// Unset if validation failed before the request options were known.
+    stream: ?bool = null,
 
     prompt_tokens: u32,
     max_new_tokens: u32,
@@ -626,6 +629,8 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
         try out.print(gpa, "\"{s}\",", .{@tagName(r.error_kind)});
     }
     try out.print(gpa, "\"mode\":\"{s}\",", .{@tagName(r.mode)});
+    const api = if (r.mode == .systemone) "systemone" else @tagName(r.endpoint);
+    try out.print(gpa, "\"api\":\"{s}\",\"stream\":{f},", .{ api, std.json.fmt(r.stream, .{}) });
     try out.print(gpa, "\"prompt_tokens\":{d},\"max_new_tokens\":{d},\"generated_tokens\":{d},", .{ r.prompt_tokens, r.max_new_tokens, r.generated_tokens });
     try out.print(gpa, "\"reuse_tokens\":{d},\"computed_tokens\":{d},", .{ r.reuse_tokens, r.computed_tokens });
     if (r.mode != .systemone and r.prompt_tokens > 0) {
@@ -846,6 +851,8 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
         req.setPromptStats(100, 256, 80, 20);
         req.setDecodeMetrics(10, 5, 15, 100, 24, 40, 24, 50, 1.5, 40, 50, 0.8, 2.5, 75);
         req.setMode(.mtp);
+        req.record.endpoint = .responses;
+        req.record.stream = true;
         const snap: CacheSnapshot = .{
             .cached_tokens = 1000,
             .max_cache_tokens = 24576,
@@ -869,6 +876,7 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"object\":\"metrics.history\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"request_id\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"mode\":\"mtp\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"api\":\"responses\",\"stream\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"drafter_seed_ms\":2.500") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"acceptance\":0.800") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"cache_evictions_total\":0") != null);

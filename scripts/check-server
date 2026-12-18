@@ -81,8 +81,10 @@ def check(port, webui):
     assert any(chunk.get("usage") for chunk in chunks)
     assert expected == "".join(choice["delta"].get("content", "")
                                for chunk in chunks for choice in chunk["choices"])
+    request("/v1/responses", data={"input": "Say hello.", "max_output_tokens": 1})
+    request("/v1/messages", data={"messages": payload["messages"], "max_tokens": 1, "stream": True})
     after = get("/status")
-    assert after["requests"]["chat"] >= info["requests"]["chat"] + 2
+    assert after["requests"]["chat"] >= info["requests"]["chat"] + 4
     for key, field in (("chat_input", "prompt_tokens"), ("chat_output", "completion_tokens")):
         assert after["tokens"][key] >= info["tokens"][key] + 2 * answer["usage"][field]
     metrics, headers = request("/metrics")
@@ -100,7 +102,7 @@ def check(port, webui):
         raw, headers = request("/v1/metrics/history")
         history = json.loads(raw)
         rows = [r for r in history["records"] if r["request_id"] > initial["requests_total"]]
-        if len(rows) >= (4 if q4 else 2):
+        if len(rows) >= (6 if q4 else 4):
             break
         time.sleep(.01)
     assert headers["connection"] == "close" and headers["cache-control"] == "no-store"
@@ -108,8 +110,11 @@ def check(port, webui):
     snapshot = get("/v1/metrics")
     assert snapshot["recent"]["window_count"] == snapshot["history"]["count"]
     for r in rows:
-        assert not any(isinstance(v, str) and k not in ("mode", "error_kind") for k, v in r.items())
-    chats = [r for r in rows if r["mode"] != "systemone" and r["ok"]]
+        assert not any(isinstance(v, str) and k not in ("mode", "api", "error_kind") for k, v in r.items())
+        assert r["api"] in ("chat", "responses", "messages", "systemone")
+    served = {(r["api"], r["stream"]) for r in rows if r["ok"]}
+    assert {("chat", False), ("chat", True), ("responses", False), ("messages", True)} <= served
+    chats = [r for r in rows if r["api"] == "chat" and r["ok"]]
     assert len(chats) >= 2
     for r in chats[:2]:
         assert r["prompt_tokens"] == r["reuse_tokens"] + r["computed_tokens"] == answer["usage"]["prompt_tokens"]
@@ -118,6 +123,7 @@ def check(port, webui):
         if q4:
             assert 1 <= r["batch_size"] <= s["batch_limit"] and r["queue_ms"] >= 0
     if q4:
+        assert ("systemone", False) in served
         assert snapshot["batch"]["limit"] == s["batch_limit"]
         assert snapshot["dflash_enabled"] == (s["draft"] == "DFlash2")
         assert snapshot["recent"]["mtp_acceptance"] is None

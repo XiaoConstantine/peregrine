@@ -113,8 +113,9 @@ the native defaults shown by `zig-out/bin/peregrine serve --help`. Use
 ## Dashboard
 
 Open [Dashboard](http://127.0.0.1:8080/dashboard) on the server's port.
-Select a request to see its timings, token counts and cache occupancy.
-Filter the table by chat, System One or failures.
+Select a request to see its response format, timings, token counts and cache
+occupancy. Filter by Chat Completions, Responses, Messages, System One or
+failures. **All chat** combines the three generation APIs.
 
 | GET | Returns |
 | --- | --- |
