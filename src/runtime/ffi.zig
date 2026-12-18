@@ -17,6 +17,9 @@ pub extern fn prg_device_architecture(device: *Device, out: [*]u8, capacity: usi
 pub extern fn prg_device_recommended_working_set(device: *Device) u64;
 pub extern fn prg_residency_request(device: *Device, buffers: [*]const *Buffer, count: usize) ?*Residency;
 pub extern fn prg_residency_end(request: *Residency) void;
+pub extern fn prg_residency_create(device: *Device, buffers: [*]const *Buffer, count: usize) ?*Residency;
+pub extern fn prg_residency_destroy(set: *Residency) void;
+pub extern fn prg_residency_refresh(queue: *Queue, set: *Residency, scratch: *Buffer) bool;
 
 pub extern fn prg_queue_create(device: *Device) ?*Queue;
 pub extern fn prg_queue_destroy(queue: *Queue) void;

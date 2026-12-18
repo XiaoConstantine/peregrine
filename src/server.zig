@@ -53,6 +53,8 @@ pub const Options = struct {
     max_active_connections: usize = 32,
     /// Null fits up to eight streams to memory. CPU lookup stays serial.
     qwen4_max_batch: ?usize = null,
+    keep_warm_seconds: ?u32 = null,
+    warm_on_type: bool = true,
     dflash_dir: ?[]const u8 = null,
     socket_timeout_seconds: u32 = 30,
     prewarm_prompt_file: ?[]const u8 = null,
@@ -95,6 +97,7 @@ pub const Options = struct {
         if (self.prefill_chunk_group_size == 0 or self.prefill_chunk_group_size > model_mod.MAX_BATCHED_PREFILL_CHUNK_GROUP_SIZE) return "--prefill-chunk-group must be between 1 and 10";
         if (self.max_active_connections == 0) return "--max-active-connections must be positive";
         if (batch == 0 or batch > qwen4_server.max_batch) return "--qwen4-max-batch must be between 1 and 128";
+        if ((self.keep_warm_seconds orelse 0) > 3600) return "--keep-warm must be between 0 and 3600 seconds";
         if (self.socket_timeout_seconds == 0 or self.socket_timeout_seconds > MAX_SOCKET_TIMEOUT_SECONDS) return "--socket-timeout-s must be between 1 and 3600 seconds";
         return null;
     }
@@ -190,6 +193,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         log.err("--qwen4-max-batch requires Qwen4", .{});
         return error.InvalidServerOptions;
     }
+    if (kind == .qwen35_9b and (options.keep_warm_seconds != null or !options.warm_on_type)) {
+        log.err("--keep-warm and --no-warm-on-type require Qwen4", .{});
+        return error.InvalidServerOptions;
+    }
     if (kind == .qwen35_9b and max_total > model_mod.MAX_CONTEXT_TOKENS) {
         log.err("Qwen3.5 supports at most {d} total tokens", .{model_mod.MAX_CONTEXT_TOKENS});
         return error.InvalidServerOptions;
@@ -218,6 +225,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .prefix_cache_disk_bytes = @as(u64, options.prefix_cache_disk_gib orelse 32) << 30,
         .max_active_connections = options.max_active_connections,
         .batch_limit = options.qwen4_max_batch,
+        .keep_warm_seconds = options.keep_warm_seconds orelse qwen4_server.default_keep_warm_seconds,
+        .warm_on_type = options.warm_on_type,
         .dflash_dir = options.dflash_dir,
         .socket_timeout_seconds = options.socket_timeout_seconds,
     });

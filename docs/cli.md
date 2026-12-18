@@ -56,6 +56,28 @@ requires one. The server has no authentication. Keep the default
 - **Ctrl+C** in the server terminal stops the process. Restart it to change
   the model or pick up a new build.
 
+## Pauses between turns
+
+With GPU lookup on M5 Ultra, Qwen4 and yev3 keep the weights warm for
+15 seconds after **Ready** and after the last active request. This shortens
+the wait for the next reply, but keeps about 29 GiB of existing model
+memory wired for longer. For a minute between API calls, run
+
+```sh
+./peregrine serve --model qwen4 --keep-warm 1m
+```
+
+Chat can also start warming the model while you write. It sends an empty
+hint on the first edit and at most once every three seconds as you keep
+typing. The server can see when you start typing. Draft text stays in the
+tab until you send it. Hints expire after six seconds and never generate
+tokens, add requests to the dashboard or populate the prefix cache. After a
+long pause, pasting and sending immediately can still mean a cold start.
+
+Use `--keep-warm 0` for typing hints alone or `--no-warm-on-type` for the
+timer alone. Set both to turn off idle refresh entirely. The timer accepts
+seconds or minutes up to `60m`. Check the settings with `./peregrine status`.
+
 ## Connect mu
 
 Use [Responses or Messages](agent-apis.md#connect-mu) for multi-turn

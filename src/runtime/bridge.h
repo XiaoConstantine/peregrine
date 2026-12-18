@@ -33,6 +33,11 @@ uint64_t prg_device_recommended_working_set(PrgDevice *device);
 PrgResidency *prg_residency_request(PrgDevice *device, PrgBuffer *const *buffers, size_t count);
 void prg_residency_end(PrgResidency *request);
 
+// A reusable set for individual command buffers, without requestResidency.
+PrgResidency *prg_residency_create(PrgDevice *device, PrgBuffer *const *buffers, size_t count);
+void prg_residency_destroy(PrgResidency *set);
+bool prg_residency_refresh(PrgQueue *queue, PrgResidency *set, PrgBuffer *scratch);
+
 PrgQueue *prg_queue_create(PrgDevice *device);
 void prg_queue_destroy(PrgQueue *queue);
 

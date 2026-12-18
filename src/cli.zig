@@ -44,6 +44,8 @@ pub const serve =
     \\
     \\Qwen4 and yev3
     \\  --qwen4-max-batch N           Stream limit, 1 to 128 (auto, up to 8)
+    \\  --keep-warm N                 M5 Ultra idle window (15s, 0 to 60m)
+    \\  --no-warm-on-type             Disable chat typing hints
     \\  --dflash-dir DIR              Single-stream DFlash2 draft (off)
     \\  --prefix-cache-dir DIR        Existing directory for SSD spill (off)
     \\  --prefix-cache-disk-gib N     SSD quota when enabled (32G)
@@ -114,7 +116,7 @@ pub fn number(comptime T: type, flag: []const u8, raw: []const u8) error{BadNumb
             factor = if (unit == 'k') 1024 else 1024 * 1024;
             text = text[0 .. text.len - 1];
         }
-    } else if (eq(flag, "--socket-timeout-s") and (unit == 's' or unit == 'm')) {
+    } else if ((eq(flag, "--socket-timeout-s") or eq(flag, "--keep-warm")) and (unit == 's' or unit == 'm')) {
         factor = if (unit == 's') 1 else 60;
         text = text[0 .. text.len - 1];
     } else if (eq(flag, "--prefix-cache-disk-gib") and unit == 'g') {

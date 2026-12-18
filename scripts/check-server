@@ -171,6 +171,35 @@ def check(port, webui, *, fresh=False):
             assert r["ttft_ms"] is None and r["tok_s"] is None and r["prefix_hit_ratio"] is None
             if r["cached_questions"]:
                 assert r["computed_tokens"] == 0
+
+        before = get("/status")
+        before_cache = get("/v1/metrics")["prefix_cache"]
+        before_history = get("/v1/metrics/history")["records"]
+
+        def hint(site="same-origin", data=None, method="POST", header=True, target="/chat/warm"):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                headers = {"Sec-Fetch-Site": site}
+                if header:
+                    headers["X-Peregrine-Warm"] = "1"
+                c.request(method, target, data, headers)
+                response = c.getresponse()
+                assert not response.read() and response.headers.get("access-control-allow-origin") is None
+                return response.status
+            finally:
+                c.close()
+
+        if s["warm_on_type"]:
+            assert webui and hint() == 204
+            assert hint("cross-site") == hint(header=False) == hint(method="OPTIONS") == 403
+            assert hint(method="GET") == hint(data=b"test") == hint(target="/chat/warm?text=test") == 403
+        else:
+            assert hint() == 404
+        after = get("/status")
+        assert before["requests"] == after["requests"] and before["tokens"] == after["tokens"]
+        assert get("/v1/metrics")["prefix_cache"] == before_cache
+        assert get("/v1/metrics/history")["records"] == before_history
+
     print(f"PASS {s['name']}, browser pages {'on' if webui else 'off'}, status, metrics, history, JSON and SSE")
 
 

@@ -20,6 +20,8 @@ pub const Settings = struct {
     batch_limit: usize,
     max_active_connections: usize,
     lookup: []const u8,
+    keep_warm_seconds: u32 = 0,
+    warm_on_type: bool = false,
     draft: []const u8 = "off",
     systemone: []const u8 = "off",
     prefix_cache_tokens: usize,
@@ -88,6 +90,9 @@ pub fn start(server: *net.Server, s: Settings) !Status {
         \\  Cache     {d} tokens   SSD {s}
         \\
     , .{ s.name, s.model, s.max_total_tokens, s.max_new_tokens, s.batch_limit, @as(f64, @floatFromInt(s.metal_bytes_at_start)) / (1 << 30), s.lookup, s.draft, s.prefix_cache_tokens, ssd });
+    if (s.keep_warm_seconds != 0 or s.warm_on_type) {
+        std.debug.print("  Warm      {d}s after requests   Typing hints {s}\n", .{ s.keep_warm_seconds, if (s.warm_on_type) "on" else "off" });
+    }
     if (s.webui) {
         std.debug.print("  Chat      http://{f}/chat\n", .{url});
         if (s.dashboard) std.debug.print("  Dashboard http://{f}/dashboard\n", .{url});

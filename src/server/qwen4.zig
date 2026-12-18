@@ -43,6 +43,7 @@ const log = std.log.scoped(.peregrine_serve);
 pub const max_context_tokens = inventory.max_context_tokens;
 pub const default_context_tokens = 128 * 1024;
 pub const default_batch = 8;
+pub const default_keep_warm_seconds = 15;
 const health_get = "peregrine ok (qwen4-35b-a3b) - GET /health, /v1/models, /v1/models/{id}, /v1/metrics, /v1/metrics/history";
 const health_post = "; POST /v1/chat/completions, /v1/responses, /v1/responses/input_tokens, /v1/messages, /v1/messages/count_tokens, /v1/systemone\n";
 const health_headers = api_error.cors_headers ++ [_]http.Header{
@@ -55,6 +56,8 @@ pub const max_batch = qwen4.max_batch;
 pub const Options = struct {
     webui: bool = true,
     batch_limit: ?usize = null,
+    keep_warm_seconds: u32 = default_keep_warm_seconds,
+    warm_on_type: bool = true,
     dflash_dir: ?[]const u8 = null,
     max_total_tokens: usize,
     default_new_tokens: u32,
@@ -286,6 +289,16 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         @as(f64, @floatFromInt(device.memory.current)) / (1 << 30),
     });
 
+    // Only the target weights and lookup tables. The set never references
+    // mutable sequences, scratch pools, draft state or the prefix cache.
+    const typing = options.webui and options.warm_on_type;
+    const enable_idle = family.m5Ultra() and model.resident != null and (options.keep_warm_seconds > 0 or typing);
+    var idle = if (enable_idle) metal.IdleResidency.init(gpa, &device, &.{
+        model.weights.owned.items, &model.resident.?.buffers,
+    }) else null;
+    defer if (idle) |*set| set.deinit();
+    if (enable_idle and idle == null) log.warn("Metal idle refresh unavailable. Continuing without it.", .{});
+
     // The live buffer counter already includes the uploaded lookup tables
     // and DFlash2 allocations. Only the speculator's scratch is still due.
     const working = device.recommendedWorkingSet();
@@ -337,6 +350,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     defer ctx.decisions.deinit(ctx.gpa);
     ctx.engine.cache.byte_limit = byte_limit;
     ctx.engine.spec = spec;
+    if (idle) |*set| {
+        ctx.engine.residency = set;
+        ctx.engine.keep_warm_seconds = options.keep_warm_seconds;
+    }
     var disk: ?Disk = null;
     defer if (disk) |*d| {
         d.deinit();
@@ -379,6 +396,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .batch_limit = ctx.engine.limit(),
         .max_active_connections = options.max_active_connections,
         .lookup = if (model.resident != null) "GPU" else "CPU",
+        .keep_warm_seconds = ctx.engine.keep_warm_seconds,
+        .warm_on_type = idle != null and typing,
         .draft = if (spec != null) "DFlash2" else "off",
         .systemone = if (calibrated) "yev" else "plain",
         .prefix_cache_tokens = if (budget >= snapshot_step) budget else 0,
@@ -427,10 +446,29 @@ fn handleConnection(stream: net.Stream, ctx: *Context) !void {
     }
 }
 
+// Only the built-in chat page needs this. Require a bodyless same-origin
+// fetch and keep it separate from the API's preflights and accounting.
+fn typingHint(req: *http.Server.Request, ctx: *Context) !void {
+    if (!ctx.status.settings.warm_on_type) return req.respond("", .{ .status = .not_found, .keep_alive = false });
+    var same_origin = false;
+    var hint = false;
+    var headers = req.iterateHeaders();
+    while (headers.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "sec-fetch-site")) same_origin = std.mem.eql(u8, header.value, "same-origin");
+        if (std.ascii.eqlIgnoreCase(header.name, "x-peregrine-warm")) hint = std.mem.eql(u8, header.value, "1");
+    }
+    if (req.head.method != .POST or !same_origin or !hint or (req.head.content_length orelse 0) != 0 or
+        req.head.transfer_encoding != .none or req.head.expect != null or !std.mem.eql(u8, req.head.target, "/chat/warm"))
+        return req.respond("", .{ .status = .forbidden, .keep_alive = false });
+    ctx.engine.typingHint();
+    return req.respond("", .{ .status = .no_content, .transfer_encoding = .none, .keep_alive = false });
+}
+
 fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t) !void {
     const gpa = ctx.gpa;
     const t = req.head.target;
     const path = t[0 .. std.mem.indexOfScalar(u8, t, '?') orelse t.len];
+    if (std.mem.eql(u8, path, "/chat/warm")) return typingHint(req, ctx);
     if (req.head.method == .OPTIONS) return api_error.respondOptions(req);
     const model_prefix = "/v1/models/";
     const endpoint = api_request.Endpoint.fromPath(path);

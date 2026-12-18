@@ -588,7 +588,7 @@ pub const Request = struct {
         defer e.mutex.unlock(e.io);
         if (e.tail) |tail| tail.next = self else e.head = self;
         e.tail = self;
-        e.ready.signal(e.io);
+        e.ready.set(e.io);
         while (self.cached == null and !self.done) self.changed.waitUncancelable(e.io, &e.mutex);
         return self.cached orelse return self.failure.?;
     }
@@ -1102,6 +1102,55 @@ pub const View = struct {
     },
 };
 
+// The M5 Ultra starts dropping idle allocations after about a second.
+// Space refreshes well inside that interval, even on a coalesced timer.
+// Neither a timer tick nor an early wakeup extends the window.
+const WarmWindow = struct {
+    const interval = 700 * std.time.ns_per_ms;
+    const typing = 6 * std.time.ns_per_s;
+
+    until: u64 = 0,
+    next: u64 = 0,
+
+    fn afterWork(self: *WarmWindow, t: u64, seconds: u32) void {
+        self.until = @max(self.until, t + std.time.ns_per_s * @as(u64, seconds));
+        self.next = t + interval;
+    }
+
+    fn hint(self: *WarmWindow, t: u64) void {
+        self.until = @max(self.until, t + typing);
+    }
+
+    // Null means sleep indefinitely. Zero means refresh now, including
+    // on the first keystroke after the model has gone cold.
+    fn delay(self: WarmWindow, t: u64) ?u64 {
+        if (t >= self.until or self.next >= self.until) return null;
+        return self.next -| t;
+    }
+};
+
+test "idle refresh deadlines never extend themselves, and typing coalesces" {
+    const second = std.time.ns_per_s;
+    const tick = WarmWindow.interval;
+    var window: WarmWindow = .{};
+    window.afterWork(0, 60);
+    try std.testing.expectEqual(tick, window.delay(0).?);
+    window.hint(1);
+    try std.testing.expectEqual(60 * second, window.until);
+    try std.testing.expectEqual(0, window.delay(tick).?);
+    window.next = 60 * second;
+    try std.testing.expectEqual(null, window.delay(60 * second - 1));
+    try std.testing.expectEqual(null, window.delay(61 * second));
+    window.hint(65 * second);
+    try std.testing.expectEqual(0, window.delay(65 * second).?);
+    window.next = 65 * second + tick;
+    window.hint(65 * second + 10);
+    try std.testing.expectEqual(tick - 10, window.delay(65 * second + 10).?);
+    try std.testing.expectEqual(null, window.delay(72 * second));
+    window.afterWork(90 * second, 0);
+    try std.testing.expectEqual(null, window.delay(90 * second));
+}
+
 pub const Engine = struct {
     io: Io,
     gpa: std.mem.Allocator,
@@ -1117,7 +1166,10 @@ pub const Engine = struct {
     turn: u1 = 0,
 
     mutex: Io.Mutex = .init,
-    ready: Io.Condition = .init,
+    ready: Io.Event = .unset,
+    residency: ?*const metal.IdleResidency = null,
+    keep_warm_seconds: u32 = 0,
+    warm: WarmWindow = .{},
     head: ?*Request = null,
     tail: ?*Request = null,
     stopping: bool = false,
@@ -1187,7 +1239,7 @@ pub const Engine = struct {
     pub fn shutdown(self: *Engine, worker: std.Thread) void {
         self.mutex.lockUncancelable(self.io);
         self.stopping = true;
-        self.ready.signal(self.io);
+        self.ready.set(self.io);
         self.mutex.unlock(self.io);
         worker.join();
         self.cache.deinit(self.gpa);
@@ -1200,12 +1252,48 @@ pub const Engine = struct {
         return self.model.canCoexist(self.device, capacity);
     }
 
+    pub fn typingHint(self: *Engine) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.residency == null or self.stopping) return;
+        self.warm.hint(now());
+        self.ready.set(self.io);
+    }
+
+    // Called with the queue locked, only on the transition to idle. The
+    // worker is the sole waiter. Reset under the same lock used by every
+    // producer so a submit between unlock and wait cannot be lost.
+    fn waitForJob(self: *Engine) void {
+        if (self.residency != null) self.warm.afterWork(now(), self.keep_warm_seconds);
+        while (self.head == null and !self.stopping) {
+            const delay = if (self.residency != null) self.warm.delay(now()) else null;
+            if (delay == 0) {
+                const set = self.residency.?;
+                self.mutex.unlock(self.io);
+                const ok = set.refresh(self.queue);
+                self.mutex.lockUncancelable(self.io);
+                self.warm.next = now() + WarmWindow.interval;
+                if (!ok) {
+                    self.residency = null;
+                    std.log.warn("Metal idle refresh failed. Continuing without it.", .{});
+                }
+                continue;
+            }
+            self.ready.reset();
+            self.mutex.unlock(self.io);
+            if (delay) |ns| {
+                self.ready.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(ns) } }) catch {};
+            } else self.ready.waitUncancelable(self.io);
+            self.mutex.lockUncancelable(self.io);
+        }
+    }
+
     /// Leave the oldest request queued if it fits alone but needs a running
     /// sequence to release memory. Only an idle worker waits here.
     fn take(self: *Engine, busy: bool, scratch: *metal.ScratchPool) ?*Request {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.head == null and !busy and !self.stopping) self.ready.waitUncancelable(self.io, &self.mutex);
+        if (!busy and self.head == null) self.waitForJob();
         const job = self.head orelse return null;
         const capacity: u32 = @intCast(job.capacity());
         if (self.model.resident != null and !self.canAdmit(capacity)) {

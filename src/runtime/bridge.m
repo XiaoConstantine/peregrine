@@ -39,7 +39,7 @@ uint64_t prg_device_recommended_working_set(PrgDevice *device) {
     return [(id<MTLDevice>)device recommendedMaxWorkingSetSize];
 }
 
-PrgResidency *prg_residency_request(PrgDevice *device, PrgBuffer *const *buffers, size_t count) {
+PrgResidency *prg_residency_create(PrgDevice *device, PrgBuffer *const *buffers, size_t count) {
     if (@available(macOS 15.0, *)) {
         MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
         desc.initialCapacity = count;
@@ -48,18 +48,44 @@ PrgResidency *prg_residency_request(PrgDevice *device, PrgBuffer *const *buffers
         if (set == nil) return NULL;
         for (size_t i = 0; i < count; ++i) [set addAllocation:(id<MTLAllocation>)buffers[i]];
         [set commit];
-        [set requestResidency];
         return (PrgResidency *)set;
     }
     return NULL;
 }
 
+void prg_residency_destroy(PrgResidency *set) {
+    [(id)set release];
+}
+
+PrgResidency *prg_residency_request(PrgDevice *device, PrgBuffer *const *buffers, size_t count) {
+    PrgResidency *set = prg_residency_create(device, buffers, count);
+    if (@available(macOS 15.0, *)) [(id<MTLResidencySet>)set requestResidency];
+    return set;
+}
+
 void prg_residency_end(PrgResidency *request) {
+    if (@available(macOS 15.0, *)) [(id<MTLResidencySet>)request endResidency];
+    prg_residency_destroy(request);
+}
+
+// On M5 Ultra an empty command buffer or requestResidency alone still
+// lets idle weights go cold. Submit a real blit scoped to this command
+// buffer. Its only write is to four private bytes outside the model.
+bool prg_residency_refresh(PrgQueue *queue, PrgResidency *set, PrgBuffer *scratch) {
     if (@available(macOS 15.0, *)) {
-        id<MTLResidencySet> set = (id<MTLResidencySet>)request;
-        [set endResidency];
-        [set release];
+        @autoreleasepool {
+            id<MTLCommandBuffer> cmd = [(id<MTLCommandQueue>)queue commandBuffer];
+            [cmd useResidencySet:(id<MTLResidencySet>)set];
+            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            if (blit == nil) return false;
+            [blit fillBuffer:(id<MTLBuffer>)scratch range:NSMakeRange(0, 4) value:0];
+            [blit endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            return cmd.status == MTLCommandBufferStatusCompleted;
+        }
     }
+    return false;
 }
 
 PrgQueue *prg_queue_create(PrgDevice *device) {

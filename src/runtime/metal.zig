@@ -121,6 +121,41 @@ pub const Residency = struct {
     }
 };
 
+/// A command-scoped residency set. Drop before destroying the buffers.
+/// The queue is unaffected between refreshes, including during inference.
+pub const IdleResidency = struct {
+    handle: *ffi.Residency,
+    scratch: Buffer,
+
+    pub fn init(gpa: std.mem.Allocator, device: *Device, groups: []const []const Buffer) ?IdleResidency {
+        var n: usize = 0;
+        for (groups) |group| n += group.len;
+        const handles = gpa.alloc(*ffi.Buffer, n) catch return null;
+        defer gpa.free(handles);
+        var i: usize = 0;
+        for (groups) |group| for (group) |b| {
+            std.debug.assert(b.device == device);
+            handles[i] = b.handle;
+            i += 1;
+        };
+        const set = ffi.prg_residency_create(device.handle, handles.ptr, n) orelse return null;
+        const scratch = device.createPrivateBuffer(4) catch {
+            ffi.prg_residency_destroy(set);
+            return null;
+        };
+        return .{ .handle = set, .scratch = scratch };
+    }
+
+    pub fn refresh(self: *const IdleResidency, queue: *Queue) bool {
+        return ffi.prg_residency_refresh(queue.handle, self.handle, self.scratch.handle);
+    }
+
+    pub fn deinit(self: *IdleResidency) void {
+        ffi.prg_residency_destroy(self.handle);
+        self.scratch.destroy();
+    }
+};
+
 /// The Metal device. Buffers carry a `*Device` back-pointer for memory
 /// accounting, so a `Device` value must stay pinned for as long as any buffer
 /// it allocated is alive — do not copy or relocate it (hold it via pointer).
@@ -932,6 +967,35 @@ test "heap-backed buffers and fences are usable runtime primitives" {
     var wait = try queue.beginCommandBuffer();
     wait.waitFence(fence);
     try wait.commitAndWait();
+}
+
+test "idle refresh preserves the contents and lifetimes of both groups" {
+    var device = Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var source = try device.createSharedBuffer(16);
+    defer source.destroy();
+    var private = try device.createPrivateBuffer(16);
+    defer private.destroy();
+    @memset(source.slice(u8), 0x5a);
+    try queue.copyBuffer(source, 0, private, 0, 16);
+    const before = device.memory.current;
+    {
+        var set = IdleResidency.init(std.testing.allocator, &device, &.{ &.{source}, &.{private} }) orelse return error.SkipZigTest;
+        defer set.deinit();
+        try std.testing.expectEqual(before + 4, device.memory.current);
+        try std.testing.expect(set.refresh(&queue));
+        try std.testing.expect(set.refresh(&queue));
+        try std.testing.expect(std.mem.allEqual(u8, source.slice(u8), 0x5a));
+    }
+    try std.testing.expectEqual(before, device.memory.current);
+    @memset(source.slice(u8), 0);
+    try queue.copyBuffer(private, 0, source, 0, 16);
+    try std.testing.expect(std.mem.allEqual(u8, source.slice(u8), 0x5a));
 }
 
 test "blit copy moves bytes through a private buffer" {

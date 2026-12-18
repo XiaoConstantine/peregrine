@@ -84,6 +84,10 @@ class Launcher(unittest.TestCase):
             ("--model qwen4 --prefix-cache-tokens 0", "positive"),
             ("--model qwen4 --max-context 2M", "--max-context"),
             ("--model qwen4 --qwen4-max-batch 129", "128"),
+            ("--model qwen4 --keep-warm 61m", "--keep-warm"),
+            ("--model qwen4 --keep-warm 1K", "--keep-warm"),
+            ("--model qwen35 --keep-warm 0", "does not apply"),
+            ("--model qwen35 --no-warm-on-type", "does not apply"),
             ("--model qwen4 --max-context 1K --max-new-tokens 2048", "cannot exceed"),
             ("--model qwen4 --mtp", "Qwen3.5"), ("--model qwen35 --dflash", "Qwen4"),
             ("--model qwen35 --qwen4-max-batch 2", "does not apply"),
@@ -153,15 +157,18 @@ class Launcher(unittest.TestCase):
         folder = self.snapshot()
         draft = self.snapshot("dflash")
         args = ["--dry-run", "--max-context", "128K", "--prefix-cache-tokens", "1M",
-                "--socket-timeout-s", "2m", "--dflash", "--port", "0"]
+                "--socket-timeout-s", "2m", "--dflash", "--port", "0", "--keep-warm", "1m"]
         cmd = self.cli("serve", "--model", "qwen4", *args)
         self.assertEqual(cmd, self.cli("serve", *args, command=ROOT / "scripts/run-qwen4"))
         argv = shlex.split(cmd.split("dry-run command: ")[1])
         self.assertEqual(argv[1:3], ["serve", str(folder)])
         for flag, expected in [("--dflash-dir", str(draft)), ("--max-total-tokens", "131072"),
                                ("--prefix-cache-tokens", "1048576"), ("--socket-timeout-s", "120"),
-                               ("--port", "0"), ("--max-new-tokens", "4096")]:
+                               ("--port", "0"), ("--keep-warm", "60"), ("--max-new-tokens", "4096")]:
             self.assertEqual(argv[argv.index(flag) + 1], expected)
+        off = self.cli("serve", str(folder), "--dry-run", "--keep-warm", "0", "--no-warm-on-type")
+        self.assertIn("--keep-warm 0", off)
+        self.assertIn("--no-warm-on-type", off)
         self.assertIn("dry-run command", self.cli("serve", str(folder), "--dry-run"))
         self.assertNotIn("dry-run command", self.cli("--setup-only", "--dry-run", command=ROOT / "scripts/run-qwen4"))
         self.assertIn("1 --batch 8 128", self.cli("bench", "--dry-run", "--batch", "8", "1", "128",
@@ -294,6 +301,13 @@ class Launcher(unittest.TestCase):
         _, args = json.loads(self.cli("pi", "--port", port, "--list-models", "peregrine-local"))
         self.assertEqual(args[-4:], ["--thinking", "off", "--list-models", "peregrine-local"])
         self.assertFalse((self.home / ".pi").exists())
+        config.update(keep_warm_seconds=0, warm_on_type=True)
+        self.assertIn("Typing hints on", self.cli("status", "--port", port))
+        config.update(keep_warm_seconds=60, warm_on_type=False)
+        self.assertIn("60s after requests", self.cli("status", "--port", port))
+        config.update(keep_warm_seconds="60s")
+        self.assertIn("Unexpected /status", self.cli("status", "--port", port, fails=True))
+        config.update(keep_warm_seconds=60)
         data["service"] = "other"
         self.assertIn("Unexpected /status", self.cli("pi", "--port", port, fails=True))
 

@@ -118,6 +118,10 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             out.options.max_active_connections = try nextInt(usize, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--qwen4-max-batch")) {
             out.options.qwen4_max_batch = try nextInt(usize, argv, &i, problem);
+        } else if (cli.eq(argv[i], "--keep-warm")) {
+            out.options.keep_warm_seconds = try nextInt(u32, argv, &i, problem);
+        } else if (cli.eq(argv[i], "--no-warm-on-type")) {
+            out.options.warm_on_type = false;
         } else if (std.mem.eql(u8, argv[i], "--socket-timeout-s")) {
             out.options.socket_timeout_seconds = try nextInt(u32, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--prewarm-prompt-file")) {
@@ -253,6 +257,12 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expectEqualStrings("/tmp/draft", (try parseServe(&(draft ++ .{"/tmp/draft"}))).options.dflash_dir.?);
     const batch = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--qwen4-max-batch" };
     try std.testing.expectEqual(@as(usize, 128), (try parseServe(&(batch ++ .{"128"}))).options.qwen4_max_batch);
+    const warm = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--keep-warm" };
+    try std.testing.expectEqual(@as(u32, 60), (try parseServe(&(warm ++ .{"1m"}))).options.keep_warm_seconds.?);
+    const off = (try parseServe(&(warm ++ .{ "0", "--no-warm-on-type" }))).options;
+    try std.testing.expect(off.keep_warm_seconds == 0 and !off.warm_on_type);
+    try std.testing.expectError(error.Usage, parseServe(&(warm ++ .{"61m"})));
+    try std.testing.expectError(error.BadNumber, parseServe(&(warm ++ .{"5k"})));
     for ([_][]const u8{ "0", "129" }) |width|
         try std.testing.expectError(error.Usage, parseServe(&(batch ++ .{width})));
 }

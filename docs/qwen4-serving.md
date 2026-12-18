@@ -40,8 +40,10 @@ NAX use the older Metal kernels and CPU lookup.
 On the native M5 Ultra path, Qwen4 and yev3 run a short prefill and one
 decode step before **Ready**. The server discards this state. The first
 user request starts with empty caches, counters and dashboard history.
-Use `--verbose` to see the warm-up time. After idle periods, Metal may
-need to bring weights back into its working set.
+Use `--verbose` to see the warm-up time. With GPU lookup the server also
+keeps the model warm between nearby turns. See [pauses between turns](cli.md#pauses-between-turns)
+to adjust the timer and chat typing hints. Once the window expires, Metal
+may have to bring the weights back into its working set.
 
 If prefill is unavailable or the Metal working set cannot hold the 18.12 GiB
 of required weights, `serve` skips the automatic Qwen4 or yev3 download and

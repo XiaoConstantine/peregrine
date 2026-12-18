@@ -38,8 +38,37 @@ if (text.querySelector("em") || !text.textContent.includes("<em>literal</em>")) 
 
 // Force length stops without spending thousands of tokens. Verify the actual
 // chat payloads and transcript, then restore the live endpoint for the UI test.
-const {max_new_tokens: maximum, max_total_tokens: context} = (await (await fetch("/status")).json()).settings
+const {max_new_tokens: maximum, max_total_tokens: context, warm_on_type: hints} = (await (await fetch("/status")).json()).settings
 const originalFetch = window.fetch, requests = []
+// This test view has no visible window. Simulate a foreground tab, use
+// native input events and inspect the real, same-origin hint response.
+const calls = []
+window.fetch = (url, options) => {
+  const response = originalFetch(url, options)
+  if (url === "/chat/warm") calls.push({options, response})
+  return response
+}
+try {
+  const box = find("#input")
+  box.focus()
+  Object.defineProperty(document, "hidden", {value: true, configurable: true})
+  document.execCommand("insertText", false, "hidden")
+  if (calls.length) throw Error("Background typing hint")
+  Object.defineProperty(document, "hidden", {value: false, configurable: true})
+  for (const part of ["draft", " only"]) document.execCommand("insertText", false, part)
+  if (box.value !== "hiddendraft only" || calls.length !== (hints ? 1 : 0)) throw Error("Typing hint count")
+  if (hints) {
+    const {options, response} = calls[0]
+    if (options.method !== "POST" || options.body != null || options.mode !== "same-origin" ||
+        options.credentials !== "omit" || options.referrerPolicy !== "no-referrer" ||
+        JSON.stringify(options.headers) !== '{"X-Peregrine-Warm":"1"}' || (await response).status !== 204)
+      throw Error("Expected an empty same-origin typing hint")
+  }
+  find("#fresh").click()
+} finally {
+  delete document.hidden
+  window.fetch = originalFetch
+}
 let full = false
 window.fetch = (url, options) => {
   if (url !== "/v1/chat/completions") return originalFetch(url, options)

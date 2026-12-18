@@ -147,6 +147,9 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
                    help="RAM cache (Qwen4 auto, 1 disables it, Qwen3.5 24K)")
     g = serve.add_argument_group("Qwen4 and yev3")
     g.add_argument("--qwen4-max-batch", type=number(1, 128), metavar="N", help="decode streams (auto up to 8)")
+    g.add_argument("--keep-warm", type=number(0, 3600, {"s": 1, "m": 60}), metavar="N",
+                   help="M5 Ultra idle window after a request (15s, 0 to 60m)")
+    g.add_argument("--no-warm-on-type", action="store_true", help="disable chat typing hints")
     g.add_argument("--prefix-cache-dir", type=Path, metavar="DIR", help="spill to a writable SSD directory (off)")
     g.add_argument("--prefix-cache-disk-gib", type=number(1, 2**32-1, {"g": 1}), metavar="N",
                    help="SSD quota when enabled (32G)")
@@ -282,6 +285,10 @@ def server_status(args):
                 s["max_total_tokens"], s["max_new_tokens"], s["batch_limit"], s["metal_bytes_at_start"],
                 data["uptime_seconds"], r["in_flight"], r["chat"], r["systemone"])):
             raise ValueError()
+        if "keep_warm_seconds" in s or "warm_on_type" in s:
+            seconds = s["keep_warm_seconds"]
+            if type(seconds) is not int or not 0 <= seconds <= 3600 or type(s["warm_on_type"]) is not bool:
+                raise ValueError()
         if "tokens" in data and not all(type(data["tokens"][k]) is int and data["tokens"][k] >= 0
                                         for k in ("chat_input", "chat_output", "systemone_input")):
             raise ValueError()
@@ -315,6 +322,8 @@ def status(args):
     print(f"  Model     {s['model']}")
     print(f"  Context   {s['max_total_tokens']:,} tokens   Output up to {s['max_new_tokens']:,}   Batch up to {s['batch_limit']}")
     print(f"  Metal     {s['metal_bytes_at_start']/2**30:.2f} GiB at startup   {s['lookup']} lookup   Draft {s['draft']}")
+    if s.get("keep_warm_seconds") or s.get("warm_on_type"):
+        print(f"  Warm      {s['keep_warm_seconds']}s after requests   Typing hints {'on' if s['warm_on_type'] else 'off'}")
     decisions = s.get("systemone", "off") != "off"
     extra = f"   {r['systemone']:,} System One" if decisions else ""
     print(f"  Requests  {r['in_flight']:,} active   {r['chat']:,} chat{extra}")
@@ -449,15 +458,19 @@ def flag(key):
 
 
 def serve_flags(name, args):
+    def supplied(value):
+        # Explicit zero disables the idle window and must reach the server.
+        return value is not None and value is not False
+
     q35 = name == "qwen35"
     agent = q35 if args.agent is None else args.agent
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
-    batching = ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib")
+    batching = ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
                "prewarm_request_file", "prefix_state_file", "no_prefix_state")
     for key in batching if q35 else prewarm:
-        if getattr(args, key):
+        if supplied(getattr(args, key)):
             raise setup.SetupError(f"{flag(key)} does not apply to {name}.")
     if args.prefix_cache_disk_gib and not args.prefix_cache_dir:
         raise setup.SetupError("--prefix-cache-disk-gib requires --prefix-cache-dir DIR.")
@@ -487,7 +500,7 @@ def serve_flags(name, args):
         flags.append("--agent-optimized")
     for key in common + batching + prewarm + ("verbose", "no_webui"):
         value = getattr(args, key)
-        if value:
+        if supplied(value):
             flags.append(flag(key))
             if value is not True:
                 flags.append(str(value.expanduser().absolute() if isinstance(value, Path) else value))

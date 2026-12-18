@@ -84,11 +84,24 @@ $("fresh").onclick = () => {
   resize();
   input.focus();
 };
+// One empty request when writing starts, then at most one every three
+// seconds of editing. No draft text, key data, credentials or referrer.
+let nextHint = 0;
+function warmOnType() {
+  const now = performance.now();
+  if (!server?.warm_on_type || !online || pending || document.hidden || !input.value || now < nextHint) return;
+  nextHint = now + 3000;
+  fetch("/chat/warm", {
+    method: "POST", headers: {"X-Peregrine-Warm": "1"}, mode: "same-origin",
+    credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
+  }).catch(() => {}); // Sending the message never depends on this hint.
+}
 for (const button of $("examples").children) {
   button.onclick = () => {
     input.value = button.dataset.prompt;
     resize();
     input.focus();
+    warmOnType();
   };
 }
 
@@ -157,7 +170,10 @@ $("generation").onsubmit = event => {
   update();
 };
 
-input.oninput = resize;
+input.oninput = event => {
+  resize();
+  if (event.isTrusted) warmOnType();
+};
 input.onkeydown = e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
