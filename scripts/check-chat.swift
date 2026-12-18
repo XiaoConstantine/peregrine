@@ -135,6 +135,8 @@ if (!find("#details[open]") || find("#endpoint").textContent !== location.origin
     !find("#values").textContent.includes(find("#model").textContent)) throw Error("Wrong dashboard server details")
 find("#details .close").click()
 if (find("script:not([src]), style, [style]")) throw Error("Unexpected inline script or style")
+if (pct(2048 / 532480) !== "<1%" || pct(.997) !== ">99%" || pct(0) !== "0%" || pct(1) !== "100%")
+  throw Error("Incorrect cache percentage near empty or full")
 const filter = find("#filter")
 function select(value) {
   filter.value = value

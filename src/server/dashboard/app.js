@@ -4,11 +4,18 @@ const isNum = v => typeof v === "number" && Number.isFinite(v);
 const dash = "–";
 const fmt = (v, digits = 1) => isNum(v) ? v.toFixed(digits) : dash;
 const fmtInt = v => isNum(v) ? v.toLocaleString() : dash;
-const pct = v => isNum(v) ? Math.round(100 * v) + "%" : dash;
 const time = ms => new Date(ms).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
 const modes = {mtp: "MTP", greedy: "Greedy", dflash: "DFlash2", speculative: "Local draft", systemone: "Scoring"};
 const apis = {chat: "Chat", responses: "Responses", messages: "Messages", systemone: "System One"};
 const failures = {client_disconnect: "Disconnected", validation: "Invalid", generation: "Failed", internal: "Internal error"};
+
+// A single 2,048-token entry can use less than 1% of the RAM budget.
+function pct(v) {
+  if (!isNum(v)) return dash;
+  if (v > 0 && v < .01) return "<1%";
+  if (v > .99 && v < 1) return ">99%";
+  return Math.round(100 * v) + "%";
+}
 
 function fmtMs(v) {
   if (!isNum(v)) return dash;
@@ -49,7 +56,7 @@ function showOverview(m, chats, decisions) {
   const r = m.recent, last = chats.at(-1), score = decisions.at(-1);
   const grid = $("hero-grid"), batch = m.batch;
   const avg = (value, unit = "") => value === dash ? "No samples yet" : "Avg. " + value + unit;
-  $("overview").textContent = last ? `Latest chat #${last.request_id}` :
+  $("overview").textContent = last ? `Latest generation #${last.request_id} · ${apis[last.api] || "Chat"}` :
     score ? `Latest decision #${score.request_id}` : "Live overview";
   if (!last && score) {
     grid.replaceChildren(
@@ -70,7 +77,7 @@ function showOverview(m, chats, decisions) {
         : metric("Prompt reused", pct(last?.prefix_hit_ratio), "", last ? avg(pct(r.prefix_hit_ratio_avg)) : "From prefix cache", "reuse"),
       batch
         ? metric("Active streams", fmtInt(batch.active_streams), "/ " + fmtInt(batch.limit),
-            last ? "Last chat peaked at " + last.batch_size : "Live decode batch", "streams")
+            last ? `Up to ${last.batch_size} during #${last.request_id}` : "Live decode batch", "streams")
         : metric("Tokens per step", fmt(last?.tokens_per_step, 2), "", avg(fmt(r.tokens_per_step, 2)), "tokens")
     );
   }
