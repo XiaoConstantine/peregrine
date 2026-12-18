@@ -1,0 +1,93 @@
+# System One decisions and yev3
+
+```sh
+./scripts/run-yev3
+```
+
+[yev3-35b-a3b](https://huggingface.co/choyiny/yev3-35b-a3b) is Qwen4-35B-A3B
+fine-tuned for decisions. Both models accept `POST /v1/systemone` with a
+shared `state` and named `questions`. The server scores the possible answers
+without generating text.
+
+| Question type | Answer |
+| --- | --- |
+| `noul` | Probability of yes |
+| `choice` | Most likely option, confidence and per-option probabilities |
+| `score` | Expected level and per-level probabilities |
+
+With yev3 the server uses yev's prompt and the temperatures in
+`calibration.json`. On DecideBench v2, yev3 scored 87.8% and stock Qwen4
+scored 79.8% on the same endpoint.
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{"state": {"ticket": "Charged twice for one order"},
+  "questions": {"team": {"type": "choice", "criteria": {"billing": null, "shipping": null}},
+                "urgent": {"type": "noul", "instructions": "Did the customer lose money?"}}}'
+```
+
+## Setup
+
+yev3 ships bf16 weights only. On first run the script sets up Qwen4 with
+`scripts/run-qwen4 --setup-only`, downloads the yev3 layers the fine-tune
+changed (about 21 GB), and swaps them, re-quantized to 4-bit, into a copy of
+the stock checkpoint at `~/.cache/peregrine/yev3-35b-a3b-4bit-aed2538`
+(about 31 GB). The conversion needs about 85 GB of free disk and installs
+`mlx` into `~/.cache/peregrine/venv`. Later runs serve that checkpoint
+directly, without the stock one, which you can delete from the Hugging Face
+cache to free 31 GB if you only serve yev3. Other flags go to
+`scripts/run-qwen4`.
+
+## Batching and reuse
+
+The server groups compatible questions and queued requests into idle GPU
+slots on M5 Ultra. Each keeps its own attention history, projection
+reductions, option order and calibration. The input token count always
+charges the state once and every question, including repeats.
+
+With spare memory, the server keeps up to 128 answers in RAM (up to 256 KiB
+of rendered text per answer). A hit requires the same rendered state,
+question, label IDs and temperature. Renaming a question can reuse its
+answer. Changing one question recomputes just that question. On M5 Ultra,
+the worker can also keep four short prefix states and one document state up
+to 24,576 tokens, including room for the question. It skips the document
+state when the SSD tier is active. These decision states stay separate from
+chat checkpoints. Use `--prefix-cache-tokens 1` to disable cross-request
+reuse. The server sizes these caches from memory left after reserving room
+for inference and chat snapshots.
+
+## Checking answers
+
+To check the endpoint, start a separate reference server with
+`PEREGRINE_QWEN4_CPU_LOOKUP=1`, `--qwen4-max-batch 1` and
+`--prefix-cache-tokens 1`. Run `scripts/check-systemone --record /tmp/answers.json`.
+Restart with the same model and normal options and run
+`scripts/check-systemone --reference /tmp/answers.json`. Add `--plain`
+to both checks for the stock model. Use `--port` to select a local port.
+
+## Measuring throughput
+
+For throughput, omit `--plain` for both models. Record a separate reference
+for each checkpoint on the serial server with
+`scripts/check-systemone --throughput fresh --record /tmp/tickets.json`.
+On a fresh server for **each** measurement, run one of the commands below.
+The test warms 16 tickets and times three rounds of 128 HTTP requests per
+mix, with 16 clients. It counts only byte-identical responses and fails on
+any error. `fresh` sends new tickets throughout. `reuse` varies the number
+drawn from the warm set.
+
+```sh
+scripts/check-systemone --throughput fresh --reference /tmp/tickets.json
+scripts/check-systemone --throughput reuse --reference /tmp/tickets.json
+```
+
+At `46e3530`, the [fresh ticket test](../scripts/check-systemone) used one
+three-way `choice` question per ticket on a 96 GiB M5 Ultra with a 64-core GPU.
+Both servers ran on localhost with `--max-total-tokens 32768` and a batch
+limit of eight. All 400 replies per model matched the serial reference.
+
+| Model | Fresh requests/s by round | Median requests/s |
+| --- | ---: | ---: |
+| Qwen4 | 21.83, 23.18, 23.28 | 23.18 |
+| yev3 | 25.21, 25.21, 25.45 | 25.21 |

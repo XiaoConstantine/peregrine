@@ -264,5 +264,5 @@ PEREGRINE_QWEN4_DIR="$CKPT" zig build test -Doptimize=ReleaseFast --summary all
 ```
 
 Set `PEREGRINE_QWEN4_PARITY` to a golden JSON file generated on the same
-GPU to include the mlx-lm parity suite. The [Qwen4 setup guide](../README.md#qwen4-35b-a3b)
+GPU to include the mlx-lm parity suite. The [Qwen4 setup guide](qwen4-serving.md#checks)
 describes how to generate one.
