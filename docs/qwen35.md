@@ -128,11 +128,9 @@ responses are post-validated after generation.
 
 ## Metrics Dashboard
 
-Peregrine ships an embedded, dependency-free metrics dashboard at
-`GET /dashboard`. Open `http://127.0.0.1:8080/dashboard` in a browser while the
-server is running. The page polls two JSON endpoints every second and renders
-summary cards, sparkline charts, and a recent-request table — no external
-assets, no npm build, no CDN.
+The [shared dashboard](cli.md#dashboard) at `GET /dashboard` shows summary
+cards, charts and a request table. It polls the snapshot every second and
+fetches history when requests finish. All assets are embedded in Peregrine.
 
 `GET /v1/metrics` returns a cumulative snapshot: request totals, token totals
 (prompt/generated/reuse/computed), recent averages (TTFT, decode tok/s, prefix

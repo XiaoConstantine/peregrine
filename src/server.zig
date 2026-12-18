@@ -26,6 +26,7 @@ const decode_loop = @import("server/decode_loop.zig");
 const errors = @import("server/errors.zig");
 const prefix_state_cache = @import("server/prefix_state_cache.zig");
 const prefix_persist = @import("server/prefix_persist.zig");
+const dashboard = @import("server/dashboard.zig");
 const metrics_mod = @import("server/metrics.zig");
 const stop_sequences = @import("stop_sequences.zig");
 const DeviceModel = model_mod.DeviceModel;
@@ -149,6 +150,24 @@ const Context = struct {
     decode_lock: Io.Mutex = .init,
     metrics: metrics_mod.MetricsState,
     trace_prefill: bool,
+
+    pub fn dashboardSnapshot(ctx: *Context) metrics_mod.Live {
+        var live: metrics_mod.Live = .{
+            .busy = true,
+            .config = .{
+                .max_cache_tokens = @intCast(ctx.prefix_cache.max_tokens),
+                .prefill_chunk_tokens = @intCast(ctx.prefill_chunk_tokens),
+                .prefill_chunk_group_size = @intCast(ctx.prefill_chunk_group_size),
+            },
+        };
+        if (ctx.decode_lock.tryLock()) {
+            defer ctx.decode_lock.unlock(ctx.io);
+            live.busy = false;
+            live.cache = prefixCacheSnapshot(ctx);
+            live.stats = prefixCacheCumulativeStats(ctx);
+        }
+        return live;
+    }
 };
 
 pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const u8, port: u16, options: Options) !void {
@@ -400,6 +419,7 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context) !void {
 
 fn serveGet(req: *http.Server.Request, ctx: *Context, path: []const u8) !void {
     if (try ctx.status.serveGet(ctx.request_gpa, req, path)) return;
+    if (try dashboard.serveGet(req, path, ctx.request_gpa, ctx)) return;
     if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/health")) {
         const body = if (ctx.status.settings.dashboard) health_get ++ ", /dashboard" ++ health_post else health_get ++ health_post;
         try req.respond(body, .{ .keep_alive = true, .extra_headers = &health_headers });
@@ -420,12 +440,6 @@ fn serveGet(req: *http.Server.Request, ctx: *Context, path: []const u8) !void {
         try req.respond(body, .{ .keep_alive = true, .extra_headers = &api_response.json_ct });
     } else if (std.mem.eql(u8, path, "/v1/prefix/status")) {
         try respondPrefixStatus(req, ctx);
-    } else if (std.mem.eql(u8, path, "/v1/metrics")) {
-        try respondMetrics(req, ctx);
-    } else if (std.mem.eql(u8, path, "/v1/metrics/history")) {
-        try respondMetricsHistory(req, ctx);
-    } else if (ctx.status.settings.dashboard and std.mem.eql(u8, path, "/dashboard")) {
-        try respondDashboard(req, ctx);
     } else if (std.mem.eql(u8, path, "/v1/chat/completions")) {
         try errors.respondUnsupportedOpenAIEndpoint(ctx.request_gpa, req);
     } else if (postRouteForPath(path) != null) {
@@ -601,81 +615,6 @@ fn respondPrefixStatusJson(req: *http.Server.Request, ctx: *Context, status: Pre
     try req.respond(out.items, .{ .keep_alive = true, .extra_headers = &api_response.json_ct });
 }
 
-fn respondMetrics(req: *http.Server.Request, ctx: *Context) !void {
-    // Cumulative counters and recent aggregates never need the decode lock.
-    const t = ctx.metrics.totals();
-    const r = ctx.metrics.recent();
-
-    // Try to acquire the decode lock for a live prefix-cache snapshot. If
-    // busy, return busy=true with null for unsafe live fields (mirrors the
-    // /v1/prefix/status pattern). Do NOT hold the history mutex while
-    // trying the decode lock — that would deadlock with the write path.
-    var cache_snap: ?metrics_mod.CacheSnapshot = null;
-    var cache_stats: ?metrics_mod.CumulativeCacheStats = null;
-    var busy = false;
-    if (ctx.decode_lock.tryLock()) {
-        cache_snap = prefixCacheSnapshot(ctx);
-        cache_stats = prefixCacheCumulativeStats(ctx);
-        ctx.decode_lock.unlock(ctx.io);
-    } else {
-        busy = true;
-    }
-
-    // History metadata (count + oldest/newest id) under the history lock.
-    var history_count: usize = 0;
-    var oldest_id: ?u64 = null;
-    var newest_id: ?u64 = null;
-    {
-        var buf: [metrics_mod.HISTORY_CAPACITY]metrics_mod.RequestMetricsRecord = undefined;
-        const n = ctx.metrics.snapshotHistory(&buf);
-        history_count = n;
-        if (n > 0) {
-            oldest_id = buf[0].request_id;
-            newest_id = buf[n - 1].request_id;
-        }
-    }
-
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(ctx.request_gpa);
-    try metrics_mod.renderMetricsSnapshot(
-        &out,
-        ctx.request_gpa,
-        t,
-        r,
-        cache_snap,
-        cache_stats,
-        busy,
-        .{
-            .max_cache_tokens = @intCast(ctx.prefix_cache.max_tokens),
-            .prefill_chunk_tokens = @intCast(ctx.prefill_chunk_tokens),
-            .prefill_chunk_group_size = @intCast(ctx.prefill_chunk_group_size),
-        },
-        history_count,
-        oldest_id,
-        newest_id,
-    );
-    try req.respond(out.items, .{ .keep_alive = true, .extra_headers = &api_response.json_ct });
-}
-
-fn respondMetricsHistory(req: *http.Server.Request, ctx: *Context) !void {
-    // Snapshot the ring under the history lock, then render after release.
-    var buf: [metrics_mod.HISTORY_CAPACITY]metrics_mod.RequestMetricsRecord = undefined;
-    const n = ctx.metrics.snapshotHistory(&buf);
-
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(ctx.request_gpa);
-    try metrics_mod.renderMetricsHistory(&out, ctx.request_gpa, buf[0..n]);
-    try req.respond(out.items, .{ .keep_alive = true, .extra_headers = &api_response.json_ct });
-}
-
-fn respondDashboard(req: *http.Server.Request, ctx: *Context) !void {
-    _ = ctx;
-    try req.respond(dashboard_html, .{
-        .keep_alive = true,
-        .extra_headers = &dashboard_headers,
-    });
-}
-
 /// Snapshot of live prefix-cache occupancy. Caller must hold the decode lock.
 fn prefixCacheSnapshot(ctx: *const Context) metrics_mod.CacheSnapshot {
     const cs = ctx.prefix_cache.stats();
@@ -705,12 +644,6 @@ fn prefixCacheCumulativeStats(ctx: *const Context) metrics_mod.CumulativeCacheSt
         .prefill_chunk_group_size = @intCast(ctx.prefill_chunk_group_size),
     };
 }
-
-const dashboard_headers = api_error.cors_headers ++ [_]http.Header{
-    .{ .name = "content-type", .value = "text/html; charset=utf-8" },
-};
-
-const dashboard_html = @embedFile("server/dashboard.html");
 
 const StartupPrewarmProgress = struct {
     label: []const u8,
@@ -914,7 +847,7 @@ fn generateWithStaticPrefixCache(
     var mreq = ctx.metrics.beginRequest(@intCast(out.len));
     const request_start_ns = monotonicNowNs();
     const cache_store_limit = prewarmStaticPromptTokenPrefixLocked(ctx, prompt_ids, static_prefix_prompt, callback) catch |e| {
-        mreq.finishError(metricsErrorKind(e));
+        mreq.finishError(metrics_mod.errorKind(e));
         return e;
     };
     return generateWithPrefixCacheLocked(ctx, prompt_ids, out, callback, cache_store_limit, stop_token_sequences, request_start_ns, &mreq);
@@ -959,7 +892,7 @@ fn generateWithPrefixCacheLocked(
     const metrics_ptr: ?*decode_loop.Metrics = &decode_metrics;
 
     const prefix_reuse = resolveReusablePrefix(ctx, prompt_ids, callback, cache_store_limit) catch |e| {
-        mreq.finishError(metricsErrorKind(e));
+        mreq.finishError(metrics_mod.errorKind(e));
         return e;
     };
     const local_capacity = requested - prefix_reuse.reuse_len;
@@ -967,15 +900,13 @@ fn generateWithPrefixCacheLocked(
     // cache-efficiency stats. A direct-fill computes the whole prompt into
     // the empty cache, so count it as fully computed even though reuse_len
     // == prompt_ids.len (the store records it as a future hit).
-    const computed_tokens = if (prefix_reuse.direct_fill_empty_cache)
-        prompt_ids.len
-    else
-        prompt_ids.len - prefix_reuse.reuse_len;
+    const reused_tokens = if (prefix_reuse.direct_fill_empty_cache) 0 else prefix_reuse.reuse_len;
+    const computed_tokens = prompt_ids.len - reused_tokens;
     ctx.prefix_cache.recordComputedTokens(computed_tokens);
     mreq.setPromptStats(
         @intCast(prompt_ids.len),
         @intCast(out.len),
-        @intCast(prefix_reuse.reuse_len),
+        @intCast(reused_tokens),
         @intCast(computed_tokens),
     );
     // On any error return after this point, record the request as failed.
@@ -985,12 +916,12 @@ fn generateWithPrefixCacheLocked(
     errdefer if (!mreq_finished) mreq.finishError(.generation);
     if (ctx.trace_prefill) {
         const hit_ratio = if (prompt_ids.len > 0)
-            @as(f64, @floatFromInt(prefix_reuse.reuse_len)) / @as(f64, @floatFromInt(prompt_ids.len))
+            @as(f64, @floatFromInt(reused_tokens)) / @as(f64, @floatFromInt(prompt_ids.len))
         else
             0;
         log.info(
             "trace: generate prompt_tokens={d} out_tokens={d} reuse_tokens={d} computed_tokens={d} prefix_hit_ratio={d:.3} local_capacity={d} direct_fill_empty_cache={}",
-            .{ prompt_ids.len, out.len, prefix_reuse.reuse_len, computed_tokens, hit_ratio, local_capacity, prefix_reuse.direct_fill_empty_cache },
+            .{ prompt_ids.len, out.len, reused_tokens, computed_tokens, hit_ratio, local_capacity, prefix_reuse.direct_fill_empty_cache },
         );
     }
 
@@ -1288,20 +1219,6 @@ fn logDecodeMetrics(
 fn elapsedMs(start_ns: u64, end_ns: u64) f64 {
     if (start_ns == 0 or end_ns <= start_ns) return 0;
     return msFromNs(end_ns - start_ns);
-}
-
-/// Map generation-path errors to metrics error categories. Validation-style
-/// errors (bad input) are distinguished from generation/runtime errors so the
-/// dashboard can separate "user sent a bad request" from "the engine broke".
-fn metricsErrorKind(e: anyerror) metrics_mod.ErrorKind {
-    return switch (e) {
-        error.EmptyPrompt, error.EmptyInput, error.SequenceTooLong, error.InvalidServerOptions => .validation,
-        // Transport-level disconnects during streaming are not generation
-        // failures — the model/runtime did not break, the client went away.
-        error.BrokenPipe, error.ConnectionResetByPeer, error.EndOfStream => .client_disconnect,
-        // Everything else reaching this point is a generation/runtime failure.
-        else => .generation,
-    };
 }
 
 /// Seed the MTP drafter's state from the target's normalized prompt hidden

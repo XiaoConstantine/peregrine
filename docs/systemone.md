@@ -9,6 +9,9 @@ fine-tuned for decisions. Both models accept `POST /v1/systemone` with a
 shared `state` and named `questions`. The server scores the possible answers
 without generating text.
 
+In the [dashboard](cli.md#dashboard), select **System One** under **Recent
+requests** to inspect decision latency, question counts and answer-cache hits.
+
 | Question type | Answer |
 | --- | --- |
 | `noul` | Probability of yes |

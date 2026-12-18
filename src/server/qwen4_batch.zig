@@ -4,6 +4,8 @@
 
 const std = @import("std");
 const Io = std.Io;
+const now = @import("../runtime/time.zig").monotonicNowNs;
+const metrics = @import("metrics.zig");
 const metal = @import("../runtime/metal.zig");
 const inventory = @import("../model/qwen4/inventory.zig");
 const qwen4 = @import("../model/qwen4/model.zig");
@@ -37,6 +39,20 @@ const PrefixCache = struct {
     disk: ?*Disk = null,
     entries: std.ArrayList(Entry) = .empty,
     tokens: usize = 0,
+    evictions: u64 = 0,
+
+    fn snapshot(self: *const PrefixCache) metrics.CacheSnapshot {
+        return .{
+            .cached_tokens = @intCast(self.tokens),
+            .max_cache_tokens = if (self.budget >= qwen4.snapshot_step) @intCast(self.budget) else 0,
+            .resident_entries = @intCast(self.entries.items.len),
+            .resident_tokens = @intCast(self.tokens),
+            .reserved_tokens = @intCast(self.tokens),
+            .pinned_entries = 0,
+            .cached_logits = false,
+            .evictions_total = self.evictions,
+        };
+    }
 
     const Entry = struct { ids: []u32, snap: qwen4.Snapshot };
 
@@ -129,6 +145,7 @@ const PrefixCache = struct {
             const victim = &self.entries.items[0];
             if (self.disk) |disk| try disk.evictRam(victim.ids, &victim.snap, progress);
             self.remove(gpa, 0);
+            self.evictions += 1;
         }
     }
 
@@ -482,6 +499,16 @@ const Generation = struct {
     sink: Sink,
     scheduler: ?*Engine = null,
     n: usize = 0,
+    accepted: u32 = 0,
+    attempted: u32 = 0,
+
+    // The verifier already has the counts on the host. Exclude the anchor
+    // and the guaranteed correction/bonus, and ignore non-neural proposals.
+    pub fn recordRound(g: *Generation, _: anytype, source: @import("../model/qwen4/spec.zig").Proposal, result: anytype, width: usize, _: u64, _: u64) void {
+        if (source != .dflash) return;
+        g.attempted += @intCast(width - 1);
+        g.accepted += @intCast(result.accepted - 1);
+    }
 
     pub fn yieldToBatch(self: *const Generation) bool {
         const engine = self.scheduler orelse return false;
@@ -517,6 +544,20 @@ pub const Request = struct {
     done: bool = false,
     failure: ?anyerror = null,
 
+    /// The worker owns these observations until close, except for the
+    /// enqueue and first receipt times, which belong to the connection.
+    queued_ns: u64 = 0,
+    started_ns: u64 = 0,
+    admitted_ns: u64 = 0,
+    first_ns: u64 = 0,
+    finished_ns: u64 = 0,
+    peak_batch: u32 = 0,
+    rounds: u32 = 0,
+    emitted: u32 = 0,
+    accepted: u32 = 0,
+    attempted: u32 = 0,
+    occupancy: metrics.CacheSnapshot = undefined,
+
     /// The connection thread owns the socket until this request retires.
     /// On Darwin, polling for reads also reports HUP for a write half-close.
     /// Watch only the write side so clients can still receive their response.
@@ -532,6 +573,7 @@ pub const Request = struct {
         if (self.out.len == 0 and self.decision == null) return error.EmptyInput;
         if (self.capacity() > std.math.maxInt(u32)) return error.SequenceTooLong;
         const e = self.engine;
+        self.queued_ns = now();
         e.mutex.lockUncancelable(e.io);
         defer e.mutex.unlock(e.io);
         if (e.tail) |tail| tail.next = self else e.head = self;
@@ -547,21 +589,22 @@ pub const Request = struct {
         return self.ids.len + self.out.len;
     }
 
+    fn waitForOutput(self: *Request, n: usize) !usize {
+        const e = self.engine;
+        e.mutex.lockUncancelable(e.io);
+        defer e.mutex.unlock(e.io);
+        while (n == self.produced and !self.done) self.changed.waitUncancelable(e.io, &e.mutex);
+        if (n == self.produced) if (self.failure) |err| return err;
+        return self.produced;
+    }
+
     /// The connection can fall behind (for example, during a socket write).
     /// Replay each prefix in order so text stops and SSE chunks stay identical.
     pub fn consume(self: *Request, sink: Sink) !usize {
-        const e = self.engine;
         var n: usize = 0;
-        while (true) {
-            e.mutex.lockUncancelable(e.io);
-            while (n == self.produced and !self.done) self.changed.waitUncancelable(e.io, &e.mutex);
-            const end = self.produced;
-            const failure = self.failure;
-            e.mutex.unlock(e.io);
-            if (n == end) {
-                if (failure) |err| return err;
-                return n;
-            }
+        var end = try self.waitForOutput(0);
+        if (end != 0) self.first_ns = now();
+        while (n != end) : (end = try self.waitForOutput(n)) {
             while (n < end) {
                 // A JSON response may go thousands of tokens without a write.
                 if (n % 16 == 0) try self.checkConnection();
@@ -573,6 +616,7 @@ pub const Request = struct {
                 }
             }
         }
+        return n;
     }
 
     /// Also runs on a disconnected client. A command already in flight must
@@ -590,6 +634,16 @@ pub const Request = struct {
         e.mutex.lockUncancelable(e.io);
         defer e.mutex.unlock(e.io);
         self.cached = cached;
+        self.admitted_ns = now();
+        e.publishCache();
+        if (self.decision == null) {
+            self.peak_batch = 1;
+            e.view.active_streams += 1;
+            const stats = &e.view.stats;
+            if (cached != 0) stats.hits += 1 else stats.misses += 1;
+            stats.hit_tokens += cached;
+            stats.computed_tokens += self.ids.len - cached;
+        }
         self.changed.signal(e.io);
     }
 
@@ -601,6 +655,11 @@ pub const Request = struct {
     }
 
     fn finishLocked(self: *Request, failure: ?anyerror) void {
+        const e = self.engine;
+        self.finished_ns = now();
+        if (self.cached != null and self.decision == null) e.view.active_streams -= 1;
+        e.publishCache();
+        self.occupancy = e.view.cache;
         self.failure = failure;
         self.done = true;
         self.changed.signal(self.engine.io);
@@ -648,6 +707,8 @@ const Slot = struct {
             if (!e.queued() or e.limit() == 1) {
                 self.job.admit(self.seq.cached);
                 const stats = try e.spec.?.generate(&e.pools, &self.seq.state, self.job.ids, self.gen.out.len, &self.gen);
+                self.job.rounds = @intCast(stats.rounds);
+                self.job.emitted = @intCast(stats.emitted);
                 std.log.scoped(.peregrine_serve).info("Qwen4 DFlash2 rounds={d} verified_rows={d} emitted_after_seed={d} prompt_rounds={d} prompt_emitted={d} resume={any} repeat_rounds={d} repeat_emitted={d}", .{ stats.rounds, stats.rows, stats.emitted, stats.prompt_rounds, stats.prompt_emitted, stats.next_anchor != null, stats.repeat_rounds, stats.repeat_emitted });
                 self.seq.last = stats.next_anchor orelse {
                     self.closed = true;
@@ -689,6 +750,8 @@ const Slot = struct {
     }
 
     fn release(self: *Slot) void {
+        self.job.accepted = self.gen.accepted;
+        self.job.attempted = self.gen.attempted;
         if (self.stream) |*stream| {
             std.debug.assert(stream.pending == 0);
             stream.deinit();
@@ -949,7 +1012,7 @@ const DecisionStates = struct {
         self.streak = 0;
     }
 
-    fn shared(self: *DecisionStates, e: *Engine, jobs: []const *Request, width: usize, scratch: *metal.ScratchPool, progress: Admission) !?*const Header {
+    fn shared(self: *DecisionStates, e: *Engine, jobs: []const *Request, width: usize, scratch: *metal.ScratchPool, progress: Admission, fresh: *bool) !?*const Header {
         if (self.limit == 0) return null;
         if (e.cache.disk) |disk| if (disk.parked.items.len != 0) return null;
         const first = jobs[0].decision.?;
@@ -1006,8 +1069,27 @@ const DecisionStates = struct {
         entry.* = .{ .state = state, .rows = rows, .ids = undefined };
         @memcpy(entry.*.?.ids[0..n], ids[0..n]);
         self.next = (self.next + 1) % self.limit;
+        fresh.* = true;
         return &entry.*.?;
     }
+};
+
+/// Last published counters, owned by the worker. Polling threads only
+/// copy this value under the existing queue mutex.
+pub const View = struct {
+    cache: metrics.CacheSnapshot,
+    active_streams: u32 = 0,
+    disk_bytes: u64 = 0,
+    parked_entries: usize = 0,
+    stats: metrics.CumulativeCacheStats = .{
+        .hits = 0,
+        .misses = 0,
+        .hit_tokens = 0,
+        .computed_tokens = 0,
+        .evictions = 0,
+        .prefill_chunk_tokens = qwen4.snapshot_step,
+        .prefill_chunk_group_size = 1,
+    },
 };
 
 pub const Engine = struct {
@@ -1017,6 +1099,7 @@ pub const Engine = struct {
     queue: *metal.Queue,
     model: *const qwen4.Model,
     cache: PrefixCache,
+    view: View,
     spec: ?*Spec = null,
     decision_states: DecisionStates = .{},
     batch_limit: usize,
@@ -1031,15 +1114,32 @@ pub const Engine = struct {
 
     pub fn init(io: Io, gpa: std.mem.Allocator, device: *metal.Device, queue: *metal.Queue, model: *const qwen4.Model, budget: usize, batch_limit: usize) Engine {
         std.debug.assert(batch_limit >= 1 and batch_limit <= qwen4.max_batch);
+        const cache: PrefixCache = .{ .budget = budget };
         return .{
             .io = io,
             .gpa = gpa,
             .device = device,
             .queue = queue,
             .model = model,
-            .cache = .{ .budget = budget },
+            .cache = cache,
+            .view = .{ .cache = cache.snapshot() },
             .batch_limit = batch_limit,
         };
+    }
+
+    fn publishCache(self: *Engine) void {
+        self.view.cache = self.cache.snapshot();
+        self.view.stats.evictions = self.cache.evictions;
+        if (self.cache.disk) |d| {
+            self.view.disk_bytes = d.used;
+            self.view.parked_entries = d.parked.items.len;
+        }
+    }
+
+    pub fn snapshot(self: *Engine) View {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.view;
     }
 
     /// Only memory left after sizing chat, scratch and the answer cache.
@@ -1107,6 +1207,7 @@ pub const Engine = struct {
         }
         self.head = job.next;
         if (self.head == null) self.tail = null;
+        job.started_ns = now();
         return job;
     }
 
@@ -1128,6 +1229,7 @@ pub const Engine = struct {
             if (self.device.memory.current + qwen4.Model.batchBytes(capacity, n + 1) > self.device.recommendedWorkingSet()) break;
             self.head = next.next;
             if (self.head == null) self.tail = null;
+            next.started_ns = now();
             jobs[n] = next;
             tokens += next.ids.len;
             n += 1;
@@ -1237,19 +1339,21 @@ pub const Engine = struct {
             if (self.device.memory.current + qwen4.Model.batchBytes(capacity, width) > self.device.recommendedWorkingSet()) break;
             self.head = next.next;
             if (self.head == null) self.tail = null;
+            next.started_ns = now();
             jobs[count] = next;
         }
         return count;
     }
 
-    fn scoreDecisions(self: *Engine, jobs: []const *Request, scratch: *metal.ScratchPool, steps: *metal.ScratchPool, progress: Admission) !void {
+    fn scoreDecisions(self: *Engine, jobs: []const *Request, scratch: *metal.ScratchPool, steps: *metal.ScratchPool, progress: Admission) !u32 {
         var states: [qwen4.max_segments]qwen4.State = undefined;
         var inputs: [qwen4.max_segments][2 * qwen4.max_segment + 1]u32 = undefined;
         const first = jobs[0].decision.?;
         const row_limit = self.model.segmentLimit(first.prefix.len);
         var width: usize = 0;
         for (jobs) |job| width += job.decision.?.suffixes.len;
-        const cached = try self.decision_states.shared(self, jobs, width, scratch, progress);
+        var fresh = false;
+        const cached = try self.decision_states.shared(self, jobs, width, scratch, progress, &fresh);
         const skip = if (cached) |h| h.state.pos else 0;
         const complete = skip == first.prefix.len;
         var total: usize = 0;
@@ -1308,6 +1412,8 @@ pub const Engine = struct {
             try self.model.prefillSegments(self.device, self.queue, scratch, prompts[0..width], progress);
         }
         try self.model.score(self.device, self.queue, steps, scores[0..width]);
+        // Don't count a header built during this group as a cache hit.
+        return if (fresh) 0 else skip;
     }
 
     fn admitDecisions(self: *Engine, admission: Admission, scratch: *metal.ScratchPool, steps: *metal.ScratchPool, first: *Request) bool {
@@ -1317,7 +1423,7 @@ pub const Engine = struct {
         if (count == 0) return false;
         var joint = admission;
         joint.joint = count > 1;
-        self.scoreDecisions(jobs[0..count], scratch, steps, joint) catch |err| {
+        const reused = self.scoreDecisions(jobs[0..count], scratch, steps, joint) catch |err| {
             scratch.deinit();
             steps.deinit();
             if (count > 1) self.putBack(jobs[1..count]);
@@ -1334,7 +1440,7 @@ pub const Engine = struct {
                 job.finish(err);
                 continue;
             };
-            job.admit(0);
+            job.admit(reused);
             job.finish(null);
         }
         return true;
@@ -1348,6 +1454,14 @@ pub const Engine = struct {
         };
         const slot = &entry.*.?;
         slot.activate(rounds) catch |err| slot.fail(err);
+        // Concurrency can only grow on admission. Avoid scanning or
+        // counting on every token, including when a speculative job joins.
+        if (!slot.closed and self.view.active_streams > 1) {
+            for (rounds.active) |*other| {
+                const s = if (other.*) |*live| live else continue;
+                if (!s.closed) s.job.peak_batch = @max(s.job.peak_batch, self.view.active_streams);
+            }
+        }
         return !slot.closed;
     }
 
@@ -1463,6 +1577,16 @@ pub const Engine = struct {
         return flight;
     }
 };
+
+test "DFlash2 counters exclude local proposals, anchors and bonus tokens" {
+    var g: Generation = .{ .out = &.{}, .stop_tokens = &.{}, .sink = undefined };
+    g.recordRound(null, .prompt, .{ .accepted = 7 }, 8, 0, 0);
+    g.recordRound(null, .repeat, .{ .accepted = 3 }, 4, 0, 0);
+    g.recordRound(null, .dflash, .{ .accepted = 1 }, 2, 0, 0);
+    g.recordRound(null, .dflash, .{ .accepted = 4 }, 6, 0, 0);
+    try std.testing.expectEqual(3, g.accepted);
+    try std.testing.expectEqual(6, g.attempted);
+}
 
 test "wide prompt admission bounds deferrals by both request count and cumulative tokens" {
     var group: ShortGroup = .{};
@@ -1719,6 +1843,7 @@ fn checkShortAdmission(model: *const qwen4.Model, device: *metal.Device, queue: 
         try std.testing.expectEqual(@as(?bool, false), engine.admitShort(job, &rounds, &scratch));
         try std.testing.expect(rounds.pending == null);
         const end = @min(i + qwen4.max_prompts, requests.len);
+        try std.testing.expectEqual(end, engine.snapshot().active_streams);
         for (requests[i..end]) |r| try std.testing.expect(r.cached == 0 and r.produced == 0);
         rounds.step();
         try std.testing.expect(rounds.pending != null);
@@ -1726,8 +1851,11 @@ fn checkShortAdmission(model: *const qwen4.Model, device: *metal.Device, queue: 
     try std.testing.expect(engine.head == null and engine.tail == null);
     for (0..replies[0].len) |_| rounds.step();
     try std.testing.expect(!rounds.hasStreams() and rounds.pending == null);
+    try std.testing.expectEqual(0, engine.snapshot().active_streams);
+    try std.testing.expectEqual(requests.len, engine.snapshot().stats.misses);
     for (&requests) |*job| {
         try std.testing.expect(job.done and job.failure == null);
+        try std.testing.expectEqual(requests.len, job.peak_batch);
         var state = try model.initState(device, @intCast(job.ids.len + job.out.len));
         defer state.deinit();
         try model.prefill(device, queue, &state, job.ids);

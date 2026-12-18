@@ -15,6 +15,7 @@ async function waitFor(ready, problem) {
 await waitFor(() => find("#signal.online"), "Waiting for /status")
 find("#server").click()
 if (find("#endpoint").textContent !== location.origin + "/v1") throw Error("Wrong API endpoint")
+if (find("#dashboard").hidden || find("#dashboard").href !== location.origin + "/dashboard") throw Error("Missing dashboard link")
 find("#details .close").click()
 
 // An event can split in the middle of a UTF-8 character. Require a final
@@ -118,11 +119,40 @@ for (let i = 0; i < 2; i++) {
 return "PASS WebKit chat, reply limits, continue, streaming, stop, new chat, send and retry"
 """#
 
+let dashboard = #"""
+const find = selector => document.querySelector(selector)
+const end = Date.now() + 15000
+while (!find("#status.idle, #status.busy")) {
+  if (Date.now() > end) throw Error("Dashboard failed to render")
+  await new Promise(resolve => setTimeout(resolve, 50))
+}
+if (!find(".chart-svg circle") || !find("#req-body tr:nth-child(2)")) throw Error("Missing charts or requests")
+if (document.documentElement.scrollWidth > innerWidth) throw Error("Dashboard overflows mobile screen")
+const filter = find("#filter")
+function select(value) {
+  filter.value = value
+  filter.dispatchEvent(new Event("change"))
+  find("#req-body button").click()
+  if (!find("#detail[open]") || !find("#breakdown").textContent.includes("Input tokens")) throw Error("Missing details")
+  find("#detail button").click()
+}
+select("chat")
+if (!filter.querySelector('[value="systemone"]').hidden) {
+  select("systemone")
+  if (!find("#breakdown").textContent.includes("Questions") || find("#breakdown").textContent.includes("Decode")) throw Error("Wrong decision metrics")
+}
+return "PASS WebKit dashboard, charts, request filters and details"
+"""#
+
 final class Check: NSObject, WKNavigationDelegate {
     func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
-        view.callAsyncJavaScript(checks, arguments: [:], in: nil, in: .page) { result in
+        let onDashboard = view.url?.path == "/dashboard"
+        view.callAsyncJavaScript(onDashboard ? dashboard : checks, arguments: [:], in: nil, in: .page) { result in
             switch result {
-            case .success(let message): print(message); exit(0)
+            case .success(let message):
+                print(message)
+                if onDashboard { exit(0) }
+                view.load(URLRequest(url: URL(string: "/dashboard", relativeTo: view.url)!.absoluteURL))
             case .failure(let error): print("WebKit failed", error); exit(1)
             }
         }

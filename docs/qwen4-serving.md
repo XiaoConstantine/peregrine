@@ -93,7 +93,8 @@ pinned draft, validation commands and limits.
 ## Checks
 
 From another terminal, run `./scripts/check-server` to check the chat page,
-API and status. Run `./scripts/check-qwen4-batching` with the server's
+API, [dashboard](cli.md#dashboard) metrics and status. Run
+`./scripts/check-qwen4-batching` with the server's
 default settings to compare simultaneous JSON and streaming responses with
 isolated runs. Use `--serial` for the CPU lookup path. On a wide server
 use `--wide` for disconnects during a burst or `--burst "$MODEL"` to time

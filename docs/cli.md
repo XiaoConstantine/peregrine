@@ -51,6 +51,8 @@ requires one. The server has no authentication. Keep the default
   Clearing the page leaves server-side prefix caches intact.
 - `./peregrine status` prints live limits, memory at startup and request
   and token counts. Use `--json` for scripts. Pass the same `--port` as the server.
+- Open the [dashboard](#dashboard) from the **Ready** summary, `./peregrine status`
+  or the model menu in Chat.
 - **Ctrl+C** in the server terminal stops the process. Restart it to change
   the model or pick up a new build.
 
@@ -102,17 +104,48 @@ the native defaults shown by `zig-out/bin/peregrine serve --help`. Use
 | Insufficient GPU memory | Lower `--max-context` or `--qwen4-max-batch`. Check [GPU requirements](qwen4-serving.md#m5-ultra-kernels). |
 | Need launch details | Add `--verbose` to `serve`. Include `./peregrine --version` and `./peregrine doctor` when reporting an issue. |
 
+## Dashboard
+
+Open [Dashboard](http://127.0.0.1:8080/dashboard) on the server's port.
+Select a request to see its timings, token counts and cache occupancy.
+Filter the table by chat, System One or failures.
+
+| GET | Returns |
+| --- | --- |
+| `/dashboard` | Live charts and recent requests |
+| `/metrics` | Plain-text Prometheus counters and gauges |
+| `/v1/metrics` | JSON totals since startup, recent averages and prefix cache usage |
+| `/v1/metrics/history` | The last 256 completed requests as JSON, oldest completion first |
+
+The history lives in memory and resets on restart. It stores counts, timings
+and fixed categories. It never stores prompts, replies, questions or answers.
+The charts and averages exclude failed requests. Concurrent requests can
+finish in a different order from their IDs.
+
+On Qwen4 and yev3, time to first token includes queueing and prefill. Decode
+speed measures one stream during decode. `batch.active_streams` is live and
+`batch_size` is the peak number of overlapping decode streams for a request.
+The chat prefix counters include restores from RAM and SSD. DFlash2 acceptance
+counts retained neural proposals divided by proposed draft tokens, excluding
+the guaranteed target token and local prompt or repetition proposals.
+
+System One records latency, questions and cached answers. Its input count
+includes the shared state once. A full answer-cache hit has zero computed tokens.
+Decisions generate no tokens, so their first-token and decode rates are `null`
+and they do not affect chat averages or chat cache hit rates.
+
 ## HTTP checks
 
 `GET /ready` returns `{"ready":true}` after startup. `/status` returns JSON
-settings and request counters. `/metrics` exposes Prometheus counters and
-gauges. Token totals include completed generations and count cached input
+settings and request counters. Token totals include completed generations and count cached input
 tokens. `/health` remains a plain-text probe. Browsers requesting HTML at
 `/` get `/chat`. Other root requests still return health text.
-`--no-webui` turns off chat pages and the Qwen3.5 dashboard.
+`--no-webui` turns off chat pages and the dashboard. The JSON and Prometheus
+endpoints remain available.
 
 To test a running local build, run `./scripts/check-server --port 8080`
-from its checkout. It sends two short prompts and compares JSON with
-streaming output. Add `--no-webui` when testing an API-only launch.
+from its checkout. It compares JSON with streaming output, checks the
+metrics history and sends two decisions on Qwen4 and yev3. Add `--no-webui`
+when testing an API-only launch.
 For a browser check on macOS, add `--browser`. This uses Swift and WebKit
-to test streaming, Stop, New chat, Send and Retry in a private view.
+to test chat, dashboard charts, filters and request details in a private view.

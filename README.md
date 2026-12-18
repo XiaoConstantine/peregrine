@@ -16,8 +16,9 @@ cd peregrine
 
 The first run installs Zig 0.16.0 and the Metal compiler if needed, builds
 Peregrine and downloads the model. Wait for **Ready**, then open
-[Chat](http://127.0.0.1:8080/chat). Chat allows up to 4,096 tokens per reply
-by default. Press **Ctrl+C** in the terminal to stop.
+[Chat](http://127.0.0.1:8080/chat) or the [Dashboard](http://127.0.0.1:8080/dashboard).
+Chat allows up to 4,096 tokens per reply by default. Press **Ctrl+C** in the
+terminal to stop.
 
 | Model | Launch command | First run |
 | --- | --- | --- |
@@ -97,9 +98,10 @@ curl -sS http://127.0.0.1:8080/v1/systemone \
 
 | Available on | GET | POST |
 | --- | --- | --- |
-| All models | `/chat`, `/health`, `/ready`, `/status`, `/metrics`, `/v1/models`, `/v1/models/{id}` | `/v1/chat/completions` (JSON or SSE) |
+| All models | `/chat`, `/health`, `/ready`, `/status`, `/v1/models`, `/v1/models/{id}` | `/v1/chat/completions` (JSON or SSE) |
+| [All models · metrics](docs/cli.md#dashboard) | `/dashboard`, `/metrics` (Prometheus), `/v1/metrics` and `/v1/metrics/history` (JSON) | — |
 | Qwen4 and yev3 | — | `/v1/systemone` |
-| Qwen3.5 | `/v1/me`, `/v1/prefix/status`, `/dashboard`, `/v1/metrics`, `/v1/metrics/history` | `/v1/prefix/warmup` |
+| Qwen3.5 | `/v1/me`, `/v1/prefix/status` | `/v1/prefix/warmup` |
 
 ## Development
 

@@ -29,6 +29,9 @@ const DecisionCache = @import("decision_cache.zig");
 
 const batch = @import("qwen4_batch.zig");
 const Status = @import("status.zig");
+const dashboard = @import("dashboard.zig");
+const metrics_mod = @import("metrics.zig");
+const ms = @import("../runtime/time.zig").msFromNs;
 const Disk = @import("qwen4_disk.zig");
 const Spec = @import("../model/qwen4/spec.zig").Spec;
 pub const Sink = batch.Sink;
@@ -39,7 +42,8 @@ const log = std.log.scoped(.peregrine_serve);
 pub const max_context_tokens = inventory.max_context_tokens;
 pub const default_context_tokens = 128 * 1024;
 pub const default_batch = 8;
-const health_body = "peregrine ok (qwen4-35b-a3b) - GET /health, /v1/models, /v1/models/{id}; POST /v1/chat/completions, /v1/systemone\n";
+const health_get = "peregrine ok (qwen4-35b-a3b) - GET /health, /v1/models, /v1/models/{id}, /v1/metrics, /v1/metrics/history";
+const health_post = "; POST /v1/chat/completions, /v1/systemone\n";
 const health_headers = api_error.cors_headers ++ [_]http.Header{
     .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
     .{ .name = "vary", .value = "Accept" },
@@ -75,6 +79,7 @@ pub const Options = struct {
 
 const Context = struct {
     status: Status = undefined, // initialized before accepting clients
+    metrics: metrics_mod.MetricsState,
     io: Io,
     gpa: std.mem.Allocator,
     engine: batch.Engine,
@@ -91,6 +96,28 @@ const Context = struct {
 
     fn caps(self: *const Context) errors.TokenCaps {
         return .{ .default_new = self.options.default_new_tokens, .max_new_cap = self.options.max_new_tokens, .max_total = self.options.max_total_tokens };
+    }
+
+    pub fn dashboardSnapshot(self: *Context) metrics_mod.Live {
+        const v = self.engine.snapshot();
+        return .{
+            .busy = self.status.active.load(.monotonic) != 0,
+            .cache = v.cache,
+            .stats = v.stats,
+            .config = .{
+                .max_cache_tokens = v.cache.max_cache_tokens,
+                .prefill_chunk_tokens = v.stats.prefill_chunk_tokens,
+                .prefill_chunk_group_size = v.stats.prefill_chunk_group_size,
+            },
+            .qwen4 = .{
+                .active_streams = v.active_streams,
+                .batch_limit = self.status.settings.batch_limit,
+                .dflash_enabled = self.engine.spec != null,
+                .disk_bytes = v.disk_bytes,
+                .disk_limit_bytes = self.status.settings.prefix_cache_disk_bytes,
+                .parked_entries = v.parked_entries,
+            },
+        };
     }
 };
 
@@ -271,6 +298,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     });
     var ctx: Context = .{
         .io = io,
+        .metrics = metrics_mod.MetricsState.init(io),
         .gpa = std.heap.smp_allocator,
         .engine = batch.Engine.init(io, std.heap.smp_allocator, &device, &queue, &model, budget, batch_limit),
         .tok = &tok,
@@ -322,6 +350,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     const name: []const u8 = if (!calibrated) "Qwen4-35B-A3B (4-bit)" else if (std.mem.startsWith(u8, std.fs.path.basename(model_dir), "yev3")) "yev3-35B-A3B (4-bit)" else "Qwen4 (yev calibration)";
     ctx.status = try Status.start(listener, .{
         .webui = options.webui,
+        .dashboard = options.webui,
         .model = api_response.served.id,
         .name = name,
         .max_total_tokens = options.max_total_tokens,
@@ -386,8 +415,10 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
     const model_prefix = "/v1/models/";
     if (req.head.method == .GET) {
         if (try ctx.status.serveGet(gpa, req, path)) return;
+        if (try dashboard.serveGet(req, path, gpa, ctx)) return;
         if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/health")) {
-            return req.respond(health_body, .{ .keep_alive = true, .extra_headers = &health_headers });
+            const health = if (ctx.status.settings.dashboard) health_get ++ ", /dashboard" ++ health_post else health_get ++ health_post;
+            return req.respond(health, .{ .keep_alive = true, .extra_headers = &health_headers });
         }
         const body = if (std.mem.eql(u8, path, "/v1/models"))
             try api_response.buildModelListResponse(gpa, ctx.options.max_total_tokens)
@@ -422,27 +453,34 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
     defer gpa.free(body);
     ctx.status.begin(decision);
     defer ctx.status.end();
+    var metric = ctx.metrics.beginRequest(0);
+    defer {
+        const failure = metric.record.error_kind;
+        if (failure == .none) metric.finish() else metric.finishError(failure);
+    }
     if (decision) {
+        metric.setMode(.systemone);
         var request = systemone.parse(gpa, body, api_response.isServedModelId, ctx.specials, ctx.decision_format) catch |e| {
+            metric.record.error_kind = .validation;
             return errors.respondRequestError(gpa, req, ctx.caps(), e);
         };
         defer request.deinit();
-        return decide(req, ctx, &request, socket) catch |e| switch (e) {
-            error.WriteFailed, error.ConnectionResetByPeer => return e,
-            else => {
-                // The response names only a class of error.
-                log.warn("/v1/systemone failed: {s}", .{@errorName(e)});
-                return errors.respondGenError(gpa, req, ctx.caps(), e);
-            },
+        return decide(req, ctx, &request, socket, &metric) catch |e| {
+            metric.record.error_kind = metrics_mod.errorKind(e);
+            if (e == error.WriteFailed or e == error.ConnectionResetByPeer) return e;
+            log.warn("/v1/systemone failed: {s}", .{@errorName(e)});
+            return errors.respondGenError(gpa, req, ctx.caps(), e);
         };
     }
     const params = api_request.parseQwen4ChatParams(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens) catch |e| {
+        metric.record.error_kind = .validation;
         return errors.respondRequestError(gpa, req, ctx.caps(), e);
     };
     defer params.deinit(gpa);
-    chat(req, ctx, &params, socket) catch |e| switch (e) {
-        error.WriteFailed, error.ConnectionResetByPeer => return e,
-        else => return errors.respondGenError(gpa, req, ctx.caps(), e),
+    chat(req, ctx, &params, socket, &metric) catch |e| {
+        metric.record.error_kind = metrics_mod.errorKind(e);
+        if (e == error.WriteFailed or e == error.ConnectionResetByPeer) return e;
+        return errors.respondGenError(gpa, req, ctx.caps(), e);
     };
 }
 
@@ -662,11 +700,53 @@ const Output = struct {
     }
 };
 
-fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.ChatParams, socket: std.posix.fd_t) !void {
+/// Called on the connection after the worker retires the job. Decode time
+/// covers the worker's decode interval, TTFT includes setup and queueing.
+fn recordJob(metric: *metrics_mod.Request, job: *const batch.Request, consumed: usize) void {
+    if (!job.done) return; // rejected before enqueue
+    const r = &metric.record;
+    metric.setCacheSnapshot(job.occupancy);
+    r.setup_ms = ms(job.queued_ns -| r.started_mono_ns);
+    const start = if (job.started_ns != 0) job.started_ns else job.finished_ns;
+    r.queue_ms = ms(start -| job.queued_ns);
+    r.prefill_ms = ms(job.admitted_ns -| start);
+    if (job.decision != null) return;
+
+    // An interrupted prefill has no known usage. A text stop can leave
+    // the worker ahead of the connection, so count the consumed prefix.
+    const cached = job.cached orelse return;
+    const n: u32 = @intCast(consumed);
+    r.prompt_tokens = @intCast(job.ids.len);
+    r.reuse_tokens = cached;
+    r.computed_tokens = r.prompt_tokens - cached;
+    r.generated_tokens = n;
+    r.batch_size = job.peak_batch;
+    if (n != 0) r.ttft_ms = ms(job.first_ns -| r.started_mono_ns);
+    r.decode_ms = ms(job.finished_ns -| job.admitted_ns);
+    if (r.decode_ms > 0) r.tok_s = @as(f64, @floatFromInt(n)) * 1000 / r.decode_ms;
+    if (n > 1 and job.first_ns != 0 and job.finished_ns > job.first_ns) {
+        r.itl_ms = ms(job.finished_ns - job.first_ns) / @as(f64, @floatFromInt(n - 1));
+        r.emit_tok_s = 1000 / r.itl_ms;
+    }
+    // Each verify round replaces several serial steps. Include the seed
+    // and any serial/batched suffix after a handoff. The verifier can
+    // count EOS among its emitted tokens, whereas generation excludes it.
+    r.decode_steps = if (job.rounds == 0) n else job.rounds + @max(1, n -| job.emitted);
+    if (r.decode_steps != 0) r.tokens_per_step = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(r.decode_steps));
+    if (job.attempted != 0) {
+        metric.setMode(.dflash);
+        r.accepted = job.accepted;
+        r.attempted = job.attempted;
+        r.acceptance = @as(f64, @floatFromInt(job.accepted)) / @as(f64, @floatFromInt(job.attempted));
+    } else if (job.rounds != 0) metric.setMode(.speculative);
+}
+
+fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.ChatParams, socket: std.posix.fd_t, metric: *metrics_mod.Request) !void {
     const gpa = ctx.gpa;
     const ids = try ctx.tok.encode(gpa, params.prompt);
     defer gpa.free(ids);
     const max_new = try generation_limits.effectiveMaxNewTokens(ids.len, params.max_new_tokens, ctx.options.max_total_tokens);
+    metric.record.max_new_tokens = max_new;
     const gen = try gpa.alloc(u32, max_new);
     defer gpa.free(gen);
     const stop_tokens = try stop_sequences.encode(gpa, ctx.tok, params.stop);
@@ -685,6 +765,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
 
     // A refusal during admission or prefill is still a plain HTTP error.
     var job: batch.Request = .{ .engine = &ctx.engine, .socket = socket, .ids = ids, .out = gen, .stop_tokens = stop_tokens };
+    defer recordJob(metric, &job, out.consumed);
     out.cached = try job.submit();
     defer job.close();
 
@@ -705,6 +786,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     var stream = try req.respondStreaming(&body_buf, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &api_response.sse_ct } });
     out.sse = .{ .stream = &stream, .metadata = metadata };
     streamChat(&out, &job, params.stream_include_usage, &ctx.status) catch |e| {
+        metric.record.error_kind = metrics_mod.errorKind(e);
         if (e == error.WriteFailed or e == error.ConnectionResetByPeer) return e;
         try api_response.writeSseError(&stream, e);
     };
@@ -716,9 +798,10 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
 
 /// Answers a System One request on the engine's worker, which reads each
 /// question's option logits; normalizing them stays on this thread.
-fn decide(req: *http.Server.Request, ctx: *Context, request: *const systemone.Request, socket: std.posix.fd_t) !void {
+fn decide(req: *http.Server.Request, ctx: *Context, request: *const systemone.Request, socket: std.posix.fd_t, metric: *metrics_mod.Request) !void {
     const gpa = ctx.gpa;
-    var answers = try answer(ctx, request, socket);
+    metric.record.questions = @intCast(request.questions.len);
+    var answers = try answer(ctx, request, socket, metric);
     defer answers.deinit(gpa);
     ctx.status.decisionUsage(answers.input_tokens);
     const body = try systemone.writeResponse(gpa, api_response.served.id, request, answers.probabilities, answers.input_tokens);
@@ -738,7 +821,7 @@ const Answers = struct {
     }
 };
 
-fn answer(ctx: *Context, request: *const systemone.Request, socket: std.posix.fd_t) !Answers {
+fn answer(ctx: *Context, request: *const systemone.Request, socket: std.posix.fd_t, metric: *metrics_mod.Request) !Answers {
     const gpa = ctx.gpa;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -759,6 +842,7 @@ fn answer(ctx: *Context, request: *const systemone.Request, socket: std.posix.fd
     var count: usize = 0;
     var at: usize = 0;
     var prefix_tokens: usize = 0;
+    var reused: usize = 0;
     var missing_values: usize = 0;
     var owner: DecisionCache.Pending = .{};
     defer ctx.decisions.release(ctx.io, &owner);
@@ -775,11 +859,14 @@ fn answer(ctx: *Context, request: *const systemone.Request, socket: std.posix.fd
             if (!key.eql(prior.key)) continue;
             probabilities.* = prior.dest;
             out.input_tokens += suffix.len;
+            reused += suffix.len;
             continue :questions;
         }
         if (ctx.decisions.lookup(ctx.io, key, dest, &owner)) |usage| {
             prefix_tokens = usage.prefix;
             out.input_tokens += usage.suffix;
+            reused += usage.suffix;
+            metric.record.cached_questions += 1;
             continue;
         }
         suffixes[count] = try ctx.tok.encode(a, q.suffix);
@@ -797,7 +884,8 @@ fn answer(ctx: *Context, request: *const systemone.Request, socket: std.posix.fd
         const decision: batch.Decision = .{ .prefix = prefix, .suffixes = suffixes[0..count], .labels = labels[0..count], .logits = logits };
         if (decision.capacity() > ctx.options.max_total_tokens) return error.DecisionTooLong;
         var job: batch.Request = .{ .engine = &ctx.engine, .socket = socket, .ids = prefix, .out = &.{}, .stop_tokens = &.{}, .decision = &decision };
-        _ = job.submit() catch |e| return switch (e) {
+        defer recordJob(metric, &job, 0);
+        reused += job.submit() catch |e| return switch (e) {
             error.ContextTooLarge => error.DecisionTooLong,
             else => e,
         };
@@ -811,8 +899,13 @@ fn answer(ctx: *Context, request: *const systemone.Request, socket: std.posix.fd
         }
         for (misses[0..count], suffixes[0..count]) |m, suffix|
             ctx.decisions.put(ctx.io, m.key, m.dest, .{ .prefix = prefix_tokens, .suffix = suffix.len });
+    } else {
+        // No job was enqueued. Charge the shared prefix once, as in usage.
+        reused += prefix_tokens;
+        metric.setCacheSnapshot(ctx.engine.snapshot().cache);
     }
     out.input_tokens += prefix_tokens;
+    metric.setPromptStats(@intCast(out.input_tokens), 0, @intCast(reused), @intCast(out.input_tokens - reused));
     return out;
 }
 
@@ -851,6 +944,43 @@ fn streamChat(out: *Output, job: *batch.Request, include_usage: bool, status: *S
     try api_response.writeSseFinish(out.gpa, sse.stream, sse.metadata, api_response.finishReason(c));
     if (include_usage) try api_response.writeSseUsage(out.gpa, sse.stream, sse.metadata, c);
     status.chatUsage(c.prompt_tokens, c.completion_tokens);
+}
+
+test "chat metrics account for an interrupted prefill, speculative EOS and handoff" {
+    var state = metrics_mod.MetricsState.init(std.testing.io);
+    var metric = state.beginRequest(16);
+    const start = metric.record.started_mono_ns;
+    var job: batch.Request = .{
+        .engine = undefined,
+        .socket = -1,
+        .ids = &.{ 1, 2, 3 },
+        .out = &.{},
+        .stop_tokens = &.{},
+        .done = true,
+        .queued_ns = start + std.time.ns_per_ms,
+        .started_ns = start + 3 * std.time.ns_per_ms,
+        .finished_ns = start + 19 * std.time.ns_per_ms,
+        .occupancy = std.mem.zeroes(metrics_mod.CacheSnapshot),
+    };
+    recordJob(&metric, &job, 0);
+    try std.testing.expectEqual(0, metric.record.prompt_tokens);
+    try std.testing.expectEqual(0, metric.record.ttft_ms);
+    job.admitted_ns = start + 7 * std.time.ns_per_ms;
+    job.first_ns = start + 9 * std.time.ns_per_ms;
+    job.cached = 2;
+    job.rounds = 2;
+    job.emitted = 5;
+    job.attempted = 7;
+    job.accepted = 3;
+    recordJob(&metric, &job, 5); // seed and four visible tokens plus a discarded EOS
+    try std.testing.expectEqual(3, metric.record.decode_steps);
+    try std.testing.expectEqual(2, metric.record.queue_ms);
+    try std.testing.expectEqual(4, metric.record.prefill_ms);
+    try std.testing.expectEqual(9, metric.record.ttft_ms);
+    try std.testing.expectEqual(12, metric.record.decode_ms);
+    try std.testing.expectEqual(1, metric.record.computed_tokens);
+    recordJob(&metric, &job, 10); // seed, five speculative outputs, four in batch
+    try std.testing.expectEqual(7, metric.record.decode_steps);
 }
 
 test "Qwen4 tokenizes tags quoted in user source like mlx-lm" {

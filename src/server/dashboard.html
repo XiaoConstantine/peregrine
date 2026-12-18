@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>peregrine · telemetry</title>
+<title>Dashboard · Peregrine</title>
+<link rel="icon" href="/chat/falcon.svg">
 <style>
   /* ── Instrument-panel design tokens ──────────────────────────────── */
   :root {
@@ -15,7 +16,7 @@
     --border-strong: rgba(120, 145, 180, 0.28);
     --text: #dce4f0;
     --text-dim: #8b9bb4;
-    --text-faint: #4a5a72;
+    --text-faint: #8594ac;
     --blue: #4d9fff;
     --blue-dim: rgba(77, 159, 255, 0.15);
     --green: #2ee6a6;
@@ -33,7 +34,10 @@
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; }
+  html { color-scheme: dark; }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
 
   body {
     font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
@@ -69,11 +73,9 @@
     align-items: center;
     gap: 8px;
   }
-  .topbar .brand .dot {
-    width: 7px; height: 7px; border-radius: 2px;
-    background: var(--blue);
-    box-shadow: 0 0 8px var(--blue);
-  }
+  h1 { font-size: 15px; letter-spacing: normal; font-weight: 600; }
+  .topbar a { font-weight: 600; padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: 8px; color: var(--text); }
+  .topbar a:hover { text-decoration: none; background: var(--blue-dim); }
   .topbar .sep { width: 1px; height: 18px; background: var(--border-strong); }
   .topbar .meta { color: var(--text-dim); font-size: 12px; font-variant-numeric: tabular-nums; }
   .topbar .spacer { flex: 1; }
@@ -105,9 +107,12 @@
     letter-spacing: 0.16em;
     color: var(--text-faint);
     padding: 18px 20px 8px;
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
   }
 
   /* ── Hero cards — primary KPIs with mini-spark ───────────────────── */
+  .section-label small { color: var(--text-dim); font-size: 12px; letter-spacing: normal; text-transform: none; font-weight: 400; }
+  .section-label select { margin-left: auto; color: var(--text); font-size: 12px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg-panel-2); }
   .hero-grid {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
@@ -142,32 +147,27 @@
   .hero .h-sub {
     font-size: 11px; color: var(--text-faint); font-variant-numeric: tabular-nums;
   }
-  .hero .h-spark {
-    position: absolute; left: 0; right: 0; bottom: 0; height: 28px; opacity: 0.5;
-  }
-
-  /* ── Stat strip — secondary metrics ──────────────────────────────── */
   .stat-strip {
-    display: flex;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: repeat(8, minmax(0, 1fr));
     gap: 1px;
     background: var(--border);
     border-bottom: 1px solid var(--border);
   }
   .stat {
-    flex: 1; min-width: 120px;
+    min-width: 0; overflow-wrap: anywhere;
     background: var(--bg-panel);
     padding: 10px 14px;
     display: flex; flex-direction: column; gap: 2px;
   }
-  .stat .s-label { font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: var(--text-faint); }
+  .stat .s-label { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; color: var(--text-faint); }
   .stat .s-value { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text); }
   .stat .s-value.dim { color: var(--text-dim); }
 
   /* ── Chart grid ──────────────────────────────────────────────────── */
   .chart-grid {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 1px;
     background: var(--border);
     border-bottom: 1px solid var(--border);
@@ -176,7 +176,7 @@
     background: var(--bg-panel);
     padding: 14px 16px 10px;
     display: flex; flex-direction: column; gap: 8px;
-    min-height: 200px;
+    min-width: 0;
   }
   .chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
   .chart-title {
@@ -197,7 +197,7 @@
     color: var(--text-faint); font-size: 11px;
     border: 1px dashed var(--border); border-radius: 6px;
   }
-  .axis-label { fill: var(--text-faint); font-size: 9px; font-weight: 600; }
+  .axis-label { fill: var(--text-faint); font-size: 10px; font-weight: 500; }
   .axis-line { stroke: var(--grid-line); stroke-width: 1; vector-effect: non-scaling-stroke; }
   .grid-line { stroke: var(--grid-line); stroke-width: 1; vector-effect: non-scaling-stroke; stroke-dasharray: 2 3; }
 
@@ -210,7 +210,7 @@
     grid-template-columns: 1fr 1fr 1fr;
     gap: 20px;
   }
-  .cache-section { display: flex; flex-direction: column; gap: 8px; }
+  .cache-section { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
   .cache-section .cs-label { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.12em; color: var(--text-dim); }
   .occupancy-bar {
     height: 8px; border-radius: 4px; background: var(--bg-plot); overflow: hidden;
@@ -224,20 +224,14 @@
   .occupancy-text .pct { font-size: 20px; font-weight: 800; color: var(--text); }
   .occupancy-text .frac { color: var(--text-dim); }
 
-  .ratio-row { display: flex; align-items: center; gap: 12px; }
   .ratio-bar {
-    flex: 1; height: 22px; border-radius: 4px; overflow: hidden;
+    height: 10px; border-radius: 4px; overflow: hidden;
     display: flex; border: 1px solid var(--border);
   }
   .ratio-bar .hit { background: var(--green); transition: width 0.4s ease; }
-  .ratio-bar .miss { background: var(--yellow); transition: width 0.4s ease; }
   .ratio-bar .computed { background: var(--text-faint); transition: width 0.4s ease; }
-  .ratio-legend { display: flex; gap: 12px; font-size: 10px; color: var(--text-dim); }
-  .ratio-legend .lg { display: flex; align-items: center; gap: 4px; }
-  .ratio-legend .lg .sw { width: 8px; height: 8px; border-radius: 2px; }
-
   .cache-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 16px; }
-  .cache-stats .kv { display: flex; justify-content: space-between; font-size: 11px; }
+  .cache-stats .kv { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; font-size: 12px; }
   .cache-stats .kv .k { color: var(--text-dim); }
   .cache-stats .kv .v { font-variant-numeric: tabular-nums; font-weight: 600; }
 
@@ -249,7 +243,10 @@
     border-radius: 6px;
     overflow: hidden;
   }
-  .table-scroll { overflow-x: auto; }
+  .table-scroll { overflow: auto; max-height: 65vh; }
+  thead { position: sticky; top: 0; z-index: 1; }
+  .empty { text-align: center; padding: 28px; color: var(--text-dim); font-size: 14px; line-height: 1.8; }
+  footer { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; padding: 0 20px 24px; color: var(--text-dim); }
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 12px; }
   thead { background: var(--bg-panel-2); }
   th, td { text-align: right; padding: 7px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
@@ -265,81 +262,122 @@
     display: inline-block; padding: 1px 6px; border-radius: 3px;
     font-size: 9px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em;
   }
-  .mode-badge.mtp { color: var(--cyan); background: var(--cyan-dim); }
+  .mode-badge.systemone { color: var(--violet); background: var(--violet-dim); }
+  .mode-badge.dflash, .mode-badge.speculative, .mode-badge.mtp { color: var(--cyan); background: var(--cyan-dim); }
   .mode-badge.greedy { color: var(--text-dim); background: rgba(120,145,180,0.1); }
   .ok-cell { font-weight: 700; }
   .ok-cell.ok { color: var(--green); }
   .ok-cell.err { color: var(--red); }
   .null-val { color: var(--text-faint); }
-  .dur-bar { display: inline-block; height: 4px; border-radius: 2px; background: var(--tone, var(--blue)); vertical-align: middle; margin-left: 4px; opacity: 0.5; }
-
-  /* ── Responsive ──────────────────────────────────────────────────── */
+  button { cursor: pointer; color: var(--blue); font: inherit; border: none; background: none; }
+  button:hover { text-decoration: underline; }
+  tbody tr { cursor: pointer; }
+  tbody button { font-weight: 700; padding: 4px; }
+  dialog {
+    width: min(480px, 94vw); max-height: 90vh; margin: auto; padding: 20px;
+    background: var(--bg-panel); border: 1px solid var(--border-strong);
+    border-radius: 12px; color: var(--text); box-shadow: var(--shadow);
+  }
+  dialog::backdrop { background: #02050ab8; }
+  dialog h2 { font-size: 17px; }
+  dialog form { float: right; }
+  dialog p { color: var(--text-dim); margin: 6px 0 14px; }
+  dialog dl { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+  dialog dt { color: var(--text-dim); }
+  dialog dd { font-variant-numeric: tabular-nums; text-align: right; }
+  @media (max-width: 1020px) { tr > :nth-child(n+11) { display: none; } }
   @media (max-width: 1100px) {
-    .hero-grid { grid-template-columns: repeat(2, 1fr); }
-    .chart-grid { grid-template-columns: repeat(2, 1fr); }
+    .stat-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .chart-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cache-panel { grid-template-columns: 1fr 1fr; }
+    .cache-section:last-child { grid-column: 1 / -1; }
+  }
+  @media (max-width: 780px) {
+    tr > :nth-child(n+6) { display: none; }
+    .topbar { padding: 10px 14px; gap: 10px; }
+    .topbar .poll-time, .topbar .sep { display: none; }
+    .topbar .meta { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .hero-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .hero { padding: 14px; }
+    .hero .h-value { font-size: 24px; }
     .cache-panel { grid-template-columns: 1fr; }
   }
   @media (max-width: 640px) {
-    .hero-grid { grid-template-columns: 1fr; }
-    .chart-grid { grid-template-columns: 1fr; }
-    .stat { min-width: 100px; }
-    .topbar .meta { display: none; }
+    tr > :nth-child(5) { display: none; }
+    td, th { padding: 6px; }
+    tbody button { min-height: 32px; }
+    .section-label select { min-height: 32px; }
+    .chart-grid { grid-template-columns: minmax(0, 1fr); }
+    .stat-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .topbar { flex-wrap: wrap; }
+    .topbar .meta { order: 1; width: 100%; }
+    .topbar .brand { gap: 6px; letter-spacing: 0; }
+    .topbar h1 { font-size: 13px; }
+    .section-label, .cache-panel { padding-inline: 14px; }
+    .table-section { padding-inline: 0; }
+    .section-label small { font-size: 11px; }
   }
-
-  /* ── Subtle data-update animation ────────────────────────────────── */
-  @keyframes flash {
-    0% { background-color: rgba(77, 159, 255, 0.08); }
-    100% { background-color: transparent; }
-  }
-  .hero.flash, .stat.flash { animation: flash 0.6s ease; }
 </style>
 </head>
 <body>
 <main class="shell">
-  <!-- Top bar -->
-  <div class="topbar">
-    <div class="brand"><span class="dot"></span>peregrine</div>
+  <header class="topbar">
+    <div class="brand"><img src="/chat/falcon.svg" alt="" width="29" height="29">Peregrine</div>
+    <h1>Dashboard</h1>
     <div class="sep"></div>
-    <div class="meta" id="meta">local inference telemetry</div>
+    <div class="meta" id="meta"></div>
     <div class="spacer"></div>
-    <span class="status-pill connecting" id="status">connecting</span>
-    <div class="sep"></div>
-    <div class="poll-time" id="poll-time">—</div>
-  </div>
+    <span class="poll-time" id="poll-time"></span>
+    <span class="status-pill connecting" id="status" role="status">Connecting</span>
+    <a href="/chat">Chat</a>
+  </header>
+  <noscript>Enable JavaScript to view charts, or open <a href="/v1/metrics">metrics JSON</a>.</noscript>
 
-  <!-- Hero KPI cards -->
-  <div class="section-label">Key metrics</div>
+  <h2 class="section-label">Overview <small id="overview"></small></h2>
   <div class="hero-grid" id="hero-grid"></div>
 
-  <!-- Secondary stat strip -->
-  <div class="section-label">Totals &amp; throughput</div>
+  <h2 class="section-label">Since startup</h2>
   <div class="stat-strip" id="stat-strip"></div>
 
-  <!-- Charts -->
-  <div class="section-label">Trends</div>
+  <h2 class="section-label">Trends <small id="window"></small></h2>
   <div class="chart-grid" id="chart-grid"></div>
 
-  <!-- Cache panel -->
-  <div class="section-label">Prefix cache</div>
+  <h2 class="section-label" id="cache-title">Prefix cache</h2>
   <div class="cache-panel" id="cache-panel"></div>
 
-  <!-- Request table -->
-  <div class="section-label">Recent requests</div>
+  <div class="section-label">
+    <h2 style="font:inherit" id="recent">Recent requests</h2>
+    <small>Newest first · Select a row for details</small>
+    <select id="filter" aria-label="Filter requests">
+      <option value="all">All requests</option>
+      <option value="chat">Chat</option>
+      <option value="systemone">System One</option>
+      <option value="failed">Failed</option>
+    </select>
+  </div>
   <div class="table-section">
     <div class="table-wrap">
-      <div class="table-scroll">
+      <div class="table-scroll" tabindex="0" role="region" aria-labelledby="recent">
         <table id="req-table">
-          <thead><tr>
-            <th>id</th><th>mode</th><th>ok</th><th>prompt</th><th>gen</th>
-            <th>reuse</th><th>computed</th><th>hit</th>
-            <th>prefill</th><th>setup</th><th>ttft</th><th>decode</th>
-            <th>tok/s</th><th>step</th><th>acc</th><th>draft</th>
-          </tr></thead>
+          <thead><tr id="columns"></tr></thead>
           <tbody id="req-body"></tbody>
         </table>
+        <div id="empty" class="empty" hidden></div>
       </div>
     </div>
   </div>
+  <footer>
+    <span>Only counts, timings and request categories are kept. No message text.</span>
+    <a href="/v1/metrics">Metrics JSON</a>
+    <a href="/v1/metrics/history">History JSON</a>
+    <a href="/metrics">Prometheus</a>
+  </footer>
+  <dialog id="detail" aria-labelledby="request-title">
+    <form method="dialog"><button>Close</button></form>
+    <h2 id="request-title"></h2>
+    <p id="request-summary"></p>
+    <dl id="breakdown"></dl>
+  </dialog>
 </main>
 
 <script>
@@ -349,12 +387,19 @@
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const dash = '<span class="null-val">–</span>';
 const fmt = (v, d=1) => (v == null || !isNum(v)) ? dash : Number(v).toFixed(d);
-const fmtInt = (v) => (v == null) ? dash : Number(v).toLocaleString();
+const fmtInt = (v) => isNum(v) ? v.toLocaleString() : dash;
+const pct = (v) => isNum(v) ? Math.round(100 * v) + "%" : dash;
+const byId = (id) => document.getElementById(id);
+const time = (ms) => new Date(ms).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
+const modes = {mtp: "MTP", greedy: "Greedy", dflash: "DFlash2", speculative: "Local draft", systemone: "System One"};
 
 function fmtAxis(v, opts = {}) {
   if (!isNum(v)) return "–";
   if (opts.percent) return `${(v * 100).toFixed(0)}%`;
+  if (v === 0) return "0";
+  if (opts.timing) return fmtMs(v);
   const av = Math.abs(v);
+  if (Number.isInteger(v) && av < 1000) return String(v);
   if (av >= 1000000) return (v / 1000000).toFixed(1) + "M";
   if (av >= 1000) return (v / 1000).toFixed(1) + "k";
   if (av >= 100) return v.toFixed(0);
@@ -364,13 +409,14 @@ function fmtAxis(v, opts = {}) {
 
 function fmtMs(v) {
   if (v == null || !isNum(v)) return dash;
-  if (v >= 1000) return (v / 1000).toFixed(1) + "s";
-  return Math.round(v) + "ms";
+  if (v > 0 && v < 1) return (v * 1000).toFixed(0) + " µs";
+  if (v >= 1000) return (v / 1000).toFixed(2) + " s";
+  return (v && v < 10 ? v.toFixed(1) : Math.round(v)) + " ms";
 }
 
 /* ── Data fetching ─────────────────────────────────────────────────── */
 async function fetchJSON(url) {
-  const r = await fetch(url);
+  const r = await fetch(url, {cache: "no-store", signal: AbortSignal.timeout(10000)});
   if (!r.ok) throw new Error(r.status);
   return r.json();
 }
@@ -382,23 +428,9 @@ function hero(label, value, unit, sub, tone) {
   div.style.setProperty("--tone", tone);
   div.innerHTML =
     `<div class="h-label"><span class="ind"></span>${label}</div>` +
-    `<div class="h-value">${value}${unit ? `<span class="unit">${unit}</span>` : ""}</div>` +
+    `<div class="h-value">${value}${unit && value !== dash ? `<span class="unit">${unit}</span>` : ""}</div>` +
     `<div class="h-sub">${sub}</div>`;
   return div;
-}
-
-/* ── Mini sparkline for hero cards (ultra-compact) ─────────────────── */
-function miniSpark(records, field, color) {
-  const series = records.filter(r => r.ok && isNum(r[field])).map(r => Number(r[field]));
-  if (series.length < 2) return "";
-  const min = Math.min(...series), max = Math.max(...series);
-  const range = max - min || 1;
-  const W = 100, H = 28;
-  const pts = series.map((v, i) =>
-    `${(W * i / (series.length - 1)).toFixed(1)},${(H - H * (v - min) / range).toFixed(1)}`
-  );
-  return `<svg class="h-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">` +
-    `<polyline fill="none" stroke="${color}" stroke-width="1.5" points="${pts.join(" ")}"/></svg>`;
 }
 
 /* ── Full sparkline with axes for chart cards ──────────────────────── */
@@ -406,27 +438,27 @@ function sparkline(records, field, color, opts = {}) {
   const series = records
     .filter(r => r.ok && isNum(r[field]))
     .map(r => ({ id: r.request_id, value: Number(r[field]) }));
-  if (series.length < 2) return { svg: '<div class="chart-empty">awaiting data</div>', latest: dash };
+  if (!series.length) return { svg: '<div class="chart-empty">No samples yet</div>', latest: dash };
 
   const rawMin = Math.min(...series.map(p => p.value));
   const rawMax = Math.max(...series.map(p => p.value));
   let min = opts.min ?? rawMin;
   let max = opts.max ?? rawMax;
-  // Padding so the line doesn't touch the edges
-  if (!opts.min && !opts.max) {
-    const pad = (max - min) * 0.08 || (opts.percent ? 0.02 : 1);
-    min -= pad; max += pad;
+  if (opts.min == null && opts.max == null) {
+    const pad = (max - min) * 0.08 || max * 0.1 || 1;
+    min = Math.max(0, min - pad);
+    max += pad;
   }
-  if (max === min) { min -= 1; max += 1; }
+  if (max <= min) max = min + 1;
   const range = max - min || 1;
 
-  const W = 360, H = 120, left = 38, right = 8, top = 8, bottom = 20;
+  const W = 360, H = 120, left = opts.timing ? 52 : 38, right = 8, top = 8, bottom = 16;
   const plotW = W - left - right;
   const plotH = H - top - bottom;
-  const xFor = (i) => left + plotW * i / (series.length - 1);
+  const xFor = (i) => left + plotW * (series.length === 1 ? 0.5 : i / (series.length - 1));
   const yFor = (v) => top + plotH - plotH * (v - min) / range;
   const points = series.map((p, i) => `${xFor(i).toFixed(1)},${yFor(p.value).toFixed(1)}`);
-  const area = `${left},${(top + plotH).toFixed(1)} ${points.join(" ")} ${xFor(series.length - 1).toFixed(1)},${(top + plotH).toFixed(1)}`;
+  const area = `${xFor(0)},${(top + plotH).toFixed(1)} ${points.join(" ")} ${xFor(series.length - 1).toFixed(1)},${(top + plotH).toFixed(1)}`;
 
   // Grid lines: top, mid, bottom
   const mid = min + range / 2;
@@ -453,17 +485,16 @@ function sparkline(records, field, color, opts = {}) {
   return { svg, latest: latestStr, firstId: first.id, lastId: last.id };
 }
 
-function chartCard(title, sparkResult, tone, unit) {
+function chartCard(title, sparkResult, tone) {
   const div = document.createElement("div");
   div.className = "chart-card";
   div.style.setProperty("--tone", tone);
-  const color = getComputedStyle(document.documentElement).getPropertyValue(tone.replace("var(", "").replace(")", "").trim()).trim() || tone;
   const foot = sparkResult.firstId != null
-    ? `<div class="chart-foot"><span>#${sparkResult.firstId}</span><span>#${sparkResult.lastId}</span></div>`
+    ? `<div class="chart-foot"><span>#${sparkResult.firstId}</span>${sparkResult.firstId === sparkResult.lastId ? "" : `<span>#${sparkResult.lastId}</span>`}</div>`
     : "";
   div.innerHTML =
     `<div class="chart-head"><div class="chart-title"><span class="ind" style="background:${tone}"></span>${title}</div>` +
-    `<div class="chart-latest">${sparkResult.latest}${unit ? `<span class="unit">${unit}</span>` : ""}</div></div>` +
+    `<div class="chart-latest">${sparkResult.latest}</div></div>` +
     sparkResult.svg + foot;
   return div;
 }
@@ -476,202 +507,264 @@ function stat(label, value, dim) {
   return div;
 }
 
-/* ── Main render ───────────────────────────────────────────────────── */
-function updateDashboard(metrics, history) {
-  const st = document.getElementById("status");
-  const pt = document.getElementById("poll-time");
-  const now = new Date();
-  const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-
-  if (metrics.busy) {
-    st.textContent = "busy";
-    st.className = "status-pill busy";
+function showOverview(m, chats, decisions) {
+  const r = m.recent, last = chats.at(-1), score = decisions.at(-1);
+  const grid = byId("hero-grid");
+  const batch = m.batch;
+  const avg = value => value.startsWith(dash) ? "No samples yet" : "Recent average " + value;
+  byId("overview").textContent = last ? `Latest chat #${last.request_id}` :
+    score ? `Latest decision #${score.request_id}` : "Waiting for a completed request";
+  if (!last && score) {
+    grid.replaceChildren(
+      hero("Decision time", fmtMs(score.duration_ms), "", avg(fmtMs(r.systemone_ms_avg)), "var(--violet)"),
+      hero("Questions", fmtInt(score.questions), "", `${score.cached_questions} from cache`, "var(--cyan)"),
+      hero("Input tokens", fmtInt(score.prompt_tokens), "", `${fmtInt(score.reuse_tokens)} reused`, "var(--yellow)"),
+      hero("Queue time", fmtMs(score.queue_ms), "", `Scoring ${fmtMs(score.score_ms)}`, "var(--blue)")
+    );
   } else {
-    st.textContent = "idle";
-    st.className = "status-pill idle";
+    const draft = m.dflash_enabled ? "DFlash2" : "MTP";
+    const accepted = m.dflash_enabled ? r.dflash_acceptance : r.mtp_acceptance;
+    const info = batch
+      ? hero("Active streams", fmtInt(batch.active_streams), `/ ${batch.limit}`,
+          last ? `Last chat peaked at ${last.batch_size}` : "Live decode batch", "var(--violet)")
+      : hero("Tokens / step", fmt(last?.tokens_per_step, 2), "", avg(fmt(r.tokens_per_step, 2)), "var(--violet)");
+    const reuse = hero("Prompt reused", pct(last?.prefix_hit_ratio), "",
+        avg(pct(r.prefix_hit_ratio_avg)), "var(--yellow)");
+    const drafts = hero(draft + " acceptance", pct(accepted), "", "Weighted by draft tokens", "var(--cyan)");
+    grid.replaceChildren(
+      hero("First token", fmtMs(last?.ttft_ms), "", avg(fmtMs(r.ttft_ms_avg)), "var(--blue)"),
+      hero("Decode", fmt(last?.tok_s), "tok/s", avg(fmt(r.decode_tok_s_avg) + " tok/s"), "var(--green)"),
+      m.dflash_enabled || (!batch && settings.draft === "MTP") ? drafts : reuse, info
+    );
   }
-  pt.textContent = `poll ${timeStr}`;
 
-  const records = history.records || [];
-  const oldestFirst = records;
-  const newestFirst = records.slice().reverse();
-  const latest = newestFirst[0] || {};
-  const r = metrics.recent || {};
-  const pc = metrics.prefix_cache || {};
-  const totals = metrics;
-
-  // ── Meta line ──
-  const meta = document.getElementById("meta");
-  const windowInfo = r.window_count != null ? `${r.window_count}/${r.window_capacity}` : "—";
-  meta.textContent = `${fmtInt(totals.requests_total || 0)} requests · window ${windowInfo}`;
-
-  // ── Hero cards ──
-  const heroGrid = document.getElementById("hero-grid");
-  heroGrid.innerHTML = "";
-  const ttftSub = r.ttft_ms_avg != null ? `avg ${fmtMs(r.ttft_ms_avg)}` : "awaiting";
-  heroGrid.appendChild(hero("TTFT", fmtMs(latest.ttft_ms), "", ttftSub, "var(--blue)"));
-
-  const tokSub = r.decode_tok_s_avg != null ? `avg ${fmt(r.decode_tok_s_avg, 1)} tok/s` : "awaiting";
-  heroGrid.appendChild(hero("Decode", fmt(latest.tok_s, 1), " tok/s", tokSub, "var(--green)"));
-
-  const hitRatio = latest.prompt_tokens > 0
-    ? (100 * latest.reuse_tokens / latest.prompt_tokens).toFixed(0) + "%"
-    : dash;
-  const hitSub = r.prefix_hit_ratio_avg != null ? `avg ${(100 * r.prefix_hit_ratio_avg).toFixed(1)}%` : "awaiting";
-  heroGrid.appendChild(hero("Cache hit", hitRatio, "", hitSub, "var(--yellow)"));
-
-  const accSub = r.mtp_acceptance != null ? `${(100 * r.mtp_acceptance).toFixed(0)}% weighted` : "no MTP yet";
-  const accVal = latest.acceptance != null ? (100 * latest.acceptance).toFixed(0) + "%" : dash;
-  heroGrid.appendChild(hero("MTP accept", accVal, "", accSub, "var(--cyan)"));
-
-  // ── Stat strip ──
-  const strip = document.getElementById("stat-strip");
-  strip.innerHTML = "";
-  strip.appendChild(stat("Requests", fmtInt(totals.requests_total || 0)));
-  strip.appendChild(stat("Failed", fmtInt(totals.requests_failed || 0), true));
-  strip.appendChild(stat("Prompt tok", fmtInt(totals.prompt_tokens_total || 0)));
-  strip.appendChild(stat("Generated", fmtInt(totals.generated_tokens_total || 0)));
-  strip.appendChild(stat("Reused", fmtInt(totals.reuse_tokens_total || 0)));
-  strip.appendChild(stat("Computed", fmtInt(totals.computed_tokens_total || 0)));
-  strip.appendChild(stat("Tok/step", fmt(r.tokens_per_step, 2)));
-  strip.appendChild(stat("Evictions", fmtInt(pc.evictions ?? latest.cache_evictions_total ?? 0), true));
-
-  // ── Charts ──
-  const chartGrid = document.getElementById("chart-grid");
-  chartGrid.innerHTML = "";
-  const charts = [
-    ["TTFT", "ttft_ms", "var(--blue)", null],
-    ["Decode tok/s", "tok_s", "var(--green)", null],
-    ["Prefix hit ratio", "prefix_hit_ratio", "var(--yellow)", { min: 0, max: 1, percent: true }],
-    ["MTP acceptance", "acceptance", "var(--cyan)", { min: 0, max: 1, percent: true }],
-    ["Tokens / step", "tokens_per_step", "var(--violet)", { min: 0 }],
-    ["Prefill ms", "prefill_ms", "var(--red)", null],
+  const stats = [
+    stat("Requests", fmtInt(m.requests_total)),
+    stat("Failed", fmtInt(m.requests_failed), !m.requests_failed),
+    stat("Input tokens", fmtInt(m.prompt_tokens_total)),
+    stat("Generated", fmtInt(m.generated_tokens_total)),
+    stat("Reused", fmtInt(m.reuse_tokens_total)),
+    stat("Computed", fmtInt(m.computed_tokens_total)),
+    ...(m.systemone ? [
+      stat("System One", fmtInt(m.systemone.requests)),
+      stat("Cached answers", fmtInt(m.systemone.cached_questions))
+    ] : [
+      stat("Prefix hits", fmtInt(m.prefix_cache.hits)),
+      stat("Evictions", fmtInt(m.prefix_cache.evictions))
+    ])
   ];
-  for (const [title, field, tone, opts] of charts) {
-    const colorVal = tone.replace("var(", "").replace(")", "").trim();
-    const spark = sparkline(oldestFirst, field, tone, opts);
-    chartGrid.appendChild(chartCard(title, spark, tone, null));
+  byId("stat-strip").replaceChildren(...stats);
+}
+
+function showCharts(m, chats, decisions) {
+  const grid = byId("chart-grid");
+  const timing = {timing: true};
+  const percent = {min: 0, max: 1, percent: true};
+  byId("window").textContent = m.recent.window_count ? `Successful requests in completion order · last ${m.recent.window_count} requests` : "";
+  grid.replaceChildren();
+  if (!chats.length && !decisions.length) {
+    grid.innerHTML = '<p class="empty" style="grid-column:1/-1">Charts appear after the first successful request. <a href="/chat">Start a chat</a></p>';
+    return;
   }
-
-  // ── Cache panel ──
-  const cachePanel = document.getElementById("cache-panel");
-  const cacheReserved = pc.reserved_tokens ?? latest.cache_reserved_tokens;
-  const cacheMax = pc.max_cache_tokens ?? latest.cache_max_cache_tokens;
-  const cacheEntries = pc.resident_entries ?? latest.cache_resident_entries;
-  const cacheResident = pc.resident_tokens ?? latest.cache_resident_tokens;
-  const cachePinned = pc.pinned_entries ?? latest.cache_pinned_entries ?? 0;
-  const cacheHits = pc.hits ?? 0;
-  const cacheMisses = pc.misses ?? 0;
-  const cacheHitTokens = pc.hit_tokens ?? 0;
-  const cacheComputedTokens = pc.computed_tokens ?? 0;
-  const cacheEvictions = pc.evictions ?? latest.cache_evictions_total ?? 0;
-  const cacheTokenRatio = pc.token_hit_ratio;
-  const occPct = (cacheReserved != null && cacheMax) ? (100 * cacheReserved / cacheMax) : null;
-  const occColor = occPct != null && occPct > 85 ? "var(--red)" : occPct != null && occPct > 60 ? "var(--yellow)" : "var(--green)";
-
-  // hit/miss/computed ratio bar
-  const totalTokens = cacheHitTokens + cacheComputedTokens;
-  const hitPct = totalTokens > 0 ? (100 * cacheHitTokens / totalTokens) : 0;
-  const compPct = totalTokens > 0 ? (100 * cacheComputedTokens / totalTokens) : 0;
-
-  cachePanel.innerHTML = `
-    <div class="cache-section">
-      <div class="cs-label">Occupancy</div>
-      <div class="occupancy-text">
-        <span class="pct">${occPct != null ? occPct.toFixed(0) + "%" : dash}</span>
-        <span class="frac">${fmtInt(cacheReserved)} / ${fmtInt(cacheMax)} tokens</span>
-      </div>
-      <div class="occupancy-bar">
-        <div class="occupancy-fill" style="width:${occPct != null ? occPct : 0}%;background:${occColor}"></div>
-      </div>
-      <div class="cache-stats">
-        <div class="kv"><span class="k">entries</span><span class="v">${fmtInt(cacheEntries)}</span></div>
-        <div class="kv"><span class="k">resident</span><span class="v">${fmtInt(cacheResident)}</span></div>
-        <div class="kv"><span class="k">pinned</span><span class="v">${fmtInt(cachePinned)}</span></div>
-        <div class="kv"><span class="k">logits cached</span><span class="v">${pc.cached_logits ?? "–"}</span></div>
-      </div>
-    </div>
-    <div class="cache-section">
-      <div class="cs-label">Token efficiency</div>
-      <div class="ratio-bar">
-        <div class="hit" style="width:${hitPct}%"></div>
-        <div class="computed" style="width:${compPct}%"></div>
-      </div>
-      <div class="ratio-legend">
-        <div class="lg"><span class="sw" style="background:var(--green)"></span>hit ${hitPct.toFixed(0)}% (${fmtInt(cacheHitTokens)})</div>
-        <div class="lg"><span class="sw" style="background:var(--text-faint)"></span>computed ${compPct.toFixed(0)}% (${fmtInt(cacheComputedTokens)})</div>
-      </div>
-      <div class="cache-stats">
-        <div class="kv"><span class="k">token hit ratio</span><span class="v">${cacheTokenRatio != null ? (100 * cacheTokenRatio).toFixed(1) + "%" : dash}</span></div>
-        <div class="kv"><span class="k">evictions</span><span class="v">${fmtInt(cacheEvictions)}</span></div>
-        <div class="kv"><span class="k">request hits</span><span class="v">${fmtInt(cacheHits)}</span></div>
-        <div class="kv"><span class="k">request misses</span><span class="v">${fmtInt(cacheMisses)}</span></div>
-      </div>
-    </div>
-    <div class="cache-section">
-      <div class="cs-label">Prefill config</div>
-      <div class="cache-stats">
-        <div class="kv"><span class="k">chunk tokens</span><span class="v">${fmtInt(pc.prefill_chunk_tokens)}</span></div>
-        <div class="kv"><span class="k">chunk group</span><span class="v">${fmtInt(pc.prefill_chunk_group_size)}</span></div>
-        <div class="kv"><span class="k">max cache</span><span class="v">${fmtInt(cacheMax)}</span></div>
-        <div class="kv"><span class="k">window</span><span class="v">${r.window_capacity ?? "–"}</span></div>
-      </div>
-    </div>
-  `;
-
-  // ── Request table ──
-  const tbody = document.getElementById("req-body");
-  tbody.innerHTML = "";
-  const maxPrefill = Math.max(...newestFirst.filter(r => r.ok).map(r => r.prefill_ms || 0), 1);
-  for (const rec of newestFirst) {
-    const tr = document.createElement("tr");
-    if (!rec.ok) {
-      tr.className = "failed";
-    } else if (rec.prompt_tokens > 0) {
-      if (rec.reuse_tokens === 0) tr.className = "cache-miss";
-      else if (rec.reuse_tokens < rec.prompt_tokens) tr.className = "cache-partial";
-      else tr.className = "cache-hit";
+  function add(rows, title, field, color, options) {
+    const tone = `var(--${color})`;
+    grid.appendChild(chartCard(title, sparkline(rows, field, tone, options), tone));
+  }
+  if (chats.length) {
+    add(chats, "First token", "ttft_ms", "blue", timing);
+    add(chats, "Decode · tok/s", "tok_s", "green");
+    add(chats, "Prompt reused", "prefix_hit_ratio", "yellow", percent);
+    add(chats, "Prefill", "prefill_ms", "red", timing);
+    if (m.dflash_enabled || settings.draft === "MTP")
+      add(chats, settings.draft + " acceptance", "acceptance", "cyan", percent);
+    else if (m.batch)
+      add(chats, "Peak streams", "batch_size", "cyan", {min: 0, max: m.batch.limit});
+    else
+      add(chats, "Output tokens", "generated_tokens", "cyan", {min: 0});
+    if (!decisions.length) {
+      if (m.batch && !m.dflash_enabled) add(chats, "Queue time", "queue_ms", "violet", timing);
+      else add(chats, "Tokens / step", "tokens_per_step", "violet", {min: 0});
     }
-    const hitPct = rec.prompt_tokens > 0
-      ? (100 * rec.reuse_tokens / rec.prompt_tokens).toFixed(0) + "%" : dash;
-    const okCell = rec.ok
-      ? '<span class="ok-cell ok">ok</span>'
-      : `<span class="ok-cell err">${rec.error_kind || "err"}</span>`;
-    const modeBadge = rec.mode === "mtp"
-      ? '<span class="mode-badge mtp">mtp</span>'
-      : '<span class="mode-badge greedy">greedy</span>';
-    const durBar = rec.prefill_ms > 0
-      ? `<span class="dur-bar" style="width:${Math.min(60, 60 * rec.prefill_ms / maxPrefill)}px;background:var(--yellow)"></span>`
-      : "";
-    tr.innerHTML = `<td>${rec.request_id}</td><td>${modeBadge}</td><td>${okCell}</td>` +
-      `<td>${fmtInt(rec.prompt_tokens)}</td><td>${fmtInt(rec.generated_tokens)}</td>` +
-      `<td>${fmtInt(rec.reuse_tokens)}</td><td>${fmtInt(rec.computed_tokens)}</td><td>${hitPct}</td>` +
-      `<td>${fmtMs(rec.prefill_ms)}${durBar}</td><td>${fmtMs(rec.setup_ms)}</td>` +
-      `<td>${fmtMs(rec.ttft_ms)}</td><td>${fmtMs(rec.decode_ms)}</td>` +
-      `<td>${fmt(rec.tok_s, 1)}</td><td>${fmt(rec.tokens_per_step, 2)}</td>` +
-      `<td>${rec.acceptance != null ? (100 * rec.acceptance).toFixed(0) + "%" : dash}</td>` +
-      `<td>${rec.drafter_seed_ms != null ? fmtMs(rec.drafter_seed_ms) : dash}</td>`;
-    tbody.appendChild(tr);
+  }
+  if (decisions.length) {
+    add(decisions, "System One latency", "duration_ms", "violet", timing);
+    if (!chats.length) {
+      add(decisions, "Questions", "questions", "blue", {min: 0});
+      add(decisions, "Cached answers", "cached_questions", "cyan", {min: 0});
+    }
   }
 }
 
-/* ── Polling loop ──────────────────────────────────────────────────── */
-async function poll() {
-  try {
-    const [metrics, history] = await Promise.all([
-      fetchJSON("/v1/metrics"),
-      fetchJSON("/v1/metrics/history"),
-    ]);
-    updateDashboard(metrics, history);
-  } catch (e) {
-    const st = document.getElementById("status");
-    st.textContent = "error";
-    st.className = "status-pill err";
+function showCache(m, last) {
+  const pc = m.prefix_cache;
+  const used = pc.reserved_tokens ?? last?.cache_reserved_tokens;
+  const limit = pc.max_cache_tokens;
+  const ratio = limit && isNum(used) ? used / limit : null;
+  const hit = pc.token_hit_ratio;
+  const sys = m.systemone;
+  const kv = (key, val) => `<div class="kv"><span class="k">${key}</span><span class="v">${val}</span></div>`;
+  const size = b => (b / 1073741824).toFixed(1) + " GiB";
+  byId("cache-title").textContent = (sys ? "Cache and System One" : "Prefix cache") +
+    (pc.busy ? " · last known occupancy" : "");
+  byId("cache-panel").innerHTML = `
+    <section class="cache-section">
+      <h3 class="cs-label">RAM prefix cache</h3>
+      <div class="occupancy-text">
+        <span class="pct">${limit ? pct(ratio) : "Off"}</span>
+        <span class="frac">${limit ? `${fmtInt(used)} / ${fmtInt(limit)} tokens` : ""}</span>
+      </div>
+      <div class="occupancy-bar">
+        <div class="occupancy-fill" style="width:${100 * Math.min(1, ratio || 0)}%;background:var(--blue)"></div>
+      </div>
+      <div class="cache-stats">
+        ${kv("Entries", fmtInt(pc.resident_entries ?? last?.cache_resident_entries))}
+        ${kv("Evictions", fmtInt(pc.evictions ?? last?.cache_evictions_total))}
+        ${sys ? (pc.disk_limit_bytes ? kv("SSD used", size(pc.disk_bytes)) + kv("SSD limit", size(pc.disk_limit_bytes)) +
+          kv("Parked", fmtInt(pc.parked_entries)) : kv("SSD", "Off")) :
+          kv("Pinned", fmtInt(pc.pinned_entries ?? last?.cache_pinned_entries)) + kv("Logits", pc.cached_logits ?? dash)}
+        ${kv("Resident", fmtInt(pc.resident_tokens ?? last?.cache_resident_tokens))}
+      </div>
+    </section>
+    <section class="cache-section">
+      <h3 class="cs-label">Chat prefix reuse</h3>
+      <div class="occupancy-text">
+        <span class="pct">${pct(hit)}</span>
+        <span class="frac">${fmtInt(pc.prefill_chunk_tokens)} tokens per chunk</span>
+      </div>
+      <div class="ratio-bar">
+        <div class="hit" style="width:${100 * (hit ?? 0)}%"></div>
+        <div class="computed" style="width:${hit == null ? 0 : 100 * (1 - hit)}%"></div>
+      </div>
+      <div class="cache-stats">
+        ${kv("Hits", fmtInt(pc.hits))}${kv("Misses", fmtInt(pc.misses))}
+        ${kv("Reused", fmtInt(pc.hit_tokens))}${kv("Computed", fmtInt(pc.computed_tokens))}
+      </div>
+    </section>
+    <section class="cache-section">
+      ${sys ? `<h3 class="cs-label">System One</h3>
+        <div class="occupancy-text"><span class="pct">${fmtMs(m.recent.systemone_ms_avg)}</span>
+          <span class="frac">Recent average latency</span></div>
+        <div class="cache-stats">
+          ${kv("Requests", fmtInt(sys.requests))}${kv("Questions", fmtInt(sys.questions))}
+          ${kv("Cached", fmtInt(sys.cached_questions))}${kv("Hit rate", pct(sys.questions ? sys.cached_questions / sys.questions : null))}
+        </div>` : `<h3 class="cs-label">Prefill settings</h3>
+        <div class="cache-stats">
+          ${kv("Chunk tokens", fmtInt(pc.prefill_chunk_tokens))}${kv("Chunk group", fmtInt(pc.prefill_chunk_group_size))}
+          ${kv("Token budget", fmtInt(limit))}${kv("Window", fmtInt(m.recent.window_capacity))}
+        </div>`}
+    </section>`;
+}
+
+function showRows() {
+  const pick = byId("filter").value;
+  const rows = records.filter(r => pick === "all" || (pick === "failed" ? !r.ok :
+    (r.mode === "systemone") === (pick === "systemone"))).reverse();
+  const q4 = settings?.systemone !== "off";
+  const cols = ["ID", "Mode", "Result", "Total", "Time", "Input", "Reused", "Output", "TTFT", "Tok/s"];
+  if (q4) cols.push("Batch", "Queue", "Answers hit");
+  cols.push("Prefill", "Tok/step", "Accept");
+  byId("columns").innerHTML = cols.map(label => `<th scope="col">${label}</th>`).join("");
+  byId("empty").hidden = rows.length > 0;
+  byId("empty").textContent = records.length ? "No matching requests." : "No completed requests yet.";
+  byId("req-table").hidden = !rows.length;
+  byId("req-body").innerHTML = rows.map(r => {
+    const decision = r.mode === "systemone";
+    const mode = Object.hasOwn(modes, r.mode) ? r.mode : "greedy";
+    const outcome = r.ok ? "OK" : failures[r.error_kind] || "Failed";
+    const row = r.ok ? (decision ? "" : r.reuse_tokens === 0 ? "cache-miss" :
+      r.reuse_tokens < r.prompt_tokens ? "cache-partial" : "cache-hit") : "failed";
+    const values = [`<button aria-haspopup="dialog" aria-label="Request ${r.request_id} details">#${r.request_id}</button>`,
+      `<span class="mode-badge ${mode}">${modes[mode]}</span>`,
+      `<span class="ok-cell ${r.ok ? "ok" : "err"}">${outcome}</span>`,
+      fmtMs(r.duration_ms), time(r.completed_unix_ms), fmtInt(r.prompt_tokens), fmtInt(r.reuse_tokens),
+      decision ? dash : fmtInt(r.generated_tokens), fmtMs(r.ttft_ms || null), fmt(r.tok_s || null)];
+    if (q4) values.push(fmtInt(r.batch_size || null), fmtMs(r.queue_ms),
+      r.questions ? `${r.cached_questions}/${r.questions}` : dash);
+    values.push(fmtMs(r.prefill_ms), fmt(r.tokens_per_step, 2), pct(r.acceptance));
+    return `<tr data-id="${r.request_id}" class="${row}"><td>${values.join("</td><td>")}</td></tr>`;
+  }).join("");
+}
+
+const failures = {client_disconnect: "Disconnected", validation: "Invalid", generation: "Failed", internal: "Internal error"};
+
+function showDetail(r) {
+  if (!r) return;
+  byId("request-title").textContent = `Request #${r.request_id}`;
+  byId("request-summary").textContent = [modes[r.mode], r.ok ? "Completed" : failures[r.error_kind],
+    new Date(r.completed_unix_ms).toLocaleString()].join(" · ");
+  const fields = [
+    ["Total duration", fmtMs(r.duration_ms)], ["Queue time", fmtMs(r.queue_ms)],
+    ["Input tokens", fmtInt(r.prompt_tokens)], ["Reused", fmtInt(r.reuse_tokens)],
+    ["Computed", fmtInt(r.computed_tokens)]
+  ];
+  if (r.mode === "systemone") {
+    fields.push(["Questions", fmtInt(r.questions)], ["Cached answers", fmtInt(r.cached_questions)],
+      ["Scoring", fmtMs(r.score_ms)]);
+  } else {
+    fields.push(["Generated tokens", fmtInt(r.generated_tokens)], ["Peak streams", fmtInt(r.batch_size)],
+      ["Setup", fmtMs(r.setup_ms)], ["Prefill", fmtMs(r.prefill_ms)], ["First token", fmtMs(r.ttft_ms || null)],
+      ["Decode time", fmtMs(r.decode_ms)], ["Tokens per second", fmt(r.tok_s || null)],
+      ["Decode steps", fmtInt(r.decode_steps)], ["Tokens per step", fmt(r.tokens_per_step, 2)],
+      ["Draft seed time", fmtMs(r.drafter_seed_ms)]);
+    if (r.attempted) fields.push([modes[r.mode] + " accepted", `${r.accepted} / ${r.attempted} (${pct(r.acceptance)})`]);
   }
+  if (r.cache_max_cache_tokens) {
+    fields.push(["RAM cache at completion", `${fmtInt(r.cache_reserved_tokens)} / ${fmtInt(r.cache_max_cache_tokens)} tokens`],
+      ["Resident entries", fmtInt(r.cache_resident_entries)]);
+  }
+  const dl = byId("breakdown");
+  dl.replaceChildren();
+  for (const [name, value] of fields) {
+    if (value === dash) continue;
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = name;
+    dd.textContent = value;
+    dl.append(dt, dd);
+  }
+  byId("detail").showModal();
+}
+
+let settings, lastKey, records = [];
+byId("req-body").addEventListener("click", e => {
+  const row = e.target.closest("tr");
+  if (row) showDetail(records.find(r => r.request_id === Number(row.dataset.id)));
+});
+byId("filter").addEventListener("change", showRows);
+
+async function poll() {
+  const status = byId("status");
+  try {
+    if (!settings) {
+      settings = (await fetchJSON("/status")).settings;
+      byId("meta").textContent = settings.name + (settings.draft === "off" ? "" : " · " + settings.draft);
+      byId("filter").querySelector('[value="systemone"]').hidden = settings.systemone === "off";
+    }
+    const m = await fetchJSON("/v1/metrics");
+    // An unchanged ring needs no second request or table rebuild. Request IDs
+    // are unique but can finish out of order when several streams decode.
+    const key = `${m.history.count}/${m.history.newest_request_id}`;
+    if (key !== lastKey) {
+      records = (await fetchJSON("/v1/metrics/history")).records;
+      showRows();
+    }
+    const chats = records.filter(r => r.ok && r.mode !== "systemone" && r.generated_tokens);
+    const decisions = records.filter(r => r.ok && r.mode === "systemone");
+    showOverview(m, chats, decisions);
+    if (key !== lastKey) showCharts(m, chats, decisions);
+    showCache(m, records.at(-1));
+    lastKey = key;
+    status.textContent = m.busy ? "Busy" : "Idle";
+    status.className = "status-pill " + (m.busy ? "busy" : "idle");
+    byId("poll-time").textContent = "Updated " + time(Date.now());
+  } catch {
+    settings = lastKey = null;
+    status.textContent = "Reconnecting";
+    status.className = "status-pill err";
+  }
+  setTimeout(poll, 1000);
 }
 
 poll();
-setInterval(poll, 1000);
 </script>
 </body>
 </html>

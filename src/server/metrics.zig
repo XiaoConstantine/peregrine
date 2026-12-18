@@ -6,7 +6,7 @@
 //! and request logs can show per-request trends without holding the decode
 //! lock.
 //!
-//! Only numeric counts, timings, cache counters, and MTP counters are stored.
+//! Only counts, timings, and fixed mode and outcome categories are stored.
 //! Prompts, completions, tool arguments, and decoded text are never recorded.
 
 const std = @import("std");
@@ -18,10 +18,13 @@ const unixNowMs = runtime_time.unixNowMs;
 
 pub const HISTORY_CAPACITY: usize = 256;
 
-/// Decode mode for a request, mirroring the trace `mode` field.
+/// How a request was served. System One scores options without decoding.
 pub const DecodeMode = enum {
     mtp,
     greedy,
+    dflash,
+    speculative, // local proposals only
+    systemone,
 
     pub fn jsonStringValue(self: DecodeMode, writer: anytype) !void {
         try writer.print("\"{s}\"", .{@tagName(self)});
@@ -40,6 +43,14 @@ pub const ErrorKind = enum {
         try writer.print("\"{s}\"", .{@tagName(self)});
     }
 };
+
+pub fn errorKind(err: anyerror) ErrorKind {
+    return switch (err) {
+        error.EmptyPrompt, error.EmptyInput, error.SequenceTooLong, error.ContextTooLarge, error.DecisionTooLong, error.InvalidServerOptions => .validation,
+        error.BrokenPipe, error.WriteFailed, error.ConnectionResetByPeer, error.EndOfStream => .client_disconnect,
+        else => .generation,
+    };
+}
 
 /// Fixed-size record for one completed (or failed) generation attempt. Stored
 /// verbatim in the ring; no prompt/completion text is retained.
@@ -67,13 +78,20 @@ pub const RequestMetricsRecord = struct {
     max_new_tokens: u32,
     generated_tokens: u32,
 
-    /// Prompt tokens reused from the prefix cache for this request.
+    /// Prompt tokens reused from the prefix cache. For System One this
+    /// includes the logical input covered by saved answers.
     reuse_tokens: u32,
     /// Prompt tokens computed fresh for this request. For a direct fill of an
     /// empty cache, the full prompt is counted as computed even though it
     /// becomes a future cache hit.
     computed_tokens: u32,
 
+    /// Peak concurrent decode streams, including this one. Zero outside
+    /// Qwen4 chat. Questions count logical questions, even on a cache hit.
+    batch_size: u32 = 0,
+    questions: u32 = 0,
+    cached_questions: u32 = 0,
+    queue_ms: f64 = 0,
     prefill_ms: f64,
     setup_ms: f64,
     /// Time to first emitted token. Approximately prefill_ms + setup_ms when
@@ -90,7 +108,7 @@ pub const RequestMetricsRecord = struct {
     tokens_per_step: f64,
     accepted: u32,
     attempted: u32,
-    /// accepted / attempted for MTP. Zero when attempted == 0; rendered as
+    /// accepted / attempted for MTP or DFlash2. Zero when attempted == 0; rendered as
     /// `null` in JSON when attempted == 0.
     acceptance: f64,
 
@@ -99,8 +117,7 @@ pub const RequestMetricsRecord = struct {
     /// drafter seed was measured.
     drafter_seed_ms: ?f64,
 
-    /// Cache occupancy snapshot taken at request completion while the decode
-    /// lock is still held and prefix-cache access is safe.
+    /// Occupancy copied by the cache owner, never by a polling thread.
     cache_cached_tokens: u32,
     cache_max_cache_tokens: u32,
     cache_resident_entries: u32,
@@ -110,6 +127,10 @@ pub const RequestMetricsRecord = struct {
     cache_cached_logits: bool,
     /// Cumulative process-local evictions as of request completion.
     cache_evictions_total: u64,
+
+    fn durationMs(self: *const RequestMetricsRecord) f64 {
+        return runtime_time.msFromNs(self.completed_mono_ns -| self.started_mono_ns);
+    }
 };
 
 /// In-flight request handle. Created at generation-path entry and consumed at
@@ -231,6 +252,9 @@ pub const MetricsState = struct {
     generated_tokens_total: std.atomic.Value(u64) = .init(0),
     reuse_tokens_total: std.atomic.Value(u64) = .init(0),
     computed_tokens_total: std.atomic.Value(u64) = .init(0),
+    decisions: std.atomic.Value(u64) = .init(0),
+    questions: std.atomic.Value(u64) = .init(0),
+    cached_questions: std.atomic.Value(u64) = .init(0),
 
     history_lock: Io.Mutex = .init,
     history: [HISTORY_CAPACITY]RequestMetricsRecord = undefined,
@@ -296,6 +320,11 @@ pub const MetricsState = struct {
     /// `Request.finishError`.
     fn appendRecord(self: *MetricsState, record: RequestMetricsRecord) void {
         if (!record.ok) _ = self.requests_failed.fetchAdd(1, .monotonic);
+        if (record.mode == .systemone) {
+            _ = self.decisions.fetchAdd(1, .monotonic);
+            _ = self.questions.fetchAdd(record.questions, .monotonic);
+            _ = self.cached_questions.fetchAdd(record.cached_questions, .monotonic);
+        }
         _ = self.prompt_tokens_total.fetchAdd(record.prompt_tokens, .monotonic);
         _ = self.generated_tokens_total.fetchAdd(record.generated_tokens, .monotonic);
         _ = self.reuse_tokens_total.fetchAdd(record.reuse_tokens, .monotonic);
@@ -337,6 +366,9 @@ pub const MetricsState = struct {
         generated_tokens_total: u64,
         reuse_tokens_total: u64,
         computed_tokens_total: u64,
+        decisions: u64,
+        questions: u64,
+        cached_questions: u64,
     };
 
     pub fn totals(self: *const MetricsState) Totals {
@@ -347,35 +379,30 @@ pub const MetricsState = struct {
             .generated_tokens_total = self.generated_tokens_total.load(.monotonic),
             .reuse_tokens_total = self.reuse_tokens_total.load(.monotonic),
             .computed_tokens_total = self.computed_tokens_total.load(.monotonic),
+            .decisions = self.decisions.load(.monotonic),
+            .questions = self.questions.load(.monotonic),
+            .cached_questions = self.cached_questions.load(.monotonic),
         };
     }
 
-    /// Recent aggregates computed over the ring. Computed under the history
-    /// lock; the caller should not hold the decode lock when calling this.
+    /// Aggregate and label one copy of the ring, in completion order.
     pub const Recent = struct {
         window_capacity: usize,
         window_count: usize,
+        oldest_id: ?u64,
+        newest_id: ?u64,
         decode_tok_s_avg: ?f64,
         ttft_ms_avg: ?f64,
         prefix_hit_ratio_avg: ?f64,
         mtp_acceptance: ?f64,
+        dflash_acceptance: ?f64,
+        systemone_ms_avg: ?f64,
         tokens_per_step: ?f64,
     };
 
     pub fn recent(self: *MetricsState) Recent {
         var buf: [HISTORY_CAPACITY]RequestMetricsRecord = undefined;
         const n = self.snapshotHistory(&buf);
-        if (n == 0) {
-            return .{
-                .window_capacity = HISTORY_CAPACITY,
-                .window_count = 0,
-                .decode_tok_s_avg = null,
-                .ttft_ms_avg = null,
-                .prefix_hit_ratio_avg = null,
-                .mtp_acceptance = null,
-                .tokens_per_step = null,
-            };
-        }
         var tok_s_sum: f64 = 0;
         var tok_s_n: usize = 0;
         var ttft_sum: f64 = 0;
@@ -384,10 +411,19 @@ pub const MetricsState = struct {
         var hit_ratio_n: usize = 0;
         var accepted_sum: u64 = 0;
         var attempted_sum: u64 = 0;
+        var dflash_accepted: u64 = 0;
+        var dflash_attempted: u64 = 0;
+        var decision_ms: f64 = 0;
+        var decisions: usize = 0;
         var gen_sum: u64 = 0;
         var steps_sum: u64 = 0;
         for (buf[0..n]) |r| {
             if (!r.ok) continue;
+            if (r.mode == .systemone) {
+                decision_ms += r.durationMs();
+                decisions += 1;
+                continue;
+            }
             if (r.generated_tokens > 0 and r.tok_s > 0) {
                 tok_s_sum += r.tok_s;
                 tok_s_n += 1;
@@ -400,18 +436,27 @@ pub const MetricsState = struct {
                 hit_ratio_sum += @as(f64, @floatFromInt(r.reuse_tokens)) / @as(f64, @floatFromInt(r.prompt_tokens));
                 hit_ratio_n += 1;
             }
-            accepted_sum += r.accepted;
-            attempted_sum += r.attempted;
+            if (r.mode == .dflash) {
+                dflash_accepted += r.accepted;
+                dflash_attempted += r.attempted;
+            } else if (r.mode == .mtp) {
+                accepted_sum += r.accepted;
+                attempted_sum += r.attempted;
+            }
             gen_sum += r.generated_tokens;
             steps_sum += r.decode_steps;
         }
         return .{
             .window_capacity = HISTORY_CAPACITY,
             .window_count = n,
+            .oldest_id = if (n != 0) buf[0].request_id else null,
+            .newest_id = if (n != 0) buf[n - 1].request_id else null,
             .decode_tok_s_avg = if (tok_s_n > 0) tok_s_sum / @as(f64, @floatFromInt(tok_s_n)) else null,
             .ttft_ms_avg = if (ttft_n > 0) ttft_sum / @as(f64, @floatFromInt(ttft_n)) else null,
             .prefix_hit_ratio_avg = if (hit_ratio_n > 0) hit_ratio_sum / @as(f64, @floatFromInt(hit_ratio_n)) else null,
             .mtp_acceptance = if (attempted_sum > 0) @as(f64, @floatFromInt(accepted_sum)) / @as(f64, @floatFromInt(attempted_sum)) else null,
+            .dflash_acceptance = if (dflash_attempted > 0) @as(f64, @floatFromInt(dflash_accepted)) / @as(f64, @floatFromInt(dflash_attempted)) else null,
+            .systemone_ms_avg = if (decisions > 0) decision_ms / @as(f64, @floatFromInt(decisions)) else null,
             .tokens_per_step = if (steps_sum > 0) @as(f64, @floatFromInt(gen_sum)) / @as(f64, @floatFromInt(steps_sum)) else null,
         };
     }
@@ -433,27 +478,41 @@ pub const BusyPrefixCacheConfig = struct {
     prefill_chunk_group_size: u32,
 };
 
-/// Render `GET /v1/metrics` as JSON into `out`. `busy` indicates the decode
-/// lock was not acquired for the live prefix-cache snapshot; when true the
-/// unsafe live cache fields are emitted as `null` but known static config is
-/// preserved via `busy_config`.
+/// Qwen3.5 can only read its cache when idle. Qwen4 publishes a numeric
+/// copy at admission and retirement, so a busy worker can still report it.
+pub const Live = struct {
+    busy: bool,
+    cache: ?CacheSnapshot = null,
+    stats: ?CumulativeCacheStats = null,
+    config: BusyPrefixCacheConfig,
+    qwen4: ?Qwen4 = null,
+
+    const Qwen4 = struct {
+        active_streams: u32,
+        batch_limit: usize,
+        dflash_enabled: bool,
+        disk_bytes: u64 = 0,
+        disk_limit_bytes: u64 = 0,
+        parked_entries: usize = 0,
+    };
+};
+
 pub fn renderMetricsSnapshot(
     out: *std.ArrayList(u8),
     gpa: std.mem.Allocator,
     totals: MetricsState.Totals,
     recent_aggr: MetricsState.Recent,
-    cache_snap: ?CacheSnapshot,
-    cache_stats: ?CumulativeCacheStats,
-    busy: bool,
-    busy_config: BusyPrefixCacheConfig,
-    history_count: usize,
-    oldest_id: ?u64,
-    newest_id: ?u64,
+    live: Live,
 ) !void {
-    try out.print(gpa, "{{\"object\":\"metrics.snapshot\",\"busy\":{},", .{busy});
+    try out.print(gpa, "{{\"object\":\"metrics.snapshot\",\"busy\":{},", .{live.busy});
     try out.print(gpa, "\"requests_total\":{d},\"requests_failed\":{d},", .{ totals.requests_total, totals.requests_failed });
     try out.print(gpa, "\"prompt_tokens_total\":{d},\"generated_tokens_total\":{d},", .{ totals.prompt_tokens_total, totals.generated_tokens_total });
     try out.print(gpa, "\"reuse_tokens_total\":{d},\"computed_tokens_total\":{d},", .{ totals.reuse_tokens_total, totals.computed_tokens_total });
+
+    if (live.qwen4) |q| {
+        try out.print(gpa, "\"batch\":{{\"active_streams\":{d},\"limit\":{d}}},\"dflash_enabled\":{},", .{ q.active_streams, q.batch_limit, q.dflash_enabled });
+        try out.print(gpa, "\"systemone\":{{\"requests\":{d},\"questions\":{d},\"cached_questions\":{d}}},", .{ totals.decisions, totals.questions, totals.cached_questions });
+    }
 
     // recent
     try out.print(gpa, "\"recent\":{{\"window_capacity\":{d},\"window_count\":{d},", .{ recent_aggr.window_capacity, recent_aggr.window_count });
@@ -461,25 +520,26 @@ pub fn renderMetricsSnapshot(
     try writeNullableF64(out, gpa, "ttft_ms_avg", recent_aggr.ttft_ms_avg, true);
     try writeNullableF64(out, gpa, "prefix_hit_ratio_avg", recent_aggr.prefix_hit_ratio_avg, true);
     try writeNullableF64(out, gpa, "mtp_acceptance", recent_aggr.mtp_acceptance, true);
+    if (live.qwen4 != null) {
+        try writeNullableF64(out, gpa, "dflash_acceptance", recent_aggr.dflash_acceptance, true);
+        try writeNullableF64(out, gpa, "systemone_ms_avg", recent_aggr.systemone_ms_avg, true);
+    }
     try writeNullableF64(out, gpa, "tokens_per_step", recent_aggr.tokens_per_step, false);
     try out.appendSlice(gpa, "},\"prefix_cache\":");
 
-    // prefix_cache object
-    if (busy) {
-        try renderBusyPrefixCache(out, gpa, busy_config);
-    } else if (cache_snap) |snap| {
-        try renderPrefixCacheObject(out, gpa, snap, cache_stats, false);
+    if (live.cache) |snap| {
+        try renderPrefixCacheObject(out, gpa, snap, live.stats, live.qwen4);
     } else {
-        try renderBusyPrefixCache(out, gpa, busy_config);
+        try renderBusyPrefixCache(out, gpa, live.config);
     }
     try out.appendSlice(gpa, ",\"history\":{");
-    try out.print(gpa, "\"capacity\":{d},\"count\":{d},", .{ HISTORY_CAPACITY, history_count });
-    if (oldest_id) |id| {
+    try out.print(gpa, "\"capacity\":{d},\"count\":{d},", .{ HISTORY_CAPACITY, recent_aggr.window_count });
+    if (recent_aggr.oldest_id) |id| {
         try out.print(gpa, "\"oldest_request_id\":{d},", .{id});
     } else {
         try out.appendSlice(gpa, "\"oldest_request_id\":null,");
     }
-    if (newest_id) |id| {
+    if (recent_aggr.newest_id) |id| {
         try out.print(gpa, "\"newest_request_id\":{d}", .{id});
         try out.appendSlice(gpa, "}}");
     } else {
@@ -517,20 +577,16 @@ fn renderPrefixCacheObject(
     gpa: std.mem.Allocator,
     snap: CacheSnapshot,
     cache_stats: ?CumulativeCacheStats,
-    busy: bool,
+    qwen4: ?Live.Qwen4,
 ) !void {
-    if (busy) {
-        // This branch is unreachable from renderMetricsSnapshot (which calls
-        // renderBusyPrefixCache directly for the busy path), but kept for
-        // completeness if this function is reused elsewhere.
-        try out.appendSlice(gpa, "{\"object\":\"prefix.status\",\"busy\":true}");
-        return;
-    }
     try out.appendSlice(gpa, "{\"object\":\"prefix.status\",\"busy\":false,");
     try out.print(gpa, "\"cached_tokens\":{d},\"max_cache_tokens\":{d},", .{ snap.cached_tokens, snap.max_cache_tokens });
     try out.print(gpa, "\"resident_entries\":{d},\"reserved_tokens\":{d},", .{ snap.resident_entries, snap.reserved_tokens });
     try out.print(gpa, "\"resident_tokens\":{d},\"pinned_entries\":{d},", .{ snap.resident_tokens, snap.pinned_entries });
     try out.print(gpa, "\"cached_logits\":{},", .{snap.cached_logits});
+    if (qwen4) |q| {
+        try out.print(gpa, "\"disk_bytes\":{d},\"disk_limit_bytes\":{d},\"parked_entries\":{d},", .{ q.disk_bytes, q.disk_limit_bytes, q.parked_entries });
+    }
     if (cache_stats) |cs| {
         const served = cs.hit_tokens + cs.computed_tokens;
         const ratio: ?f64 = if (served > 0) @as(f64, @floatFromInt(cs.hit_tokens)) / @as(f64, @floatFromInt(served)) else null;
@@ -562,11 +618,7 @@ pub fn renderMetricsHistory(
 fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetricsRecord) !void {
     try out.print(gpa, "{{\"request_id\":{d},", .{r.request_id});
     try out.print(gpa, "\"started_unix_ms\":{d},\"completed_unix_ms\":{d},", .{ r.started_unix_ms, r.completed_unix_ms });
-    const duration_ms: f64 = if (r.completed_mono_ns > r.started_mono_ns)
-        @as(f64, @floatFromInt(r.completed_mono_ns - r.started_mono_ns)) / std.time.ns_per_ms
-    else
-        0;
-    try out.print(gpa, "\"duration_ms\":{d:.3},", .{duration_ms});
+    try out.print(gpa, "\"duration_ms\":{d:.3},", .{r.durationMs()});
     try out.print(gpa, "\"ok\":{},\"error_kind\":", .{r.ok});
     if (r.ok) {
         try out.appendSlice(gpa, "null,");
@@ -576,15 +628,29 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
     try out.print(gpa, "\"mode\":\"{s}\",", .{@tagName(r.mode)});
     try out.print(gpa, "\"prompt_tokens\":{d},\"max_new_tokens\":{d},\"generated_tokens\":{d},", .{ r.prompt_tokens, r.max_new_tokens, r.generated_tokens });
     try out.print(gpa, "\"reuse_tokens\":{d},\"computed_tokens\":{d},", .{ r.reuse_tokens, r.computed_tokens });
-    if (r.prompt_tokens > 0) {
+    if (r.mode != .systemone and r.prompt_tokens > 0) {
         const ratio = @as(f64, @floatFromInt(r.reuse_tokens)) / @as(f64, @floatFromInt(r.prompt_tokens));
         try out.print(gpa, "\"prefix_hit_ratio\":{d:.3},", .{ratio});
     } else {
         try out.appendSlice(gpa, "\"prefix_hit_ratio\":null,");
     }
-    try out.print(gpa, "\"prefill_ms\":{d:.3},\"setup_ms\":{d:.3},", .{ r.prefill_ms, r.setup_ms });
+    if (r.mode == .systemone) {
+        // The worker scores all uncached questions in the admission phase.
+        try out.print(gpa, "\"prefill_ms\":null,\"score_ms\":{d:.3},", .{r.prefill_ms});
+    } else {
+        try out.print(gpa, "\"prefill_ms\":{d:.3},", .{r.prefill_ms});
+    }
+    try out.print(gpa, "\"setup_ms\":{d:.3},", .{r.setup_ms});
     try writeNullableF64(out, gpa, "drafter_seed_ms", r.drafter_seed_ms, true);
-    try out.print(gpa, "\"ttft_ms\":{d:.3},\"decode_ms\":{d:.3},\"tok_s\":{d:.3},\"itl_ms\":{d:.3},\"emit_tok_s\":{d:.3},", .{ r.ttft_ms, r.decode_ms, r.tok_s, r.itl_ms, r.emit_tok_s });
+    if (r.batch_size != 0 or r.mode == .systemone) {
+        try out.print(gpa, "\"queue_ms\":{d:.3},\"batch_size\":{d},", .{ r.queue_ms, r.batch_size });
+    }
+    if (r.mode == .systemone) {
+        try out.print(gpa, "\"questions\":{d},\"cached_questions\":{d},", .{ r.questions, r.cached_questions });
+        try out.appendSlice(gpa, "\"ttft_ms\":null,\"decode_ms\":null,\"tok_s\":null,\"itl_ms\":null,\"emit_tok_s\":null,");
+    } else {
+        try out.print(gpa, "\"ttft_ms\":{d:.3},\"decode_ms\":{d:.3},\"tok_s\":{d:.3},\"itl_ms\":{d:.3},\"emit_tok_s\":{d:.3},", .{ r.ttft_ms, r.decode_ms, r.tok_s, r.itl_ms, r.emit_tok_s });
+    }
     try out.print(gpa, "\"decode_steps\":{d},\"tokens_per_step\":", .{r.decode_steps});
     if (r.decode_steps > 0) {
         try out.print(gpa, "{d:.3},", .{r.tokens_per_step});
@@ -737,6 +803,42 @@ test "MetricsState recent returns nulls when no successful records" {
     try std.testing.expect(r.tokens_per_step == null);
 }
 
+test "decisions and failed drafts stay out of chat averages and acceptance" {
+    var state = MetricsState.init(std.testing.io);
+    var decision = state.beginRequest(0);
+    decision.setMode(.systemone);
+    decision.record.questions = 3;
+    decision.record.cached_questions = 2;
+    decision.setPromptStats(90, 0, 70, 20);
+    for ([_]u32{ 4, 6, 20 }, 0..) |attempted, i| {
+        var draft = state.beginRequest(32);
+        draft.setMode(.dflash);
+        draft.setPromptStats(100, 32, 20, 80);
+        draft.record.accepted = 3;
+        draft.record.attempted = attempted;
+        draft.record.acceptance = 3.0 / @as(f64, @floatFromInt(attempted));
+        if (i == 2) draft.finishError(.client_disconnect) else draft.finish();
+    }
+    decision.finish();
+    const recent = state.recent();
+    try std.testing.expectEqual(2, recent.oldest_id.?);
+    try std.testing.expectEqual(1, recent.newest_id.?);
+    try std.testing.expect(recent.systemone_ms_avg != null and recent.mtp_acceptance == null);
+    try std.testing.expectApproxEqAbs(0.6, recent.dflash_acceptance.?, 1e-6);
+    try std.testing.expectApproxEqAbs(0.2, recent.prefix_hit_ratio_avg.?, 1e-6);
+    try std.testing.expectEqual(2, state.totals().cached_questions);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try renderMetricsHistory(&out, std.testing.allocator, &.{decision.record});
+    const json = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.items, .{});
+    defer json.deinit();
+    const row = json.value.object.get("records").?.array.items[0].object;
+    for ([_][]const u8{ "ttft_ms", "tok_s", "decode_ms", "prefix_hit_ratio", "prefill_ms" }) |key|
+        try std.testing.expect(row.get(key).? == .null);
+    try std.testing.expectEqual(3, row.get("questions").?.integer);
+}
+
 test "renderMetricsHistory produces valid JSON with expected fields" {
     var state = MetricsState.init(testIo());
     {
@@ -789,7 +891,7 @@ test "renderMetricsSnapshot output is valid JSON (busy and non-busy)" {
     {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(std.testing.allocator);
-        try renderMetricsSnapshot(&out, std.testing.allocator, t, r, null, null, true, .{ .max_cache_tokens = 24576, .prefill_chunk_tokens = 1600, .prefill_chunk_group_size = 10 }, 0, null, null);
+        try renderMetricsSnapshot(&out, std.testing.allocator, t, r, .{ .busy = true, .config = .{ .max_cache_tokens = 24576, .prefill_chunk_tokens = 1600, .prefill_chunk_group_size = 10 } });
         _ = try std.json.parseFromSlice(std.json.Value, arena.allocator(), out.items, .{});
     }
     // Non-busy path with live cache fields
@@ -815,7 +917,7 @@ test "renderMetricsSnapshot output is valid JSON (busy and non-busy)" {
         };
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(std.testing.allocator);
-        try renderMetricsSnapshot(&out, std.testing.allocator, t, r, snap, cs, false, .{ .max_cache_tokens = 24576, .prefill_chunk_tokens = 1600, .prefill_chunk_group_size = 10 }, 1, 1, 1);
+        try renderMetricsSnapshot(&out, std.testing.allocator, t, r, .{ .cache = snap, .stats = cs, .busy = false, .config = .{ .max_cache_tokens = 24576, .prefill_chunk_tokens = 1600, .prefill_chunk_group_size = 10 } });
         _ = try std.json.parseFromSlice(std.json.Value, arena.allocator(), out.items, .{});
     }
 }
@@ -826,7 +928,7 @@ test "renderMetricsSnapshot busy path emits null cache fields" {
     const r = state.recent();
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
-    try renderMetricsSnapshot(&out, std.testing.allocator, t, r, null, null, true, .{ .max_cache_tokens = 24576, .prefill_chunk_tokens = 1600, .prefill_chunk_group_size = 10 }, 0, null, null);
+    try renderMetricsSnapshot(&out, std.testing.allocator, t, r, .{ .busy = true, .config = .{ .max_cache_tokens = 24576, .prefill_chunk_tokens = 1600, .prefill_chunk_group_size = 10 } });
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"busy\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"cached_tokens\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"hits\":null") != null);
@@ -857,7 +959,7 @@ test "renderMetricsSnapshot non-busy path emits live cache fields" {
     };
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
-    try renderMetricsSnapshot(&out, std.testing.allocator, t, r, snap, cs, false, .{ .max_cache_tokens = 24576, .prefill_chunk_tokens = 1600, .prefill_chunk_group_size = 10 }, 0, null, null);
+    try renderMetricsSnapshot(&out, std.testing.allocator, t, r, .{ .cache = snap, .stats = cs, .busy = false, .config = .{ .max_cache_tokens = 24576, .prefill_chunk_tokens = 1600, .prefill_chunk_group_size = 10 } });
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"busy\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"cached_tokens\":12345") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"hits\":17") != null);
