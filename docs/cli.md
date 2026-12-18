@@ -161,5 +161,7 @@ To test a running local build, run `./scripts/check-server --port 8080`
 from its checkout. It compares JSON with streaming output, checks the
 metrics history and sends two decisions on Qwen4 and yev3. Add `--no-webui`
 when testing an API-only launch.
+On a newly started test server, add `--fresh` to verify the initial counters
+and compare prefill and first-token times for the first request and its repeat.
 For a browser check on macOS, add `--browser`. This uses Swift and WebKit
 to test chat, dashboard charts, filters and request details in a private view.

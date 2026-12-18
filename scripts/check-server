@@ -10,7 +10,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check(port, webui):
+def check(port, webui, *, fresh=False):
     def request(path, *, accept="*/*", data=None, status=200):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         try:
@@ -67,6 +67,16 @@ def check(port, webui):
     assert initial["object"] == "metrics.snapshot"
     assert initial["history"]["capacity"] == 256
     assert get("/v1/metrics")["requests_total"] == initial["requests_total"]
+    q4 = s["systemone"] != "off"
+    if fresh:
+        # A startup warm-up must be invisible to clients.
+        assert not any(info["requests"].values()) and not any(info["tokens"].values())
+        assert initial["requests_total"] == initial["history"]["count"] == 0
+        assert not get("/v1/metrics/history")["records"]
+        if q4:  # Qwen3.5 can load a saved prefix at startup.
+            cache = initial["prefix_cache"]
+            assert cache["cached_tokens"] == cache["resident_entries"] == 0
+            assert cache["hits"] == cache["misses"] == 0
 
     payload = {"messages": [{"role": "user", "content": "Write a single greeting."}],
                "max_tokens": min(16, s["max_new_tokens"])}
@@ -90,7 +100,6 @@ def check(port, webui):
     metrics, headers = request("/metrics")
     assert headers.get_content_type() == "text/plain"
     assert f"peregrine_batch_limit {s['batch_limit']}\n".encode() in metrics
-    q4 = s["systemone"] != "off"
     if q4:
         body = {"state": {"ticket": "Charged twice for one order"},
                 "questions": {"team": {"type": "choice", "criteria": {"billing": None, "shipping": None}}}}
@@ -119,6 +128,13 @@ def check(port, webui):
             assert r["tok_s"] is None
     chats = [r for r in rows if r["api"] == "chat" and r["ok"]]
     assert len(chats) >= 2
+    if fresh:
+        assert chats[0]["request_id"] == 1
+        if q4:
+            assert chats[0]["reuse_tokens"] == 0
+        for label, r in zip(("First request", "Repeat"), chats):
+            print(f"{label} ({r['prompt_tokens']} tokens)  "
+                  f"prefill {r['prefill_ms']:.1f} ms  first token {r['ttft_ms']:.1f} ms")
     for r in chats[:2]:
         assert r["prompt_tokens"] == r["reuse_tokens"] + r["computed_tokens"] == answer["usage"]["prompt_tokens"]
         assert r["generated_tokens"] == answer["usage"]["completion_tokens"]
@@ -146,10 +162,11 @@ def check(port, webui):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--fresh", action="store_true", help="check a newly started server before its first request")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--no-webui", action="store_true", help="expect an API-only launch")
     mode.add_argument("--browser", action="store_true", help="also exercise chat in a private WebKit view on macOS")
     args = parser.parse_args()
-    check(args.port, not args.no_webui)
+    check(args.port, not args.no_webui, fresh=args.fresh)
     if args.browser:
         subprocess.run(["/usr/bin/swift", ROOT / "scripts/check-chat.swift", str(args.port)], check=True)

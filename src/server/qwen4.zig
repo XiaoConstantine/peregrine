@@ -31,6 +31,7 @@ const batch = @import("qwen4_batch.zig");
 const Status = @import("status.zig");
 const dashboard = @import("dashboard.zig");
 const metrics_mod = @import("metrics.zig");
+const now = @import("../runtime/time.zig").monotonicNowNs;
 const ms = @import("../runtime/time.zig").msFromNs;
 const Disk = @import("qwen4_disk.zig");
 const Spec = @import("../model/qwen4/spec.zig").Spec;
@@ -208,6 +209,19 @@ test "Qwen4 sizes even the shortest cache entries and checks overrides before mu
     try std.testing.expectError(error.PrefixCacheTooLarge, cacheBudget(room, std.math.maxInt(usize), 65536));
 }
 
+/// Pay Metal's first-use cost before Ready. Keep this outside the request
+/// engine so no synthetic tokens enter the caches, counters or history.
+fn warmUp(model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, context: usize) !void {
+    const ids: [32]u32 = @splat(1);
+    const prompt = ids[0..@min(ids.len, context)];
+    var state = try model.initState(device, @intCast(prompt.len));
+    defer state.deinit();
+    try model.prefill(device, queue, &state, prompt);
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+    _ = try model.step(device, queue, &pool, &state, prompt[prompt.len - 1]);
+}
+
 /// Serves the checkpoint in `repo` until the process exits.
 pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const safetensors.Repository, listener: *net.Server, options: Options) !void {
     if (options.max_total_tokens > max_context_tokens) return error.ContextTooLarge;
@@ -342,6 +356,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         };
         ctx.engine.cache.disk = &disk.?;
         log.info("Qwen4 SSD prefix cache enabled, up to {d} GiB of evictions", .{options.prefix_cache_disk_bytes >> 30});
+    }
+    if (family.m5Ultra()) {
+        std.debug.print("Warming up Qwen4 prefill and decode…\n", .{});
+        const start = now();
+        try warmUp(&model, &device, &queue, options.max_total_tokens);
+        log.info("Qwen4 warm-up took {d:.1} ms", .{ms(now() - start)});
     }
     const worker = try ctx.engine.start();
     defer ctx.engine.shutdown(worker);
