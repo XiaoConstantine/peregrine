@@ -54,6 +54,7 @@ def check(port, webui):
         for path in ("/chat", "/chat/app.js", "/chat/style.css", "/chat/falcon.svg"):
             request(path, status=404)
     request("/dashboard", status=200 if s["dashboard"] else 404)
+    assert (b"/dashboard" in health) == s["dashboard"]
     request("/chat/not-an-asset", status=404)
 
     payload = {"messages": [{"role": "user", "content": "Write a single greeting."}],

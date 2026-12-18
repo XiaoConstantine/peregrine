@@ -105,9 +105,8 @@ pub const Options = struct {
 const MAX_BODY = 1 << 20; // 1 MiB request-body ceiling
 const MAX_PREWARM_PROMPT_BYTES = 1 << 20;
 pub const MAX_SOCKET_TIMEOUT_SECONDS: u32 = 3600;
-const health_body =
-    "peregrine ok - GET /health, /v1/me, /v1/models, /v1/models/{id}, /v1/prefix/status, /v1/metrics, /v1/metrics/history, /dashboard; " ++
-    "POST /v1/chat/completions, /v1/prefix/warmup\n";
+const health_get = "peregrine ok - GET /health, /v1/me, /v1/models, /v1/models/{id}, /v1/prefix/status, /v1/metrics, /v1/metrics/history";
+const health_post = "; POST /v1/chat/completions, /v1/prefix/warmup\n";
 const health_headers = api_error.cors_headers ++ [_]http.Header{
     .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
     .{ .name = "vary", .value = "Accept" },
@@ -402,7 +401,8 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context) !void {
 fn serveGet(req: *http.Server.Request, ctx: *Context, path: []const u8) !void {
     if (try ctx.status.serveGet(ctx.request_gpa, req, path)) return;
     if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/health")) {
-        try req.respond(health_body, .{ .keep_alive = true, .extra_headers = &health_headers });
+        const body = if (ctx.status.settings.dashboard) health_get ++ ", /dashboard" ++ health_post else health_get ++ health_post;
+        try req.respond(body, .{ .keep_alive = true, .extra_headers = &health_headers });
     } else if (std.mem.eql(u8, path, "/v1/me")) {
         const body = try api_response.buildMeResponse(ctx.request_gpa);
         defer ctx.request_gpa.free(body);
