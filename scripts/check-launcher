@@ -67,7 +67,7 @@ class Launcher(unittest.TestCase):
         self.assertIn("Peregrine", self.cli("--version"))
         self.assertIn("--max-total-tokens", self.cli("serve", "--help"))
         self.assertIn("not installed", self.cli("models"))
-        self.assertIn("setup --model qwen4", self.cli("serve", "--model", "qwen4", fails=True))
+        self.assertIn("setup --model qwen4", self.cli("serve", "--model", "qwen4", "--port", "0", fails=True))
         self.env.pop("HF_HUB_OFFLINE")
         plan = self.cli("serve", "--model", "qwen4", "--dflash", "--dry-run")
         for name in ("qwen4", "dflash"):
@@ -101,14 +101,15 @@ class Launcher(unittest.TestCase):
 
     def test_sparse_hub_snapshot_does_not_count_as_installed(self):
         folder = self.snapshot()
+        serve = ("serve", "--model", "qwen4", "--port", "0")
         weights = folder / "model.safetensors"
         weights.unlink()
         weights.symlink_to(folder / "gone")
         self.assertIn("incomplete", self.cli("models"))
-        self.assertIn(weights.name, self.cli("serve", "--model", "qwen4", fails=True))
+        self.assertIn(weights.name, self.cli(*serve, fails=True))
         weights.unlink()
         weights.write_bytes(bytes(16))
-        self.assertIn("incomplete weight shards", self.cli("serve", "--model", "qwen4", fails=True))
+        self.assertIn("incomplete weight shards", self.cli(*serve, fails=True))
         weights.write_bytes(bytes(32))
         self.assertIn(str(folder), self.cli("models", "--paths"))
         self.assertIn("Would use", self.cli("setup", "--model", setup.REPOS["qwen4"], "--dry-run"))
