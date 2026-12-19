@@ -458,7 +458,9 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
     if (group != null and count >= 8 and count % 4 == 0) {
         try gpu.dispatchRows(ws, group.?.router, &.{ moe.router, x, logits }, experts * 32, 256, count / 4);
     } else try gpu.dispatchRows(ws, p.router, &.{ moe.router, x, logits }, experts * 32, 64, count);
-    const many = count >= 64 and group != null and prepared != null;
+    // Once a compact plan is required the packed down projection
+    // recovers its extra launch even on a partial second tile.
+    const many = count > 32 and group != null and prepared != null;
     const tile_shared = many and prepared.?.wide(count);
     const scaled = if (prepared) |prep| try prep.prepare(ws, x, count * hidden) else x;
     const shared_pair = [_]metal.Buffer{ sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases, x, sh_act };

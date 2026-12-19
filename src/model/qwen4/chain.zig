@@ -28,6 +28,11 @@ pub const Mode = enum {
     }
 };
 pub const width = @import("prompt.zig").max_span;
+// A larger multi-client pass never lengthens a single prediction.
+pub const batch_width = 2 * width;
+comptime {
+    std.debug.assert(batch_width <= gpu.max_batch);
+}
 const layers = inv.num_layers;
 const logit_bytes = inv.vocab * 2;
 extern fn prg_chain_clock() u64;
@@ -83,7 +88,7 @@ pub const Result = struct {
     stats: Stats,
 };
 
-/// Independent chains share a matrix of at most width rows. Their row
+/// Independent chains share a matrix of at most batch_width rows. Their row
 /// ranges change at every acceptance, admission and removal. The prefix
 /// of each convolution window occupies extra space between the ranges.
 pub const max_chains = 8;
@@ -130,11 +135,11 @@ const Layout = struct {
     rows: u32 = 0,
     longest: u32 = 0,
 
-    fn init(parts: []const Part, epoch: u64) !Layout {
+    fn init(parts: []const Part, epoch: u64, capacity: usize) !Layout {
         if (parts.len == 0 or parts.len > max_chains) return error.InvalidBatch;
         var layout: Layout = .{ .parts = parts };
         for (parts, 0..) |part, i| {
-            if (part.ids.len == 0 or part.ids.len > width - layout.rows or part.limit == 0) return error.InvalidBatch;
+            if (part.ids.len == 0 or part.ids.len > width or part.ids.len > capacity - layout.rows or part.limit == 0) return error.InvalidBatch;
             for (parts[0..i]) |prior| if (prior.state == part.state or prior.cursor == part.cursor) return error.DuplicateStream;
             if (part.cursor.accepted != 0 and part.cursor.epoch != epoch) return error.StaleVerifierState;
             if (part.ids.len > part.state.capacity -| part.state.pos) return error.ContextFull;
@@ -211,14 +216,14 @@ const Bank = struct {
     decay: Buffer,
     delta: Buffer,
 
-    fn init(d: *metal.Device) !Bank {
-        var raw = try d.createPrivateBuffer(max_chains * gdn.conv_state_bytes + width * 16384);
+    fn init(d: *metal.Device, rows: usize) !Bank {
+        var raw = try d.createPrivateBuffer(max_chains * gdn.conv_state_bytes + rows * 16384);
         errdefer raw.destroy();
-        var conv = try d.createPrivateBuffer(width * 16384);
+        var conv = try d.createPrivateBuffer(rows * 16384);
         errdefer conv.destroy();
-        var decay = try d.createPrivateBuffer(width * 128);
+        var decay = try d.createPrivateBuffer(rows * 128);
         errdefer decay.destroy();
-        return .{ .raw = raw, .conv = conv, .decay = decay, .delta = try d.createPrivateBuffer(width * 4096 * 4) };
+        return .{ .raw = raw, .conv = conv, .decay = decay, .delta = try d.createPrivateBuffer(rows * 4096 * 4) };
     }
     fn deinit(self: *Bank) void {
         self.raw.destroy();
@@ -230,10 +235,10 @@ const Bank = struct {
 const Journal = struct {
     banks: [2]Bank,
     checkpoints: ?Buffer,
-    fn init(d: *metal.Device, save: bool) !Journal {
-        var a = try Bank.init(d);
+    fn init(d: *metal.Device, save: bool, rows: usize) !Journal {
+        var a = try Bank.init(d, rows);
         errdefer a.deinit();
-        var b = try Bank.init(d);
+        var b = try Bank.init(d, rows);
         errdefer b.deinit();
         return .{ .banks = .{ a, b }, .checkpoints = if (save) try d.createPrivateBuffer(width * gdn.recurrent_state_bytes) else null };
     }
@@ -313,23 +318,44 @@ pub const Chain = struct {
         self.flush = try d.createPipeline(lib, "verify_flush");
         errdefer self.flush.destroy();
         self.split = split;
-        self.next = try d.createSharedBuffer(width * 4);
+        try self.allocateRows(width);
+    }
+
+    pub fn capacity(self: *const Chain) usize {
+        return self.next.length / @sizeOf(u32);
+    }
+
+    // Replace only the mutable buffers at startup. If any allocation
+    // fails, the original verifier still serves a full 64-row pass.
+    pub fn expandBatch(self: *Chain) !void {
+        if (self.mode != .adaptive or self.epoch != 0 or self.waiting != null or self.audit_plans != null) return error.BadConfiguration;
+        if (self.capacity() == batch_width) return;
+        var expanded = self.*;
+        try expanded.allocateRows(batch_width);
+        self.freeStorage();
+        self.* = expanded;
+    }
+
+    fn allocateRows(self: *Chain, rows: usize) !void {
+        const d = self.device;
+        const mode = self.mode;
+        self.next = try d.createSharedBuffer(rows * 4);
         errdefer self.next.destroy();
-        self.logits = try d.createSharedBuffer(width * logit_bytes);
+        self.logits = try d.createSharedBuffer(rows * logit_bytes);
         errdefer self.logits.destroy();
         self.bank = 0;
         self.epoch = 0;
         self.prev = 0;
         for (&self.conv, 0..) |*buf, index| {
             errdefer for (self.conv[0..index]) |*done| done.destroy();
-            buf.* = try d.createSharedBuffer(max_chains * ple.conv_state_bytes + width * inv.hc_dim * 2);
+            buf.* = try d.createSharedBuffer(max_chains * ple.conv_state_bytes + rows * inv.hc_dim * 2);
         }
         errdefer for (&self.conv) |*buf| buf.destroy();
         for (&self.history, 0..) |*l, i| {
             if (!inv.isLinear(i)) continue;
             errdefer self.freeHistory(i);
             if (mode.chained()) {
-                self.journal[i] = try Journal.init(d, mode == .store);
+                self.journal[i] = try Journal.init(d, mode == .store, rows);
                 continue;
             }
             for (l, 0..) |*row, j| {
@@ -353,7 +379,7 @@ pub const Chain = struct {
         };
     }
     pub fn deinit(self: *Chain) void {
-        self.freeHistory(layers);
+        self.freeStorage();
         self.prep.destroy();
         self.prepared.deinit();
         self.groups.deinit();
@@ -362,6 +388,9 @@ pub const Chain = struct {
         self.normalized.destroy();
         self.packed_norm.destroy();
         self.flush.destroy();
+    }
+    fn freeStorage(self: *Chain) void {
+        self.freeHistory(layers);
         self.next.destroy();
         self.logits.destroy();
         for (&self.conv) |*buf| buf.destroy();
@@ -519,6 +548,9 @@ pub const Chain = struct {
         const p = &self.model.pipelines;
         const w = self.model.weights;
         const staged = b.staged;
+        // Beyond two 32-row tiles, the wide input pack also pays for
+        // itself in the low-rank mixer.
+        const mix: hyper.Mode = .{ .batch = if (count > width) &self.prepared else null };
         const h = b.h;
         const x = b.x;
         const y = b.y;
@@ -546,7 +578,7 @@ pub const Chain = struct {
                 ws.barrier();
                 ws.resetReusableScratchTo(mark);
             }
-            try hyper.encodeBatch(ws, p.hyper, &layer.attn_hc, count, h, x, inject, if (i == 0 or layer.ple != null) null else residual);
+            try hyper.encode(ws, p.hyper, &layer.attn_hc, count, h, x, inject, if (i == 0 or layer.ple != null) null else residual, mix);
             ws.barrier();
             ws.resetReusableScratchTo(mark);
             if (layout) |l| {
@@ -563,7 +595,7 @@ pub const Chain = struct {
             }
             ws.barrier();
             ws.resetReusableScratchTo(mark);
-            try hyper.encodeBatch(ws, p.hyper, &layer.mlp_hc, count, h, x, inject, residual);
+            try hyper.encode(ws, p.hyper, &layer.mlp_hc, count, h, x, inject, residual, mix);
             ws.barrier();
             ws.resetReusableScratchTo(mark);
             self.groups.audit_plan = if (self.audit_plans) |buffers| buffers[i] else null;
@@ -582,7 +614,7 @@ pub const Chain = struct {
                 if (i == 1 or i == 6 or i == 17) try pending.submit(ws);
             } else if (self.split != 0 and i + 1 < layers and (i + 1) % self.split == 0) try pending.submit(ws);
         }
-        try hyper.encodeBatch(ws, p.hyper, &w.final_mixer, count, h, x, null, residual);
+        try hyper.encode(ws, p.hyper, &w.final_mixer, count, h, x, null, residual, mix);
         ws.barrier();
         ws.resetReusableScratchTo(mark);
         try self.head(ws, x, count);
@@ -660,7 +692,7 @@ pub const Chain = struct {
 
     pub fn verifyBatchThen(self: *Chain, parts: []const Part, after: anytype) !Stats {
         if (self.mode != .adaptive or self.prev != 0 or self.waiting != null) return error.InvalidBatch;
-        const layout = try Layout.init(parts, self.epoch);
+        const layout = try Layout.init(parts, self.epoch, self.capacity());
         var pending: Pending = .{};
         defer pending.drain();
         var ws = try Workspace.beginConcurrentWithScratchPool(self.device, self.queue, &self.pools[1]);

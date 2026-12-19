@@ -96,9 +96,12 @@ const App = struct {
             .{ 0, 0, 0, 1, 1, 1, 1, 1 }, // first tokens share one pass
             .{ 1, 0, 0, 3, 0, 6, 0, 0 }, // join an already running group
             .{ 3, 0, 0, 0, 1, 0, 1, 0 },
+            .{ 64, 0, 0, 0, 64, 0, 0, 0 }, // full double-width pass
+            .{ 15, 1, 2, 7, 12, 8, 5, 47 }, // partial fourth tile
+            .{ 0, 1, 0, 0, 2, 0, 0, 3 }, // retain from the last tile
         };
         const row_bytes = inv.vocab * 2;
-        const expected = try gpa.alloc(u8, verify.width * row_bytes);
+        const expected = try gpa.alloc(u8, verify.batch_width * row_bytes);
         defer gpa.free(expected);
         var total: usize = 0;
         for (waves, 0..) |lengths, r| {
@@ -148,6 +151,10 @@ const App = struct {
             if (r == 0) {
                 try std.testing.expectError(error.DuplicateStream, c.verifyBatch(&.{ parts[0], parts[0] }));
                 try std.testing.expectError(error.InvalidBatch, c.verifyBatch(&.{}));
+                var too_long = parts[0];
+                const over = [_]u32{0} ** (verify.width + 1);
+                too_long.ids = &over;
+                try std.testing.expectError(error.InvalidBatch, c.verifyBatch(&.{too_long}));
             }
             _ = try c.verifyBatch(parts[0..count]);
             for (order[0..count]) |i| {
@@ -467,6 +474,9 @@ fn auditStreams(init: std.process.Init, model: *q.Model, d: *metal.Device, queue
     defer engine.destroy();
     var batch = try multi.Batch.init(engine, count);
     defer batch.deinit();
+    const before = d.memory.current;
+    try engine.chain.expandBatch();
+    if (d.memory.current - before > multi.Batch.wider_bytes - multi.Batch.wider_scratch) return error.SpeculativeStorageExceeded;
     const Stream = struct {
         state: q.State,
         ids: Hash = Hash.init(.{}),
@@ -567,7 +577,7 @@ fn auditStreams(init: std.process.Init, model: *q.Model, d: *metal.Device, queue
         }
     }
     print("PACKED,{d}\n", .{packed_inputs});
-    print("SCRATCH,{d},{d}\nDONE\n", .{ engine.scratchBytes(), spec.Spec.scratch_reserve });
+    print("SCRATCH,{d},{d}\nDONE\n", .{ engine.scratchBytes(), spec.Spec.scratch_reserve + multi.Batch.wider_scratch });
 }
 
 extern fn prg_chain_qos() c_int;
@@ -617,6 +627,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const app: App = .{ .chain = c, .pool = &pools[0], .io = init.io, .gpa = gpa };
     print("BEGIN,applegpu_g17d,GPU,{s},{d},{s},{d}\n", .{ @tagName(mode), split, @tagName(action), reps });
+    if (action == .interleave) try c.expandBatch();
     try app.warm();
     if (action == .widths) {
         try app.widths(reps);

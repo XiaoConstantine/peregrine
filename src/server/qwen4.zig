@@ -153,6 +153,26 @@ fn cacheBudget(available: u64, requested: ?usize, context: usize) !usize {
     return @min(blocks, rows) * snapshot_step;
 }
 
+// Upgrade an existing speculative batch only if the requested prefix
+// cache (or the automatic minimum) still fits after the upgrade.
+fn canExpand(available: u64, requested: ?usize, context: usize) bool {
+    const extra = multi.Batch.wider_bytes;
+    if (available < extra) return false;
+    _ = cacheBudget(available - extra, requested, context) catch return false;
+    return true;
+}
+
+test "extra verifier rows preserve the cache reservation" {
+    const extra = multi.Batch.wider_bytes;
+    const context = 131072;
+    try std.testing.expect(!canExpand(extra - 1, 1, context));
+    try std.testing.expect(canExpand(extra, 1, context));
+    try std.testing.expect(!canExpand(extra, null, context));
+    try std.testing.expect(canExpand(extra + step_bytes, null, context));
+    try std.testing.expect(!canExpand(extra + 2 * step_bytes - 1, 2 * snapshot_step, context));
+    try std.testing.expect(canExpand(extra + 2 * step_bytes, 2 * snapshot_step, context));
+}
+
 // With GPU lookup, shrink only the implicit batch. An explicit width
 // must fit alongside the cache or fail before listen. CPU lookup is serial.
 fn fitBatch(options: Options, gpu_lookup: bool, working: u64, resident: u64) usize {
@@ -325,10 +345,16 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
                 log.warn("DFlash2 batch allocation failed ({s}). Using ordinary decode for concurrent requests.", .{@errorName(err)});
                 break :blk null;
             };
-            if (speculative != null) {
-                model.speculative_bytes += need;
-                required += need;
-                log.info("Qwen4 DFlash2 enabled for up to {d} concurrent streams ({d} MiB extra)", .{ batch_limit, ceilMiB(need) });
+            if (speculative) |*group| {
+                var extra = need;
+                if (canExpand(free - need, options.prefix_cache_tokens, options.max_total_tokens)) {
+                    if (group.engine.chain.expandBatch()) {
+                        extra += multi.Batch.wider_bytes;
+                    } else |err| log.warn("Using the smaller DFlash2 verifier ({s}).", .{@errorName(err)});
+                }
+                model.speculative_bytes += extra;
+                required += extra;
+                log.info("Qwen4 DFlash2 enabled for up to {d} concurrent streams ({d} MiB extra), {d} verifier rows", .{ batch_limit, ceilMiB(extra), group.engine.chain.capacity() });
             }
         }
     }

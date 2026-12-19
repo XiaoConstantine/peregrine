@@ -39,7 +39,11 @@ the target context, batch and any explicit prefix cache first. If the
 extra contexts do not fit, or the batch limit exceeds eight, DFlash2
 can still run on a single request. Concurrent clients then use ordinary
 batching.
-The verbose log reports the concurrent limit when enabled.
+
+With another 512 MiB free, the server increases the shared verifier from
+64 to 128 rows. This includes 256 MiB for additional scratch. A smaller
+memory budget keeps the 64-row verifier. The verbose startup log shows
+the row limit and the number of concurrent streams.
 
 ## What the server does
 
@@ -80,10 +84,13 @@ Clients that share a short prefill can also get their first tokens in
 one target pass. The server runs that pass before taking another prompt.
 
 Each client has private draft features, attention caches and proposal
-history. Two draft blocks share a 16-row tile, and up to eight clients
-using the same vocabulary can share the draft output projection.
-The target checks up to 64 rows per round across all clients. It gives each client
-room to advance before allocating spare rows to longer proposals.
+history. Clients with the same projection format can share the draft
+input and key/value projections. Clients with the same vocabulary can
+also share the draft output projection.
+
+The target checks up to 64 rows per client per round, subject to the
+shared row limit. It gives each client room to advance before allocating
+spare rows to longer proposals.
 Each sequence attends only to its own history and keeps its own accepted
 prefix. A stream may leave the group without waiting for the others.
 
@@ -102,7 +109,7 @@ actual streamed output when measuring user-facing throughput.
 
 ## Wide verification
 
-At 16 to 64 rows the verifier can use the M5 matrix unit for the
+At 16 to 128 rows the verifier can use the M5 matrix unit for the
 16-element integer-weight dot inside a Q4 lane. Each input block
 is checked against a bound on the largest possible partial sum.
 When FP32 could round a partial sum, the kernel repeats that dot

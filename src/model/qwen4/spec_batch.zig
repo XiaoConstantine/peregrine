@@ -90,19 +90,19 @@ pub const Job = struct {
 
 /// Water-fill the available rows. An easy copy may use the spare rows
 /// left by shorter neural predictions but cannot displace another client.
-fn distribute(lengths: []usize) void {
+fn distribute(lengths: []usize, capacity: usize) void {
     var used: usize = 0;
     var largest: usize = 0;
     for (lengths) |n| {
         used += n;
         largest = @max(largest, n);
     }
-    while (used > width) : (largest -= 1) {
+    while (used > capacity) : (largest -= 1) {
         for (lengths) |*n| {
             if (n.* != largest) continue;
             n.* -= 1;
             used -= 1;
-            if (used == width) return;
+            if (used == capacity) return;
         }
     }
 }
@@ -134,6 +134,12 @@ const Ahead = struct {
 pub const Batch = struct {
     engine: *spec.Spec,
     lanes: []Lane,
+
+    // Up to 256 MiB for the extra target journal and output buffers,
+    // and 256 MiB of additional scratch. Retain the smaller plan when
+    // the configured batch, context or prefix cache needs this space.
+    pub const wider_scratch = 256 << 20;
+    pub const wider_bytes = (256 << 20) + wider_scratch;
 
     pub fn bytes(n: usize) usize {
         return (n - 1) * df.Context.bytes;
@@ -181,7 +187,7 @@ pub const Batch = struct {
             if (job.seed == null) job.lane.choose(job.remaining);
             lengths[i] = job.lane.count;
         }
-        distribute(lengths[0..jobs.len]);
+        distribute(lengths[0..jobs.len], c.capacity());
         var parts: [max_streams]verify.Part = undefined;
         for (jobs, 0..) |job, i| {
             const lane = job.lane;
@@ -199,12 +205,18 @@ pub const Batch = struct {
 
 test "verification divides rows among live clients without padding" {
     var lengths = [_]usize{ 64, 2, 64, 8 };
-    distribute(&lengths);
+    distribute(&lengths, width);
     try std.testing.expectEqualSlices(usize, &.{ 27, 2, 27, 8 }, &lengths);
     var full = [_]usize{64} ** max_streams;
-    distribute(&full);
+    distribute(&full, width);
     for (full) |n| try std.testing.expectEqual(@as(usize, 8), n);
+    var wide = [_]usize{ width, 2, width, 8 };
+    distribute(&wide, verify.batch_width);
+    try std.testing.expectEqualSlices(usize, &.{ 59, 2, 59, 8 }, &wide);
+    var pair = [_]usize{ width, width };
+    distribute(&pair, verify.batch_width);
+    try std.testing.expectEqualSlices(usize, &.{ width, width }, &pair);
     var small = [_]usize{ 5, 2, 6 };
-    distribute(&small);
+    distribute(&small, width);
     try std.testing.expectEqualSlices(usize, &.{ 5, 2, 6 }, &small);
 }
