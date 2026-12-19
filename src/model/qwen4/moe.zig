@@ -458,8 +458,8 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
     const u = moe.up_proj;
     const d = moe.down_proj;
     const scaled = if (prepared) |prep| try prep.prepare(ws, x, count * hidden) else x;
-    if (group != null and count >= 16 and count % 8 == 0) {
-        try gpu.dispatchRows(ws, group.?.router, &.{ moe.router, x, logits }, experts * 32, 128, count / 8);
+    if (group != null and count >= 8 and count % 4 == 0) {
+        try gpu.dispatchRows(ws, group.?.router, &.{ moe.router, x, logits }, experts * 32, 256, count / 4);
     } else try gpu.dispatchRows(ws, p.router, &.{ moe.router, x, logits }, experts * 32, 64, count);
     const many = count >= 64 and group != null and prepared != null;
     const tile_shared = many and prepared.?.wide(count);
@@ -880,6 +880,21 @@ test "sparse MoE matches mlx-lm bit for bit" {
     try std.testing.expectEqualSlices(u8, golden[top_k * 8 ..], std.mem.sliceAsBytes(y.slice(u16)[0..hidden]));
 
     if (p.native) |native| {
+        // Sharing the same weights across four requests must leave all
+        // 256 FP32 logits unchanged, including ties outside the top eight.
+        const count = 12;
+        var multi = try device.createPipeline(library, "verify_router");
+        defer multi.destroy();
+        var sample: inputs.Stream = .{ .s = 0x5198 };
+        const queries = try bufs.bf16(&sample, count * hidden, 125, 4, null);
+        const separate = try bufs.alloc(count * experts * 4);
+        const together = try bufs.alloc(count * experts * 4);
+        ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try gpu.dispatchRows(&ws, p.router, &.{ moe.router, queries, separate }, experts * 32, 64, count);
+        try gpu.dispatchRows(&ws, multi, &.{ moe.router, queries, together }, experts * 32, 256, count / 4);
+        try ws.commitAndWait();
+        try std.testing.expectEqualSlices(u32, separate.slice(u32), together.slice(u32));
+
         // Both SIMD groups must agree with their independent dispatches
         // before any BF16 rounding in the final mixture can hide an error.
         const gate = moe.shared_expert_gate;

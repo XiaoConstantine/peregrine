@@ -59,3 +59,58 @@ qwen4_router_splitk(32, t, true)
 qwen4_router_splitk(32, n, false)
 instantiate_kernel("steel_gemm_splitk_accum_float32_float32", gemm_splitk_accum, float, float)
 // clang-format on
+
+// The shared expert gate has a single output. GDN's two gates have 32.
+// Give each SIMD group one 8x8 MLX float MMA tile and one K partition.
+// All the partitions of a tile finish in the same threadgroup, so their
+// ordered FP32 reduction needs neither a second dispatch nor a global buffer.
+kernel void qwen4_gate_splitk(
+    device const uchar *w [[buffer(0)]],
+    device const bfloat *scales [[buffer(1)]],
+    device const bfloat *biases [[buffer(2)]],
+    device const bfloat *x [[buffer(3)]],
+    device bfloat *y [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
+    constant uint &m [[buffer(6)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint parts [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint K = 2048;
+    using F = mlx::steel::BaseMMAFrag<float, 8, 8>;
+    const short2 rc = F::get_coord(lane);
+    const uint row = tile.y * 8 + rc.y;
+    const uint col = tile.x * 8 + rc.x;
+    const uint step = K / parts;
+    x += min(row, m - 1) * K + rc.x;
+    float2 acc = 0;
+    for (uint base = sg * step; base < (sg + 1) * step; base += 64) {
+        float2 sc, bias;
+        for (uint i = 0; i < 2; ++i) {
+            const uint channel = min(col + i, n - 1);
+            const uint group = (channel * K + base) / 64;
+            sc[i] = float(scales[group]) / ((rc.y & 1) ? 16.0f : 1.0f);
+            bias[i] = float(biases[group]);
+        }
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 64; k += 8) {
+            float2 a = float2(*(device const bfloat2 *)(x + base + k));
+            float2 b;
+            for (uint i = 0; i < 2; ++i) {
+                const uint channel = min(col + i, n - 1);
+                const uchar byte = w[(channel * K + base + k + rc.y) / 2];
+                const uint bits = byte & ((rc.y & 1) ? 0xf0u : 0x0fu);
+                b[i] = float(bfloat(sc[i] * float(half(bits)) + bias[i]));
+            }
+            F::mma(acc, a, b, acc);
+        }
+    }
+    threadgroup float2 partial[32][32];
+    partial[sg][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0 || row >= m || col >= n) return;
+    float2 result = 0;
+    for (uint p = 0; p < parts; ++p) result += partial[p][lane];
+    y[row * n + col] = bfloat(result.x);
+    if (col + 1 < n) y[row * n + col + 1] = bfloat(result.y);
+}

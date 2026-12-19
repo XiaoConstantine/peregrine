@@ -15,6 +15,10 @@ constant constexpr uint QWEN4_TOP_K = 8;
 // LICENSE-MLX), which matmul picks for N=256, K=2048. The BF16 router weight
 // and input widen to f32 exactly, as their astype does. Give each row
 // its own SIMD group for parallelism, keeping k = 128i + 4l + t per lane.
+// Unroll the 16 input stripes for small batches so loads can proceed
+// ahead of the dependent additions. At larger widths share each weight
+// vector across four queries, unrolling four stripes at a time.
+template<uint B, uint U>
 kernel void qwen4_router_f32(
     device const bfloat *mat [[buffer(0)]],
     device const bfloat *x [[buffer(1)]],
@@ -25,46 +29,30 @@ kernel void qwen4_router_f32(
     uint lane [[thread_index_in_simdgroup]])
 {
     const uint row = tg.x * simds + sg;
-    x += tg.y * 2048;
-    logits += tg.y * 256;
     mat += row * 2048;
-    float result = 0;
-    for (uint k = lane * 4; k < 2048; k += 128) {
-        for (uint t = 0; t < 4; t++) result += float(mat[k + t]) * float(x[k + t]);
-    }
-    for (ushort sn = 16; sn >= 1; sn >>= 1) result += simd_shuffle_down(result, sn);
-    if (lane == 0) logits[row] = result;
-}
-
-// For long proposals, reuse the router row across eight queries. Each
-// dot keeps the scalar K order and the same shuffle-down reductions.
-kernel void verify_router(
-    device const bfloat *mat [[buffer(0)]],
-    device const bfloat *x [[buffer(1)]],
-    device float *logits [[buffer(2)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    const uint row = tg.x * 4 + sg;
-    mat += row * 2048;
-    x += tg.y * 8 * 2048;
-    logits += tg.y * 8 * 256;
-    float out[8] = {};
+    x += tg.y * B * 2048;
+    logits += tg.y * B * 256;
+    float out[B] = {};
     #pragma clang loop unroll(disable)
-    for (uint k = lane * 4; k < 2048; k += 128) {
-        const float4 w = float4(*(device const bfloat4 *)(mat + k));
-        for (uint t = 0; t < 8; ++t) {
-            const float4 v = float4(*(device const bfloat4 *)(x + t * 2048 + k));
-            for (uint j = 0; j < 4; ++j) out[t] += w[j] * v[j];
+    for (uint k = lane * 4; k < 2048; k += 128 * U) {
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < U; ++r) {
+            const float4 w = float4(*(device const bfloat4 *)(mat + k + 128 * r));
+            for (uint t = 0; t < B; ++t) {
+                const float4 v = float4(*(device const bfloat4 *)(x + t * 2048 + k + 128 * r));
+                for (uint j = 0; j < 4; ++j) out[t] += w[j] * v[j];
+            }
         }
     }
     for (ushort sn = 16; sn >= 1; sn >>= 1)
-        for (uint t = 0; t < 8; ++t)
+        for (uint t = 0; t < B; ++t)
             out[t] += simd_shuffle_down(out[t], sn);
     if (lane == 0)
-        for (uint t = 0; t < 8; ++t) logits[t * 256 + row] = out[t];
+        for (uint t = 0; t < B; ++t) logits[t * 256 + row] = out[t];
 }
+
+template [[host_name("qwen4_router_f32")]] kernel decltype(qwen4_router_f32<1, 16>) qwen4_router_f32<1, 16>;
+template [[host_name("verify_router")]] kernel decltype(qwen4_router_f32<4, 4>) qwen4_router_f32<4, 4>;
 
 // Unsigned keys let a SIMD maximum find the winning logit. NaNs sort
 // below -inf, signed zeros tie, and 0 is reserved for removed experts.

@@ -38,6 +38,7 @@ const Native = struct {
     split: metal.Pipeline,
     tail32: metal.Pipeline,
     tail64: metal.Pipeline,
+    gates: metal.Pipeline,
 
     fn init(device: *metal.Device, library: metal.Library) !Native {
         var aligned = try device.createPipeline(library, "qwen4_qmv_aligned");
@@ -64,6 +65,8 @@ const Native = struct {
         errdefer split.destroy();
         var tail32 = try device.createPipeline(library, "qwen4_qmm_nax_tail32");
         errdefer tail32.destroy();
+        var gates = try device.createPipeline(library, "qwen4_gate_splitk");
+        errdefer gates.destroy();
         return .{
             .aligned = aligned,
             .labels = labels,
@@ -73,6 +76,7 @@ const Native = struct {
             .qmm = qmm,
             .split = split,
             .tail32 = tail32,
+            .gates = gates,
             .tail64 = try device.createPipeline(library, "qwen4_qmm_nax_tail64"),
         };
     }
@@ -87,6 +91,7 @@ const Native = struct {
         self.split.destroy();
         self.tail32.destroy();
         self.tail64.destroy();
+        self.gates.destroy();
     }
 };
 
@@ -394,6 +399,17 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer
 fn product(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer, start: u32, rows: u32, y: metal.Buffer, dims: [3]metal.Buffer, split: u32, comptime native: bool) !void {
     const k = q.in_dim;
     const n = q.out_dim;
+    // Use the exact MLX partition count, including on a reused prompt
+    // segment. A larger 32-channel product benefits from the full tile.
+    if (!native and split > 1 and k == 2048 and (n == 1 or (n == 32 and split >= 16))) {
+        if (p.native) |np| {
+            if (np.gates.maxThreads() >= split * 32) {
+                const tiles = [3]usize{ (n + 7) / 8, (rows + 7) / 8, 1 };
+                const args = [_]metal.Buffer{ q.weight, q.scales, q.biases, x, y, dims[1], dims[2] };
+                return dispatchProduct(ws, np.gates, &args, tiles, .{ 32 * split, 1, 1 }, start * k * 2, start * n * 2);
+            }
+        }
+    }
     const bn: u32 = if (native) 64 else 32;
     const aligned = n % bn == 0;
     const bm: u32 = if (native and n >= 64) 64 else 32;
@@ -520,6 +536,35 @@ test "multi-row projections match mlx-lm bit for bit at every route boundary" {
             }
         }
     }
+    // Compare the small gate kernel to MLX's original split and merge.
+    // A shortened segment still needs the partitions of its full prompt.
+    if (f.m5Ultra()) {
+        var reference = p;
+        reference.native = null;
+        const spans = [_]Segment{
+            Segment.whole(33),  .{ .rows = 96, .original = 129 },
+            Segment.whole(512), .{ .rows = 71, .original = 513 },
+            Segment.whole(205), .{ .rows = 17, .original = 2048 },
+        };
+        const rows = 33 + 96 + 512 + 71 + 205 + 17;
+        var gate_rng: inputs.Stream = .{ .s = 0x60A7 };
+        for ([_]u32{ 1, 32 }) |n| {
+            var buffers: inputs.Buffers = .{ .device = &device };
+            defer buffers.deinit();
+            const q = try buffers.q4(&gate_rng, 1, n, 2048);
+            const x = try buffers.bf16(&gate_rng, rows * 2048, 125, 4, null);
+            const expected = try buffers.alloc(rows * n * 2);
+            const got = try buffers.alloc((rows + 8) * n * 2);
+            @memset(got.slice(u16), 0xf00d);
+            var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+            try encodeSegments(&ws, reference, q, x, rows, expected, &spans);
+            try encodeSegments(&ws, p, q, x, rows, got, &spans);
+            try ws.commitAndWait();
+            try std.testing.expectEqualSlices(u16, expected.slice(u16), got.slice(u16)[0 .. rows * n]);
+            for (got.slice(u16)[rows * n ..]) |word| try std.testing.expectEqual(@as(u16, 0xf00d), word);
+        }
+    }
+
     // The draw order and digests match testdata/linear_rows_golden.py. Row
     // counts sit on both sides of each switch between qmv, qmv_mma (32- and
     // 16-wide tiles), split-K qmm (with a second row tile at 33) and the
