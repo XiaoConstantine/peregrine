@@ -459,6 +459,7 @@ const Lane = struct {
     dst: *State,
     first: ?u32 = null,
     rows: u32 = 0,
+    updates: ?gdn.Updates = null,
 
     fn input(self: Lane, ws: *metal.Workspace) !metal.Buffer {
         const id = self.first orelse return self.src.next;
@@ -474,31 +475,39 @@ pub const DecodeStream = struct {
     first: ?u32,
     pending: u8 = 0,
     recurrence: State.Recurrence,
+    updates: ?gdn.Updates = null,
+
+    const min_deferred_streams = 8;
+    const update_bytes = inv.num_layers * 3 / 4 * gdn.update_bytes;
 
     pub fn init(device: *metal.Device, state: *State, first: u32) !DecodeStream {
         return create(device, state, first, .separate);
     }
 
     /// Use only for a request whose state will be discarded after decode.
-    /// Consecutive commands update the same tracked GDN matrices in order.
-    /// The CPU can still consume the previous token and logits, but a queued
-    /// successor makes the state unsuitable for resuming after an early stop.
+    /// Wide workers can share a matrix between queued commands and defer
+    /// materializing up to three updates. The CPU can consume the previous
+    /// token and logits. Never snapshot or resume this terminal state.
     pub fn initTerminal(device: *metal.Device, state: *State, first: u32, width: usize) !DecodeStream {
-        return create(device, state, first, if (width > 32) .shared else .separate);
+        return create(device, state, first, if (width >= min_deferred_streams) .shared else .separate);
     }
 
     fn create(device: *metal.Device, state: *State, first: u32, recurrence: State.Recurrence) !DecodeStream {
         if (first >= inv.vocab) return error.InvalidToken;
         if (state.pos >= state.capacity) return error.ContextFull;
+        var other = try State.allocate(device, state.capacity, state, recurrence);
+        errdefer other.destroyRolling(recurrence);
         return .{
             .state = state,
-            .other = try State.allocate(device, state.capacity, state, recurrence),
+            .other = other,
+            .updates = if (recurrence == .shared) .{ .buffer = try device.createPrivateBuffer(update_bytes) } else null,
             .first = first,
             .recurrence = recurrence,
         };
     }
 
     pub fn deinit(self: *DecodeStream) void {
+        if (self.updates) |*u| u.buffer.destroy();
         self.other.destroyRolling(self.recurrence);
     }
 
@@ -921,6 +930,11 @@ pub const Model = struct {
         for (streams, 0..) |stream, i| {
             for (streams[0..i]) |prev| if (stream.state == prev.state) return error.DuplicateStream;
             lanes[i] = try stream.lane();
+            // Updates follow the stream across reordering and compaction.
+            // Finish a started cycle even if the batch shrinks to one.
+            if (stream.updates) |u| {
+                if (streams.len >= DecodeStream.min_deferred_streams or u.phase != 0) lanes[i].updates = u;
+            }
             if (lanes[i].src.pos >= lanes[i].src.capacity) return error.ContextFull;
             capacity = @max(capacity, lanes[i].src.capacity);
         }
@@ -934,12 +948,15 @@ pub const Model = struct {
         if (streams.len == 1) {
             const one = lanes[0];
             const staged = try tables.encode(&ws, try one.input(&ws), one.dst.next, one.src.hyper);
-            try encodeBody(&ws, self.pipelines, self.weights, one.src, one.dst, staged);
+            try encodeBody(&ws, self.pipelines, self.weights, one, staged);
         } else {
             try self.encodeBatch(&ws, tables, lanes[0..streams.len]);
         }
         for (streams, lanes[0..streams.len]) |stream, lane| {
             lane.dst.pos = lane.src.pos + 1;
+            // Count submitted commands, including the queued successor.
+            // A failed encode leaves the next phase unchanged.
+            if (lane.updates != null) stream.updates.?.phase +%= 1;
             stream.first = null;
             stream.pending += 1;
         }
@@ -1132,7 +1149,7 @@ pub const Model = struct {
             try encodeEmbed(&ws, self.pipelines, rows, 1, s.hyper);
             break :cpu_rows ple_rows;
         };
-        try encodeBody(&ws, self.pipelines, self.weights, s, s, staged);
+        try encodeBody(&ws, self.pipelines, self.weights, .{ .src = s, .dst = s }, staged);
         return .{ .ws = ws, .input = input };
     }
 
@@ -1156,8 +1173,10 @@ pub const Model = struct {
     }
 };
 
-fn encodeBody(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, s: *State, dst: *State, staged: metal.Buffer) !void {
-    try encodeLayers(ws, p, w, &.{.{ .src = s, .dst = dst }}, .decode, 0, inv.num_layers, 1, staged, s.hyper, s.x, s.y, s.inject, &.{});
+fn encodeBody(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, lane: Lane, staged: metal.Buffer) !void {
+    const s = lane.src;
+    const dst = lane.dst;
+    try encodeLayers(ws, p, w, &.{lane}, .decode, 0, inv.num_layers, 1, staged, s.hyper, s.x, s.y, s.inject, &.{});
     ws.barrier();
     try linear.encode(ws, p.linear, w.lm_head, s.x, dst.logits);
     ws.barrier();
@@ -1280,9 +1299,14 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
             // output and final MoE feed no further prefill layers.
             return attention.encodeCacheRows(ws, p.attention, &layer.mixer.sparse, ls.sparse, s.pos, rows, x);
         } else switch (layer.mixer) {
-            .linear => |*la| if (mode == .batch) {
+            .linear => |*la| if (mode == .batch or (mode == .decode and lanes[0].updates != null)) {
                 var streams: [max_batch]gdn.Stream = undefined;
-                for (lanes, 0..) |l, j| streams[j] = .{ .src = l.src.layers[i].linear, .dst = l.dst.layers[i].linear };
+                for (lanes, 0..) |l, j| streams[j] = .{
+                    .src = l.src.layers[i].linear,
+                    .dst = l.dst.layers[i].linear,
+                    .updates = l.updates,
+                    .layer = i - i / 4,
+                };
                 try gdn.encodeBatch(ws, p.gdn, la, streams[0..rows], x, y, prep);
             } else if (lengths.len != 0) {
                 var states: [max_segments]gdn.State = undefined;
@@ -1678,7 +1702,7 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
         const terminal = i % 2 == 1;
         c.stream = if (terminal) try DecodeStream.initTerminal(device, &c.state, c.token, max_batch) else try DecodeStream.init(device, &c.state, c.token);
         errdefer c.stream.deinit();
-        const saved: usize = if (terminal) (inv.num_layers * 3 / 4) * gdn.recurrent_state_bytes else 0;
+        const saved: usize = if (terminal) (inv.num_layers * 3 / 4) * gdn.recurrent_state_bytes - DecodeStream.update_bytes else 0;
         try std.testing.expectEqual(State.rolling_bytes - saved, device.memory.current - before);
         initialized += 1;
     }
@@ -1690,6 +1714,10 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
         &.{ 0, 3 },             &.{ 2, 0, 1, 3 }, &.{ 3, 2, 6, 4, 5, 0, 7, 1 },
         &.{ 0, 3, 4, 2, 5 },    &.{ 6, 3, 1 },    &.{ 5, 1, 2, 3, 4, 7, 0 },
         &.{ 0, 2, 4, 5, 6, 7 }, &.{5},            &.{ 5, 0 },
+        // The eight-stream round started one deferred cycle on lanes
+        // 1, 3, 5 and 7. Lanes 1 and 7 have three updates each and
+        // finish on this smaller batch, after reordering and compaction.
+        &.{ 7, 1 },
     };
     var pending: ?metal.PendingCommandBuffer = null;
     defer if (pending) |*cmd| cmd.wait() catch {};
@@ -1699,6 +1727,9 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
         errdefer if (prev) |*cmd| cmd.wait() catch {};
         if (r < rounds.len) {
             const order = rounds[r];
+            if (r == rounds.len - 1) {
+                for (order) |j| try std.testing.expectEqual(@as(u2, 3), cases[j].stream.updates.?.phase);
+            }
             var batch: [max_batch]*DecodeStream = undefined;
             for (order, 0..) |j, k| batch[k] = &cases[j].stream;
             pending = try model.submitBatch(device, queue, &pools[r % 2], batch[0..order.len]);
@@ -1720,14 +1751,15 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
     }
     for (cases) |*c| {
         try std.testing.expectEqual(@as(u8, 0), c.stream.pending);
+        if (c.stream.updates) |updates| try std.testing.expectEqual(@as(u2, 0), updates.phase);
         var a = try c.serial.snapshot(gpa);
         defer a.deinit(gpa);
         var b = try c.state.snapshot(gpa);
         defer b.deinit(gpa);
         try std.testing.expectEqualSlices(u8, a.bytes, b.bytes);
 
-        // Every queued row was accepted, so both variants have valid
-        // state here. Continue after retiring the last batched command.
+        // Every row was accepted and all deferred updates were written.
+        // Verify that the materialized state also supports a direct step.
         // Compare both sides of an EOS against the CPU gather path.
         for ([_]u32{ ple.eos, c.token }) |id| {
             const want = try cpu.step(device, queue, pool, &c.serial, id);

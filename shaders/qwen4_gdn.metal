@@ -209,7 +209,18 @@ METAL_FUNC float qwen4_gdn_input(
 // pressure. The last level of the local reduction moves to a shuffle, keeping
 // exactly the same FP32 addition tree. Each thread owns consecutive groups
 // of four state elements through the entire chunk.
-template <int lanes_per_row>
+// On wide terminal streams, save three successive rank-one updates
+// before writing the large FP32 state. Replay the pending updates in
+// registers, in order, before computing this step. Phase zero is the
+// original materialized path. Phases 1..4 use buffer 13 for the updates.
+struct Qwen4GdnUpdate {
+    float delta[QWEN4_GDN_V_HEADS][QWEN4_GDN_HEAD_DIM];
+    float scale[QWEN4_GDN_V_HEADS];
+    bfloat key[QWEN4_GDN_K_HEADS][QWEN4_GDN_HEAD_DIM];
+};
+static_assert(sizeof(Qwen4GdnUpdate) == 20608);
+
+template <int lanes_per_row, int Phase = 0>
 kernel void qwen4_gdn_recurrence(
     device const bfloat *conv [[buffer(0)]],
     device const float *g [[buffer(1)]],
@@ -252,7 +263,7 @@ kernel void qwen4_gdn_recurrence(
     device float *s_ = state + offset;
     // Each thread owns its state slice. Only a resumable stream needs
     // the old matrix after a successor has run ahead of the CPU.
-    device float *dst = qwen4_gdn_separate ? next + offset : s_;
+    device float *dst = Phase == 0 && qwen4_gdn_separate ? next + offset : s_;
 
     // Queued decode has separate input and output histories. Three SIMD
     // groups can prepare Q, K and V locally while the others load state.
@@ -266,10 +277,30 @@ kernel void qwen4_gdn_recurrence(
         bfloat values[4];
         qwen4_conv_head(conv, history, taps, updated, write, head, lane, qk_eps, values);
         for (uint i = 0; i < 4; ++i) local[simd_gid][lane * 4 + i] = values[i];
+        if constexpr (Phase > 0 && Phase < 4) {
+            // Just one of the two value heads publishes their shared key.
+            if (simd_gid == 1 && write) {
+                device auto &record = ((device Qwen4GdnUpdate *)next)[Phase - 1];
+                for (uint i = 0; i < 4; ++i) record.key[hk_idx][lane * 4 + i] = values[i];
+            }
+        }
     }
     threadgroup bfloat core[QWEN4_GDN_HEAD_DIM];
     float st[values_per_lane];
     for (int i = 0; i < values_per_lane; ++i) st[i] = s_[i];
+    if constexpr (Phase > 1) {
+        #pragma clang loop unroll(full)
+        for (int prev = 0; prev < Phase - 1; ++prev) {
+            device const auto &record = ((device const Qwen4GdnUpdate *)next)[prev];
+            const float scale = record.scale[hv_idx];
+            const float delta = record.delta[hv_idx][dv_idx];
+            for (int i = 0; i < values_per_lane; ++i) {
+                const float key = record.key[hk_idx][lane_in_row * values_per_lane + i];
+                st[i] = st[i] * scale;
+                st[i] = st[i] + key * delta;
+            }
+        }
+    }
     if (qwen4_gdn_next) threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup const bfloat *q_local = local[0] + lane_in_row * values_per_lane;
     threadgroup const bfloat *k_local = local[1] + lane_in_row * values_per_lane;
@@ -293,6 +324,11 @@ kernel void qwen4_gdn_recurrence(
         if constexpr (lanes_per_row == 8) kv_mem += simd_shuffle_xor(kv_mem, 4);
 
         auto delta = (qwen4_gdn_input(local[2], v_, t, dv_idx) - kv_mem) * static_cast<float>(beta[t * QWEN4_GDN_V_HEADS + hv_idx]);
+        if constexpr (Phase > 0 && Phase < 4) {
+            device auto &record = ((device Qwen4GdnUpdate *)next)[Phase - 1];
+            if (lane_in_row == 0) record.delta[hv_idx][dv_idx] = delta;
+            if (simd_gid == 0 && lane == 0) record.scale[hv_idx] = gt;
+        }
 
         for (int pb = 0; pb < partials_per_lane; ++pb) {
             float acc = 0.0f;
@@ -314,7 +350,9 @@ kernel void qwen4_gdn_recurrence(
         }
     }
 
-    for (int i = 0; i < values_per_lane; ++i) dst[i] = st[i];
+    if constexpr (Phase == 0 || Phase == 4) {
+        for (int i = 0; i < values_per_lane; ++i) dst[i] = st[i];
+    }
 
     // In single-token mode the whole threadgroup owns one value head.
     if (qwen4_fuse_norm) {
@@ -328,6 +366,11 @@ kernel void qwen4_gdn_recurrence(
 
 template [[host_name("qwen4_gdn_recurrence_bf16")]] kernel decltype(qwen4_gdn_recurrence<4>) qwen4_gdn_recurrence<4>;
 template [[host_name("qwen4_gdn_recurrence_8_bf16")]] kernel decltype(qwen4_gdn_recurrence<8>) qwen4_gdn_recurrence<8>;
+
+template [[host_name("qwen4_gdn_update_1")]] kernel decltype(qwen4_gdn_recurrence<8, 1>) qwen4_gdn_recurrence<8, 1>;
+template [[host_name("qwen4_gdn_update_2")]] kernel decltype(qwen4_gdn_recurrence<8, 2>) qwen4_gdn_recurrence<8, 2>;
+template [[host_name("qwen4_gdn_update_3")]] kernel decltype(qwen4_gdn_recurrence<8, 3>) qwen4_gdn_recurrence<8, 3>;
+template [[host_name("qwen4_gdn_update_4")]] kernel decltype(qwen4_gdn_recurrence<8, 4>) qwen4_gdn_recurrence<8, 4>;
 
 // RMSNormGated with a sigmoid gate, one 32-thread threadgroup per row and
 // value head (y and z are [rows, 32, 128]):

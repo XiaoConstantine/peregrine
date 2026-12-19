@@ -26,6 +26,15 @@ const qk_eps: f32 = @floatCast(1e-6 * (1.0 / @sqrt(128.0)) * (1.0 / @sqrt(128.0)
 pub const conv_state_bytes = 3 * conv_dim * 2;
 pub const recurrent_state_bytes = v_heads * head_dim * head_dim * 4;
 
+// For each of the three pending steps, keep all FP32 deltas and
+// scales and one BF16 key per key head. See Qwen4GdnUpdate in Metal.
+pub const update_bytes = 3 * ((value_dim + v_heads) * 4 + k_heads * head_dim * 2);
+
+pub const Updates = struct {
+    buffer: metal.Buffer,
+    phase: u2 = 0,
+};
+
 pub const State = struct { conv: metal.Buffer, recurrent: metal.Buffer };
 
 pub const Pipelines = struct {
@@ -38,6 +47,7 @@ pub const Pipelines = struct {
     recurrence_norm: metal.Pipeline,
     recurrence_norm_next: metal.Pipeline,
     recurrence_norm_shared: metal.Pipeline,
+    update: [4]metal.Pipeline,
     norm: metal.Pipeline,
     linear: linear.Pipelines,
 
@@ -69,6 +79,14 @@ pub const Pipelines = struct {
             .{ .index = 4, .value = true }, .{ .index = 5, .value = true }, .{ .index = 7, .value = false },
         });
         errdefer recurrence_norm_shared.destroy();
+        var update: [4]metal.Pipeline = undefined;
+        inline for (&update, 0..) |*pipe, i| {
+            errdefer for (update[0..i]) |*done| done.destroy();
+            pipe.* = try device.createPipelineWithBoolConstants(library, std.fmt.comptimePrint("qwen4_gdn_update_{d}", .{i + 1}), &.{
+                .{ .index = 4, .value = true }, .{ .index = 5, .value = true }, .{ .index = 7, .value = true },
+            });
+        }
+        errdefer for (&update) |*pipe| pipe.destroy();
         var norm = try device.createPipeline(library, "qwen4_gdn_norm_bf16");
         errdefer norm.destroy();
         return .{
@@ -81,6 +99,7 @@ pub const Pipelines = struct {
             .recurrence_norm = recurrence_norm,
             .recurrence_norm_next = recurrence_norm_next,
             .recurrence_norm_shared = recurrence_norm_shared,
+            .update = update,
             .norm = norm,
             .linear = try linear.Pipelines.init(device, library),
         };
@@ -96,6 +115,7 @@ pub const Pipelines = struct {
         self.recurrence_norm.destroy();
         self.recurrence_norm_next.destroy();
         self.recurrence_norm_shared.destroy();
+        for (&self.update) |*pipe| pipe.destroy();
         self.norm.destroy();
         self.linear.deinit();
     }
@@ -192,7 +212,12 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, la: *const weights.Lin
     try linear.encodeSegments(ws, p.linear, la.out_proj, normed, rows, y, splits);
 }
 
-pub const Stream = struct { src: State, dst: ?State };
+pub const Stream = struct {
+    src: State,
+    dst: ?State,
+    updates: ?Updates = null,
+    layer: usize = 0,
+};
 
 /// Batch the projections, then address each stream's two independent
 /// states. Neither convolution nor recurrence advances across streams.
@@ -243,6 +268,16 @@ pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, la: *const weights.Linear
             const shared = stream.src.recurrent.handle == dst.recurrent.handle;
             const buffers = args ++ [_]metal.Buffer{ stream.src.conv, la.conv_weight, dst.conv, try ws.f32buf(qk_eps), dst.recurrent };
             const strides = [_]usize{ conv_dim * 2, v_heads * 4, v_heads * 2, 0, value_dim * 2, 0, value_dim * 2, 0, 0, 0, 0, 0, 0, 0 };
+            if (stream.updates) |u| {
+                if (!shared or stream.layer >= u.buffer.length / update_bytes) return error.InvalidLinearAttention;
+                // Only the compact update log has a per-layer offset. All
+                // other arguments use the same stream strides as above.
+                var indexed: [buffers.len]metal.IndexedBuffer = undefined;
+                for (buffers, strides, 0..) |buffer, stride, j| indexed[j] = .{ .index = j, .buffer = buffer, .offset = i * stride };
+                indexed[13] = .{ .index = 13, .buffer = u.buffer, .offset = stream.layer * update_bytes };
+                try ws.cmd.dispatchThreadgroups3D(p.update[u.phase], &indexed, .{ .x = v_heads }, .{ .x = threads });
+                continue;
+            }
             const n = buffers.len - @as(usize, @intFromBool(shared));
             const pipeline = if (shared) p.recurrence_norm_shared else p.recurrence_norm_next;
             try gpu.dispatchRow(ws, pipeline, i, buffers[0..n], strides[0..n], v_heads * threads, threads);
@@ -323,6 +358,73 @@ test "gated deltanet decode matches mlx-lm bit for bit over three tokens" {
     const g_state = golden[steps * hidden * 2 ..];
     try std.testing.expectEqualSlices(u8, g_state[0..rows_bytes], state_bytes[0..rows_bytes]);
     try std.testing.expectEqualSlices(u8, g_state[rows_bytes..], state_bytes[state_bytes.len - rows_bytes ..]);
+}
+
+test "deferred GDN updates reproduce every output and the full FP32 matrix at each writeback" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    if (!gpu.Family.of(&device).m5Ultra()) return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var p = try Pipelines.init(&device, library);
+    defer p.deinit();
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+    var bufs: inputs.Buffers = .{ .device = &device };
+    defer bufs.deinit();
+    var rng: inputs.Stream = .{ .s = 0x47444e34 };
+    const la = try drawLayer(&bufs, &rng);
+    const x = try bufs.alloc(hidden * 2);
+    const want = try bufs.alloc(hidden * 2);
+    const got = try bufs.alloc(hidden * 2);
+    const conv = try bufs.bf16(&rng, 3 * conv_dim, 125, 4, null);
+    const original = try bufs.alloc(recurrent_state_bytes);
+    const base = try bufs.alloc(recurrent_state_bytes);
+    const history = [2]metal.Buffer{ try bufs.alloc(conv_state_bytes), try bufs.alloc(conv_state_bytes) };
+    @memcpy(history[0].slice(u8), conv.slice(u8));
+    for (original.slice(u32)) |*word| word.* = @as(u32, @truncate(rng.next() & 0x807fffff)) | (120 << 23);
+    @memcpy(base.slice(u8), original.slice(u8));
+    // Write the middle layer only. Poison both neighbours and unused
+    // records so the first step of a new cycle cannot reuse stale terms.
+    const records = try bufs.alloc(3 * update_bytes);
+    @memset(records.slice(u8), 0xff);
+    var committed: [32]u8 = undefined;
+    const Hash = std.crypto.hash.sha2.Sha256;
+    for (0..8) |step| {
+        rng.bf16(x.slice(u16), 125, 4, null);
+        const phase: u2 = @truncate(step);
+        if (phase == 0) Hash.hash(base.slice(u8), &committed, .{});
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        {
+            errdefer ws.abort();
+            try encode(&ws, p, &la, conv, original, x, want);
+            const stream = Stream{
+                .src = .{ .conv = history[step % 2], .recurrent = base },
+                .dst = .{ .conv = history[1 - step % 2], .recurrent = base },
+                .updates = .{ .buffer = records, .phase = phase },
+                .layer = 1,
+            };
+            try encodeBatch(&ws, p, &la, &.{stream}, x, got, null);
+        }
+        try ws.commitAndWait();
+        try std.testing.expectEqualSlices(u16, want.slice(u16), got.slice(u16));
+        try std.testing.expectEqualSlices(u16, conv.slice(u16), history[1 - step % 2].slice(u16));
+        if (phase == 3) {
+            try std.testing.expectEqualSlices(u32, original.slice(u32), base.slice(u32));
+        } else {
+            var actual: [32]u8 = undefined;
+            Hash.hash(base.slice(u8), &actual, .{});
+            try std.testing.expectEqual(committed, actual);
+        }
+    }
+    const bytes = records.slice(u8);
+    try std.testing.expect(std.mem.allEqual(u8, bytes[0..update_bytes], 0xff));
+    try std.testing.expect(std.mem.allEqual(u8, bytes[2 * update_bytes ..], 0xff));
 }
 
 test "gated deltanet over several rows matches mlx-lm bit for bit" {
