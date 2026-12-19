@@ -710,9 +710,14 @@ pub const Model = struct {
         if (prompts.len < 2 or prompts.len > max_prompts) return error.InvalidBatch;
         for (prompts, 0..) |prompt, i| {
             const state = prompt.state;
-            if (prompt.split != 0 or prompt.prefix_rows != 0 or !self.canPack(prompt.ids.len) or state.pos != 0 or state.capture != null) return error.InvalidBatch;
+            if (prompt.split != 0 or prompt.prefix_rows != 0 or !self.canPack(prompt.ids.len) or state.pos != 0) return error.InvalidBatch;
             if (prompt.ids[prompt.ids.len - 1] >= inv.vocab) return error.InvalidToken;
-            for (prompts[0..i]) |other| if (other.state == state) return error.DuplicateStream;
+            for (prompts[0..i]) |other| {
+                if (other.state == state) return error.DuplicateStream;
+                if (state.capture) |tap| {
+                    if (other.state.capture) |prev| if (prev.buffer.handle == tap.buffer.handle) return error.DuplicateStream;
+                }
+            }
             try self.checkPrefill(state, prompt.ids);
         }
         try self.prefillChunk(device, queue, pool, prompts, progress);
@@ -1280,7 +1285,19 @@ fn encodeLayers(ws: *metal.Workspace, p: Pipelines, w: *const weights.Weights, l
         const previous = if (i == 0 or layer.ple != null) null else residual;
         try hyper.encode(ws, p.hyper, &layer.attn_hc, rows, h, x, inject, previous, mix);
         ws.finishStage();
-        if (mode != .batch) if (s.capture) |tap| try tap.collect(ws, i, x, s.pos, rows);
+        if (mode != .batch) {
+            if (lanes.len == 1) {
+                if (s.capture) |tap| try tap.collect(ws, i, x, s.pos, rows);
+            } else {
+                // A packed prefill shares projections. Keep each draft's
+                // feature history local, starting at its own first row.
+                var offset: u32 = 0;
+                for (lanes) |l| {
+                    if (l.src.capture) |tap| try tap.collectAt(ws, i, x, l.src.pos, l.rows, offset);
+                    offset += l.rows;
+                }
+            }
+        }
         if (mode == .prefill and lengths.len != 0 and !inv.isLinear(i)) {
             // Shared projections, but never share a cache, RoPE offset
             // or attention reduction between unrelated prompts.

@@ -709,7 +709,7 @@ const Slot = struct {
     closed: bool = false,
     failure: ?anyerror = null,
 
-    fn activate(self: *Slot, rounds: *Rounds, candidate: ?*multi.Lane) !void {
+    fn activate(self: *Slot, rounds: *Rounds, candidate: ?*multi.Lane, joint: bool) !void {
         const e = rounds.engine;
         // An idle worker can answer a one-token request in place. There
         // is no successor to queue, so it needs no second rolling state.
@@ -719,7 +719,7 @@ const Slot = struct {
             // Only the idle single-stream path may borrow the first draft
             // context. It yields at a verified boundary when a client joins.
             const single = self.seq.state.capture.?.buffer.handle == e.spec.?.draft.taps.handle;
-            if (single and !rounds.hasStreams() and (!e.queued() or e.limit() == 1)) {
+            if (single and !joint and !rounds.hasStreams() and (!e.queued() or e.limit() == 1)) {
                 self.job.admit(self.seq.cached);
                 const stats = try e.spec.?.generate(&e.pools, &self.seq.state, self.job.ids, self.gen.out.len, &self.gen);
                 self.job.rounds = @intCast(stats.rounds);
@@ -841,8 +841,8 @@ const ShortGroup = struct {
     joined: usize = 0,
     tokens: usize = 0,
 
-    fn admit(self: *ShortGroup, width: usize, tokens: usize) bool {
-        if (width <= 32 or tokens > max_tokens) return false;
+    fn admit(self: *ShortGroup, tokens: usize) bool {
+        if (tokens > max_tokens) return false;
         self.joined += 1;
         self.tokens += tokens;
         return self.joined < max_prompts and self.tokens < max_tokens;
@@ -857,11 +857,11 @@ const Rounds = struct {
     pending: ?Flight = null,
     short: ShortGroup = .{},
 
-    // Only an explicitly wide server with a real backlog can defer a
-    // decode round. Never wait for another request to arrive. Bound the
-    // work even if a steady stream of short prompts keeps arriving.
+    // Wide ordinary batches and speculative groups can share a prefill
+    // when more clients are already waiting. Never wait to fill a group.
     fn groupShortPrompt(self: *Rounds, tokens: usize) bool {
-        return self.short.admit(self.active.len, tokens) and self.engine.queued();
+        if (self.active.len <= 32 and self.engine.spec_batch == null) return false;
+        return self.short.admit(tokens) and self.engine.queued();
     }
 
     fn hasStreams(self: *const Rounds) bool {
@@ -1436,9 +1436,9 @@ pub const Engine = struct {
         self.head = jobs[0];
     }
 
-    /// No prompt here reaches a cache boundary or needs speculative
-    /// capture. Publish nothing until all commands have retired.
-    fn prefillShort(self: *Engine, scratch: *metal.ScratchPool, jobs: []const *Request, states: []qwen4.State, rounds: *Rounds) !void {
+    /// No prompt here reaches a cache boundary. Publish nothing until
+    /// all commands have retired, including any per-slot draft captures.
+    fn prefillShort(self: *Engine, scratch: *metal.ScratchPool, jobs: []const *Request, states: []qwen4.State, empty: []const *?Slot, rounds: *Rounds) !void {
         var prompts: [qwen4.max_prompts]qwen4.Prompt = undefined;
         var initialized: usize = 0;
         errdefer for (states[0..initialized]) |*state| state.deinit();
@@ -1446,6 +1446,7 @@ pub const Engine = struct {
             if (job.ids[job.ids.len - 1] >= inventory.vocab) return error.InvalidToken;
             state.* = try self.model.initState(self.device, @intCast(job.ids.len + job.out.len));
             initialized += 1;
+            if (rounds.laneFor(empty[i])) |lane| state.capture = lane.capture(self.spec.?, 0);
             prompts[i] = .{ .state = state, .ids = job.ids };
         }
         try self.model.prefillTogether(self.device, self.queue, scratch, prompts[0..jobs.len], rounds);
@@ -1471,7 +1472,7 @@ pub const Engine = struct {
         const count = self.takeShort(first, rounds.short, jobs[0..room]);
         if (count == 1) return null;
         var states: [qwen4.max_prompts]qwen4.State = undefined;
-        self.prefillShort(scratch, jobs[0..count], states[0..count], rounds) catch {
+        self.prefillShort(scratch, jobs[0..count], states[0..count], empty[0..count], rounds) catch {
             // Discard partially updated states. Retry the first job alone
             // and return the others ahead of any clients that just arrived.
             scratch.deinit();
@@ -1480,7 +1481,7 @@ pub const Engine = struct {
         };
         if (scratch.retainedBytes() > 256 << 20) scratch.deinit();
         var may_defer = true;
-        for (jobs[1..count]) |job| may_defer = rounds.short.admit(rounds.active.len, job.ids.len);
+        for (jobs[1..count]) |job| may_defer = rounds.short.admit(job.ids.len);
         for (jobs[0..count], empty[0..count], states[0..count]) |job, entry, *state| {
             job.checkConnection() catch |err| {
                 state.deinit();
@@ -1489,7 +1490,7 @@ pub const Engine = struct {
                 continue;
             };
             const seq: Sequence = .{ .state = state.*, .last = job.ids[job.ids.len - 1] };
-            if (!self.activate(entry, job, seq, rounds)) may_defer = false;
+            if (!self.activate(entry, job, seq, rounds, true)) may_defer = false;
         }
         return may_defer and self.queued();
     }
@@ -1634,14 +1635,14 @@ pub const Engine = struct {
         return true;
     }
 
-    fn activate(self: *Engine, entry: *?Slot, job: *Request, seq: Sequence, rounds: *Rounds) bool {
+    fn activate(self: *Engine, entry: *?Slot, job: *Request, seq: Sequence, rounds: *Rounds, joint: bool) bool {
         entry.* = .{
             .job = job,
             .seq = seq,
             .gen = .{ .out = job.out, .stop_tokens = job.stop_tokens, .sink = job.sinkForWorker(), .scheduler = self },
         };
         const slot = &entry.*.?;
-        slot.activate(rounds, rounds.laneFor(entry)) catch |err| slot.fail(err);
+        slot.activate(rounds, rounds.laneFor(entry), joint) catch |err| slot.fail(err);
         // Concurrency can only grow on admission. Avoid scanning or
         // counting on every token, including when a speculative job joins.
         if (!slot.closed and self.view.active_streams > 1) {
@@ -1739,7 +1740,7 @@ pub const Engine = struct {
                     // Give them back on the smaller CPU-lookup working set.
                     if (self.model.resident == null or scratch.retainedBytes() > 256 << 20) scratch.deinit();
                     rounds.drain();
-                    if (self.activate(entry, job, seq, &rounds) and admission.group_short) continue;
+                    if (self.activate(entry, job, seq, &rounds, false) and admission.group_short) continue;
                 } else if (!busy) return;
             }
             rounds.step();
@@ -1784,17 +1785,16 @@ test "DFlash2 counters exclude local proposals, anchors and bonus tokens" {
 
 test "wide prompt admission bounds deferrals by both request count and cumulative tokens" {
     var group: ShortGroup = .{};
-    try std.testing.expect(!group.admit(32, 1));
-    try std.testing.expect(!group.admit(128, 513));
+    try std.testing.expect(!group.admit(513));
     try std.testing.expectEqual(@as(usize, 0), group.joined);
-    for (0..3) |_| try std.testing.expect(group.admit(33, 50));
-    try std.testing.expect(!group.admit(33, 50));
+    for (0..3) |_| try std.testing.expect(group.admit(50));
+    try std.testing.expect(!group.admit(50));
     group = .{};
-    try std.testing.expect(group.admit(128, 300));
-    try std.testing.expect(group.admit(128, 211));
-    try std.testing.expect(!group.admit(128, 1));
+    try std.testing.expect(group.admit(300));
+    try std.testing.expect(group.admit(211));
+    try std.testing.expect(!group.admit(1));
     group = .{};
-    try std.testing.expect(!group.admit(128, 512));
+    try std.testing.expect(!group.admit(512));
 }
 
 test "a wide server never waits to fill a group and resets it after interrupted admission" {
@@ -1808,10 +1808,10 @@ test "a wide server never waits to fill a group and resets it after interrupted 
     try std.testing.expect(!rounds.groupShortPrompt(68)); // no queued client
     rounds.step();
     try std.testing.expectEqual(ShortGroup{}, rounds.short);
-    try std.testing.expect(rounds.short.admit(slots.len, 400));
+    try std.testing.expect(rounds.short.admit(400));
     // The disconnect and failed-prefill paths both call step.
     rounds.step();
-    try std.testing.expect(rounds.short.admit(slots.len, 400));
+    try std.testing.expect(rounds.short.admit(400));
 }
 
 test "failed grouped prefill restores FIFO order even if the queue was empty" {
