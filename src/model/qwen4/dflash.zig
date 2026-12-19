@@ -76,9 +76,37 @@ pub const Context = struct {
 
 pub const Request = struct {
     context: *const Context,
-    token: u32,
     pos: u32,
-    amount: u32,
+    seed: union(enum) {
+        current: struct { token: u32, amount: u32 },
+        verified: struct { next: Buffer, row: usize, proposals: []const u32 },
+    },
+
+    fn amount(self: Request) u32 {
+        return switch (self.seed) {
+            .current => |v| v.amount,
+            .verified => 8,
+        };
+    }
+
+    fn position(self: Request, draft: *const Draft, ws: *Workspace) !Buffer {
+        switch (self.seed) {
+            .current => |v| {
+                try self.context.check(v.token, self.pos, v.amount);
+                return ws.valueBuf([3]u32, .{ v.token, self.pos, self.pos - v.amount });
+            },
+            .verified => |v| {
+                if (v.proposals.len >= 8) return error.InvalidDraftParameters;
+                var inputs: [9]u32 = @splat(0);
+                inputs[0] = self.pos;
+                inputs[1] = @intCast(1 + v.proposals.len);
+                @memcpy(inputs[2..][0..v.proposals.len], v.proposals);
+                const now = try ws.scratch(12);
+                try gpu.dispatchAt(ws, draft.p.advance, &.{ v.next, try ws.valueBuf([9]u32, inputs), now }, &.{ v.row * @sizeOf(u32), 0, 0 }, 1, 1, 1);
+                return now;
+            },
+        }
+    }
 };
 
 const Kernels = struct {
@@ -466,17 +494,19 @@ pub const Draft = struct {
                 const first = requests[at];
                 // Keep long initial context projections on the single path
                 // to bound scratch independently of the number of clients.
-                const pair = at + 1 < requests.len and first.amount <= 16 and requests[at + 1].amount <= 16 and first.context.columns == requests[at + 1].context.columns;
+                const pair = at + 1 < requests.len and first.amount() <= 16 and requests[at + 1].amount() <= 16 and first.context.columns == requests[at + 1].context.columns;
                 const count: usize = if (pair) 2 else 1;
                 if (at != 0) {
                     ws.barrier();
                     ws.resetReusableScratchTo(0);
                 }
                 var inputs: [2]Input = undefined;
+                var advance = false;
                 for (requests[at..][0..count], 0..) |r, i| {
-                    try r.context.check(r.token, r.pos, r.amount);
-                    inputs[i] = .{ .stream = r.context, .now = try ws.valueBuf([3]u32, .{ r.token, r.pos, r.pos - r.amount }), .amount = r.amount };
+                    inputs[i] = .{ .stream = r.context, .now = try r.position(self, &ws), .amount = r.amount() };
+                    advance = advance or r.seed == .verified;
                 }
+                if (advance) ws.barrier();
                 try self.encodeSet(&ws, inputs[0..count]);
                 at += count;
             }
@@ -517,12 +547,8 @@ pub const Lookahead = struct {
         ws.reuse_scalars = true;
         {
             errdefer ws.abort();
-            var inputs: [9]u32 = @splat(0);
-            inputs[0] = pos;
-            inputs[1] = @intCast(1 + proposals.len);
-            @memcpy(inputs[2..][0..proposals.len], proposals);
-            const now = try ws.scratch(12);
-            try Draft.launch(&ws, self.draft.p.advance, &.{ next, try ws.valueBuf([9]u32, inputs), now }, 1, 1);
+            const request: Request = .{ .context = &self.draft.context(), .pos = pos, .seed = .{ .verified = .{ .next = next, .row = 0, .proposals = proposals } } };
+            const now = try request.position(self.draft, &ws);
             ws.barrier();
             try self.draft.encode(&ws, &self.draft.context(), now, 8);
         }

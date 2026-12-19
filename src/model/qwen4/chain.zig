@@ -654,6 +654,10 @@ pub const Chain = struct {
     /// All continuing parts must participate on every call. An error in
     /// a submitted pass invalidates every state submitted to that pass.
     pub fn verifyBatch(self: *Chain, parts: []const Part) !Stats {
+        return self.verifyBatchThen(parts, null);
+    }
+
+    pub fn verifyBatchThen(self: *Chain, parts: []const Part, after: anytype) !Stats {
         if (self.mode != .adaptive or self.prev != 0 or self.waiting != null) return error.InvalidBatch;
         const layout = try Layout.init(parts, self.epoch);
         var pending: Pending = .{};
@@ -672,6 +676,9 @@ pub const Chain = struct {
         }
         pending.list[pending.n] = ws.commitPooled();
         pending.n += 1;
+        // next and all captured rows are ordered ahead of this command
+        // on the same queue. CPU submission overlaps the last target layers.
+        if (comptime @TypeOf(after) != @TypeOf(null)) try after.submit(self.next);
         var stats: Stats = .{};
         try pending.wait(&stats);
         self.bank ^= 1;

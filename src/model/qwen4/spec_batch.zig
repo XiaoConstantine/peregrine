@@ -19,6 +19,7 @@ pub const Lane = struct {
     use_repeat: bool,
     vocab: spec.Vocabulary,
     origin: u32,
+    ready: bool,
     source: spec.Proposal,
     ids: [width]u32,
     count: usize,
@@ -32,6 +33,7 @@ pub const Lane = struct {
     pub fn begin(self: *Lane, engine: *const spec.Spec, start: u32, prompt: []const u32, emitted: []const u32) void {
         self.origin = start;
         self.context.origin = start;
+        self.ready = false;
         self.context.columns = df.short_vocab;
         self.cursor = .{};
         self.lookup = Lookup.init(prompt, width);
@@ -54,14 +56,18 @@ pub const Lane = struct {
         const copy = self.lookup.next();
         const span = if (copy.len == 0 and self.use_repeat) self.repeat.next() else copy;
         self.source = if (copy.len != 0) .prompt else if (span.len != 0) .repeat else .dflash;
+        const ready = self.ready;
+        self.ready = false;
+        if (ready) self.origin = pos;
         if (span.len != 0) {
             @memcpy(self.ids[1..][0..span.len], span);
             self.count = span.len + 1;
             if (pos - self.origin + self.count <= df.window) return null;
         }
+        if (ready) return null;
         const amount = pos - self.origin;
         self.origin = pos;
-        return .{ .context = &self.context, .token = self.ids[0], .pos = pos, .amount = amount };
+        return .{ .context = &self.context, .pos = pos, .seed = .{ .current = .{ .token = self.ids[0], .amount = amount } } };
     }
 
     fn choose(self: *Lane, remaining: usize) void {
@@ -98,6 +104,30 @@ fn distribute(lengths: []usize) void {
         }
     }
 }
+
+// When a neural proposal has room to continue, the GPU can compute the
+// next anchor from its section of the target output. Resolve the entire
+// command before releasing any request back to the scheduler.
+const Ahead = struct {
+    jobs: []const Job,
+    engine: *spec.Spec,
+
+    pub fn submit(self: Ahead, next: @import("../../runtime/metal.zig").Buffer) !void {
+        const c = &self.engine.chain;
+        var requests: [max_streams]df.Request = undefined;
+        var n: usize = 0;
+        var row: usize = 0;
+        for (self.jobs) |job| {
+            const lane = job.lane;
+            defer row += lane.count;
+            if (lane.source != .dflash or job.remaining <= lane.count) continue;
+            requests[n] = .{ .context = &lane.context, .pos = job.state.pos, .seed = .{ .verified = .{ .next = next, .row = row, .proposals = lane.ids[1..lane.count] } } };
+            lane.ready = true;
+            n += 1;
+        }
+        try self.engine.draft.proposeBatch(c.device, c.queue, requests[0..n]);
+    }
+};
 
 pub const Batch = struct {
     engine: *spec.Spec,
@@ -153,7 +183,7 @@ pub const Batch = struct {
             job.state.capture = lane.capture(self.engine, lane.origin);
             parts[i] = .{ .state = job.state, .cursor = &lane.cursor, .ids = lane.ids[0..lane.count], .limit = job.remaining };
         }
-        _ = try c.verifyBatch(parts[0..jobs.len]);
+        _ = try c.verifyBatchThen(parts[0..jobs.len], Ahead{ .jobs = jobs, .engine = self.engine });
         for (jobs) |job| {
             const l = job.lane;
             l.repeat.feedback(l.count, if (l.source == .repeat) l.cursor.accepted else 0);
