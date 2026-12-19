@@ -1512,23 +1512,29 @@ pub const Engine = struct {
 
     /// No prompt here reaches a cache boundary. Publish nothing until
     /// all commands have retired, including any per-slot draft captures.
-    fn prefillShort(self: *Engine, scratch: *metal.ScratchPool, jobs: []const *Request, states: []qwen4.State, empty: []const *?Slot, rounds: *Rounds) !void {
+    fn prefillShort(self: *Engine, scratch: *metal.ScratchPool, jobs: []const *Request, states: []qwen4.State, empty: []const *?Slot, rounds: *Rounds, reserved: bool) !void {
         var prompts: [qwen4.max_prompts]qwen4.Prompt = undefined;
-        var initialized: usize = 0;
+        var initialized: usize = @intFromBool(reserved);
         errdefer for (states[0..initialized]) |*state| state.deinit();
         for (jobs, states, 0..) |job, *state, i| {
             if (job.ids[job.ids.len - 1] >= inventory.vocab) return error.InvalidToken;
-            state.* = try self.model.initState(self.device, @intCast(job.ids.len + job.out.len));
-            initialized += 1;
+            if (i == initialized) {
+                state.* = try self.model.initState(self.device, @intCast(job.ids.len + job.out.len));
+                initialized += 1;
+            }
             if (rounds.laneFor(empty[i])) |lane| state.capture = lane.capture(self.spec.?, 0);
             prompts[i] = .{ .state = state, .ids = job.ids };
+        }
+        if (jobs.len == 1) {
+            const progress: Admission = .{ .rounds = rounds, .job = jobs[0], .group_short = false };
+            return self.model.prefillInterleaved(self.device, self.queue, scratch, &states[0], jobs[0].ids, progress);
         }
         try self.model.prefillTogether(self.device, self.queue, scratch, prompts[0..jobs.len], rounds);
     }
 
     // null falls back to the original single-prompt admission. Otherwise
     // the result says whether another admission can precede the next round.
-    fn admitShort(self: *Engine, first: *Request, rounds: *Rounds, scratch: *metal.ScratchPool) ?bool {
+    fn admitShort(self: *Engine, first: *Request, rounds: *Rounds, scratch: *metal.ScratchPool, reserve: bool) ?bool {
         if (!self.model.canPack(first.ids.len)) return null;
         // A parked checkpoint occupies a slot even without an active job.
         if (self.cache.disk) |disk| if (disk.parked.items.len != 0) return null;
@@ -1542,15 +1548,18 @@ pub const Engine = struct {
             if (room == 1 + qwen4.max_prompts - rounds.short.joined) break;
         }
         if (room < 2) return null;
+        // Setup for the first client is useful work even when no more
+        // clients arrive. Check the queue after it finishes, without a timer.
+        var states: [qwen4.max_prompts]qwen4.State = undefined;
+        if (reserve) states[0] = self.model.initState(self.device, @intCast(first.ids.len + first.out.len)) catch return null;
         var jobs: [qwen4.max_prompts]*Request = undefined;
         const count = self.takeShort(first, rounds.short, jobs[0..room]);
-        if (count == 1) return null;
-        var states: [qwen4.max_prompts]qwen4.State = undefined;
-        self.prefillShort(scratch, jobs[0..count], states[0..count], empty[0..count], rounds) catch {
+        if (count == 1 and !reserve) return null;
+        self.prefillShort(scratch, jobs[0..count], states[0..count], empty[0..count], rounds, reserve) catch {
             // Discard partially updated states. Retry the first job alone
             // and return the others ahead of any clients that just arrived.
             scratch.deinit();
-            self.putBack(jobs[1..count]);
+            if (count > 1) self.putBack(jobs[1..count]);
             return null;
         };
         if (scratch.retainedBytes() > 256 << 20) scratch.deinit();
@@ -1564,7 +1573,7 @@ pub const Engine = struct {
                 continue;
             };
             const seq: Sequence = .{ .state = state.*, .last = job.ids[job.ids.len - 1] };
-            if (!self.activate(entry, job, seq, rounds, true)) may_defer = false;
+            if (!self.activate(entry, job, seq, rounds, count > 1)) may_defer = false;
         }
         return may_defer and self.queued();
     }
@@ -1792,8 +1801,9 @@ pub const Engine = struct {
                         rounds.step();
                         continue;
                     }
-                    if (admission.group_short) {
-                        if (self.admitShort(job, &rounds, &scratch)) |may_defer| {
+                    const reserve = !busy and self.spec_batch != null and job.out.len >= 8 and self.model.canPack(job.ids.len);
+                    if (admission.group_short or reserve) {
+                        if (self.admitShort(job, &rounds, &scratch, reserve)) |may_defer| {
                             if (!may_defer) rounds.step();
                             continue;
                         }
@@ -2120,7 +2130,7 @@ fn checkShortAdmission(model: *const qwen4.Model, device: *metal.Device, queue: 
     const bad = &ids[3 * 128 - 1];
     const saved = bad.*;
     bad.* = inventory.vocab;
-    const result = engine.admitShort(first, &rounds, &scratch);
+    const result = engine.admitShort(first, &rounds, &scratch, true);
     bad.* = saved;
     try std.testing.expect(result == null);
     try std.testing.expectEqual(before, device.memory.current);
@@ -2133,7 +2143,7 @@ fn checkShortAdmission(model: *const qwen4.Model, device: *metal.Device, queue: 
     for ([_]usize{ 0, 4 }) |i| {
         const job = engine.take(i != 0, &scratch).?;
         try std.testing.expect(job == &requests[i] and rounds.groupShortPrompt(job.ids.len));
-        try std.testing.expectEqual(@as(?bool, false), engine.admitShort(job, &rounds, &scratch));
+        try std.testing.expectEqual(@as(?bool, false), engine.admitShort(job, &rounds, &scratch, false));
         try std.testing.expect(rounds.pending == null);
         const end = @min(i + qwen4.max_prompts, requests.len);
         try std.testing.expectEqual(end, engine.snapshot().active_streams);
