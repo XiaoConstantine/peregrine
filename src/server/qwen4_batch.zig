@@ -11,6 +11,7 @@ const inventory = @import("../model/qwen4/inventory.zig");
 const qwen4 = @import("../model/qwen4/model.zig");
 const Disk = @import("qwen4_disk.zig");
 const Spec = @import("../model/qwen4/spec.zig").Spec;
+const multi = @import("../model/qwen4/spec_batch.zig");
 const stop_sequences = @import("../stop_sequences.zig");
 
 /// generation_config.json's eos_token_id: <|im_end|>, <|endoftext|>.
@@ -704,17 +705,21 @@ const Slot = struct {
     seq: Sequence,
     gen: Generation,
     stream: ?qwen4.DecodeStream = null,
+    lane: ?*multi.Lane = null,
     closed: bool = false,
     failure: ?anyerror = null,
 
-    fn activate(self: *Slot, rounds: *Rounds) !void {
+    fn activate(self: *Slot, rounds: *Rounds, candidate: ?*multi.Lane) !void {
         const e = rounds.engine;
         // An idle worker can answer a one-token request in place. There
         // is no successor to queue, so it needs no second rolling state.
         // A request joining other streams still shares their next round.
-        if (e.model.resident == null or (self.gen.out.len == 1 and !rounds.hasStreams())) return self.runAlone(e);
+        if (e.model.resident == null or (self.gen.out.len == 1 and (candidate != null or !rounds.hasStreams()))) return self.runAlone(e);
         if (self.seq.state.capture != null) {
-            if (!e.queued() or e.limit() == 1) {
+            // Only the idle single-stream path may borrow the first draft
+            // context. It yields at a verified boundary when a client joins.
+            const single = self.seq.state.capture.?.buffer.handle == e.spec.?.draft.taps.handle;
+            if (single and !rounds.hasStreams() and (!e.queued() or e.limit() == 1)) {
                 self.job.admit(self.seq.cached);
                 const stats = try e.spec.?.generate(&e.pools, &self.seq.state, self.job.ids, self.gen.out.len, &self.gen);
                 self.job.rounds = @intCast(stats.rounds);
@@ -724,7 +729,11 @@ const Slot = struct {
                     self.closed = true;
                     return;
                 };
-            } else self.seq.state.capture = null;
+            }
+            if (candidate) |lane| {
+                if (self.gen.n == 0 or e.queued()) return self.join(e, lane);
+            }
+            self.seq.state.capture = null;
         }
         // A parked prefix can be reused after a stop. Keep its complete
         // rolling state, as well as the normal path at smaller widths.
@@ -748,6 +757,23 @@ const Slot = struct {
         if (self.gen.n == 0) self.job.admit(self.seq.cached);
     }
 
+    fn join(self: *Slot, e: *Engine, lane: *multi.Lane) !void {
+        const spec = e.spec.?;
+        const state = &self.seq.state;
+        // A yielded single-stream request already consumed its prompt.
+        // Start the new draft history with the next verified anchor.
+        const origin = if (state.capture) |tap| tap.origin else state.pos;
+        state.capture = lane.capture(spec, origin);
+        if (self.gen.n == 0) self.job.admit(self.seq.cached);
+        const first = try e.model.step(e.device, e.queue, &e.pools[0], state, self.seq.last);
+        if (!try self.gen.token(first)) {
+            self.closed = true;
+            return;
+        }
+        lane.begin(spec, origin, self.job.ids, self.gen.out[0..self.gen.n]);
+        self.lane = lane;
+    }
+
     fn runAlone(self: *Slot, e: *Engine) !void {
         if (self.gen.n == 0) self.job.admit(self.seq.cached);
         try e.model.decodeBounded(e.device, e.queue, &e.pools, &self.seq.state, self.seq.last, self.gen.out.len - self.gen.n, &self.gen);
@@ -765,6 +791,12 @@ const Slot = struct {
         if (self.stream) |*stream| {
             std.debug.assert(stream.pending == 0);
             stream.deinit();
+        }
+        if (self.lane) |lane| {
+            // A closing request either discards its state or rewinds a
+            // disk hold to its original complete boundary.
+            std.log.scoped(.peregrine_serve).info("Qwen4 batch verification rounds={d} emitted={d} peak={d} scratch={d}", .{ self.job.rounds, self.job.emitted, self.job.peak_batch, self.job.engine.spec.?.scratchBytes() });
+            lane.lookup = undefined;
         }
         if (self.failure != null) self.seq.cancelHold();
         self.seq.deinit();
@@ -834,9 +866,63 @@ const Rounds = struct {
 
     fn hasStreams(self: *const Rounds) bool {
         for (self.active) |*entry| {
-            if (entry.*) |*slot| if (slot.stream != null) return true;
+            if (entry.*) |*slot| if (slot.stream != null or slot.lane != null) return true;
         }
         return false;
+    }
+
+    /// A live group is either entirely pipelined or entirely speculative.
+    /// Bind the capture destination before prefill can yield to older jobs.
+    fn laneFor(self: *const Rounds, entry: *?Slot) ?*multi.Lane {
+        const batch = self.engine.spec_batch orelse return null;
+        var selected: ?*multi.Lane = null;
+        for (self.active, 0..) |*other, i| {
+            if (entry == other) selected = &batch.lanes[i];
+            if (other.*) |*slot| if (slot.stream != null) return null;
+        }
+        return selected;
+    }
+
+    fn verify(self: *Rounds, batch: *multi.Batch) bool {
+        var jobs: [multi.max_streams]multi.Job = undefined;
+        var slots: [multi.max_streams]*Slot = undefined;
+        var count: usize = 0;
+        for (self.active) |*entry| {
+            const s = if (entry.*) |*slot| slot else continue;
+            if (s.closed) continue;
+            const lane = s.lane orelse continue;
+            if (Request.stopped(s.job)) {
+                s.closed = true;
+                continue;
+            }
+            jobs[count] = .{ .lane = lane, .state = &s.seq.state, .remaining = s.gen.out.len - s.gen.n };
+            slots[count] = s;
+            count += 1;
+        }
+        if (count == 0) return false;
+        std.debug.assert(self.pending == null);
+        batch.verifyRound(jobs[0..count]) catch |err| {
+            for (slots[0..count]) |s| s.fail(err);
+            return true;
+        };
+        for (slots[0..count]) |s| {
+            const l = s.lane.?;
+            s.job.rounds += 1;
+            s.gen.recordRound(null, l.source, l.cursor, l.count, 0, 0);
+            for (batch.engine.chain.acceptedTokens(l.cursor)) |id| {
+                s.job.emitted += 1;
+                const more = s.gen.token(id) catch |err| {
+                    s.fail(err);
+                    break;
+                };
+                if (!more) {
+                    s.closed = true;
+                    break;
+                }
+                l.append(id);
+            }
+        }
+        return true;
     }
 
     // The worker can prepare a short prefill while the preceding decode
@@ -860,6 +946,9 @@ const Rounds = struct {
 
     fn step(self: *Rounds) void {
         self.short = .{};
+        if (self.engine.spec_batch) |batch| {
+            if (self.verify(batch)) return self.drain();
+        }
         // Commit N+1 before waiting for N.
         const next = self.engine.submitRound(self.active);
         self.drain();
@@ -1160,6 +1249,7 @@ pub const Engine = struct {
     cache: PrefixCache,
     view: View,
     spec: ?*Spec = null,
+    spec_batch: ?*multi.Batch = null,
     decision_states: DecisionStates = .{},
     batch_limit: usize,
     pools: [2]metal.ScratchPool = .{ .{}, .{} },
@@ -1551,7 +1641,7 @@ pub const Engine = struct {
             .gen = .{ .out = job.out, .stop_tokens = job.stop_tokens, .sink = job.sinkForWorker(), .scheduler = self },
         };
         const slot = &entry.*.?;
-        slot.activate(rounds) catch |err| slot.fail(err);
+        slot.activate(rounds, rounds.laneFor(entry)) catch |err| slot.fail(err);
         // Concurrency can only grow on admission. Avoid scanning or
         // counting on every token, including when a speculative job joins.
         if (!slot.closed and self.view.active_streams > 1) {
@@ -1632,7 +1722,12 @@ pub const Engine = struct {
                             continue;
                         }
                     }
-                    const tap = if (self.spec != null and !busy and job.out.len >= 8) self.spec.?.promptCapture(job.ids.len) else null;
+                    const tap = if (self.spec != null and (busy or job.out.len >= 8)) cap: {
+                        const spec = self.spec.?;
+                        const initial = spec.promptCapture(job.ids.len);
+                        if (rounds.laneFor(entry)) |lane| break :cap lane.capture(spec, initial.origin);
+                        break :cap if (busy) null else initial;
+                    } else null;
                     const seq = Sequence.startInterleaved(self.gpa, self.model, self.device, self.queue, &scratch, &self.cache, job.ids, @intCast(job.out.len), tap, admission) catch |err| {
                         scratch.deinit();
                         job.finish(err);

@@ -35,6 +35,7 @@ const now = @import("../runtime/time.zig").monotonicNowNs;
 const ms = @import("../runtime/time.zig").msFromNs;
 const Disk = @import("qwen4_disk.zig");
 const Spec = @import("../model/qwen4/spec.zig").Spec;
+const multi = @import("../model/qwen4/spec_batch.zig");
 pub const Sink = batch.Sink;
 pub const Sequence = batch.Sequence;
 
@@ -304,12 +305,32 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     const working = device.recommendedWorkingSet();
     const resident = device.memory.current + @as(u64, if (spec != null) Spec.scratch_reserve else 0);
     const batch_limit = fitBatch(options, model.resident != null, working, resident);
-    const required = resident + options.batchBytes(batch_limit);
+    var required = resident + options.batchBytes(batch_limit);
     if (required > working) {
         log.err("Qwen4 needs {d} MiB for weights, scratch and {d} streams of {d} tokens. Metal allows {d} MiB. Reduce --qwen4-max-batch or --max-total-tokens.", .{
             ceilMiB(required), batch_limit, options.max_total_tokens, working >> 20,
         });
         return error.ContextTooLarge;
+    }
+    // Use only unclaimed memory. Never shrink a requested batch, context
+    // or prefix cache to make room for per-stream proposal contexts.
+    var speculative: ?multi.Batch = null;
+    defer if (speculative) |*group| group.deinit();
+    if (spec != null and batch_limit >= 2 and batch_limit <= multi.max_streams) {
+        const need = multi.Batch.bytes(batch_limit);
+        const free = working - required;
+        const budget_if_grouped: ?usize = cacheBudget(free -| need, options.prefix_cache_tokens, options.max_total_tokens) catch null;
+        if (free >= need and budget_if_grouped != null) {
+            speculative = multi.Batch.init(spec.?, batch_limit) catch |err| blk: {
+                log.warn("DFlash2 batch allocation failed ({s}). Using ordinary decode for concurrent requests.", .{@errorName(err)});
+                break :blk null;
+            };
+            if (speculative != null) {
+                model.speculative_bytes += need;
+                required += need;
+                log.info("Qwen4 DFlash2 enabled for up to {d} concurrent streams ({d} MiB extra)", .{ batch_limit, ceilMiB(need) });
+            }
+        }
     }
     const spare = working - required;
     const budget = cacheBudget(spare, options.prefix_cache_tokens, options.max_total_tokens) catch |err| {
@@ -350,6 +371,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     defer ctx.decisions.deinit(ctx.gpa);
     ctx.engine.cache.byte_limit = byte_limit;
     ctx.engine.spec = spec;
+    if (speculative) |*group| ctx.engine.spec_batch = group;
     if (idle) |*set| {
         ctx.engine.residency = set;
         ctx.engine.keep_warm_seconds = options.keep_warm_seconds;
