@@ -1,9 +1,9 @@
 # Qwen4 speculative decoding on M5 Ultra
 
-Use this mode for one active greedy generation. It adds a small prediction
-model to the regular 4-bit Qwen4 server. Peregrine checks each proposed
-token against the full target model before it can reach a client. The API
-and the target checkpoint stay the same.
+DFlash2 adds a small prediction model to the regular 4-bit Qwen4 server.
+It supports up to eight concurrent greedy requests on M5 Ultra.
+Peregrine checks each proposed token against the full target model
+before it can reach a client. The API and target checkpoint stay the same.
 
 ## Run it
 
@@ -33,6 +33,14 @@ without the native M5 Ultra kernels use ordinary decoding. If the
 proposal buffers cannot fit alongside the configured context, the server
 warns and continues with ordinary decoding.
 
+With an effective batch limit of two to eight, each additional draft
+context needs about 50 MiB (351 MiB extra at eight). The server reserves
+the target context, batch and any explicit prefix cache first. If the
+extra contexts do not fit, or the batch limit exceeds eight, DFlash2
+can still run on a single request. Concurrent clients then use ordinary
+batching.
+The verbose log reports the concurrent limit when enabled.
+
 ## What the server does
 
 1. Prefill the prompt and compute the first token with the normal target.
@@ -61,18 +69,32 @@ warns and continues with ordinary decoding.
    proposal runs on the same Metal queue while the CPU emits verified
    tokens. The GPU can also start the first target layer before the CPU
    selects the final width.
-5. Reassess the cost after each 32 rounds. Poor acceptance can retire the
-   drafter for the rest of the request. An incoming request that can join
-   the batch also triggers handoff at a round boundary. Ordinary batched
-   decoding continues from the last verified token. Text stops, output
-   caps and client cancellation still apply.
+5. A lone request checks acceptance every 32 rounds. Poor acceptance can
+   retire the drafter for the rest of that request. A queued client can
+   join at the next verified boundary. Text stops, output limits and
+   disconnects apply to each request independently.
 
-The log for a speculative request includes rounds, target input rows,
+## Concurrent requests
+
+Each client has private draft features, attention caches and proposal
+history. Two draft blocks can share one 16-row projection. The target
+checks up to 64 rows per round across all clients. It gives each client
+room to advance before allocating spare rows to longer proposals.
+Each sequence attends only to its own history and keeps its own accepted
+prefix. A stream may leave the group without waiting for the others.
+
+When a group accepts too few tokens per round, all its members resume
+ordinary batched decoding from their last verified tokens. The server
+checks after 16 rounds, or after four if at least half the clients use
+the full draft vocabulary. A change in group membership resets the count.
+
+The log for a lone speculative request includes rounds, target input rows,
 tokens emitted after the first token, prompt and repetition counts,
 and whether ordinary decoding took over. A source's emission count
 includes the correction or bonus token at the end of each round.
-An HTTP stop can trim visible text. Count the actual streamed output
-when measuring user-facing throughput.
+Grouped requests log their own rounds and emissions, peak group size and
+shared scratch bytes. An HTTP stop can trim visible text. Count the
+actual streamed output when measuring user-facing throughput.
 
 ## Wide verification
 
@@ -116,6 +138,23 @@ the verifier only the prompt and output limit. It compares SHA-256
 digests of the generated IDs and all BF16 logits including the extra row
 after the final token. This exercises the production speculation policy.
 The HTTP server additionally handles EOS and text stops.
+
+For concurrent verification, pass several goldens to the same checker.
+It rotates the order of active streams and also tests packed short
+prompts. The interleave test forces divergent rejections, exits and
+changes of width, then compares the entire state to serial decoding.
+
+```sh
+./scripts/check-qwen4-spec --batch 8 "$MODEL" "$DRAFT" \
+  src/model/qwen4/testdata/throughput-m5u.json
+./zig-out/bin/qwen4-chain "$MODEL" adaptive 1 interleave 1 .
+```
+
+Against a running server with DFlash2 and eight slots, run
+`./scripts/check-qwen4-spec-batch "$MODEL" --port 8080 --isolated`
+with the Python `tokenizers` package installed. It checks the streamed
+text and usage against native MLX, compares the chat deltas to isolated
+runs, and reports wall-clock throughput including prompt processing.
 
 ## Benchmark and diagnose
 

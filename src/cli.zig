@@ -46,7 +46,7 @@ pub const serve =
     \\  --qwen4-max-batch N           Stream limit, 1 to 128 (auto, up to 8)
     \\  --keep-warm N                 M5 Ultra idle window (15s, 0 to 60m)
     \\  --no-warm-on-type             Disable chat typing hints
-    \\  --dflash-dir DIR              Single-stream DFlash2 draft (off)
+    \\  --dflash-dir DIR              DFlash2 draft for up to 8 streams (off)
     \\  --prefix-cache-dir DIR        Existing directory for SSD spill (off)
     \\  --prefix-cache-disk-gib N     SSD quota when enabled (32G)
     \\

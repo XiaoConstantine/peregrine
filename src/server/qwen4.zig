@@ -5,7 +5,7 @@
 //! template. With GPU lookup, active requests decode in batches. Prompts
 //! resume from snapshots taken at 2048-token prefill boundaries of earlier
 //! prompts, where a cold prefill starts a call too, so a cached request
-//! matches a cold one bit for bit. Single streams can verify DFlash2 proposals.
+//! matches a cold one bit for bit. Greedy requests can share DFlash2 verification.
 
 const std = @import("std");
 const Io = std.Io;
@@ -280,7 +280,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
             log.warn("DFlash2 leaves too little room for the requested context. Continuing with regular decoding.", .{});
             break :blk null;
         }
-        log.info("Qwen4 DFlash2 enabled for single streams", .{});
+        log.info("Qwen4 DFlash2 draft loaded", .{});
         if (engine.chain.prepared.wide(32)) log.info("Qwen4 wide verifier passed startup checks", .{});
         break :blk engine;
     } else null;

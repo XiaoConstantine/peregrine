@@ -92,10 +92,10 @@ for sizing, eviction and long-session measurements.
 
 ## Speculative decoding
 
-For a single greedy generation, the native M5 Ultra GPU path can verify proposals
-from Inco DFlash2. Run `./peregrine serve --model qwen4 --dflash` to download
+The native M5 Ultra GPU path can verify proposals from Inco DFlash2
+for up to eight concurrent greedy requests. Run `./peregrine serve --model qwen4 --dflash` to download
 the draft, or pass `--dflash-dir DIR` for an existing snapshot.
-The normal batching path takes over when another stream joins.
+At batch limits above eight, concurrent requests use ordinary batching.
 See [Qwen4 speculative decoding](qwen4-speculation.md) for the
 pinned draft, validation commands and limits.
 
