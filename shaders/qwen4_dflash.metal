@@ -34,6 +34,14 @@ kernel void df_tap(device const bfloat4 *x [[buffer(0)]],
     taps[offset + (i / 512) * 2560 + i % 512] = x[i];
 }
 
+// Copy eight BF16 values per thread, leaving the individual target taps
+// intact for a future continuation or an overlapping proposal.
+kernel void df_gather(device const uint4 *taps [[buffer(0)]],
+                      device uint4 *out [[buffer(1)]],
+                      uint i [[thread_position_in_grid]]) {
+    out[i] = taps[i];
+}
+
 // State for the next proposal block. Only confirmed target rows
 // may update KV, even though we project a fixed tile of eight rows.
 struct DraftPosition {
@@ -82,7 +90,8 @@ inline bfloat4 df_filter(device const bfloat4 *x, device const bfloat4 *base, de
     d += r * 512 + j / 4;
     bfloat4 v = x[i];
     bfloat4 z = v * base[j] + v * d[0];
-    if (r) {
+    // Every eighth row is an anchor. Never read the preceding client.
+    if (r % 8 != 0) {
         v = x[i - 512];
         z += v * base[j + 512];
         z += v * d[128];
@@ -113,14 +122,16 @@ kernel void df_post(device const bfloat4 *x [[buffer(0)]],
                     uint sg [[simdgroup_index_in_threadgroup]]) {
     const bfloat4 value = residual[i] + df_filter(x, base + 1024, d + 256, i);
     residual[i] = value;
-    if (i < skip) return;
+    // The final pass drops one anchor from each eight-row block.
+    constexpr uint block = 8 * 512;
+    if (i % block < skip) return;
     threadgroup float sums[16];
     const float4 v = float4(value);
     const float s = simd_sum(dot(v, v));
     if (lane == 0) sums[sg] = s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float f = rsqrt(simd_sum(lane < 16 ? sums[lane] : 0.f) / 2048.f + 1.e-6f);
-    out[i - skip] = bfloat4(v * f * float4(w[t]));
+    out[i - (i / block + 1) * skip] = bfloat4(v * f * float4(w[t]));
 }
 
 kernel void df_silu(device const bfloat *gate [[buffer(0)]],

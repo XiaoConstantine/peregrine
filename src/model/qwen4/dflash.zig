@@ -128,6 +128,7 @@ const Kernels = struct {
     attn: Pipe,
     merge: Pipe,
     embed: Pipe,
+    gather: Pipe,
     first: Pipe,
     other: Pipe,
     select: Pipe,
@@ -342,8 +343,10 @@ pub const Draft = struct {
         }
         return y;
     }
-    fn mul(self: *const Draft, ws: *Workspace, x: Buffer, w: Matrix, m: u32) !Buffer {
-        if (m <= 16) return self.tiles(ws, x, w, m);
+    // Select the projection by the original context length. A group of
+    // short inputs keeps its quantized path even when it spans tiles.
+    fn projectContext(self: *const Draft, ws: *Workspace, x: Buffer, w: Matrix, m: u32, quantized: bool) !Buffer {
+        if (quantized) return self.tiles(ws, x, w, m);
         const n = w.n;
         const k = w.k;
         const dims = try ws.valueBuf([4]u32, .{ m, n, k, 0 });
@@ -365,38 +368,41 @@ pub const Draft = struct {
     const Pre = struct { x: Buffer, dynamic: Buffer };
     const Input = struct { stream: *const Context, now: Buffer, amount: u32 };
     const hidden_bytes = 8 * 2048 * 2;
-    const filter_bytes = 8 * 512 * 2;
 
     fn pre(self: *const Draft, ws: *Workspace, xn: Buffer, f: Filter, n: u32) !Pre {
         const dyn = try self.tiles(ws, xn, f.kernel, 8 * n);
         ws.barrier();
         const x = try ws.scratch(n * hidden_bytes);
         // Each block starts at the anchor with a zero filter history.
-        for (0..n) |i| try gpu.dispatchRow(ws, self.p.pre, i, &.{ xn, f.base, dyn, x }, &.{ hidden_bytes, 0, filter_bytes, hidden_bytes }, 4096, 128);
+        try launch(ws, self.p.pre, &.{ xn, f.base, dyn, x }, n * 4096, 128);
         ws.barrier();
         return .{ .x = x, .dynamic = dyn };
     }
 
     fn post(self: *const Draft, ws: *Workspace, n: u32, value: Buffer, base: Buffer, dynamic: Buffer, h: Buffer, norm_w: Buffer, hidden: Buffer, last: bool) !void {
         const skip = try ws.u32buf(if (last) 512 else 0);
-        const stride: usize = if (last) steps * 2048 * 2 else hidden_bytes;
-        for (0..n) |i| try gpu.dispatchRow(ws, self.p.post, i, &.{ value, base, dynamic, h, norm_w, hidden, skip }, &.{ hidden_bytes, 0, filter_bytes, hidden_bytes, 0, stride, 0 }, 4096, 512);
+        try launch(ws, self.p.post, &.{ value, base, dynamic, h, norm_w, hidden, skip }, n * 4096, 512);
         ws.barrier();
     }
 
-    // All five layers use the same normalized target features. Encode
-    // the ten independent projections before a single barrier.
-    fn extend(self: *const Draft, ws: *Workspace, stream: *const Context, ctx: Buffer, amount: u32, now: Buffer) !void {
+    // Project the packed target features across all clients. Keep their
+    // KV rings private and let each GPU anchor bound its own valid rows.
+    fn extend(self: *const Draft, ws: *Workspace, inputs: []const Input, ctx: Buffer, rows: u32) !void {
         var kv: [5][2]Buffer = undefined;
         for (&self.layers, &kv) |*l, *dst| {
-            dst[0] = try self.mul(ws, ctx, l.k, amount);
-            dst[1] = try self.mul(ws, ctx, l.v, amount);
+            dst[0] = try self.projectContext(ws, ctx, l.k, rows, inputs[0].amount <= 16);
+            dst[1] = try self.projectContext(ws, ctx, l.v, rows, inputs[0].amount <= 16);
         }
         ws.barrier();
-        for (&self.layers, &kv, stream.kv) |*l, pair, cache| {
-            try launch(ws, self.p.keys, &.{ pair[0], pair[1], l.k_norm, cache, now, try ws.u32buf(0) }, amount * 2 * 32, 32);
+        var at: u32 = 0;
+        for (inputs) |input| {
+            for (&self.layers, &kv, input.stream.kv) |*l, pair, cache| {
+                try gpu.dispatchRow(ws, self.p.keys, at, &.{ pair[0], pair[1], l.k_norm, cache, input.now, try ws.u32buf(0) }, &.{ 256 * 2, 256 * 2, 0, 0, 0, 0 }, input.amount * 2 * 32, 32);
+            }
+            at += input.amount;
         }
     }
+
     fn block(self: *const Draft, ws: *Workspace, l: *const Layer, inputs: []const Input, index: usize, h: Buffer, hidden: Buffer, next_norm: ?Buffer) !void {
         const n: u32 = @intCast(inputs.len);
         const rows = 8 * n;
@@ -443,8 +449,23 @@ pub const Draft = struct {
         return self.encodeSet(ws, &.{.{ .stream = stream, .now = now, .amount = amount }});
     }
 
-    // Blocks with equal vocabulary sizes share the LM head.
+    // Clients must share a vocabulary width and context projection mode.
     const blocks = 8;
+
+    fn groupLength(requests: []const Request) usize {
+        const first = requests[0];
+        var rows = first.amount();
+        const quantized = rows <= 16;
+        // A single long prompt reads its own taps. Bound the extra
+        // gathering buffer for a group to 1,024 rows (20 MiB).
+        for (requests[1..], 1..) |next, i| {
+            if (i == blocks or next.context.columns != first.context.columns or
+                (next.amount() <= 16) != quantized or rows +| next.amount() > 1024) return i;
+            rows += next.amount();
+        }
+        return requests.len;
+    }
+
     fn encodeSet(self: *const Draft, ws: *Workspace, inputs: []const Input) !void {
         const n: u32 = @intCast(inputs.len);
         const columns = inputs[0].stream.columns;
@@ -452,17 +473,22 @@ pub const Draft = struct {
         const h = try ws.scratch(n * hidden_bytes);
         const hidden = try ws.scratch(n * hidden_bytes);
         const ctx_mark = ws.scratchMark();
-        var raw: [blocks]Buffer = undefined;
+        var amount: u32 = 0;
+        for (inputs) |input| amount += input.amount;
+        const taps = if (n == 1) inputs[0].stream.taps else try ws.scratch(amount * features * 2);
+        var at: u32 = 0;
         for (inputs, 0..) |input, i| {
             try gpu.dispatchRow(ws, self.p.embed, i, &.{ e[0], e[1], e[2], h, input.now }, &.{ 0, 0, 0, hidden_bytes, 0 }, 8 * 1024, 128);
-            raw[i] = try self.mul(ws, input.stream.taps, self.fc, input.amount);
+            if (n > 1) try gpu.dispatchRow(ws, self.p.gather, at, &.{ input.stream.taps, taps }, &.{ 0, features * 2 }, input.amount * features / 8, 128);
+            at += input.amount;
         }
+        if (n > 1) ws.barrier();
+        const raw = try self.projectContext(ws, taps, self.fc, amount, inputs[0].amount <= 16);
         ws.barrier();
-        var ctx: [blocks]Buffer = undefined;
-        for (inputs, 0..) |input, i| ctx[i] = try self.norm(ws, raw[i], self.context_norm, input.amount);
+        const ctx = try self.norm(ws, raw, self.context_norm, amount);
         try launch(ws, self.p.norm, &.{ h, self.layers[0].attn.norm, hidden }, n * 8 * 512, 512);
         ws.barrier();
-        for (inputs, 0..) |input, i| try self.extend(ws, input.stream, ctx[i], input.amount, input.now);
+        try self.extend(ws, inputs, ctx, amount);
         // Keep the large attention and vocabulary buffers at fixed slots
         // as the group shrinks or grows. Only h and hidden stay live.
         if (ws.grow_intermediates) {
@@ -502,8 +528,8 @@ pub const Draft = struct {
         return .{ .kv = kv, .taps = self.taps, .result = self.result, .position = self.position, .origin = self.origin, .columns = self.columns };
     }
 
-    /// Submit the independent proposals together, reusing the draft
-    /// workspace between streams. Only the outputs and KV persist.
+    /// Submit independent proposals together, reusing the workspace
+    /// between groups. Only per-stream outputs and KV persist.
     pub fn proposeBatch(self: *const Draft, device: *metal.Device, queue: *metal.Queue, requests: []const Request) !void {
         if (requests.len == 0) return;
         var ws = try Workspace.beginConcurrentWithScratchPool(device, queue, self.pool);
@@ -513,16 +539,7 @@ pub const Draft = struct {
             errdefer ws.abort();
             var at: usize = 0;
             while (at < requests.len) {
-                const first = requests[at];
-                // Keep long initial context projections on the single path
-                // to bound scratch independently of the number of clients.
-                var count: usize = 1;
-                if (first.amount() <= 16) {
-                    while (count < blocks and at + count < requests.len) : (count += 1) {
-                        const candidate = requests[at + count];
-                        if (candidate.amount() > 16 or candidate.context.columns != first.context.columns) break;
-                    }
-                }
+                const count = groupLength(requests[at..]);
                 if (at != 0) {
                     ws.barrier();
                     ws.resetReusableScratchTo(0);
@@ -590,3 +607,75 @@ pub const Lookahead = struct {
         self.pending = null;
     }
 };
+
+test "draft tiles preserve projection mode, vocabulary and workspace bounds" {
+    var short: Context = undefined;
+    short.columns = short_vocab;
+    var full: Context = undefined;
+    full.columns = inv.vocab;
+    var jobs = [_]Request{.{ .context = &short, .pos = 2048, .seed = .{ .current = .{ .token = 7, .amount = 16 } } }} ** 9;
+    try std.testing.expectEqual(8, Draft.groupLength(&jobs));
+    jobs[1].seed.current.amount = 17;
+    try std.testing.expectEqual(1, Draft.groupLength(&jobs));
+    jobs[2].seed.current.amount = 1007;
+    try std.testing.expectEqual(2, Draft.groupLength(jobs[1..]));
+    jobs[2].seed.current.amount += 1;
+    try std.testing.expectEqual(1, Draft.groupLength(jobs[1..]));
+    jobs[2].seed.current.amount = window;
+    try std.testing.expectEqual(1, Draft.groupLength(jobs[2..]));
+    jobs[6].context = &full;
+    try std.testing.expectEqual(3, Draft.groupLength(jobs[3..]));
+}
+
+test "packed draft filters reset at every anchor and compact only final rows" {
+    const inputs = @import("test_inputs.zig");
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    if (!gpu.Family.of(&device).m5Ultra()) return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var lib = try device.loadDefaultLibrary();
+    defer lib.destroy();
+    var pre = try device.createPipeline(lib, "df_pre");
+    defer pre.destroy();
+    var post = try device.createPipeline(lib, "df_post");
+    defer post.destroy();
+    var buffers: inputs.Buffers = .{ .device = &device };
+    defer buffers.deinit();
+    var rng: inputs.Stream = .{ .s = 137 };
+    const n = 3;
+    const stride = Draft.hidden_bytes;
+    const filter = 8 * 512 * 2;
+    const x = try buffers.bf16(&rng, n * stride / 2, 121, 6, null);
+    const dyn = try buffers.bf16(&rng, n * filter / 2, 120, 7, null);
+    const base = try buffers.bf16(&rng, 8192, 122, 5, null);
+    const w = try buffers.bf16(&rng, 2048, 125, 3, null);
+    const ref = try buffers.alloc(n * stride);
+    const result = try buffers.alloc(n * stride);
+    const a = try buffers.alloc(n * stride);
+    const b = try buffers.alloc(n * stride);
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+    for ([_]u32{ 0, 512 }) |skip| {
+        const out_bytes = stride - skip * 8;
+        @memset(ref.slice(u16), 0x7fc0);
+        @memset(result.slice(u16), 0x7fc0);
+        var ws = try Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        {
+            errdefer ws.abort();
+            for (0..n) |i| try gpu.dispatchRow(&ws, pre, i, &.{ x, base, dyn, a }, &.{ stride, 0, filter, stride }, 4096, 128);
+            try Draft.launch(&ws, pre, &.{ x, base, dyn, b }, n * 4096, 128);
+            ws.barrier();
+            const offset = try ws.u32buf(skip);
+            for (0..n) |i| try gpu.dispatchRow(&ws, post, i, &.{ x, base, dyn, a, w, ref, offset }, &.{ stride, 0, filter, stride, 0, out_bytes, 0 }, 4096, 512);
+            try Draft.launch(&ws, post, &.{ x, base, dyn, b, w, result, offset }, n * 4096, 512);
+        }
+        try ws.commitAndWait();
+        try std.testing.expectEqualSlices(u16, a.slice(u16), b.slice(u16));
+        try std.testing.expectEqualSlices(u16, ref.slice(u16), result.slice(u16));
+        try std.testing.expect(std.mem.allEqual(u16, result.slice(u16)[n * out_bytes / 2 ..], 0x7fc0));
+    }
+}
