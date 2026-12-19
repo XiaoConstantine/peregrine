@@ -83,6 +83,127 @@ pub const Result = struct {
     stats: Stats,
 };
 
+/// Independent chains share a matrix of at most width rows. Their row
+/// ranges change at every acceptance, admission and removal. The prefix
+/// of each convolution window occupies extra space between the ranges.
+pub const max_chains = 8;
+const conv_row = gdn.conv_state_bytes / 3;
+const ple_row = ple.conv_state_bytes / 9;
+
+const Region = struct {
+    row: u32 = 0,
+    index: u32 = 0,
+
+    fn raw(self: Region) u32 {
+        return self.row + 3 * self.index;
+    }
+
+    fn pleRow(self: Region) u32 {
+        return self.row + 9 * self.index;
+    }
+};
+
+/// Tracks the committed prefix in the most recent journal bank. Flush
+/// before skipping a round or resuming the state with scalar decoding.
+pub const Cursor = struct {
+    region: Region = .{},
+    accepted: u32 = 0,
+    epoch: u64 = 0,
+
+    pub fn first(self: Cursor) usize {
+        return self.region.row;
+    }
+};
+
+pub const Part = struct {
+    state: *q.State,
+    cursor: *Cursor,
+    // Anchor followed by at least one proposal.
+    ids: []const u32,
+    limit: usize,
+};
+
+const Layout = struct {
+    parts: []const Part,
+    regions: [max_chains]Region = undefined,
+    lengths: [max_chains]u32 = undefined,
+    rows: u32 = 0,
+    longest: u32 = 0,
+
+    fn init(parts: []const Part, epoch: u64) !Layout {
+        if (parts.len == 0 or parts.len > max_chains) return error.InvalidBatch;
+        var layout: Layout = .{ .parts = parts };
+        for (parts, 0..) |part, i| {
+            if (part.ids.len < 2 or part.ids.len > width - layout.rows or part.limit == 0) return error.InvalidBatch;
+            for (parts[0..i]) |prior| if (prior.state == part.state or prior.cursor == part.cursor) return error.DuplicateStream;
+            if (part.cursor.accepted != 0 and part.cursor.epoch != epoch) return error.StaleVerifierState;
+            if (part.ids.len > part.state.capacity -| part.state.pos) return error.ContextFull;
+            for (part.ids) |id| if (id >= inv.vocab) return error.InvalidToken;
+            layout.regions[i] = .{ .row = layout.rows, .index = @intCast(i) };
+            layout.lengths[i] = @intCast(part.ids.len);
+            layout.rows += layout.lengths[i];
+            layout.longest = @max(layout.longest, layout.lengths[i]);
+        }
+        return layout;
+    }
+
+    fn encodePle(self: *const Layout, chain: *Chain, ws: *Workspace, pl: *const weights.Ple, b: Prefix) !void {
+        var streams: [max_chains]ple.Stream = undefined;
+        for (self.parts, 0..) |part, k| {
+            const old = part.cursor;
+            streams[k] = .{
+                .src = if (old.accepted == 0) part.state.ple.conv else chain.conv[chain.bank],
+                .dst = chain.conv[chain.bank ^ 1],
+                .accepted = old.region.pleRow() + old.accepted,
+            };
+        }
+        const n = self.parts.len;
+        try ple.encodeSegments(ws, chain.model.pipelines.ple, pl, streams[0..n], b.staged, self.rows, b.h, self.lengths[0..n], &.{});
+    }
+
+    fn encodeAttention(self: *const Layout, chain: *Chain, ws: *Workspace, layer: usize, sa: *const weights.SparseAttention, x: Buffer, y: Buffer) !void {
+        var streams: [max_chains]attention.Stream = undefined;
+        for (self.parts, 0..) |part, k| streams[k] = .{ .cache = part.state.layers[layer].sparse, .pos = part.state.pos };
+        const n = self.parts.len;
+        try attention.encodeChains(ws, chain.model.pipelines.attention, sa, streams[0..n], self.lengths[0..n], x, y, if (self.rows >= 5) &chain.prepared else null);
+    }
+
+    fn convolve(self: *const Layout, chain: *Chain, ws: *Workspace, layer: usize, qkv: Buffer, filter: Buffer) !void {
+        const banks = &chain.journal[layer].banks;
+        const bank = &banks[chain.bank ^ 1];
+        const eps = try ws.f32buf(@floatCast(1e-6 / 128.0));
+        for (self.parts, 0..) |part, k| {
+            const old = part.cursor;
+            const input = if (old.accepted == 0) part.state.layers[layer].linear.conv else banks[chain.bank].raw;
+            const region = self.regions[k];
+            const row = region.row * conv_row;
+            try gpu.dispatchAt(ws, chain.prep, &.{ qkv, input, filter, bank.raw, bank.conv, eps, try ws.u32buf(old.accepted) }, &.{
+                row, old.region.raw() * conv_row, 0, region.raw() * conv_row, row, 0, 0,
+            }, 64 * 32, 32, self.lengths[k]);
+        }
+    }
+
+    fn recurrent(self: *const Layout, chain: *Chain, ws: *Workspace, layer: usize, pipeline: metal.Pipeline, beta: Buffer, core: Buffer, z: Buffer, norm: Buffer, fuse: bool, pack: bool) !void {
+        const banks = &chain.journal[layer].banks;
+        const bank = &banks[chain.bank ^ 1];
+        const old = &banks[chain.bank];
+        const stride: u32 = if (pack) Inputs.bytes(4096) else 8192;
+        for (self.parts, 0..) |part, k| {
+            const from = part.cursor.region.row;
+            const to = self.regions[k].row;
+            try gpu.dispatchAt(ws, pipeline, &.{
+                bank.conv, bank.decay, beta,      part.state.layers[layer].linear.recurrent, core,                                bank.raw,
+                old.conv,  old.decay,  old.delta, bank.delta,                                try ws.u32buf(part.cursor.accepted), try ws.u32buf(self.lengths[k]),
+                z,         norm,
+            }, &.{
+                to * conv_row,   to * 128,   to * 64,      0,          to * stride, 0,
+                from * conv_row, from * 128, from * 16384, to * 16384, 0,           0,
+                to * 8192,       0,
+            }, 32768, if (fuse) 1024 else 128, 1);
+        }
+    }
+};
+
 const Bank = struct {
     raw: Buffer,
     conv: Buffer,
@@ -90,7 +211,7 @@ const Bank = struct {
     delta: Buffer,
 
     fn init(d: *metal.Device) !Bank {
-        var raw = try d.createPrivateBuffer(gdn.conv_state_bytes + width * 16384);
+        var raw = try d.createPrivateBuffer(max_chains * gdn.conv_state_bytes + width * 16384);
         errdefer raw.destroy();
         var conv = try d.createPrivateBuffer(width * 16384);
         errdefer conv.destroy();
@@ -145,6 +266,7 @@ pub const Chain = struct {
     conv: [2]Buffer,
     prev: u32,
     bank: u1,
+    epoch: u64,
     prep: metal.Pipeline,
     advance: metal.Pipeline,
     recurrent: metal.Pipeline,
@@ -195,10 +317,11 @@ pub const Chain = struct {
         self.logits = try d.createSharedBuffer(width * logit_bytes);
         errdefer self.logits.destroy();
         self.bank = 0;
+        self.epoch = 0;
         self.prev = 0;
         for (&self.conv, 0..) |*buf, index| {
             errdefer for (self.conv[0..index]) |*done| done.destroy();
-            buf.* = try d.createSharedBuffer(ple.conv_state_bytes + width * inv.hc_dim * 2);
+            buf.* = try d.createSharedBuffer(max_chains * ple.conv_state_bytes + width * inv.hc_dim * 2);
         }
         errdefer for (&self.conv) |*buf| buf.destroy();
         for (&self.history, 0..) |*l, i| {
@@ -249,7 +372,7 @@ pub const Chain = struct {
     // All k rows use the same projections as independent decoding. For
     // the control, each row consumes its predecessor's two rolling states
     // and produces a complete replacement. The CPU can retain any prefix.
-    fn sequential(self: *Chain, ws: *Workspace, s: gdn.State, i: usize, la: *const weights.LinearAttention, x: Buffer, y: Buffer, count: u32) !void {
+    fn sequential(self: *Chain, ws: *Workspace, s: gdn.State, i: usize, la: *const weights.LinearAttention, x: Buffer, y: Buffer, count: u32, layout: ?*const Layout) !void {
         const p = self.model.pipelines.gdn;
         const qkv = try ws.scratch(count * 8192 * 2);
         const z = try ws.scratch(count * 4096 * 2);
@@ -273,18 +396,22 @@ pub const Chain = struct {
             const j = &self.journal[i];
             const old = &j.banks[self.bank];
             const bank = &j.banks[self.bank ^ 1];
-            const fuse = self.mode == .adaptive and count <= 8;
+            const fuse = self.mode == .adaptive and (if (layout) |l| l.longest else count) <= 8;
             const core = if (fuse) normed else try ws.scratch(count * 8192);
             const accepted = try ws.u32buf(self.prev);
             const input = if (self.prev == 0) s.conv else old.raw;
             ws.barrier();
-            try gpu.dispatchRows(ws, self.prep, &.{ qkv, input, la.conv_weight, bank.raw, bank.conv, try ws.f32buf(@floatCast(1e-6 / 128.0)), accepted }, 64 * 32, 32, count);
+            if (layout) |l| {
+                try l.convolve(self, ws, i, qkv, la.conv_weight);
+            } else try gpu.dispatchRows(ws, self.prep, &.{ qkv, input, la.conv_weight, bank.raw, bank.conv, try ws.f32buf(@floatCast(1e-6 / 128.0)), accepted }, 64 * 32, 32, count);
             if (reuse) {
                 try self.prepared.project(ws, la.in_z, input_x, count, z, false);
             } else try linear.encodeBatch(ws, p.linear, la.in_z, x, count, z);
             ws.barrier();
-            const recurrence = if (!fuse) self.recurrent else if (reuse) self.packed_norm else self.normalized;
-            try ws.cmd.dispatch1DWithThreadgroup(recurrence, &.{
+            const recurrence = if (!fuse) self.recurrent else if (pack_norm) self.packed_norm else self.normalized;
+            if (layout) |l| {
+                try l.recurrent(self, ws, i, recurrence, beta, core, z, la.norm, fuse, fuse and pack_norm);
+            } else try ws.cmd.dispatch1DWithThreadgroup(recurrence, &.{
                 bank.conv, g, beta, s.recurrent, core, j.checkpoints orelse bank.raw, old.conv, old.decay, old.delta, bank.delta, accepted, try ws.u32buf(count), z, la.norm,
             }, 32768, if (fuse) 1024 else 128);
             ws.barrier();
@@ -365,7 +492,7 @@ pub const Chain = struct {
             ws.barrier();
             self.early = try Prefix.allocate(&ws, 8);
             try self.model.resident.?.encodeIds(&ws, ids, 8, self.early.h, self.early.staged);
-            try self.layersFrom(&ws, null, s, 8, self.early, 0);
+            try self.layersFrom(&ws, null, s, 8, self.early, 0, null);
         }
         self.waiting = ws.commitPooled();
     }
@@ -380,14 +507,14 @@ pub const Chain = struct {
             std.debug.assert(count <= 8);
             pending.list[0] = cmd;
             pending.n = 1;
-            return self.layersFrom(ws, pending, state, count, self.early, 1);
+            return self.layersFrom(ws, pending, state, count, self.early, 1, null);
         }
         const b = try Prefix.allocate(ws, count);
         try self.model.resident.?.encodePrompt(ws, state.ple.history, ids, b.h, b.staged);
         if (state.capture != null) try pending.submit(ws);
-        return self.layersFrom(ws, pending, state, count, b, 0);
+        return self.layersFrom(ws, pending, state, count, b, 0, null);
     }
-    fn layersFrom(self: *Chain, ws: *Workspace, after: ?*Pending, state: *q.State, count: u32, b: Prefix, begin: usize) !void {
+    fn layersFrom(self: *Chain, ws: *Workspace, after: ?*Pending, state: *q.State, count: u32, b: Prefix, begin: usize, layout: ?*const Layout) !void {
         const p = &self.model.pipelines;
         const w = self.model.weights;
         const staged = b.staged;
@@ -408,7 +535,9 @@ pub const Chain = struct {
                     ws.barrier();
                     ws.resetReusableScratchTo(mark);
                 }
-                try ple.encodeBatch(ws, p.ple, pl, &.{.{
+                if (layout) |l| {
+                    try l.encodePle(self, ws, pl, b);
+                } else try ple.encodeBatch(ws, p.ple, pl, &.{.{
                     .src = if (self.prev == 0) state.ple.conv else self.conv[self.bank],
                     .dst = self.conv[self.bank ^ 1],
                     .accepted = self.prev,
@@ -419,10 +548,17 @@ pub const Chain = struct {
             try hyper.encodeBatch(ws, p.hyper, &layer.attn_hc, count, h, x, inject, if (i == 0 or layer.ple != null) null else residual);
             ws.barrier();
             ws.resetReusableScratchTo(mark);
-            if (state.capture) |tap| try tap.collect(ws, i, x, state.pos, count);
+            if (layout) |l| {
+                if (i >= 20 and i <= 36 and i % 4 == 0) for (l.parts, 0..) |part, k| {
+                    if (part.state.capture) |tap| try tap.collectAt(ws, i, x, part.state.pos, l.lengths[k], l.regions[k].row);
+                };
+            } else if (state.capture) |tap| try tap.collect(ws, i, x, state.pos, count);
             switch (layer.mixer) {
-                .linear => |*la| try self.sequential(ws, ls.linear, i, la, x, y, count),
-                .sparse => |*sa| try attention.encodeChain(ws, p.attention, sa, ls.sparse, state.pos, count, x, y, if (self.mode == .adaptive and count >= 5) &self.prepared else null),
+                .linear => |*la| try self.sequential(ws, ls.linear, i, la, x, y, count, layout),
+                .sparse => |*sa| if (layout) |l|
+                    try l.encodeAttention(self, ws, i, sa, x, y)
+                else
+                    try attention.encodeChain(ws, p.attention, sa, ls.sparse, state.pos, count, x, y, if (self.mode == .adaptive and count >= 5) &self.prepared else null),
             }
             ws.barrier();
             ws.resetReusableScratchTo(mark);
@@ -463,6 +599,7 @@ pub const Chain = struct {
         }
         self.prev = @intCast(n);
         self.bank ^= 1;
+        self.epoch +%= 1;
         state.ple.history = .{ if (n == 1) state.ple.history[1] else ids[n - 2], ids[n - 1] };
         state.pos += @intCast(n);
     }
@@ -511,6 +648,76 @@ pub const Chain = struct {
         self.keep(state, input[0..count], result.accepted);
         result.stats.done = prg_chain_clock();
         return result;
+    }
+
+    /// Verify disjoint causal ranges in one pass through the target.
+    /// All continuing parts must participate on every call. An error in
+    /// a submitted pass invalidates every state submitted to that pass.
+    pub fn verifyBatch(self: *Chain, parts: []const Part) !Stats {
+        if (self.mode != .adaptive or self.prev != 0 or self.waiting != null) return error.InvalidBatch;
+        const layout = try Layout.init(parts, self.epoch);
+        var pending: Pending = .{};
+        defer pending.drain();
+        var ws = try Workspace.beginConcurrentWithScratchPool(self.device, self.queue, &self.pools[1]);
+        ws.reuse_scalars = true;
+        ws.grow_intermediates = true;
+        {
+            errdefer ws.abort();
+            const b = try Prefix.allocate(&ws, layout.rows);
+            for (parts, 0..) |part, i| {
+                try self.model.resident.?.encodePromptAt(&ws, part.state.ple.history, part.ids, b.h, b.staged, layout.regions[i].row);
+            }
+            try pending.submit(&ws);
+            try self.layersFrom(&ws, &pending, parts[0].state, layout.rows, b, 0, &layout);
+        }
+        pending.list[pending.n] = ws.commitPooled();
+        pending.n += 1;
+        var stats: Stats = .{};
+        try pending.wait(&stats);
+        self.bank ^= 1;
+        self.epoch +%= 1;
+        const next = self.next.slice(u32);
+        for (parts, 0..) |part, i| {
+            const region = layout.regions[i];
+            const predictions = next[region.row..][0..part.ids.len];
+            var n: u32 = 1;
+            while (n < @min(part.limit, part.ids.len) and predictions[n - 1] == part.ids[n]) n += 1;
+            part.cursor.* = .{ .region = region, .accepted = n, .epoch = self.epoch };
+            const state = part.state;
+            state.ple.history = .{ if (n == 1) state.ple.history[1] else part.ids[n - 2], part.ids[n - 1] };
+            state.pos += n;
+        }
+        return stats;
+    }
+
+    pub fn acceptedTokens(self: *const Chain, cursor: Cursor) []const u32 {
+        std.debug.assert(cursor.epoch == self.epoch);
+        return self.next.slice(u32)[cursor.first()..][0..cursor.accepted];
+    }
+
+    /// Resolve only this stream's retained updates. Other streams remain
+    /// in the same bank, ready to continue in any order.
+    pub fn finishPart(self: *Chain, state: *q.State, cursor: *Cursor) !void {
+        if (cursor.accepted == 0) return;
+        if (cursor.epoch != self.epoch) return error.StaleVerifierState;
+        const row = cursor.region.row;
+        var ws = try Workspace.beginConcurrentWithScratchPool(self.device, self.queue, &self.pools[0]);
+        {
+            errdefer ws.abort();
+            const n = try ws.u32buf(cursor.accepted);
+            const replay = try ws.u32buf(1);
+            for (&state.layers, 0..) |*l, i| {
+                if (!inv.isLinear(i)) continue;
+                const b = &self.journal[i].banks[self.bank];
+                try gpu.dispatchAt(&ws, self.flush, &.{
+                    l.linear.recurrent, b.conv, b.decay, b.delta, n, l.linear.conv, b.raw, b.conv, replay,
+                }, &.{ 0, row * conv_row, row * 128, row * 16384, 0, 0, cursor.region.raw() * conv_row, 0, 0 }, 32768, 128, 1);
+            }
+        }
+        try ws.commitAndWait();
+        const offset = (cursor.region.pleRow() + cursor.accepted) * ple_row;
+        @memcpy(state.ple.conv.slice(u8)[0..ple.conv_state_bytes], self.conv[self.bank].slice(u8)[offset..][0..ple.conv_state_bytes]);
+        cursor.* = .{};
     }
 
     pub fn finish(self: *Chain, state: *q.State) !Stats {

@@ -114,6 +114,19 @@ pub fn dispatchRows(ws: *metal.Workspace, pipeline: metal.Pipeline, buffers: []c
     try ws.cmd.dispatchThreadgroups3D(pipeline, args[0..buffers.len], .{ .x = threads / group, .y = count }, .{ .x = group });
 }
 
+/// A contiguous group of causal rows in a larger matrix. Offsets are
+/// byte offsets, including those of windows from the preceding round.
+pub fn dispatchAt(ws: *metal.Workspace, pipeline: metal.Pipeline, buffers: []const metal.Buffer, offsets: []const usize, threads: usize, group: usize, rows: u32) !void {
+    std.debug.assert(buffers.len == offsets.len and threads % group == 0 and rows > 0);
+    var args: [16]metal.IndexedBuffer = undefined;
+    if (buffers.len > args.len) return error.TooManyBuffers;
+    for (buffers, offsets, 0..) |b, offset, i| {
+        if (offset >= b.length) return error.InputBufferTooSmall;
+        args[i] = .{ .index = i, .buffer = b, .offset = offset };
+    }
+    try ws.cmd.dispatchThreadgroups3D(pipeline, args[0..buffers.len], .{ .x = threads / group, .y = rows }, .{ .x = group });
+}
+
 /// Bind one stream's row of a packed activation matrix. Parameters and
 /// private per-sequence caches have zero byte stride.
 pub fn dispatchRow(ws: *metal.Workspace, pipeline: metal.Pipeline, row: usize, buffers: []const metal.Buffer, strides: []const usize, threads: usize, group: usize) !void {

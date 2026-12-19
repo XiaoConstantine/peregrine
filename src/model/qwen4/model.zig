@@ -36,6 +36,10 @@ pub const Capture = struct {
     origin: u32,
 
     pub fn collect(self: Capture, ws: *metal.Workspace, i: usize, x: metal.Buffer, start: u32, count: u32) !void {
+        return self.collectAt(ws, i, x, start, count, 0);
+    }
+
+    pub fn collectAt(self: Capture, ws: *metal.Workspace, i: usize, x: metal.Buffer, start: u32, count: u32, first: u32) !void {
         if (i < 20 or i > 36 or i % 4 != 0 or start + count <= self.origin) return;
         const skip = self.origin -| start;
         const r = start -| self.origin;
@@ -44,7 +48,7 @@ pub const Capture = struct {
         if (@as(usize, r + rows) * width * 2 > self.buffer.length) return error.InvalidCaptureRange;
         const offset = try ws.u32buf(r * (width / 4) + @as(u32, @intCast((i - 20) / 4)) * (inv.hidden / 4));
         try ws.cmd.dispatchThreadgroups3D(self.pipeline, &.{
-            .{ .index = 0, .buffer = x, .offset = skip * inv.hidden * 2 }, .{ .index = 1, .buffer = self.buffer }, .{ .index = 2, .buffer = offset },
+            .{ .index = 0, .buffer = x, .offset = (first + skip) * inv.hidden * 2 }, .{ .index = 1, .buffer = self.buffer }, .{ .index = 2, .buffer = offset },
         }, .{ .x = rows * 4 }, .{ .x = 128 });
     }
 };
@@ -150,7 +154,7 @@ const LayerState = union(enum) {
 /// GPU error. After a cancelled prefill, the only safe reuse is to rewind
 /// to a saved, complete block boundary once all submissions have succeeded.
 pub const State = struct {
-    /// Set only for single-stream lookahead. This non-owning destination
+    /// Set only for speculative lookahead. This non-owning destination
     /// belongs to the proposal model, never to a prefix snapshot.
     capture: ?Capture = null,
     hyper: metal.Buffer, // BF16 [4, 2048]

@@ -381,17 +381,33 @@ pub const Stream = struct { cache: Cache, pos: u32 };
 /// Share the five dense projections. Every stream still gets the exact
 /// attention route (including sparse selection) for its own prefix.
 pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer, prep: ?*const Inputs) !void {
-    return encodeDecode(ws, p, sa, streams, x, y, false, prep);
+    return encodeDecode(ws, p, sa, streams, x, y, .batch, &.{}, prep);
 }
 
 pub fn encodeChain(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, cache: Cache, pos: u32, count: u32, x: metal.Buffer, y: metal.Buffer, prep: ?*const Inputs) !void {
     if (count < 2 or count > gpu.max_batch or count > cache.capacity -| pos) return error.InvalidBatch;
     var lanes: [gpu.max_batch]Stream = undefined;
     for (lanes[0..count], 0..) |*l, i| l.* = .{ .cache = cache, .pos = pos + @as(u32, @intCast(i)) };
-    return encodeDecode(ws, p, sa, lanes[0..count], x, y, true, prep);
+    return encodeDecode(ws, p, sa, lanes[0..count], x, y, .chain, &.{}, prep);
 }
 
-fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer, comptime chain: bool, prep: ?*const Inputs) !void {
+/// Project the packed matrix once. The cache preparation kernel must
+/// see a complete chain in its y dimension. A pooled index key can depend
+/// on other rows of the same launch, which cannot be read back from KV.
+pub fn encodeChains(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, streams: []const Stream, lengths: []const u32, x: metal.Buffer, y: metal.Buffer, prep: ?*const Inputs) !void {
+    if (streams.len != lengths.len) return error.InvalidBatch;
+    var lanes: [gpu.max_batch]Stream = undefined;
+    var start: u32 = 0;
+    for (streams, lengths) |s, n| {
+        if (n < 2 or n > gpu.max_batch - start or n > s.cache.capacity -| s.pos) return error.InvalidBatch;
+        for (lanes[start..][0..n], 0..) |*l, j| l.* = .{ .cache = s.cache, .pos = s.pos + @as(u32, @intCast(j)) };
+        start += n;
+    }
+    return encodeDecode(ws, p, sa, lanes[0..start], x, y, .chains, lengths, prep);
+}
+
+fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAttention, streams: []const Stream, x: metal.Buffer, y: metal.Buffer, comptime mode: enum { batch, chain, chains }, lengths: []const u32, prep: ?*const Inputs) !void {
+    const chain = mode == .chain;
     if (sa.q_proj.out_dim != heads * head_dim * 2 or sa.k_proj.out_dim != kv_heads * head_dim or
         sa.index_qk_proj.out_dim != (index_heads + 1) * index_dim or sa.o_proj.in_dim != heads * head_dim)
         return error.InvalidAttention;
@@ -430,8 +446,17 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
     }
     ws.barrier();
     const Params = extern struct { pos: u32, kv_stride: u32, eps: f32, log2_base: f32 };
-    const rows = if (chain) count else 1;
-    for (streams[0..if (chain) 1 else count], 0..) |s, i| {
+    var first_row: u32 = 0;
+    var span: usize = 0;
+    while (first_row < count) : (span += 1) {
+        const i = first_row;
+        const rows = switch (mode) {
+            .batch => 1,
+            .chain => count,
+            .chains => lengths[span],
+        };
+        first_row += rows;
+        const s = streams[i];
         const c = s.cache;
         const params = try ws.valueBuf(Params, .{ .pos = s.pos, .kv_stride = c.capacity * head_dim, .eps = eps, .log2_base = log2_theta });
         const groups: u32 = heads + kv_heads + 1 + @as(u32, if (s.pos + rows > index_budget) index_heads else 0);
@@ -441,12 +466,33 @@ fn encodeDecode(ws: *metal.Workspace, p: Pipelines, sa: *const weights.SparseAtt
         };
         if (chain) {
             try gpu.dispatchRows(ws, p.prepare_decode, &args, groups * 64, 64, rows);
-        } else try gpu.dispatchRow(ws, p.prepare_decode, i, &args, &.{
-            2 * q_bytes, kv_bytes, kv_bytes, (index_heads + 1) * index_dim * 2, 0, 0,                           0, 0,
-            q_bytes,     0,        0,        0,                                 0, index_heads * index_dim * 2, 0,
-        }, groups * 64, 64);
+        } else try gpu.dispatchAt(ws, p.prepare_decode, &args, &.{
+            i * 2 * q_bytes, i * kv_bytes, i * kv_bytes, i * (index_heads + 1) * index_dim * 2, 0, 0,                               0, 0,
+            i * q_bytes,     0,            0,            0,                                     0, i * index_heads * index_dim * 2, 0,
+        }, groups * 64, 64, rows);
     }
     ws.barrier();
+    if (mode == .chains) {
+        // A short chain can use the causal vector grid. Mixed routes
+        // below use per-row attention after the same preparation barrier.
+        var at: u32 = 0;
+        for (lengths) |n| {
+            at += n;
+            if (route(p, streams[at - 1].pos).? != 0) break;
+        } else {
+            at = 0;
+            for (lengths) |n| {
+                const s = streams[at];
+                try gpu.dispatchRow(ws, p.sdpa, at, &.{
+                    q,                                          s.cache.keys,              s.cache.values, gated, try ws.u32buf(heads / kv_heads), try ws.u32buf(s.pos + n),
+                    try ws.u32buf(s.cache.capacity * head_dim), try ws.f32buf(1.0 / 16.0), qg,
+                }, &.{ q_bytes, 0, 0, q_bytes, 0, 0, 0, 0, q_bytes * 2 }, n * heads * 1024, 1024);
+                at += n;
+            }
+            ws.barrier();
+            return projectOutput(ws, p, sa, gated, count, y, prep);
+        }
+    }
     // The vector kernel already has MLX's causal bound per row. With a
     // shared cache a single grid covers the entire short verification.
     if (chain and route(p, streams[count - 1].pos).? == 0) {

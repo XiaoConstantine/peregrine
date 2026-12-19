@@ -11,7 +11,7 @@ const Hash = std.crypto.hash.sha2.Sha256;
 const Timestamp = std.Io.Timestamp;
 const print = std.debug.print;
 const max_tokens = @import("model/state.zig").MAX_CONTEXT_TOKENS;
-const Action = enum { check, time, widths, oracle, stress };
+const Action = enum { check, time, widths, oracle, stress, interleave };
 const Job = struct { label: []const u8, prompt: []const u32, proposals: []const []const u32 };
 const Event = struct { result: verify.Result, ns: u64, at: u32, width: u32 };
 const App = struct {
@@ -42,6 +42,137 @@ const App = struct {
             next = r.next[r.accepted - 1];
         };
         _ = try self.chain.finish(&state);
+    }
+
+    /// Deliberately change both the packed order and the accepted prefix
+    /// on each pass. Compare even discarded rows with a scalar execution
+    /// of the divergent suffix. A removed stream must be resumable alone.
+    fn interleave(self: App) !void {
+        const c = self.chain;
+        if (c.mode != .adaptive) return error.AdaptiveModeRequired;
+        const gpa = self.gpa;
+        const Stream = struct {
+            state: q.State,
+            scalar: q.State,
+            cursor: verify.Cursor = .{},
+            anchor: u32,
+            ids: [verify.width]u32 = undefined,
+            next: [verify.width]u32 = undefined,
+            take: usize = 0,
+        };
+        const positions = [_]u32{ 8, 13, 997, 1021, 2045, 2048, 4093, 8190 };
+        const streams = try gpa.alloc(Stream, positions.len);
+        defer gpa.free(streams);
+        var made: usize = 0;
+        defer for (streams[0..made]) |*s| {
+            s.state.deinit();
+            s.scalar.deinit();
+        };
+        for (streams, positions) |*s, pos| {
+            const ids = try gpa.alloc(u32, pos);
+            defer gpa.free(ids);
+            var rng = @import("model/qwen4/test_inputs.zig").Stream{ .s = pos + 7 };
+            for (ids) |*id| id.* = @intCast(rng.next() % 32000);
+            const first = try self.start(ids, pos + 256, &s.state);
+            errdefer s.state.deinit();
+            s.scalar = try c.model.initState(c.device, pos + 256);
+            errdefer s.scalar.deinit();
+            var initial = try s.state.snapshot(gpa);
+            defer initial.deinit(gpa);
+            try s.scalar.restore(&initial);
+            s.cursor = .{};
+            s.anchor = first;
+            made += 1;
+        }
+        const waves = [_][positions.len]u8{
+            .{ 2, 3, 4, 5, 6, 7, 8, 8 }, // fused state, cooperative projection
+            .{ 19, 9, 10, 8, 7, 6, 3, 2 },
+            .{ 4, 2, 3, 5, 0, 0, 0, 0 }, // fused state, prepared vector projection
+            .{ 0, 0, 0, 2, 2, 0, 0, 0 },
+            .{ 3, 3, 5, 4, 0, 4, 8, 6 },
+            .{ 0, 0, 33, 0, 0, 31, 0, 0 },
+            .{ 0, 0, 2, 0, 0, 0, 0, 0 },
+            .{ 2, 3, 2, 0, 0, 0, 0, 0 },
+        };
+        const row_bytes = inv.vocab * 2;
+        const expected = try gpa.alloc(u8, verify.width * row_bytes);
+        defer gpa.free(expected);
+        var total: usize = 0;
+        for (waves, 0..) |lengths, r| {
+            var parts: [verify.max_chains]verify.Part = undefined;
+            var order: [verify.max_chains]usize = undefined;
+            var count: usize = 0;
+            var rows: usize = 0;
+            for (0..positions.len) |j| {
+                const i = (j * 3 + r) % positions.len;
+                const n = lengths[i];
+                if (n == 0) continue;
+                const s = &streams[i];
+                const take = switch ((i + r) % 4) {
+                    0 => @as(usize, 1),
+                    1 => n / 2,
+                    2 => n - 1,
+                    else => n,
+                };
+                s.take = take;
+                const clipped = (i + 2 * r) % 3 == 0;
+                var restore: ?q.Snapshot = null;
+                defer if (restore) |*v| v.deinit(gpa);
+                var token = s.anchor;
+                for (0..n) |k| {
+                    if (k == take) {
+                        restore = try s.scalar.snapshot(gpa);
+                        if (!clipped) token = if (token == 248044) 1 else 248044;
+                    }
+                    s.ids[k] = token;
+                    token = try c.model.step(c.device, c.queue, self.pool, &s.scalar, token);
+                    s.next[k] = token;
+                    @memcpy(expected[(rows + k) * row_bytes ..][0..row_bytes], s.scalar.logits.slice(u8)[0..row_bytes]);
+                }
+                if (restore) |*v| {
+                    var resumed = try c.model.initState(c.device, s.scalar.capacity);
+                    errdefer resumed.deinit();
+                    try resumed.restore(v);
+                    s.scalar.deinit();
+                    s.scalar = resumed;
+                }
+                s.anchor = s.next[take - 1];
+                parts[count] = .{ .state = &s.state, .cursor = &s.cursor, .ids = s.ids[0..n], .limit = if (clipped) take else n };
+                order[count] = i;
+                count += 1;
+                rows += n;
+            }
+            if (r == 0) {
+                try std.testing.expectError(error.DuplicateStream, c.verifyBatch(&.{ parts[0], parts[0] }));
+                try std.testing.expectError(error.InvalidBatch, c.verifyBatch(&.{}));
+            }
+            _ = try c.verifyBatch(parts[0..count]);
+            for (order[0..count]) |i| {
+                const s = &streams[i];
+                if (s.cursor.accepted != s.take or s.state.pos != s.scalar.pos) return error.BadAcceptance;
+                for (0..lengths[i]) |k| {
+                    const at = s.cursor.first() + k;
+                    if (c.next.slice(u32)[at] != s.next[k] or !std.mem.eql(u8, c.rowLogits(at), expected[at * row_bytes ..][0..row_bytes])) {
+                        print("Interleaved logits mismatch, wave {d}, stream {d}, row {d}\n", .{ r, i, k });
+                        return error.InterleavedMismatch;
+                    }
+                }
+                if (r + 1 < waves.len and waves[r + 1][i] != 0) continue;
+                try c.finishPart(&s.state, &s.cursor);
+                var a = try s.state.snapshot(gpa);
+                defer a.deinit(gpa);
+                var b = try s.scalar.snapshot(gpa);
+                defer b.deinit(gpa);
+                if (!std.mem.eql(u32, &a.history, &b.history) or !std.mem.eql(u8, a.bytes, b.bytes)) return error.StateMismatch;
+                const next = try c.model.step(c.device, c.queue, self.pool, &s.state, s.anchor);
+                const truth = try c.model.step(c.device, c.queue, self.pool, &s.scalar, s.anchor);
+                if (next != truth or !std.mem.eql(u8, s.state.logits.slice(u8)[0..row_bytes], s.scalar.logits.slice(u8)[0..row_bytes])) return error.BadScalarResume;
+                s.anchor = truth;
+            }
+            total += rows;
+            print("PACKED,{d},{d},{d},{d}\n", .{ r, count, rows, c.pools[1].retainedBytes() });
+        }
+        print("PASS {d} interleaved rows, all logits, state and continuation\n", .{total});
     }
 
     fn oracle(self: App, stress: bool) !void {
@@ -364,6 +495,11 @@ pub fn main(init: std.process.Init) !void {
     try app.warm();
     if (action == .widths) {
         try app.widths(reps);
+        print("DONE\n", .{});
+        return;
+    }
+    if (action == .interleave) {
+        try app.interleave();
         print("DONE\n", .{});
         return;
     }

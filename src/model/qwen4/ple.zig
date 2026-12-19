@@ -216,8 +216,14 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Pl
         if (stream.dst) |dst| {
             if (dst.length < conv_state_bytes) return error.OutputBufferTooSmall;
             if (!batch and rows > 1) {
-                if (rows > gpu.max_batch or stream.src.length < conv_state_bytes + stream.accepted * width * 2 or dst.length < conv_state_bytes + rows * width * 2) return error.InvalidPle;
-                try gpu.dispatchRow(ws, p.conv_next, stream.accepted, &(args ++ [_]metal.Buffer{dst}), &.{ 0, width * 2, 0, 0, 0, 0, 0 }, width * 32, 128);
+                // Every proposal has its own nine-row window followed by its
+                // provisional rows. The old and new orders may differ.
+                const out = start * width * 2 + i * conv_state_bytes;
+                const prior = stream.accepted * width * 2;
+                if (rows > gpu.max_batch or n < 2 or n > rows -| start or stream.src.length < conv_state_bytes + prior or dst.length < out + conv_state_bytes + n * width * 2) return error.InvalidPle;
+                const offset = start * width * 2;
+                try gpu.dispatchAt(ws, p.conv_next, &(args ++ [_]metal.Buffer{dst}), &.{ offset, prior, 0, offset, offset, 0, out }, width * 32, 128, 1);
+                start += n;
             } else try gpu.dispatchRow(ws, p.conv_next, i, &(args ++ [_]metal.Buffer{dst}), &.{ width * 2, 0, 0, width * 2, width * 2, 0, 0 }, width * 32, 128);
         } else {
             std.debug.assert(!batch);
