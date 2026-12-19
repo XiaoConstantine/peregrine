@@ -75,7 +75,7 @@ def check(log, expected, cases, *, sweep=True):
         if row[0] == "SCRATCH":
             scratch = int(row[1])
             if scratch > int(row[2]):
-                raise ValueError("Speculative scratch exceeded its reservation")
+                raise ValueError(f"Speculative scratch retained {scratch} bytes, above the {row[2]} byte reservation")
             print(f"Speculative scratch retained {row[1]} of {row[2]} reserved bytes")
         if row[0] not in ("SPEC", "FULL") or row[1] == "warm":
             continue

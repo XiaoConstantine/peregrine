@@ -29,29 +29,34 @@ pub const Context = struct {
     kv: [5]Buffer,
     taps: Buffer,
     result: Buffer,
+    position: Buffer,
     origin: u32 = 0,
     columns: u32 = short_vocab,
 
     const kv_bytes = (window + 8) * 512 * 2;
     const tap_bytes = window * features * 2;
     const result_bytes = steps * @sizeOf(Choice);
-    pub const bytes = 5 * kv_bytes + tap_bytes + result_bytes;
+    const position_bytes = 3 * @sizeOf(u32);
+    pub const bytes = 5 * kv_bytes + tap_bytes + result_bytes + position_bytes;
 
     pub fn init(device: *metal.Device) !Context {
         var taps = try device.createSharedBuffer(tap_bytes);
         errdefer taps.destroy();
         var result = try device.createSharedBuffer(result_bytes);
         errdefer result.destroy();
+        var position = try device.createPrivateBuffer(position_bytes);
+        errdefer position.destroy();
         var kv: [5]Buffer = undefined;
         for (&kv, 0..) |*buf, i| {
             errdefer for (kv[0..i]) |*prior| prior.destroy();
             buf.* = try device.createPrivateBuffer(kv_bytes);
         }
-        return .{ .taps = taps, .result = result, .kv = kv };
+        return .{ .taps = taps, .result = result, .position = position, .kv = kv };
     }
 
     pub fn deinit(self: *Context) void {
         for (&self.kv) |*buf| buf.destroy();
+        self.position.destroy();
         self.result.destroy();
         self.taps.destroy();
     }
@@ -101,7 +106,7 @@ pub const Request = struct {
                 inputs[0] = self.pos;
                 inputs[1] = @intCast(1 + v.proposals.len);
                 @memcpy(inputs[2..][0..v.proposals.len], v.proposals);
-                const now = try ws.scratch(12);
+                const now = self.context.position;
                 try gpu.dispatchAt(ws, draft.p.advance, &.{ v.next, try ws.valueBuf([9]u32, inputs), now }, &.{ v.row * @sizeOf(u32), 0, 0 }, 1, 1, 1);
                 return now;
             },
@@ -144,7 +149,7 @@ const Kernels = struct {
     }
 };
 
-// Only context projections ever multiply more than sixteen rows.
+// Only the initial context can require a large unquantized projection.
 // Keep their BF16 weights for prefill. The other projections can release
 // the staging buffers once the packed matrices are on the GPU.
 const Projection = struct {
@@ -234,9 +239,10 @@ pub const Draft = struct {
     origin: u32 = 0,
     taps: Buffer,
     result: Buffer,
+    position: Buffer,
     converted: [47]Projection = undefined,
     converted_n: usize = 0,
-    owned: [48]Buffer,
+    owned: [49]Buffer,
     count: usize,
     columns: u32,
     pool: *metal.ScratchPool,
@@ -281,6 +287,7 @@ pub const Draft = struct {
         }
         self.taps = try self.keep(try device.createSharedBuffer(Context.tap_bytes));
         self.result = try self.keep(try device.createSharedBuffer(Context.result_bytes));
+        self.position = try self.keep(try device.createPrivateBuffer(Context.position_bytes));
     }
     fn keep(self: *Draft, buffer: Buffer) !Buffer {
         if (self.count == self.owned.len) {
@@ -317,21 +324,28 @@ pub const Draft = struct {
             matrix.raw = null;
         }
     }
-    fn mul(self: *const Draft, ws: *Workspace, x: Buffer, w: Matrix, m: u32) !Buffer {
+    // A draft contributes eight rows at a time. Project a whole group
+    // in adjacent 16-row quantized tiles without padding individual streams.
+    fn tiles(self: *const Draft, ws: *Workspace, x: Buffer, w: Matrix, m: u32) !Buffer {
         const n = w.n;
         const k = w.k;
-        if (m <= 16) {
-            const b = w.data;
-            const hi = w.bits == 8;
-            const off = k * n / 8 * w.bits;
-            const y = try ws.scratch(m * n * 2);
-            try ws.cmd.dispatchThreadgroups3D(if (hi) self.p.int8 else self.p.int4, &.{
-                .{ .index = 0, .buffer = b },                .{ .index = 1, .buffer = b, .offset = off }, .{ .index = 2, .buffer = b, .offset = off + k * n / 32 },
-                .{ .index = 3, .buffer = x },                .{ .index = 4, .buffer = y },                .{ .index = 5, .buffer = try ws.u32buf(k) },
-                .{ .index = 6, .buffer = try ws.u32buf(n) }, .{ .index = 7, .buffer = try ws.u32buf(m) },
+        const b = w.data;
+        const off = k * n / 8 * w.bits;
+        const y = try ws.scratch(m * n * 2);
+        var at: u32 = 0;
+        while (at < m) : (at += 16) {
+            try ws.cmd.dispatchThreadgroups3D(if (w.bits == 8) self.p.int8 else self.p.int4, &.{
+                .{ .index = 0, .buffer = b },                       .{ .index = 1, .buffer = b, .offset = off },                .{ .index = 2, .buffer = b, .offset = off + k * n / 32 },
+                .{ .index = 3, .buffer = x, .offset = at * k * 2 }, .{ .index = 4, .buffer = y, .offset = at * n * 2 },         .{ .index = 5, .buffer = try ws.u32buf(k) },
+                .{ .index = 6, .buffer = try ws.u32buf(n) },        .{ .index = 7, .buffer = try ws.u32buf(@min(m - at, 16)) },
             }, .{ .x = n / 32 }, .{ .x = 32, .y = 8 });
-            return y;
         }
+        return y;
+    }
+    fn mul(self: *const Draft, ws: *Workspace, x: Buffer, w: Matrix, m: u32) !Buffer {
+        if (m <= 16) return self.tiles(ws, x, w, m);
+        const n = w.n;
+        const k = w.k;
         const dims = try ws.valueBuf([4]u32, .{ m, n, k, 0 });
         const y = try ws.scratch(m * n * 2);
         try ws.cmd.dispatchThreadgroups3D(self.p.mm, &.{
@@ -354,7 +368,7 @@ pub const Draft = struct {
     const filter_bytes = 8 * 512 * 2;
 
     fn pre(self: *const Draft, ws: *Workspace, xn: Buffer, f: Filter, n: u32) !Pre {
-        const dyn = try self.mul(ws, xn, f.kernel, 8 * n);
+        const dyn = try self.tiles(ws, xn, f.kernel, 8 * n);
         ws.barrier();
         const x = try ws.scratch(n * hidden_bytes);
         // Each block starts at the anchor with a zero filter history.
@@ -387,9 +401,9 @@ pub const Draft = struct {
         const n: u32 = @intCast(inputs.len);
         const rows = 8 * n;
         const a = try self.pre(ws, hidden, l.attn, n);
-        const k = try self.mul(ws, a.x, l.k, rows);
-        const v = try self.mul(ws, a.x, l.v, rows);
-        const queries = try self.mul(ws, a.x, l.q, rows);
+        const k = try self.tiles(ws, a.x, l.k, rows);
+        const v = try self.tiles(ws, a.x, l.v, rows);
+        const queries = try self.tiles(ws, a.x, l.q, rows);
         ws.barrier();
         for (inputs, 0..) |input, i| {
             const stride = 8 * 256 * 2;
@@ -410,17 +424,17 @@ pub const Draft = struct {
         const attn = try ws.scratch(n * hidden_bytes);
         try launch(ws, self.p.merge, &.{ partial, stats, attn, parts }, n * 128 * 32, 32);
         ws.barrier();
-        const value = try self.mul(ws, attn, l.o, rows);
+        const value = try self.tiles(ws, attn, l.o, rows);
         ws.barrier();
         try self.post(ws, n, value, l.attn.base, a.dynamic, h, l.mlp.norm, hidden, false);
         const z = try self.pre(ws, hidden, l.mlp, n);
-        const gate = try self.mul(ws, z.x, l.gate, rows);
-        const up = try self.mul(ws, z.x, l.up, rows);
+        const gate = try self.tiles(ws, z.x, l.gate, rows);
+        const up = try self.tiles(ws, z.x, l.up, rows);
         const intermediate = try ws.scratch(rows * 6144 * 2);
         ws.barrier();
         try launch(ws, self.p.silu, &.{ gate, up, intermediate }, rows * 6144, 128);
         ws.barrier();
-        const down = try self.mul(ws, intermediate, l.down, rows);
+        const down = try self.tiles(ws, intermediate, l.down, rows);
         ws.barrier();
         try self.post(ws, n, down, l.mlp.base, z.dynamic, h, next_norm orelse self.final_norm, hidden, next_norm == null);
     }
@@ -429,24 +443,32 @@ pub const Draft = struct {
         return self.encodeSet(ws, &.{.{ .stream = stream, .now = now, .amount = amount }});
     }
 
-    // The quantized draft projections consume a 16-row tile. Two
-    // independent 8-row blocks share that tile, including the LM head.
+    // Blocks with equal vocabulary sizes share the LM head.
+    const blocks = 8;
     fn encodeSet(self: *const Draft, ws: *Workspace, inputs: []const Input) !void {
         const n: u32 = @intCast(inputs.len);
         const columns = inputs[0].stream.columns;
         const e = self.target.resident.?.buffers;
         const h = try ws.scratch(n * hidden_bytes);
-        var raw: [2]Buffer = undefined;
+        const hidden = try ws.scratch(n * hidden_bytes);
+        const ctx_mark = ws.scratchMark();
+        var raw: [blocks]Buffer = undefined;
         for (inputs, 0..) |input, i| {
             try gpu.dispatchRow(ws, self.p.embed, i, &.{ e[0], e[1], e[2], h, input.now }, &.{ 0, 0, 0, hidden_bytes, 0 }, 8 * 1024, 128);
             raw[i] = try self.mul(ws, input.stream.taps, self.fc, input.amount);
         }
         ws.barrier();
-        var ctx: [2]Buffer = undefined;
+        var ctx: [blocks]Buffer = undefined;
         for (inputs, 0..) |input, i| ctx[i] = try self.norm(ws, raw[i], self.context_norm, input.amount);
-        const hidden = try self.norm(ws, h, self.layers[0].attn.norm, 8 * n);
+        try launch(ws, self.p.norm, &.{ h, self.layers[0].attn.norm, hidden }, n * 8 * 512, 512);
         ws.barrier();
         for (inputs, 0..) |input, i| try self.extend(ws, input.stream, ctx[i], input.amount, input.now);
+        // Keep the large attention and vocabulary buffers at fixed slots
+        // as the group shrinks or grows. Only h and hidden stay live.
+        if (ws.grow_intermediates) {
+            ws.barrier();
+            ws.resetReusableScratchTo(ctx_mark);
+        }
         const mark = ws.scratchMark();
         for (&self.layers, 0..) |*l, i| {
             const next_norm = if (i + 1 < self.layers.len) self.layers[i + 1].attn.norm else null;
@@ -455,7 +477,7 @@ pub const Draft = struct {
         }
         // The final fused normalization drops the anchor in each block.
         const rows = n * steps;
-        const proj = try self.mul(ws, hidden, self.projection, rows);
+        const proj = try self.tiles(ws, hidden, self.projection, rows);
         var head = self.target.weights.lm_head;
         head.out_dim = columns;
         var scores = try ws.scratch(rows * columns * 2);
@@ -477,7 +499,7 @@ pub const Draft = struct {
     pub fn context(self: *const Draft) Context {
         var kv: [5]Buffer = undefined;
         for (&self.layers, &kv) |l, *buf| buf.* = l.kv;
-        return .{ .kv = kv, .taps = self.taps, .result = self.result, .origin = self.origin, .columns = self.columns };
+        return .{ .kv = kv, .taps = self.taps, .result = self.result, .position = self.position, .origin = self.origin, .columns = self.columns };
     }
 
     /// Submit the independent proposals together, reusing the draft
@@ -494,13 +516,18 @@ pub const Draft = struct {
                 const first = requests[at];
                 // Keep long initial context projections on the single path
                 // to bound scratch independently of the number of clients.
-                const pair = at + 1 < requests.len and first.amount() <= 16 and requests[at + 1].amount() <= 16 and first.context.columns == requests[at + 1].context.columns;
-                const count: usize = if (pair) 2 else 1;
+                var count: usize = 1;
+                if (first.amount() <= 16) {
+                    while (count < blocks and at + count < requests.len) : (count += 1) {
+                        const candidate = requests[at + count];
+                        if (candidate.amount() > 16 or candidate.context.columns != first.context.columns) break;
+                    }
+                }
                 if (at != 0) {
                     ws.barrier();
                     ws.resetReusableScratchTo(0);
                 }
-                var inputs: [2]Input = undefined;
+                var inputs: [blocks]Input = undefined;
                 var advance = false;
                 for (requests[at..][0..count], 0..) |r, i| {
                     inputs[i] = .{ .stream = r.context, .now = try r.position(self, &ws), .amount = r.amount() };

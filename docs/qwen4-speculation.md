@@ -77,8 +77,9 @@ The verbose log reports the concurrent limit when enabled.
 ## Concurrent requests
 
 Each client has private draft features, attention caches and proposal
-history. Two draft blocks can share one 16-row projection. The target
-checks up to 64 rows per round across all clients. It gives each client
+history. Two draft blocks share a 16-row tile, and up to eight clients
+using the same vocabulary can share the draft output projection.
+The target checks up to 64 rows per round across all clients. It gives each client
 room to advance before allocating spare rows to longer proposals.
 Each sequence attends only to its own history and keeps its own accepted
 prefix. A stream may leave the group without waiting for the others.
