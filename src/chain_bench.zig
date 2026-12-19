@@ -11,7 +11,7 @@ const Hash = std.crypto.hash.sha2.Sha256;
 const Timestamp = std.Io.Timestamp;
 const print = std.debug.print;
 const max_tokens = @import("model/state.zig").MAX_CONTEXT_TOKENS;
-const Action = enum { check, time, widths, oracle, stress, interleave };
+const Action = enum { check, time, widths, oracle, stress, interleave, streams };
 const Job = struct { label: []const u8, prompt: []const u32, proposals: []const []const u32 };
 const Event = struct { result: verify.Result, ns: u64, at: u32, width: u32 };
 const App = struct {
@@ -446,6 +446,87 @@ const App = struct {
     }
 };
 
+// Feed the production multi-client path only prompts and lengths. Hash every
+// accepted logit row plus the first ordinary step after each individual exit.
+fn auditStreams(init: std.process.Init, model: *q.Model, d: *metal.Device, queue: *metal.Queue, lib: metal.Library, pool: *metal.ScratchPool, args: []const [:0]const u8, count: usize) !void {
+    const spec = @import("model/qwen4/spec.zig");
+    const multi = @import("model/qwen4/spec_batch.zig");
+    const df = @import("model/qwen4/dflash.zig");
+    if (args.len != 8 or count < 2 or count > multi.max_streams) return error.InvalidBatch;
+    const a = init.arena.allocator();
+    const Prompt = struct { label: []const u8, ids: []const u32, limit: usize };
+    const data = try std.Io.Dir.cwd().readFileAlloc(init.io, args[7], a, .limited(32 << 20));
+    const suite = try std.json.parseFromSliceLeaky(struct { cases: []const Prompt }, a, data, .{});
+    if (suite.cases.len == 0) return error.EmptySuite;
+    var tok = try @import("model/tokenizer.zig").Tokenizer.load(init.gpa, init.io, args[1]);
+    defer tok.deinit();
+    const engine = try spec.Spec.create(init.gpa, init.io, model, d, queue, lib, args[6], tok.id_to_token);
+    defer engine.destroy();
+    var batch = try multi.Batch.init(engine, count);
+    defer batch.deinit();
+    const Stream = struct {
+        state: q.State,
+        ids: Hash = Hash.init(.{}),
+        logits: Hash = Hash.init(.{}),
+        left: usize,
+    };
+    const active = try a.alloc(Stream, count);
+    var groups = std.mem.window(Prompt, suite.cases, count, count);
+    while (groups.next()) |prompts| {
+        var live: usize = 0;
+        defer for (active[0..live]) |*s| s.state.deinit();
+        for (prompts, 0..) |prompt, i| {
+            const size = prompt.ids.len + prompt.limit;
+            if (size > inv.max_context_tokens or prompt.ids.len == 0 or prompt.limit < 2) return error.InvalidJob;
+            const s = &active[i];
+            s.* = .{ .state = try model.initState(d, @intCast(size)), .left = prompt.limit - 1 };
+            live += 1;
+            const lane = &batch.lanes[i];
+            const origin: u32 = @intCast(prompt.ids.len -| df.window);
+            s.state.capture = lane.capture(engine, origin);
+            try model.prefill(d, queue, &s.state, prompt.ids);
+            const first = try model.step(d, queue, pool, &s.state, prompt.ids[prompt.ids.len - 1]);
+            s.ids.update(std.mem.asBytes(&first));
+            s.logits.update(s.state.logits.slice(u8)[0 .. inv.vocab * 2]);
+            lane.begin(engine, origin, prompt.ids, &.{first});
+        }
+        var turn: usize = 0;
+        while (true) : (turn += 1) {
+            var jobs: [multi.max_streams]multi.Job = undefined;
+            var n: usize = 0;
+            for (0..live) |j| {
+                const i = (turn + j) % live;
+                const s = &active[i];
+                if (s.left == 0) continue;
+                jobs[n] = .{ .state = &s.state, .lane = &batch.lanes[i], .remaining = s.left };
+                n += 1;
+            }
+            if (n == 0) break;
+            try batch.verifyRound(jobs[0..n]);
+            for (active[0..live], prompts, 0..) |*s, prompt, i| {
+                if (s.left == 0) continue;
+                const lane = &batch.lanes[i];
+                const ids = engine.chain.acceptedTokens(lane.cursor);
+                if (ids.len == 0 or ids.len > s.left) return error.BadLength;
+                s.ids.update(std.mem.sliceAsBytes(ids));
+                for (ids, 0..) |id, k| {
+                    lane.append(id);
+                    s.logits.update(engine.chain.rowLogits(lane.cursor.first() + k));
+                }
+                s.left -= ids.len;
+                if (s.left != 0) continue;
+                s.state.capture = null;
+                try engine.chain.finishPart(&s.state, &lane.cursor);
+                _ = try model.step(d, queue, pool, &s.state, lane.ids[0]);
+                if (s.state.pos != prompt.ids.len + prompt.limit) return error.BadLength;
+                s.logits.update(s.state.logits.slice(u8)[0 .. inv.vocab * 2]);
+                print("SPEC,{s},{d},{x}\nFULL,{s},{x}\n", .{ prompt.label, prompt.limit, &s.ids.finalResult(), prompt.label, &s.logits.finalResult() });
+            }
+        }
+    }
+    print("SCRATCH,{d},{d}\nDONE\n", .{ engine.scratchBytes(), spec.Spec.scratch_reserve });
+}
+
 extern fn prg_chain_qos() c_int;
 pub fn main(init: std.process.Init) !void {
     if (prg_chain_qos() != 0) return error.ThreadQoS;
@@ -477,6 +558,7 @@ pub fn main(init: std.process.Init) !void {
     const pools = try a.alloc(metal.ScratchPool, 3);
     for (pools) |*p| p.* = .{};
     defer for (pools) |*p| p.deinit();
+    if (action == .streams) return auditStreams(init, &m, &d, &queue, lib, &pools[0], args, reps);
     const c = try a.create(verify.Chain);
     try c.init(&m, &d, lib, &queue, pools[1..], mode, split);
     defer c.deinit();

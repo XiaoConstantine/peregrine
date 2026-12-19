@@ -23,6 +23,64 @@ pub const Block = struct {
     gpu_ns: u64,
 };
 
+/// All mutable per-stream DFlash2 resources. Projections and the selector
+/// weights are shared. Inactive KV rows are masked by origin.
+pub const Context = struct {
+    kv: [5]Buffer,
+    taps: Buffer,
+    result: Buffer,
+    origin: u32 = 0,
+    columns: u32 = short_vocab,
+
+    const kv_bytes = (window + 8) * 512 * 2;
+    const tap_bytes = window * features * 2;
+    const result_bytes = steps * @sizeOf(Choice);
+    pub const bytes = 5 * kv_bytes + tap_bytes + result_bytes;
+
+    pub fn init(device: *metal.Device) !Context {
+        var taps = try device.createSharedBuffer(tap_bytes);
+        errdefer taps.destroy();
+        var result = try device.createSharedBuffer(result_bytes);
+        errdefer result.destroy();
+        var kv: [5]Buffer = undefined;
+        for (&kv, 0..) |*buf, i| {
+            errdefer for (kv[0..i]) |*prior| prior.destroy();
+            buf.* = try device.createPrivateBuffer(kv_bytes);
+        }
+        return .{ .taps = taps, .result = result, .kv = kv };
+    }
+
+    pub fn deinit(self: *Context) void {
+        for (&self.kv) |*buf| buf.destroy();
+        self.result.destroy();
+        self.taps.destroy();
+    }
+
+    fn check(self: *const Context, token: u32, pos: u32, amount: u32) !void {
+        if (token >= inv.vocab or amount == 0 or amount > window or pos < amount or pos - amount < self.origin or self.columns < 512 or self.columns > inv.vocab or self.columns % 32 != 0) return error.InvalidDraftParameters;
+    }
+
+    pub fn read(self: *const Context, gpu_ns: u64) Block {
+        var path = self.result.slice(Choice)[0..steps].*;
+        var valid = true;
+        for (&path) |*c| {
+            if (c.token >= inv.vocab) {
+                c.token = 0;
+                valid = false;
+            }
+            if (!std.math.isFinite(c.odds)) valid = false;
+        }
+        return .{ .valid = valid, .path = path, .gpu_ns = gpu_ns };
+    }
+};
+
+pub const Request = struct {
+    context: *const Context,
+    token: u32,
+    pos: u32,
+    amount: u32,
+};
+
 const Kernels = struct {
     mm: Pipe,
     pack: Pipe,
@@ -190,11 +248,11 @@ pub const Draft = struct {
                 .gate = try loader.matrix("mlp.gate_proj.weight", 6144, 2048, false),
                 .up = try loader.matrix("mlp.up_proj.weight", 6144, 2048, false),
                 .down = try loader.matrix("mlp.down_proj.weight", 2048, 6144, false),
-                .kv = try self.keep(try device.createPrivateBuffer((window + 8) * 512 * 2)),
+                .kv = try self.keep(try device.createPrivateBuffer(Context.kv_bytes)),
             };
         }
-        self.taps = try self.keep(try device.createSharedBuffer(window * features * 2));
-        self.result = try self.keep(try device.createSharedBuffer(steps * @sizeOf(Choice)));
+        self.taps = try self.keep(try device.createSharedBuffer(Context.tap_bytes));
+        self.result = try self.keep(try device.createSharedBuffer(Context.result_bytes));
     }
     fn keep(self: *Draft, buffer: Buffer) !Buffer {
         if (self.count == self.owned.len) {
@@ -273,31 +331,31 @@ pub const Draft = struct {
     }
     // All five layers use the same normalized target features. Encode
     // the ten independent projections before a single barrier.
-    fn extend(self: *const Draft, ws: *Workspace, ctx: Buffer, amount: u32, now: Buffer) !void {
+    fn extend(self: *const Draft, ws: *Workspace, stream: *const Context, ctx: Buffer, amount: u32, now: Buffer) !void {
         var kv: [5][2]Buffer = undefined;
         for (&self.layers, &kv) |*l, *dst| {
             dst[0] = try self.mul(ws, ctx, l.k, amount);
             dst[1] = try self.mul(ws, ctx, l.v, amount);
         }
         ws.barrier();
-        for (&self.layers, &kv) |*l, pair| {
-            try launch(ws, self.p.keys, &.{ pair[0], pair[1], l.k_norm, l.kv, now, try ws.u32buf(0) }, amount * 2 * 32, 32);
+        for (&self.layers, &kv, stream.kv) |*l, pair, cache| {
+            try launch(ws, self.p.keys, &.{ pair[0], pair[1], l.k_norm, cache, now, try ws.u32buf(0) }, amount * 2 * 32, 32);
         }
     }
-    fn block(self: *const Draft, ws: *Workspace, l: *const Layer, h: Buffer, hidden: Buffer, next_norm: ?Buffer, now: Buffer) !void {
+    fn block(self: *const Draft, ws: *Workspace, l: *const Layer, stream: *const Context, index: usize, h: Buffer, hidden: Buffer, next_norm: ?Buffer, now: Buffer) !void {
         const a = try self.pre(ws, hidden, l.attn);
         const k = try self.mul(ws, a.x, l.k, 8);
         const v = try self.mul(ws, a.x, l.v, 8);
         const queries = try self.mul(ws, a.x, l.q, 8);
         ws.barrier();
-        try launch(ws, self.p.keys, &.{ k, v, l.k_norm, l.kv, now, try ws.u32buf(1) }, 8 * 2 * 32, 32);
+        try launch(ws, self.p.keys, &.{ k, v, l.k_norm, stream.kv[index], now, try ws.u32buf(1) }, 8 * 2 * 32, 32);
         try launch(ws, self.p.query, &.{ queries, l.q_norm, now }, 128 * 32, 32);
         ws.barrier();
         const parts = try ws.u32buf(attention_parts);
-        const origin = try ws.u32buf(self.origin);
+        const origin = try ws.u32buf(stream.origin);
         const partial = try ws.scratch(128 * attention_parts * 128 * 4);
         const stats = try ws.scratch(128 * attention_parts * 8);
-        try launch(ws, self.p.attn, &.{ queries, l.kv, partial, stats, now, parts, origin }, 128 * attention_parts * 32, 32);
+        try launch(ws, self.p.attn, &.{ queries, stream.kv[index], partial, stats, now, parts, origin }, 128 * attention_parts * 32, 32);
         ws.barrier();
         const attn = try ws.scratch(8 * 2048 * 2);
         try launch(ws, self.p.merge, &.{ partial, stats, attn, parts }, 128 * 32, 32);
@@ -319,66 +377,86 @@ pub const Draft = struct {
         ws.barrier();
     }
 
-    fn encode(self: *const Draft, ws: *Workspace, now: Buffer, amount: u32) !void {
+    fn encode(self: *const Draft, ws: *Workspace, stream: *const Context, now: Buffer, amount: u32) !void {
         const e = self.target.resident.?.buffers;
         const h = try ws.scratch(8 * 2048 * 2);
         try launch(ws, self.p.embed, &.{ e[0], e[1], e[2], h, now }, 8 * 1024, 128);
-        const raw = try self.mul(ws, self.taps, self.fc, amount);
+        const raw = try self.mul(ws, stream.taps, self.fc, amount);
         ws.barrier();
         const ctx = try self.norm(ws, raw, self.context_norm, amount);
         const hidden = try self.norm(ws, h, self.layers[0].attn.norm, 8);
         ws.barrier();
-        try self.extend(ws, ctx, amount, now);
+        try self.extend(ws, stream, ctx, amount, now);
         const mark = ws.scratchMark();
         for (&self.layers, 0..) |*l, i| {
             const next_norm = if (i + 1 < self.layers.len) self.layers[i + 1].attn.norm else null;
-            try self.block(ws, l, h, hidden, next_norm, now);
+            try self.block(ws, l, stream, i, h, hidden, next_norm, now);
             ws.resetReusableScratchTo(mark);
         }
         // The final fused normalization drops the anchor.
         const proj = try self.mul(ws, hidden, self.projection, steps);
         var head = self.target.weights.lm_head;
-        head.out_dim = self.columns;
-        var scores = try ws.scratch(steps * self.columns * 2);
+        head.out_dim = stream.columns;
+        var scores = try ws.scratch(steps * stream.columns * 2);
         try linear.encodeRows(ws, self.target.pipelines.linear, head, hidden, steps, scores);
         ws.barrier();
-        var n = self.columns;
+        var n = stream.columns;
         while (n > 16) {
             const groups = (n + 255) / 256;
             const dest = try ws.scratch(steps * groups * 16 * 8);
-            try gpu.dispatchRows(ws, if (n == self.columns) self.p.first else self.p.other, &.{ scores, dest, try ws.u32buf(n) }, groups * 32, 32, steps);
+            try gpu.dispatchRows(ws, if (n == stream.columns) self.p.first else self.p.other, &.{ scores, dest, try ws.u32buf(n) }, groups * 32, 32, steps);
             ws.barrier();
             n = groups * 16;
             scores = dest;
         }
-        try launch(ws, self.p.select, &.{ scores, proj, self.pred, self.succ, self.result, now }, 512, 512);
+        try launch(ws, self.p.select, &.{ scores, proj, self.pred, self.succ, stream.result, now }, 512, 512);
+    }
+
+    /// Non-owning view of the single-stream buffers.
+    pub fn context(self: *const Draft) Context {
+        var kv: [5]Buffer = undefined;
+        for (&self.layers, &kv) |l, *buf| buf.* = l.kv;
+        return .{ .kv = kv, .taps = self.taps, .result = self.result, .origin = self.origin, .columns = self.columns };
+    }
+
+    /// Submit the independent proposals together, reusing the draft
+    /// workspace between streams. Only the outputs and KV persist.
+    pub fn proposeBatch(self: *const Draft, device: *metal.Device, queue: *metal.Queue, requests: []const Request) !void {
+        if (requests.len == 0) return;
+        var ws = try Workspace.beginConcurrentWithScratchPool(device, queue, self.pool);
+        ws.reuse_scalars = true;
+        ws.grow_intermediates = true;
+        {
+            errdefer ws.abort();
+            for (requests, 0..) |r, i| {
+                try r.context.check(r.token, r.pos, r.amount);
+                if (i != 0) {
+                    ws.barrier();
+                    ws.resetReusableScratchTo(0);
+                }
+                try self.encode(&ws, r.context, try ws.valueBuf([3]u32, .{ r.token, r.pos, r.pos - r.amount }), r.amount);
+            }
+        }
+        try ws.commitAndWait();
     }
 
     /// The first call reads the prompt. Subsequent calls append exactly
     /// the features of the anchor and accepted proposals of the prior round.
     pub fn propose(self: *const Draft, device: *metal.Device, queue: *metal.Queue, token: u32, pos: u32, amount: u32) !Block {
-        if (token >= inv.vocab or amount == 0 or amount > window or pos < amount or pos - amount < self.origin or self.columns < 512 or self.columns > inv.vocab or self.columns % 32 != 0) return error.InvalidDraftParameters;
+        const stream = self.context();
+        try stream.check(token, pos, amount);
         var ws = try Workspace.beginConcurrentWithScratchPool(device, queue, self.pool);
         ws.reuse_scalars = true;
         {
             errdefer ws.abort();
-            try self.encode(&ws, try ws.valueBuf([3]u32, .{ token, pos, pos - amount }), amount);
+            try self.encode(&ws, &stream, try ws.valueBuf([3]u32, .{ token, pos, pos - amount }), amount);
         }
         var cmd = ws.commitPooled();
         const interval = try cmd.waitTimed();
         return self.output(interval);
     }
     fn output(self: *const Draft, interval: ?metal.PendingCommandBuffer.Interval) !Block {
-        var path = self.result.slice(Choice)[0..steps].*;
-        var valid = true;
-        for (&path) |*c| {
-            if (c.token >= inv.vocab) {
-                c.token = 0;
-                valid = false;
-            }
-            if (!std.math.isFinite(c.odds)) valid = false;
-        }
-        return .{ .valid = valid, .path = path, .gpu_ns = if (interval) |i| i.duration_ns else 0 };
+        return self.context().read(if (interval) |i| i.duration_ns else 0);
     }
 };
 
@@ -402,7 +480,7 @@ pub const Lookahead = struct {
             const now = try ws.scratch(12);
             try Draft.launch(&ws, self.draft.p.advance, &.{ next, try ws.valueBuf([9]u32, inputs), now }, 1, 1);
             ws.barrier();
-            try self.draft.encode(&ws, now, 8);
+            try self.draft.encode(&ws, &self.draft.context(), now, 8);
         }
         self.pending = ws.commitPooled();
     }

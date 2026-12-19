@@ -53,11 +53,11 @@ def add_sweeps(cases):
     return cases + extra
 
 
-def check(log, expected, cases):
+def check(log, expected, cases, *, sweep=True):
     rows = {}
     done = False
     jobs = {job["label"]: job for job in cases}
-    widths = {key for key, job in jobs.items() if job["limit"] == WIDTH}
+    widths = {key for key, job in jobs.items() if sweep and job["limit"] == WIDTH}
     scratch = None
     for line in log.splitlines():
         row = line.split(",")
@@ -100,11 +100,14 @@ def main():
     ap.add_argument("target", type=Path)
     ap.add_argument("draft", type=Path)
     ap.add_argument("golden", nargs="+", type=Path)
-    ap.add_argument("--handoff", type=int, metavar="ROUND", help="Switch to ordinary decode after ROUND")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--batch", type=int, choices=range(2, 9), help="Audit packed clients with qwen4-chain")
+    mode.add_argument("--handoff", type=int, metavar="ROUND", help="Switch to ordinary decode after ROUND")
     args = ap.parse_args()
     action = ["audit"] if args.handoff is None else ["handoff", str(args.handoff)]
     cases, expected = read_cases(args.golden)
-    cases = add_sweeps(cases)
+    if not args.batch:
+        cases = add_sweeps(cases)
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "cases.json"
 
@@ -116,15 +119,20 @@ def main():
                 mid = len(jobs) // 2
                 return run(jobs[:mid]) + run(jobs[mid:])
             path.write_text(data)
+            if args.batch:
+                command = [ROOT / "zig-out/bin/qwen4-chain", args.target.resolve(), "adaptive", "1",
+                           "streams", str(args.batch), args.draft.resolve(), path]
+            else:
+                command = [ROOT / "zig-out/bin/qwen4-spec", args.target.resolve(), args.draft.resolve(), path, *action]
             result = subprocess.run(
-                [ROOT / "zig-out/bin/qwen4-spec", args.target.resolve(), args.draft.resolve(), path, *action],
+                command,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             )
             if result.returncode or "DONE" not in result.stdout.splitlines() or "SCRATCH," not in result.stdout:
                 raise SystemExit(result.stdout or f"Audit exited with {result.returncode}")
             return result.stdout
 
-        check(run(cases), expected, cases)
+        check(run(cases), expected, cases, sweep=not args.batch)
     print(f"Matched greedy IDs and BF16 logits for {len(expected)} cases.")
 
 

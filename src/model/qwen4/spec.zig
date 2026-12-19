@@ -33,11 +33,11 @@ pub const Stats = struct {
 // Expected verifier time on M5 Ultra in microseconds for widths 2..8.
 // Selection uses a calibrated probability of reaching each successive
 // position. The common cost of the drafter cancels when comparing widths.
-const Policy = struct {
+pub const Policy = struct {
     const latency = [_]u32{ 4650, 5370, 6110, 6840, 7390, 8200, 8880 };
     const draft_us = 750;
 
-    fn width(block: df.Block, rate: f32) u32 {
+    pub fn width(block: df.Block, rate: f32) u32 {
         var reach: f32 = 1;
         var expected: f32 = 1;
         var best: f32 = -std.math.inf(f32);
@@ -77,9 +77,9 @@ const Policy = struct {
 // use it. Three high token IDs within the last 32 ordinary tokens enable
 // the complete head for the rest of this request. Chat control tokens
 // do not count. The target always scores the entire vocabulary.
-const Vocabulary = struct {
+pub const Vocabulary = struct {
     recent: u32 = 0,
-    fn include(self: *Vocabulary, draft: *df.Draft, id: u32) void {
+    pub fn include(self: *Vocabulary, draft: anytype, id: u32) void {
         if (id >= 248044 or draft.columns == inv.vocab) return;
         self.recent = (self.recent << 1) | @as(u32, @intFromBool(id >= df.short_vocab));
         if (@popCount(self.recent) >= 3) draft.columns = inv.vocab;
