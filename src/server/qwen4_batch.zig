@@ -856,6 +856,7 @@ const Rounds = struct {
     active: []?Slot,
     pending: ?Flight = null,
     short: ShortGroup = .{},
+    prepaid: usize = 0,
 
     // Wide ordinary batches and speculative groups can share a prefill
     // when more clients are already waiting. Never wait to fill a group.
@@ -905,8 +906,10 @@ const Rounds = struct {
             for (slots[0..count]) |s| s.fail(err);
             return true;
         };
+        var fewest: usize = 8;
         for (slots[0..count]) |s| {
             const l = s.lane.?;
+            fewest = @min(fewest, l.cursor.accepted);
             s.job.rounds += 1;
             s.gen.recordRound(null, l.source, l.cursor, l.count, 0, 0);
             for (batch.engine.chain.acceptedTokens(l.cursor)) |id| {
@@ -922,7 +925,16 @@ const Rounds = struct {
                 l.append(id);
             }
         }
+        // A full copy can produce dozens of tokens. Count up to eight of
+        // them toward the turns due during a prefill, for every live client.
+        self.prepaid = fewest - 1;
         return true;
+    }
+
+    fn interleave(self: *Rounds) void {
+        if (self.prepaid == 0) return self.step();
+        self.prepaid -= 1;
+        self.drain();
     }
 
     // The worker can prepare a short prefill while the preceding decode
@@ -946,6 +958,7 @@ const Rounds = struct {
 
     fn step(self: *Rounds) void {
         self.short = .{};
+        self.prepaid = 0;
         if (self.engine.spec_batch) |batch| {
             if (self.verify(batch)) return self.drain();
         }
@@ -983,14 +996,14 @@ const Admission = struct {
     /// streams one round per question, about as often as a long prefill does.
     pub fn afterDecisionQuestion(self: Admission) !void {
         try self.job.checkConnection();
-        self.rounds.step();
+        self.rounds.interleave();
     }
 
     /// Copies and SSD transfers yield even within a single long KV head.
     pub fn afterCacheCopy(self: Admission, before: usize, after: usize) !void {
         try self.job.checkConnection();
         const interval = 32 << 20;
-        if (after / interval != before / interval) self.rounds.step();
+        if (after / interval != before / interval) self.rounds.interleave();
     }
 
     /// Put up to five decode rounds near the centers of equal stretches
@@ -1008,16 +1021,16 @@ const Admission = struct {
             const before = ((done - 1) * turns + groups / 2) / groups;
             const after = (done * turns + groups / 2) / groups;
             if (before == after) return self.rounds.drain();
-            for (before..after) |_| self.rounds.step();
+            for (before..after) |_| self.rounds.interleave();
             return;
         }
         // Give active streams a turn while the CPU prepares the next
         // chunk, including any prefix snapshot.
-        if (done == groups and rows == qwen4.snapshot_step) return self.rounds.step();
+        if (done == groups and rows == qwen4.snapshot_step) return self.rounds.interleave();
         if (done == groups or rows < 128 or self.group_short) return self.rounds.drain();
         const rounds = 1 + rows / 512;
         const end = done * rounds + groups / 2;
-        if (end / groups != (end - rounds) / groups) self.rounds.step() else self.rounds.drain();
+        if (end / groups != (end - rounds) / groups) self.rounds.interleave() else self.rounds.drain();
     }
 };
 
@@ -1812,6 +1825,19 @@ test "a wide server never waits to fill a group and resets it after interrupted 
     // The disconnect and failed-prefill paths both call step.
     rounds.step();
     try std.testing.expect(rounds.short.admit(400));
+}
+
+test "verified tokens pay for intervening prefill turns but never delay normal decode" {
+    const engine = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(engine);
+    engine.* = Engine.init(std.testing.io, std.testing.allocator, undefined, undefined, undefined, 0, 8);
+    var rounds: Rounds = .{ .engine = engine, .active = &.{}, .prepaid = 3 };
+    rounds.interleave();
+    try std.testing.expectEqual(@as(usize, 2), rounds.prepaid);
+    rounds.step();
+    try std.testing.expectEqual(@as(usize, 0), rounds.prepaid);
+    rounds.interleave();
+    try std.testing.expectEqual(@as(usize, 0), rounds.prepaid);
 }
 
 test "failed grouped prefill restores FIFO order even if the queue was empty" {
