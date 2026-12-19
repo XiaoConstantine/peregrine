@@ -118,7 +118,7 @@ pub const Cursor = struct {
 pub const Part = struct {
     state: *q.State,
     cursor: *Cursor,
-    // Anchor followed by at least one proposal.
+    // A new stream can submit just its last prompt token.
     ids: []const u32,
     limit: usize,
 };
@@ -134,7 +134,7 @@ const Layout = struct {
         if (parts.len == 0 or parts.len > max_chains) return error.InvalidBatch;
         var layout: Layout = .{ .parts = parts };
         for (parts, 0..) |part, i| {
-            if (part.ids.len < 2 or part.ids.len > width - layout.rows or part.limit == 0) return error.InvalidBatch;
+            if (part.ids.len == 0 or part.ids.len > width - layout.rows or part.limit == 0) return error.InvalidBatch;
             for (parts[0..i]) |prior| if (prior.state == part.state or prior.cursor == part.cursor) return error.DuplicateStream;
             if (part.cursor.accepted != 0 and part.cursor.epoch != epoch) return error.StaleVerifierState;
             if (part.ids.len > part.state.capacity -| part.state.pos) return error.ContextFull;
@@ -144,6 +144,7 @@ const Layout = struct {
             layout.rows += layout.lengths[i];
             layout.longest = @max(layout.longest, layout.lengths[i]);
         }
+        if (layout.rows < 2) return error.InvalidBatch;
         return layout;
     }
 

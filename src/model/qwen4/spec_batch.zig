@@ -84,6 +84,8 @@ pub const Job = struct {
     lane: *Lane,
     state: *q.State,
     remaining: usize,
+    // A new client needs one target step before it can propose.
+    seed: ?u32 = null,
 };
 
 /// Water-fill the available rows. An easy copy may use the spare rows
@@ -120,7 +122,7 @@ const Ahead = struct {
         for (self.jobs) |job| {
             const lane = job.lane;
             defer row += lane.count;
-            if (lane.source != .dflash or job.remaining <= lane.count) continue;
+            if (job.seed != null or lane.source != .dflash or job.remaining <= lane.count) continue;
             requests[n] = .{ .context = &lane.context, .pos = job.state.pos, .seed = .{ .verified = .{ .next = next, .row = row, .proposals = lane.ids[1..lane.count] } } };
             lane.ready = true;
             n += 1;
@@ -164,7 +166,11 @@ pub const Batch = struct {
         for (jobs, 0..) |job, i| {
             if (job.remaining == 0 or job.remaining >= job.state.capacity -| job.state.pos) return error.ContextFull;
             for (jobs[0..i]) |prior| if (prior.lane == job.lane or prior.state == job.state) return error.DuplicateStream;
-            if (job.lane.prepare(job.state.pos)) |request| {
+            if (job.seed) |id| {
+                if (jobs.len == 1 or job.lane.cursor.accepted != 0) return error.InvalidBatch;
+                job.lane.ids[0] = id;
+                job.lane.count = 1;
+            } else if (job.lane.prepare(job.state.pos)) |request| {
                 requests[drafts] = request;
                 drafts += 1;
             }
@@ -172,7 +178,7 @@ pub const Batch = struct {
         try self.engine.draft.proposeBatch(c.device, c.queue, requests[0..drafts]);
         var lengths: [max_streams]usize = undefined;
         for (jobs, 0..) |job, i| {
-            job.lane.choose(job.remaining);
+            if (job.seed == null) job.lane.choose(job.remaining);
             lengths[i] = job.lane.count;
         }
         distribute(lengths[0..jobs.len]);
@@ -186,7 +192,7 @@ pub const Batch = struct {
         _ = try c.verifyBatchThen(parts[0..jobs.len], Ahead{ .jobs = jobs, .engine = self.engine });
         for (jobs) |job| {
             const l = job.lane;
-            l.repeat.feedback(l.count, if (l.source == .repeat) l.cursor.accepted else 0);
+            if (job.seed == null) l.repeat.feedback(l.count, if (l.source == .repeat) l.cursor.accepted else 0);
         }
     }
 };

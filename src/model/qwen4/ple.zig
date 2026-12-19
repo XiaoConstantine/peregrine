@@ -220,9 +220,13 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, ple: *const weights.Pl
                 // provisional rows. The old and new orders may differ.
                 const out = start * width * 2 + i * conv_state_bytes;
                 const prior = stream.accepted * width * 2;
-                if (rows > gpu.max_batch or n < 2 or n > rows -| start or stream.src.length < conv_state_bytes + prior or dst.length < out + conv_state_bytes + n * width * 2) return error.InvalidPle;
+                if (rows > gpu.max_batch or n == 0 or n > rows -| start or stream.src.length < conv_state_bytes + prior or dst.length < out + conv_state_bytes + n * width * 2) return error.InvalidPle;
                 const offset = start * width * 2;
-                try gpu.dispatchAt(ws, p.conv_next, &(args ++ [_]metal.Buffer{dst}), &.{ offset, prior, 0, offset, offset, 0, out }, width * 32, 128, 1);
+                // With one input the kernel writes a shifted window.
+                // The only possible accepted length is one, so store
+                // that window at the corresponding journal offset.
+                const dest = if (n == 1) out + width * 2 else out;
+                try gpu.dispatchAt(ws, p.conv_next, &(args ++ [_]metal.Buffer{dst}), &.{ offset, prior, 0, offset, offset, 0, dest }, width * 32, 128, 1);
                 start += n;
             } else try gpu.dispatchRow(ws, p.conv_next, i, &(args ++ [_]metal.Buffer{dst}), &.{ width * 2, 0, 0, width * 2, width * 2, 0, 0 }, width * 32, 128);
         } else {

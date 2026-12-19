@@ -399,7 +399,7 @@ pub fn encodeChains(ws: *metal.Workspace, p: Pipelines, sa: *const weights.Spars
     var lanes: [gpu.max_batch]Stream = undefined;
     var start: u32 = 0;
     for (streams, lengths) |s, n| {
-        if (n < 2 or n > gpu.max_batch - start or n > s.cache.capacity -| s.pos) return error.InvalidBatch;
+        if (n == 0 or n > gpu.max_batch - start or n > s.cache.capacity -| s.pos) return error.InvalidBatch;
         for (lanes[start..][0..n], 0..) |*l, j| l.* = .{ .cache = s.cache, .pos = s.pos + @as(u32, @intCast(j)) };
         start += n;
     }

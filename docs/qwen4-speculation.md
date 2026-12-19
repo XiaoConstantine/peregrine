@@ -76,6 +76,9 @@ The verbose log reports the concurrent limit when enabled.
 
 ## Concurrent requests
 
+Clients that share a short prefill can also get their first tokens in
+one target pass. The server runs that pass before taking another prompt.
+
 Each client has private draft features, attention caches and proposal
 history. Two draft blocks share a 16-row tile, and up to eight clients
 using the same vocabulary can share the draft output projection.

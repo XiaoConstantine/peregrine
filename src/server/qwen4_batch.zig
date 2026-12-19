@@ -731,7 +731,7 @@ const Slot = struct {
                 };
             }
             if (candidate) |lane| {
-                if (self.gen.n == 0 or e.queued()) return self.join(e, lane);
+                if (self.gen.n == 0 or e.queued()) return self.join(e, lane, joint);
             }
             self.seq.state.capture = null;
         }
@@ -761,7 +761,7 @@ const Slot = struct {
             qwen4.DecodeStream.init(e.device, &self.seq.state, last);
     }
 
-    fn join(self: *Slot, e: *Engine, lane: *multi.Lane) !void {
+    fn join(self: *Slot, e: *Engine, lane: *multi.Lane, joint: bool) !void {
         const spec = e.spec.?;
         const state = &self.seq.state;
         // A yielded single-stream request already consumed its prompt.
@@ -769,13 +769,16 @@ const Slot = struct {
         const origin = if (state.capture) |tap| tap.origin else state.pos;
         state.capture = lane.capture(spec, origin);
         if (self.gen.n == 0) self.job.admit(self.seq.cached);
-        const first = try e.model.step(e.device, e.queue, &e.pools[0], state, self.seq.last);
-        if (!try self.gen.token(first)) {
-            self.closed = true;
-            return;
-        }
         lane.begin(spec, origin, self.job.ids, self.gen.out[0..self.gen.n]);
         self.lane = lane;
+        // A packed prompt can also share its first step. Start isolated
+        // and returning clients immediately to avoid a scheduling delay.
+        if (!joint or self.gen.n != 0) try self.seed(e);
+    }
+
+    fn seed(self: *Slot, e: *Engine) !void {
+        const id = try e.model.step(e.device, e.queue, &e.pools[0], &self.seq.state, self.seq.last);
+        if (try self.gen.token(id)) self.lane.?.append(id) else self.closed = true;
     }
 
     fn runAlone(self: *Slot, e: *Engine) !void {
@@ -946,12 +949,22 @@ const Rounds = struct {
                 self.acceptance = .{};
                 continue;
             }
-            jobs[count] = .{ .lane = lane, .state = &s.seq.state, .remaining = s.gen.out.len - s.gen.n };
+            jobs[count] = .{
+                .lane = lane,
+                .state = &s.seq.state,
+                .remaining = s.gen.out.len - s.gen.n,
+                .seed = if (s.gen.n == 0) s.seq.last else null,
+            };
             slots[count] = s;
             count += 1;
         }
         if (count == 0) return false;
         std.debug.assert(self.pending == null);
+        // All other clients in a packed prompt may already have left.
+        if (count == 1 and jobs[0].seed != null) {
+            slots[0].seed(self.engine) catch |err| slots[0].fail(err);
+            return true;
+        }
         batch.verifyRound(jobs[0..count]) catch |err| {
             for (slots[0..count]) |s| s.fail(err);
             return true;
@@ -964,11 +977,16 @@ const Rounds = struct {
             const l = s.lane.?;
             fewest = @min(fewest, l.cursor.accepted);
             emitted += l.cursor.accepted;
-            full += @intFromBool(l.source == .dflash and l.context.columns == inventory.vocab);
-            s.job.rounds += 1;
-            s.gen.recordRound(null, l.source, l.cursor, l.count, 0, 0);
+            const initial = s.gen.n == 0;
+            if (initial) {
+                changed = true;
+            } else {
+                full += @intFromBool(l.source == .dflash and l.context.columns == inventory.vocab);
+                s.job.rounds += 1;
+                s.gen.recordRound(null, l.source, l.cursor, l.count, 0, 0);
+            }
             for (batch.engine.chain.acceptedTokens(l.cursor)) |id| {
-                s.job.emitted += 1;
+                if (!initial) s.job.emitted += 1;
                 const more = s.gen.token(id) catch |err| {
                     s.fail(err);
                     break;
@@ -1563,6 +1581,8 @@ pub const Engine = struct {
             return null;
         };
         if (scratch.retainedBytes() > 256 << 20) scratch.deinit();
+        // A shared seed is due before prefill for any later clients.
+        const seed_due = count > 1 and states[0].capture != null;
         var may_defer = true;
         for (jobs[1..count]) |job| may_defer = rounds.short.admit(job.ids.len);
         for (jobs[0..count], empty[0..count], states[0..count]) |job, entry, *state| {
@@ -1575,7 +1595,7 @@ pub const Engine = struct {
             const seq: Sequence = .{ .state = state.*, .last = job.ids[job.ids.len - 1] };
             if (!self.activate(entry, job, seq, rounds, count > 1)) may_defer = false;
         }
-        return may_defer and self.queued();
+        return !seed_due and may_defer and self.queued();
     }
 
     /// Group adjacent requests when all states and all questions fit one

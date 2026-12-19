@@ -93,6 +93,9 @@ const App = struct {
             .{ 0, 0, 33, 0, 0, 31, 0, 0 },
             .{ 0, 0, 2, 0, 0, 0, 0, 0 },
             .{ 2, 3, 2, 0, 0, 0, 0, 0 },
+            .{ 0, 0, 0, 1, 1, 1, 1, 1 }, // first tokens share one pass
+            .{ 1, 0, 0, 3, 0, 6, 0, 0 }, // join an already running group
+            .{ 3, 0, 0, 0, 1, 0, 1, 0 },
         };
         const row_bytes = inv.vocab * 2;
         const expected = try gpa.alloc(u8, verify.width * row_bytes);
@@ -110,8 +113,8 @@ const App = struct {
                 const s = &streams[i];
                 const take = switch ((i + r) % 4) {
                     0 => @as(usize, 1),
-                    1 => n / 2,
-                    2 => n - 1,
+                    1 => @max(n / 2, 1),
+                    2 => @max(n - 1, 1),
                     else => n,
                 };
                 s.take = take;
@@ -481,6 +484,7 @@ fn auditStreams(init: std.process.Init, model: *q.Model, d: *metal.Device, queue
     };
     const active = try a.alloc(Stream, count);
     var packed_inputs: usize = 0;
+    var mixed_seed = false;
     var groups = std.mem.window(Prompt, suite.cases, count, count);
     while (groups.next()) |prompts| {
         var live: usize = 0;
@@ -517,7 +521,15 @@ fn auditStreams(init: std.process.Init, model: *q.Model, d: *metal.Device, queue
                 packed_inputs += n;
             }
         }
-        for (prompts, active[0..live], batch.lanes[0..live]) |prompt, *s, *lane| {
+        // Seed together, including cases where some requests need
+        // their first row while others already have a proposal.
+        mixed_seed = !mixed_seed;
+        for (prompts, active[0..live], batch.lanes[0..live], 0..) |prompt, *s, *lane, i| {
+            if (live > 1 and (i != 0 or !mixed_seed or prompt.limit == 1)) {
+                lane.begin(engine, s.state.capture.?.origin, prompt.ids, &.{});
+                s.left += 1;
+                continue;
+            }
             const first = try model.step(d, queue, pool, &s.state, prompt.ids[prompt.ids.len - 1]);
             s.ids.update(std.mem.asBytes(&first));
             s.logits.update(s.state.logits.slice(u8)[0 .. inv.vocab * 2]);
@@ -532,7 +544,8 @@ fn auditStreams(init: std.process.Init, model: *q.Model, d: *metal.Device, queue
                 const i = (turn + j) % live;
                 const s = &active[i];
                 if (s.left == 0) continue;
-                jobs[n] = .{ .state = &s.state, .lane = &batch.lanes[i], .remaining = s.left };
+                const p = prompts[i];
+                jobs[n] = .{ .state = &s.state, .lane = &batch.lanes[i], .remaining = s.left, .seed = if (p.limit == s.left) p.ids[p.ids.len - 1] else null };
                 n += 1;
             }
             if (n == 0) break;
