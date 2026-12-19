@@ -96,9 +96,9 @@ pub const Spec = struct {
     pools: []metal.ScratchPool,
     gpa: std.mem.Allocator,
     pub const target_per_ms: f32 = 0.43;
-    // Keep room for the context projections and all verifier widths in
-    // addition to the ordinary prefill and decode workspaces.
-    pub const scratch_reserve = 256 << 20;
+    // The draft and both verifier pools retain their largest buffers.
+    // Budget for a 64-row copy as well as the full draft context.
+    pub const scratch_reserve = 512 << 20;
 
     pub fn scratchBytes(self: *const Spec) usize {
         var bytes: usize = 0;

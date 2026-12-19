@@ -440,8 +440,9 @@ additional scalar step against the normal generation. At 1M, all 32
 generated IDs and 33 logit rows matched the native reference.
 
 The three speculative scratch pools retained at most 219,932,720 bytes
-(209.7 MiB) in this run. The 256 MiB startup reserve covers that mix
-with 46.3 MiB left. This figure measures retained scratch. The startup
+(209.7 MiB) in this 32-row run. Its 256 MiB startup reserve left
+46.3 MiB free. The [64-row verifier](qwen4-speculation.md) reserves
+512 MiB. This figure measures retained scratch. The startup
 check accounts for model weights, persistent draft and verifier buffers,
 target KV, prefill scratch and ordinary decode scratch separately.
 

@@ -26,10 +26,9 @@ The loader checks the single file `model.safetensors`, including its
 SHA-256 `9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1`.
 An incompatible file fails startup. Omit the flag for ordinary decoding.
 
-Look for `Draft DFlash2` under **Ready**. On the
-64-core M5 Ultra the initial tracked GPU allocation was about 29.73 GiB
-with DFlash2 and 29.11 GiB without it. Activations, caches and transient
-allocations need additional room. The CPU table lookup path and GPUs
+Look for `Draft DFlash2` under **Ready**. The server budgets for the
+draft, the verifier state and 512 MiB of speculative scratch in addition
+to ordinary decoding. The CPU table lookup path and GPUs
 without the native M5 Ultra kernels use ordinary decoding. If the
 proposal buffers cannot fit alongside the configured context, the server
 warns and continues with ordinary decoding.
@@ -46,15 +45,15 @@ warns and continues with ordinary decoding.
    enable its full head for the rest of the request.
 3. Choose between two and eight input rows using draft confidence and
    measured verifier costs. During close copying, a request-local
-   eight-token match in the prompt can suggest up to 31 subsequent
+   eight-token match in the prompt can suggest up to 63 subsequent
    tokens. Short replacements, insertions and deletions are learned only
    after realignment with verified output. The lookup can distinguish
    names that share a suffix by checking the preceding token.
    Separately, four or more repeated records in verified output can
    predict fixed fields and decimal counters. This predictor starts
-   with at most seven tokens and widens after a successful probe. Both
-   histories are private to the request. The target verifies every
-   proposed token, including literal copies.
+   with at most seven tokens and can widen to 63 after a successful
+   probe. Both histories are private to the request. The target verifies
+   every proposed token, including literal copies.
 4. Compute full-vocabulary target logits in causal order. Keep the target
    outputs up to and including the first correction, or the extra target
    token after a fully accepted block. Retain only the state for consumed
@@ -77,7 +76,7 @@ when measuring user-facing throughput.
 
 ## Wide verification
 
-At 16 to 32 rows the verifier can use the M5 matrix unit for the
+At 16 to 64 rows the verifier can use the M5 matrix unit for the
 16-element integer-weight dot inside a Q4 lane. Each input block
 is checked against a bound on the largest possible partial sum.
 When FP32 could round a partial sum, the kernel repeats that dot
@@ -110,7 +109,7 @@ python src/model/qwen4/testdata/qwen4_golden.py "$MODEL" --steps 256 \
 
 The stress test requires a successful wide-kernel startup check.
 It injects incorrect candidates at every possible rejection
-point for widths 2 through 32. It also crosses attention boundaries at
+point for widths 2 through 64. It also crosses attention boundaries at
 longer contexts. It compares per-row BF16 logits, saved state and a
 subsequent ordinary step with serial decoding. The golden check supplies
 the verifier only the prompt and output limit. It compares SHA-256
@@ -152,14 +151,18 @@ emissions during speculation, remaining ordinary tokens, draft wall and
 GPU times, verifier wall and GPU times, tokens per second and ID hash.
 Times are in nanoseconds. Queued work can overlap host-side processing.
 
-For a 32-token audit, the benchmark saves the rolling state after
+For a 64-token audit, the benchmark saves the rolling state after
 prefill. After normal generation it rewinds and feeds back the verified
-IDs at each width from 2 through 32. Each round must accept every row.
+IDs at each width from 2 through 64. Each round must accept every row.
 The benchmark checks all logits through one further ordinary step so a
 bad state update also fails the audit. `WIDE` reports the largest width
 and scratch bytes retained across that sweep. `SCRATCH` reports total
 retained bytes for the three speculative pools and the startup reserve.
-The sweep runs outside the timing interval.
+The sweep runs outside the timing interval. For an older 32-token golden,
+the checker still compares all original IDs and logits. It also runs a
+64-token sweep, shortening only the sweep's prompt if needed to fit
+the 1M context. Supply a 64-token golden to check the longer output
+against MLX as well.
 
 To check a stop inside an accepted block, use the `interrupt` action
 with a `stop_after` token count on each case. Choose a count strictly

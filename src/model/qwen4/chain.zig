@@ -27,7 +27,7 @@ pub const Mode = enum {
         return self != .plain and self != .rolling;
     }
 };
-pub const width = 32;
+pub const width = @import("prompt.zig").max_span;
 const layers = inv.num_layers;
 const logit_bytes = inv.vocab * 2;
 extern fn prg_chain_clock() u64;
@@ -171,10 +171,10 @@ pub const Chain = struct {
         self.mode = mode;
         self.prepared = try Inputs.init(d, lib, queue);
         errdefer self.prepared.deinit();
-        self.groups = try moe.Groups.init(d, lib);
-        self.groups.adaptive = mode == .adaptive;
+        // Long copies use the same compact expert plan as a wide batch.
+        // Attention and recurrent updates still follow one causal sequence.
+        self.groups = if (mode == .adaptive) try moe.Groups.initBatch(d, lib) else try moe.Groups.init(d, lib);
         self.audit_plans = null;
-        if (mode == .adaptive) self.groups.tile = 3;
         errdefer self.groups.deinit();
         self.prep = try d.createPipeline(lib, "verify_conv");
         errdefer self.prep.destroy();

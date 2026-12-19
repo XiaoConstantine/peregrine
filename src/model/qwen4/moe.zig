@@ -397,8 +397,8 @@ pub const Groups = struct {
         return .{ .router = router, .route = route, .wide = wide, .pair = pair, .down = down };
     }
 
-    // Same-sequence verification never needs slots above 255. Keep the
-    // extra pipeline and its threadgroup requirement local to batching.
+    // A batch or adaptive verifier above 32 rows needs more than
+    // 256 routed slots. Both use the compact planner and prepared down path.
     pub fn initBatch(device: *metal.Device, lib: metal.Library) !Groups {
         var groups = try init(device, lib);
         errdefer groups.deinit();

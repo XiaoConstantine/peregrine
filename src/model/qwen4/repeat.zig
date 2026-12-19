@@ -2,6 +2,7 @@
 //! can stay fixed or advance by a constant integer step. Generate only
 //! proposals. A change in the pattern is an ordinary target rejection.
 
+const max_span = @import("prompt.zig").max_span;
 const capacity = 256;
 const max_digits = 9;
 // The Qwen4 tokenizer represents each ASCII decimal digit by one token.
@@ -21,7 +22,7 @@ pub const Repeater = struct {
     ring: [capacity]Atom = undefined,
     n: usize = 0,
     partial: Atom = .{ .value = 0 },
-    output: [31]u32 = undefined,
+    output: [max_span - 1]u32 = undefined,
     confirmed: bool = false,
 
     pub fn supported(pieces: []const []const u8) bool {

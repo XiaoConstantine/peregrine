@@ -50,13 +50,26 @@ test "learn a pure deletion without making empty replacements" {
 
 test "bound spans by both verifier capacity and the proposal buffer" {
     const input = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 } ++ [_]u32{9} ** 64;
-    for ([_]usize{ 0, 1, 2, 8, 11, 32, 65 }) |limit| {
+    for ([_]usize{ 0, 1, 2, 8, 11, 32, 33, 63, 64, 65 }) |limit| {
         var t = Lookup.init(&input, limit);
         consume(&t, input[0..8]);
         try expect(t.next().len == @min(7, limit -| 1));
         t.append(9);
-        try expect(t.next().len == @min(31, limit -| 1));
+        try expect(t.next().len == @min(63, limit -| 1));
     }
+}
+
+test "continue a long copy past the old boundary and relearn a change" {
+    var input: [100]u32 = undefined;
+    for (&input, 0..) |*token, i| token.* = @intCast(i);
+    var t = Lookup.init(&input, 64);
+    consume(&t, input[0..12]);
+    try std.testing.expectEqualSlices(u32, input[12..75], t.next());
+    consume(&t, input[12..68]);
+    t.append(999);
+    consume(&t, input[69..72]);
+    try std.testing.expectEqualSlices(u32, input[72..], t.next());
+    try expect(t.used == 1);
 }
 
 test "failed resynchronization can start another independent match" {
@@ -124,7 +137,7 @@ fn append(r: *Repeater, text: []const u8) void {
 fn starts(r: *Repeater, expected: []const u8) !void {
     r.feedback(8, 8);
     const result = r.next();
-    try expect(result.len <= 31 and result.len >= expected.len);
+    try expect(result.len <= 63 and result.len >= expected.len);
     for (expected, 0..) |c, i| try std.testing.expectEqual(encode(c), result[i]);
 }
 
@@ -185,8 +198,11 @@ test "require a verified probe before widening a repeated proposal" {
     append(&r, "1,test;2,test;3,test;4,test;");
     try expect(r.next().len == 7);
     r.feedback(8, 8);
-    try expect(r.next().len == 31);
-    r.feedback(32, 2);
+    const full = r.next();
+    try expect(full.len == 63);
+    const pattern = "5,test;6,test;7,test;8,test;9,test;10,test;11,test;12,test;13,test;";
+    for (full, pattern[0..full.len]) |id, c| try std.testing.expectEqual(encode(c), id);
+    r.feedback(64, 33);
     try expect(r.next().len == 7);
 }
 

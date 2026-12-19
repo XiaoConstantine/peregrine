@@ -1,7 +1,8 @@
 //! Request-local prompt lookup. A repeated span or replacement only
 //! proposes tokens. The same greedy target verifies every proposal.
 const std = @import("std");
-const max_span = 32;
+/// A local proposal fills all but the anchor row of a verifier round.
+pub const max_span = 64;
 const match = 8;
 const sync = 3;
 const max_edit = 8;
