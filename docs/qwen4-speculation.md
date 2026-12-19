@@ -1,7 +1,7 @@
 # Qwen4 speculative decoding on M5 Ultra
 
-DFlash2 adds a small prediction model to the regular 4-bit Qwen4 server.
-It supports up to eight concurrent greedy requests on M5 Ultra.
+Qwen4 serving uses DFlash2 by default on M5 Ultra with GPU lookup and
+enough spare memory. It supports up to eight concurrent greedy requests.
 Peregrine checks each proposed token against the full target model
 before it can reach a client. The API and target checkpoint stay the same.
 
@@ -10,33 +10,48 @@ before it can reach a client. The API and target checkpoint stay the same.
 Use full Xcode 27 with its Metal toolchain, Zig 0.16.0 and the native
 M5 Ultra path (`applegpu_g17d`). The supported target is
 `mlx-community/Qwen4-35B-A3B-4bit-text` at
-`a273992c21ffb7ce7fdfd67c360a6497d5bb364f`. The launcher can also fetch the
+`a273992c21ffb7ce7fdfd67c360a6497d5bb364f`. The launcher also fetches the
 790 MB `incoai/Qwen4-35B-A3B-DFlash2` draft at
 `c5a9152602aa9af9165e518f1df3aa09688217fe`.
 
 ```sh
 unset MLX_METAL_GPU_ARCH PEREGRINE_QWEN4_CPU_LOOKUP
-./peregrine serve --model qwen4 --dflash
+./peregrine serve --model qwen4
 ```
 
-Use `./peregrine models --paths` to find the downloaded snapshot directories
-for `MODEL` and `DRAFT` below. For an existing draft, replace `--dflash`
-with `--dflash-dir "$DRAFT"`.
+Look for **Draft** under **Ready**, or check `./peregrine status`.
+Use `--no-dflash` to skip the draft download and run ordinary decoding.
+The yev3 preset and checkpoints with yev calibration use ordinary decoding
+by default. They accept `--dflash` for generation. System One never drafts.
+
+Both `setup` and `serve` reuse a cached draft. With `--offline` they skip
+a missing draft. If an automatic download fails or the cached draft
+cannot load, serving continues with ordinary decoding. The native
+`zig-out/bin/peregrine serve "$MODEL"` command only checks the local
+[Hub cache](cli.md#offline-and-custom-setups).
+
+Use `./peregrine models --paths` to find the directories for `MODEL` and
+`DRAFT` below. Use `--dflash` on the launcher to require the pinned files,
+or `--dflash-dir "$DRAFT"` on either command to supply a local copy.
 The loader checks the single file `model.safetensors`, including its
 SHA-256 `9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1`.
-An incompatible file fails startup. Omit the flag for ordinary decoding.
+An explicitly requested, incompatible checkpoint fails validation.
 
-Look for `Draft DFlash2` under **Ready**. The server budgets for the
-draft, the verifier state and 512 MiB of speculative scratch in addition
-to ordinary decoding. The CPU table lookup path and GPUs
-without the native M5 Ultra kernels use ordinary decoding. If the
-proposal buffers cannot fit alongside the configured context, the server
-warns and continues with ordinary decoding.
+## Memory and stream limits
+
+The server reserves the target weights, context, batch and prefix cache
+before the draft, verifier and 512 MiB of speculative scratch. If the
+draft cannot fit, the server warns and uses ordinary decoding. CPU
+lookup and GPUs without native M5 Ultra kernels use ordinary decoding.
+
+On a 96 GiB M5 Ultra, **Ready** reported 30.41 GiB of Metal buffers
+with DFlash2 and 29.11 GiB with `--no-dflash`. Both launches allowed
+131,072 tokens per request and eight streams, with 532,480 tokens of
+prefix cache across the server. The cache grows as requests arrive.
 
 With an effective batch limit of two to eight, each additional draft
-context needs about 50 MiB (351 MiB extra at eight). The server reserves
-the target context, batch and any explicit prefix cache first. If the
-extra contexts do not fit, or the batch limit exceeds eight, DFlash2
+context needs about 50 MiB (351 MiB extra at eight). If the extra
+contexts do not fit, or the batch limit exceeds eight, DFlash2
 can still run on a single request. Concurrent clients then use ordinary
 batching.
 
@@ -44,10 +59,18 @@ With another 512 MiB free, the server increases the shared verifier from
 64 to 128 rows. This includes 256 MiB for additional scratch. A smaller
 memory budget keeps the 64-row verifier. The verbose startup log shows
 the row limit and the number of concurrent streams.
+`/status` reports the number of streams eligible for DFlash2 in
+`settings.dflash_streams`. Zero means the draft is off.
 
 ## What the server does
 
+A lone request capped at 32 output tokens or fewer uses ordinary
+decoding to avoid draft setup for short replies. For longer limits
+the server follows these steps.
+
 1. Prefill the prompt and compute the first token with the normal target.
+   For an isolated request the target can produce two more tokens directly,
+   so a one- or two-token answer can finish without draft setup.
    Save five layer inputs from up to 2,048 recent tokens. When a prefix
    snapshot is restored, only freshly computed features are available.
 2. Predict seven continuations in parallel with Inco DFlash2. The draft
@@ -73,8 +96,10 @@ the row limit and the number of concurrent streams.
    proposal runs on the same Metal queue while the CPU emits verified
    tokens. The GPU can also start the first target layer before the CPU
    selects the final width.
-5. A lone request checks acceptance every 32 rounds. Poor acceptance can
-   retire the drafter for the rest of that request. A queued client can
+5. A lone request checks progress over 32 rounds. With the full draft
+   vocabulary it checks the same running total every four rounds.
+   Poor acceptance can retire the drafter for the rest of that request.
+   A queued client can
    join at the next verified boundary. Text stops, output limits and
    disconnects apply to each request independently.
 

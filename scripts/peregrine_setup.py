@@ -33,7 +33,8 @@ REPOS = {
 REVISIONS = {
     "qwen4": "a273992c21ffb7ce7fdfd67c360a6497d5bb364f",
     "yev3": "aed2538426a841a28ac5aa51e1703f0408338d78",
-    "dflash": "c5a9152602aa9af9165e518f1df3aa09688217fe",
+    # The native server looks up this same snapshot when launched directly.
+    "dflash": (ROOT / "src/model/qwen4/dflash-revision.txt").read_text().strip(),
 }
 # Preserve discovery of complete Qwen3.5 snapshots installed by the user.
 # A new download selects the exact pair tested with this launcher.
@@ -289,7 +290,8 @@ def download(name, *files, dest=None):
         args.extend(["--local-dir", dest])
     else:
         args.extend(["--cache-dir", hub()])
-    run(*args, hint="Retry the same command to resume, or use --model-dir with a local checkpoint.")
+    flag = "--dflash-dir" if name == "dflash" else "--model-dir"
+    run(*args, hint=f"Retry the same command to resume, or use {flag} with a local checkpoint.")
 
 
 def convert_yev():
@@ -347,3 +349,38 @@ def prepare(name, offline):
         note(f"Downloading {REPOS[name]}{size}…")
         download(name, *(["config.json", "model.safetensors"] if name == "dflash" else []))
     return local(name, cached(name))
+
+
+def default_dflash(target, offline, *, dry_run=False):
+    """Only the implicit draft is optional. Never hide target or explicit setup errors."""
+    if (target / "calibration.json").is_file():  # a local yev3 directory
+        return False
+    if os.environ.get("PEREGRINE_QWEN4_CPU_LOOKUP") == "1":
+        note("DFlash2 needs GPU lookup. Using ordinary decoding.")
+        return False
+    path = cached("dflash")
+    issue = problem("dflash", path)
+    if issue and offline:
+        note(f"Offline: DFlash2 unavailable at '{path}' ({issue}). Using ordinary decoding.")
+        return False
+    if dry_run:
+        action = "download" if issue else "use"
+        print(f"Would {action} {REPOS['dflash']} ({path}) on a compatible M5 Ultra.")
+        return True
+    if not issue:
+        # Leave actual device, fingerprint and memory checks to the server.
+        return True
+    info = device()
+    if not info or info["qwen4_prefill"] != "m5_ultra":
+        note("DFlash2 needs native M5 Ultra kernels. Skipping the draft download.")
+        return False
+    # The Q4 weights and resident lookup tables alone exceed 29 GiB.
+    if 0 < info["metal_budget_bytes"] < (29 << 30):
+        note("Too little Metal memory for DFlash2. Skipping the draft download.")
+        return False
+    try:
+        prepare("dflash", False)
+    except (SetupError, OSError) as error:
+        note(f"DFlash2 download failed. Continuing with ordinary decoding. {error}")
+        return False
+    return True

@@ -14,12 +14,12 @@ requests. Snapshots live in the server process and disappear on restart.
 ## Memory budget
 
 Start with Metal's recommended working set. Subtract live GPU allocations,
-including resident lookup and DFlash2 tables. Reserve KV for the full
+including the target's resident lookup tables. Reserve KV for the full
 context and two copies of rolling state per stream. Allow 512 MiB for
 prefill and at least 256 MiB for decode scratch across the worker.
 For wide batches the decode allowance grows with stream count and
 context to cover both alternating pools, including two-pass attention
-and sparse scores. DFlash2 adds another 256 MiB for scratch. With SSD caching, also reserve
+and sparse scores. With SSD caching, also reserve
 the exact disk keys and a boundary copy of the rolling state and IDs
 for each stream.
 
@@ -43,6 +43,10 @@ entries in all spare memory. Check the actual bytes at each insertion.
 This keeps many small entries within the same memory limit as a few
 long ones. An explicit budget can use all spare memory and must fit
 even if every block is a separate snapshot.
+
+[DFlash2](qwen4-speculation.md) can use only the remaining memory after
+these reservations. Switching it off leaves the context, batch limit and
+prefix cache budget unchanged.
 
 See [long-context measurements](qwen4-long-context.md) for the Studio's
 batch and cache budgets. The replay below used the previous 65,536-token

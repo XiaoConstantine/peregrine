@@ -34,7 +34,7 @@ const metrics_mod = @import("metrics.zig");
 const now = @import("../runtime/time.zig").monotonicNowNs;
 const ms = @import("../runtime/time.zig").msFromNs;
 const Disk = @import("qwen4_disk.zig");
-const Spec = @import("../model/qwen4/spec.zig").Spec;
+const draft = @import("qwen4_draft.zig");
 const multi = @import("../model/qwen4/spec_batch.zig");
 pub const Sink = batch.Sink;
 pub const Sequence = batch.Sequence;
@@ -59,6 +59,7 @@ pub const Options = struct {
     batch_limit: ?usize = null,
     keep_warm_seconds: u32 = default_keep_warm_seconds,
     warm_on_type: bool = true,
+    no_dflash: bool = false,
     dflash_dir: ?[]const u8 = null,
     max_total_tokens: usize,
     default_new_tokens: u32,
@@ -153,24 +154,29 @@ fn cacheBudget(available: u64, requested: ?usize, context: usize) !usize {
     return @min(blocks, rows) * snapshot_step;
 }
 
-// Upgrade an existing speculative batch only if the requested prefix
-// cache (or the automatic minimum) still fits after the upgrade.
-fn canExpand(available: u64, requested: ?usize, context: usize) bool {
-    const extra = multi.Batch.wider_bytes;
-    if (available < extra) return false;
-    _ = cacheBudget(available - extra, requested, context) catch return false;
-    return true;
-}
+const CacheReservation = struct {
+    tokens: usize,
+    bytes: u64,
 
-test "extra verifier rows preserve the cache reservation" {
-    const extra = multi.Batch.wider_bytes;
+    fn init(spare: u64, requested: ?usize, context: usize) !CacheReservation {
+        const budget = try cacheBudget(spare, requested, context);
+        const worst = budget / snapshot_step * step_bytes;
+        const bytes = if (requested != null) worst else @min(worst, @max(step_bytes, spare / 2));
+        return .{ .tokens = budget, .bytes = bytes };
+    }
+};
+
+test "reserve the target cache before any speculative allocations" {
     const context = 131072;
-    try std.testing.expect(!canExpand(extra - 1, 1, context));
-    try std.testing.expect(canExpand(extra, 1, context));
-    try std.testing.expect(!canExpand(extra, null, context));
-    try std.testing.expect(canExpand(extra + step_bytes, null, context));
-    try std.testing.expect(!canExpand(extra + 2 * step_bytes - 1, 2 * snapshot_step, context));
-    try std.testing.expect(canExpand(extra + 2 * step_bytes, 2 * snapshot_step, context));
+    const disabled = try CacheReservation.init(0, 1, context);
+    try std.testing.expectEqual(@as(u64, 0), disabled.bytes);
+    const minimum = try CacheReservation.init(step_bytes, null, context);
+    try std.testing.expectEqual(step_bytes, minimum.bytes);
+    const automatic = try CacheReservation.init(40 * step_bytes, null, context);
+    try std.testing.expectEqual(20 * step_bytes, automatic.bytes);
+    const explicit = try CacheReservation.init(40 * step_bytes, 40 * snapshot_step, context);
+    try std.testing.expectEqual(40 * step_bytes, explicit.bytes);
+    try std.testing.expectError(error.PrefixCacheTooLarge, CacheReservation.init(40 * step_bytes - 1, 40 * snapshot_step, context));
 }
 
 // With GPU lookup, shrink only the implicit batch. An explicit width
@@ -278,34 +284,6 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
             log.warn("MLX_METAL_GPU_ARCH overrides M5 Ultra detection. Unset it to use native prefill.", .{});
         },
     }
-    const spec = if (options.dflash_dir) |path| blk: {
-        if (!family.m5Ultra() or model.resident == null) {
-            log.warn("DFlash2 needs native M5 Ultra GPU lookup. Continuing with regular decoding.", .{});
-            break :blk null;
-        }
-        std.debug.print("Checking the DFlash2 draft…\n", .{});
-        const prior = device.memory.current;
-        const engine = Spec.create(gpa, io, &model, &device, &queue, library, path, tok.id_to_token) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir, error.MalformedHeader, error.TruncatedHeader => return error.IncompatibleDFlash2,
-            error.BufferCreateFailed => {
-                log.warn("DFlash2 buffers unavailable. Continuing with regular decoding.", .{});
-                break :blk null;
-            },
-            else => return err,
-        };
-        model.speculative_bytes = device.memory.current - prior + Spec.scratch_reserve;
-        if (options.max_total_tokens > model.maxCapacity(&device)) {
-            engine.destroy();
-            model.speculative_bytes = 0;
-            log.warn("DFlash2 leaves too little room for the requested context. Continuing with regular decoding.", .{});
-            break :blk null;
-        }
-        log.info("Qwen4 DFlash2 draft loaded", .{});
-        if (engine.chain.prepared.wide(32)) log.info("Qwen4 wide verifier passed startup checks", .{});
-        break :blk engine;
-    } else null;
-    defer if (spec) |engine| engine.destroy();
-
     log.info("qwen4 weights resident: {d:.2} GiB", .{
         @as(f64, @floatFromInt(device.memory.current)) / (1 << 30),
     });
@@ -320,10 +298,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     defer if (idle) |*set| set.deinit();
     if (enable_idle and idle == null) log.warn("Metal idle refresh unavailable. Continuing without it.", .{});
 
-    // The live buffer counter already includes the uploaded lookup tables
-    // and DFlash2 allocations. Only the speculator's scratch is still due.
+    // Size ordinary serving first. A default draft may use spare memory,
+    // but cannot cost a stream, shorten context or displace a snapshot.
     const working = device.recommendedWorkingSet();
-    const resident = device.memory.current + @as(u64, if (spec != null) Spec.scratch_reserve else 0);
+    const resident = device.memory.current;
     const batch_limit = fitBatch(options, model.resident != null, working, resident);
     var required = resident + options.batchBytes(batch_limit);
     if (required > working) {
@@ -332,41 +310,54 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         });
         return error.ContextTooLarge;
     }
-    // Use only unclaimed memory. Never shrink a requested batch, context
-    // or prefix cache to make room for per-stream proposal contexts.
+    const spare = working - required;
+    const cache = CacheReservation.init(spare, options.prefix_cache_tokens, options.max_total_tokens) catch |err| {
+        log.err("Qwen4 has {d} MiB free after reserving weights, batch state and scratch. Set --prefix-cache-tokens to at most {d} (1 disables caching), or reduce --qwen4-max-batch or --max-total-tokens.", .{
+            spare >> 20, @max(1, spare / step_bytes * snapshot_step),
+        });
+        return err;
+    };
+    const budget = cache.tokens;
+    const byte_limit = cache.bytes;
+    const available = spare - byte_limit;
+    const format = try decisionFormat(gpa, io, model_dir);
+    const use_draft = !options.no_dflash and (format == .plain or options.dflash_dir != null);
+    const spec = if (use_draft) try draft.load(
+        gpa,
+        io,
+        &model,
+        &device,
+        &queue,
+        library,
+        tok.id_to_token,
+        options.dflash_dir,
+        available,
+    ) else null;
+    defer if (spec) |engine| engine.destroy();
     var speculative: ?multi.Batch = null;
     defer if (speculative) |*group| group.deinit();
     if (spec != null and batch_limit >= 2 and batch_limit <= multi.max_streams) {
         const need = multi.Batch.bytes(batch_limit);
-        const free = working - required;
-        const budget_if_grouped: ?usize = cacheBudget(free -| need, options.prefix_cache_tokens, options.max_total_tokens) catch null;
-        if (free >= need and budget_if_grouped != null) {
+        const free = available - model.speculative_bytes;
+        if (free >= need) {
             speculative = multi.Batch.init(spec.?, batch_limit) catch |err| blk: {
                 log.warn("DFlash2 batch allocation failed ({s}). Using ordinary decode for concurrent requests.", .{@errorName(err)});
                 break :blk null;
             };
             if (speculative) |*group| {
                 var extra = need;
-                if (canExpand(free - need, options.prefix_cache_tokens, options.max_total_tokens)) {
+                if (free - need >= multi.Batch.wider_bytes) {
                     if (group.engine.chain.expandBatch()) {
                         extra += multi.Batch.wider_bytes;
                     } else |err| log.warn("Using the smaller DFlash2 verifier ({s}).", .{@errorName(err)});
                 }
                 model.speculative_bytes += extra;
-                required += extra;
                 log.info("Qwen4 DFlash2 enabled for up to {d} concurrent streams ({d} MiB extra), {d} verifier rows", .{ batch_limit, ceilMiB(extra), group.engine.chain.capacity() });
             }
         }
     }
-    const spare = working - required;
-    const budget = cacheBudget(spare, options.prefix_cache_tokens, options.max_total_tokens) catch |err| {
-        log.err("Qwen4 has {d} MiB free after reserving weights, batch state and scratch. Set --prefix-cache-tokens to at most {d} (1 disables caching), or reduce --qwen4-max-batch or --max-total-tokens.", .{
-            spare >> 20, @max(1, spare / step_bytes * snapshot_step),
-        });
-        return err;
-    };
-    const worst = budget / snapshot_step * step_bytes;
-    const byte_limit = if (options.prefix_cache_tokens != null) worst else @min(worst, @max(step_bytes, spare / 2));
+    required += model.speculative_bytes;
+    const remaining = available - model.speculative_bytes;
     log.info("Qwen4 prefix cache: {d} tokens, up to {d} MiB. Reserved {d} of {d} MiB for inference.", .{
         budget, ceilMiB(byte_limit), ceilMiB(required), working >> 20,
     });
@@ -378,7 +369,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .tok = &tok,
         .specials = specials,
         .label_ids = try labelIds(gpa, &tok),
-        .decision_format = try decisionFormat(gpa, io, model_dir),
+        .decision_format = format,
         .options = options,
         .connection_slots = .{ .permits = options.max_active_connections },
     };
@@ -389,9 +380,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
 
     // A disabled prefix cache also disables cross-request decision reuse.
     // Charge against unreserved memory only. Never displace a KV snapshot.
-    if (budget >= snapshot_step and spare -| byte_limit >= DecisionCache.bytes) {
+    if (budget >= snapshot_step and remaining >= DecisionCache.bytes) {
         ctx.decisions = DecisionCache.init(ctx.gpa) catch .{};
-        const reserved = ctx.engine.reserveDecisionStates(spare - byte_limit - DecisionCache.bytes, if (options.usesDisk()) 0 else options.max_total_tokens);
+        const reserved = ctx.engine.reserveDecisionStates(remaining - DecisionCache.bytes, if (options.usesDisk()) 0 else options.max_total_tokens);
         if (reserved != 0) log.info("System One state cache: up to {d} MiB in spare memory", .{ceilMiB(reserved)});
     }
     defer ctx.decisions.deinit(ctx.gpa);
@@ -447,6 +438,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .keep_warm_seconds = ctx.engine.keep_warm_seconds,
         .warm_on_type = idle != null and typing,
         .draft = if (spec != null) "DFlash2" else "off",
+        .dflash_streams = if (speculative != null) batch_limit else @intFromBool(spec != null),
         .systemone = if (calibrated) "yev" else "plain",
         .prefix_cache_tokens = if (budget >= snapshot_step) budget else 0,
         .prefix_cache_disk_bytes = if (disk != null) options.prefix_cache_disk_bytes else 0,

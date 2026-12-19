@@ -1821,14 +1821,18 @@ pub const Engine = struct {
                         rounds.step();
                         continue;
                     }
-                    const reserve = !busy and self.spec_batch != null and job.out.len >= 8 and self.model.canPack(job.ids.len);
+                    // For a small output cap the draft setup and final partial
+                    // block can cost more than they save. A client joining a
+                    // live speculative group still shares its verifier.
+                    const draft = self.spec != null and (busy or job.out.len > 32);
+                    const reserve = draft and !busy and self.spec_batch != null and self.model.canPack(job.ids.len);
                     if (admission.group_short or reserve) {
                         if (self.admitShort(job, &rounds, &scratch, reserve)) |may_defer| {
                             if (!may_defer) rounds.step();
                             continue;
                         }
                     }
-                    const tap = if (self.spec != null and (busy or job.out.len >= 8)) cap: {
+                    const tap = if (draft) cap: {
                         const spec = self.spec.?;
                         const initial = spec.promptCapture(job.ids.len);
                         if (rounds.laneFor(entry)) |lane| break :cap lane.capture(spec, initial.origin);

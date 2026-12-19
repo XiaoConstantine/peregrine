@@ -15,6 +15,9 @@ Start Peregrine and wait for **Ready**.
 
 mu can omit the output limit on Responses requests. The flag above gives
 those requests up to 4,096 tokens instead of the usual 512.
+On M5 Ultra with GPU lookup, Qwen4 uses [DFlash2](qwen4-speculation.md)
+by default when it fits. To skip the 790 MB draft, add `--no-dflash` to
+the Peregrine command. The mu configuration stays the same.
 
 Add the `peregrine` entry under `providers` in `~/.mu/models.json`. Keep
 any other providers. For a new file, use the following contents and set

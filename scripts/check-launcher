@@ -65,14 +65,17 @@ class Launcher(unittest.TestCase):
     def test_discovery_has_no_install_side_effects(self):
         self.assertIn("Quick start", self.cli())
         self.assertIn("Peregrine", self.cli("--version"))
-        self.assertIn("--max-total-tokens", self.cli("serve", "--help"))
+        help_text = self.cli("serve", "--help")
+        self.assertIn("--max-total-tokens", help_text)
+        self.assertIn("--no-dflash", help_text)
         self.assertIn("not installed", self.cli("models"))
         self.assertIn("setup --model qwen4", self.cli("serve", "--model", "qwen4", "--port", "0", fails=True))
         self.env.pop("HF_HUB_OFFLINE")
-        plan = self.cli("serve", "--model", "qwen4", "--dflash", "--dry-run")
+        plan = self.cli("serve", "--model", "qwen4", "--dry-run")
         for name in ("qwen4", "dflash"):
             self.assertIn("Would download " + setup.REPOS[name], plan)
             self.assertIn(setup.DOWNLOAD_REVISIONS[name], plan)
+        self.assertNotIn(setup.REPOS["dflash"], self.cli("setup", "--model", "qwen4", "--no-dflash", "--dry-run"))
         self.assertEqual(list(self.home.iterdir()), [])
 
     def test_errors_before_setup(self):
@@ -90,6 +93,8 @@ class Launcher(unittest.TestCase):
             ("--model qwen35 --no-warm-on-type", "does not apply"),
             ("--model qwen4 --max-context 1K --max-new-tokens 2048", "cannot exceed"),
             ("--model qwen4 --mtp", "Qwen3.5"), ("--model qwen35 --dflash", "Qwen4"),
+            ("--model qwen4 --no-dflash --dflash", "--no-dflash"),
+            ("--model qwen4 --dflash-dir DIR --no-dflash", "--dflash-dir"),
             ("--model qwen35 --qwen4-max-batch 2", "does not apply"),
             ("--model qwen35 --max-context 128K", "64K"),
             ("--model qwen4 --prefix-cache-disk-gib 1", "--prefix-cache-dir"),
@@ -153,6 +158,49 @@ class Launcher(unittest.TestCase):
                 report["metal_budget_bytes"] = budget
                 setup.check_qwen4_download("qwen4", "peregrine")
 
+    def test_automatic_dflash(self):
+        target = self.snapshot()
+        yev = self.snapshot("yev3")
+        for cmd in (["serve", "--model", "qwen4"], ["serve", "--model-dir", str(target)]):
+            plan = self.cli(*cmd, "--dry-run")
+            self.assertIn("Offline: DFlash2", plan)
+            self.assertIn("--no-dflash", plan)
+            self.assertIn("Offline: dflash", self.cli(*cmd, "--dflash", "--dry-run", fails=True))
+        self.env.pop("HF_HUB_OFFLINE")
+        self.assertIn("--no-dflash", self.cli("serve", "--model", "qwen4", "--offline", "--dry-run"))
+        self.assertIn(setup.REPOS["dflash"], self.cli("setup", "--model", "qwen4", "--dry-run"))
+        for cmd in (["serve", "--model", "yev3"], ["serve", "--model-dir", str(yev)],
+                    ["serve", "--model", "qwen35"], ["bench"], ["serve", "--model", "qwen4", "--no-dflash"]):
+            self.assertNotIn(setup.REPOS["dflash"], self.cli(*cmd, "--dry-run"))
+        draft = self.snapshot("dflash")
+        plan = self.cli("serve", "--model", "qwen4", "--offline", "--dry-run")
+        self.assertIn(str(draft), plan)
+        self.assertNotIn("--no-dflash", plan)
+        self.assertIn("--dflash-dir", self.cli("serve", "--model", "yev3", "--dflash", "--dry-run"))
+        self.env["PEREGRINE_QWEN4_CPU_LOOKUP"] = "1"
+        self.assertIn("--no-dflash", self.cli("serve", "--model", "qwen4", "--dry-run"))
+
+    def test_implicit_draft_download_is_best_effort(self):
+        target = self.snapshot()
+        self.env.pop("HF_HUB_OFFLINE")
+        info = dict(qwen4_prefill="metal", metal_budget_bytes=64 << 30)
+        with patch.dict(os.environ, self.env, clear=True), patch.object(setup, "device", return_value=info), \
+                patch.object(setup, "download") as download, patch.object(setup, "note") as note:
+            self.assertFalse(setup.default_dflash(target, False))
+            info.update(qwen4_prefill="m5_ultra", metal_budget_bytes=24 << 30)
+            self.assertFalse(setup.default_dflash(target, False))
+            info.update(metal_budget_bytes=64 << 30)
+            self.assertFalse(setup.default_dflash(target, True))
+            download.assert_not_called()
+            download.side_effect = setup.SetupError("network unavailable")
+            self.assertFalse(setup.default_dflash(target, False))
+            self.assertIn("network unavailable", note.call_args[0][0])
+            download.side_effect = lambda name, *files: self.snapshot(name)
+            self.assertTrue(setup.default_dflash(target, False))
+            self.assertTrue(setup.default_dflash(target, True))
+            self.assertEqual(download.call_count, 2)
+            download.assert_called_with("dflash", "config.json", "model.safetensors")
+
     def test_compatibility_and_units(self):
         folder = self.snapshot()
         draft = self.snapshot("dflash")
@@ -183,6 +231,7 @@ class Launcher(unittest.TestCase):
                 continue
             script = self.cli("completion", shell)
             self.assertIn("--prefix-cache-tokens", script)
+            self.assertIn("--no-dflash", script)
             self.assertNotIn("--setup-only", script)
             # Run the documented command. macOS Bash 3.2 can read EOF before
             # the generator finishes when using source with a pipe.
@@ -301,6 +350,12 @@ class Launcher(unittest.TestCase):
         _, args = json.loads(self.cli("pi", "--port", port, "--list-models", "peregrine-local"))
         self.assertEqual(args[-4:], ["--thinking", "off", "--list-models", "peregrine-local"])
         self.assertFalse((self.home / ".pi").exists())
+        config.update(draft="DFlash2", dflash_streams=4)
+        self.assertIn("Up to 4 streams   Disable with --no-dflash", self.cli("status", "--port", port))
+        config.update(dflash_streams=5)
+        self.assertIn("Unexpected /status", self.cli("status", "--port", port, fails=True))
+        config.update(dflash_streams=1)
+        self.assertIn("Up to 1 stream   Disable", self.cli("status", "--port", port))
         config.update(keep_warm_seconds=0, warm_on_type=True)
         self.assertIn("Typing hints on", self.cli("status", "--port", port))
         config.update(keep_warm_seconds=60, warm_on_type=False)

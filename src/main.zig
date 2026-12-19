@@ -134,6 +134,8 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             out.options.persist_prefix_state = false;
         } else if (std.mem.eql(u8, argv[i], "--dflash-dir")) {
             out.options.dflash_dir = try nextArg(argv, &i, problem);
+        } else if (cli.eq(argv[i], "--no-dflash")) {
+            out.options.no_dflash = true;
         } else if (std.mem.eql(u8, argv[i], "--mtp-dir")) {
             out.options.mtp_dir = try nextArg(argv, &i, problem);
         } else return error.Usage;
@@ -252,9 +254,13 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expectEqual(@as(usize, 4), parsed.options.prefill_chunk_group_size);
     try std.testing.expectEqual(null, parsed.options.qwen4_max_batch);
     try std.testing.expect(parsed.options.dflash_dir == null);
+    try std.testing.expect(!parsed.options.no_dflash);
     const draft = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--dflash-dir" };
     try std.testing.expectError(error.Usage, parseServe(&draft));
     try std.testing.expectEqualStrings("/tmp/draft", (try parseServe(&(draft ++ .{"/tmp/draft"}))).options.dflash_dir.?);
+    try std.testing.expect((try parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--no-dflash" })).options.no_dflash);
+    try std.testing.expectError(error.Usage, parseServe(&(draft ++ .{ "/tmp/draft", "--no-dflash" })));
+    try std.testing.expectError(error.Usage, parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--no-dflash", "--dflash-dir", "/tmp/draft" }));
     const batch = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--qwen4-max-batch" };
     try std.testing.expectEqual(@as(usize, 128), (try parseServe(&(batch ++ .{"128"}))).options.qwen4_max_batch);
     const warm = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--keep-warm" };
@@ -325,7 +331,7 @@ fn serveError(sv: ServeArgs, err: anyerror) noreturn {
         error.FileNotFound, error.NotDir => fail("missing checkpoint or setup file for '{s}'. Check config.json, tokenizer.json, the weight shards and any optional paths.", .{sv.model_dir}),
         error.UnsupportedArchitecture, error.InvalidConfig, error.UnsupportedQuantization, error.NotQwen35_9B, error.NotQwen4_35B_A3B, error.MissingField, error.Syntax => fail("unsupported checkpoint at '{s}'. Expected an MLX 4-bit Qwen4-35B-A3B, yev3 or Qwen3.5-9B directory ({s}).", .{ sv.model_dir, @errorName(err) }),
         error.IncompatibleDraftModel => fail("use --dflash-dir with Qwen4 or --mtp-dir with Qwen3.5", .{}),
-        error.IncompatibleDFlash2 => fail("invalid DFlash2 checkpoint at '{s}'. Use the supported Qwen4 draft or omit --dflash-dir.", .{sv.options.dflash_dir orelse ""}),
+        error.IncompatibleDFlash2 => fail("invalid DFlash2 checkpoint at '{s}'. Use the supported draft or --no-dflash.", .{sv.options.dflash_dir orelse ""}),
         error.IncompatibleMtp => fail("invalid MTP checkpoint at '{s}'. Use the 4-bit Qwen3.5-9B sidecar. To disable MTP, pass --no-mtp to the launcher or omit --mtp-dir on the native binary.", .{sv.options.mtp_dir orelse ""}),
         error.BufferCreateFailed, error.OutOfMemory => fail("insufficient memory for '{s}'. Try a shorter --max-total-tokens or fewer streams.", .{sv.model_dir}),
         else => fail("could not start '{s}' ({s})", .{ sv.model_dir, @errorName(err) }),

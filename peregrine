@@ -104,7 +104,8 @@ Serve runs in the foreground. Ctrl+C stops it.""")
                            usage="%(prog)s (--model NAME | --model-dir DIR) [options]",
                            formatter_class=argparse.RawDescriptionHelpFormatter,
                            epilog="""Examples
-  %(prog)s --model qwen4 --dflash
+  %(prog)s --model qwen4
+  %(prog)s --model qwen4 --no-dflash
   %(prog)s --model yev3 --port 8081
   %(prog)s --model qwen35 --offline
   %(prog)s --model-dir ./checkpoint --max-total-tokens 64K
@@ -121,10 +122,12 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
         g.add_argument("--model-dir", "--repo", metavar="DIR", type=Path, help="use local weights")
         g.add_argument("--offline", action="store_true", help="never download tools or weights")
         g.add_argument("--dry-run", action="store_true", help="show the plan without making changes")
-        g = cmd.add_argument_group("optional drafts")
+        g = cmd.add_argument_group("speculative decoding")
         draft = g.add_mutually_exclusive_group()
-        draft.add_argument("--dflash", action="store_true", help="get DFlash2 for Qwen4 (790 MB, off by default)")
-        draft.add_argument("--dflash-dir", metavar="DIR", type=Path, help="local DFlash2 snapshot")
+        draft.add_argument("--no-dflash", action="store_true",
+                           help="skip DFlash2 (default on for Qwen4 with native M5 Ultra GPU lookup, 790 MB)")
+        draft.add_argument("--dflash", action="store_true", help="require the pinned draft files for Qwen4 or yev3")
+        draft.add_argument("--dflash-dir", metavar="DIR", type=Path, help="use a specific local DFlash2 snapshot")
         mtp = g.add_mutually_exclusive_group()
         mtp.add_argument("--mtp", action="store_true", help="get the Qwen3.5 MTP sidecar (default uses a local one if found)")
         mtp.add_argument("--mtp-dir", metavar="DIR", type=Path, help="local MTP sidecar")
@@ -196,7 +199,8 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g.add_argument("--batch", type=number(1, 128), metavar="N", help="stream count")
     g.add_argument("--prompt-file", type=Path, metavar="FILE", help="tokenize plain UTF-8 text")
     bench.add_argument("rows", nargs="*", type=number(1, 2**32-1), metavar="N", help="RUNS ROWS... (5 128 512 2048 8192)")
-    bench.set_defaults(model="qwen4", directory=None, dflash=False, dflash_dir=None, mtp=False, mtp_dir=None, no_mtp=False)
+    bench.set_defaults(model="qwen4", directory=None, dflash=False, dflash_dir=None, no_dflash=False,
+                       mtp=False, mtp_dir=None, no_mtp=False)
     return p, sub.choices
 
 
@@ -210,7 +214,8 @@ def models(paths):
         if paths or (issue and (path.exists() or setup.override(name))):
             print(f"          {path}" + (f" ({issue})" if issue else ""))
     print(f"\nServe qwen4, yev3 or qwen35 with '{PROGRAM} serve --model NAME'.")
-    print("Optional drafts: --dflash for Qwen4 and --mtp for Qwen3.5.")
+    print("Qwen4 uses DFlash2 on M5 Ultra by default (--no-dflash to skip).")
+    print("Optional drafts: --dflash for yev3 and --mtp for Qwen3.5.")
 
 
 def check_port(host, port):
@@ -289,6 +294,9 @@ def server_status(args):
             seconds = s["keep_warm_seconds"]
             if type(seconds) is not int or not 0 <= seconds <= 3600 or type(s["warm_on_type"]) is not bool:
                 raise ValueError()
+        if "dflash_streams" in s and (type(s["dflash_streams"]) is not int
+                                      or not 0 <= s["dflash_streams"] <= min(8, s["batch_limit"])):
+            raise ValueError()
         if "tokens" in data and not all(type(data["tokens"][k]) is int and data["tokens"][k] >= 0
                                         for k in ("chat_input", "chat_output", "systemone_input")):
             raise ValueError()
@@ -321,7 +329,10 @@ def status(args):
     print(f"  API       {base}/v1")
     print(f"  Model     {s['model']}")
     print(f"  Context   {s['max_total_tokens']:,} tokens   Output up to {s['max_new_tokens']:,}   Batch up to {s['batch_limit']}")
-    print(f"  Metal     {s['metal_bytes_at_start']/2**30:.2f} GiB at startup   {s['lookup']} lookup   Draft {s['draft']}")
+    print(f"  Metal     {s['metal_bytes_at_start']/2**30:.2f} GiB at startup   {s['lookup']} lookup")
+    n = s.get("dflash_streams")
+    detail = f"   Up to {n} stream{'s' if n > 1 else ''}   Disable with --no-dflash" if n else ""
+    print(f"  Draft     {s['draft']}{detail}")
     if s.get("keep_warm_seconds") or s.get("warm_on_type"):
         print(f"  Warm      {s['keep_warm_seconds']}s after requests   Typing hints {'on' if s['warm_on_type'] else 'off'}")
     decisions = s.get("systemone", "off") != "off"
@@ -526,6 +537,7 @@ def launch(args):
         draft_path = setup.local(draft, draft_path.expanduser().absolute())
     bench = args.command == "bench"
     preparing = args.command == "setup" or getattr(args, "setup_only", False)
+    automatic = not bench and name == "qwen4" and not draft and not args.no_dflash
     flags = bench_args(args) if bench else serve_flags(name, args) if args.command == "serve" else []
     offline = args.offline or os.environ.get("HF_HUB_OFFLINE", "").upper() in {"1", "ON", "YES", "TRUE"}
     if not preparing and not bench and not args.dry_run:
@@ -551,6 +563,8 @@ def launch(args):
 
     if args.dry_run:
         directory = directory or setup.cached(name)
+        if automatic:
+            automatic = setup.default_dflash(directory, offline, dry_run=True)
         if draft:
             draft_path = draft_path or setup.cached(draft)
         if not bench:
@@ -567,6 +581,8 @@ def launch(args):
             directory = directory or setup.prepare(name, offline)
             if draft:
                 draft_path = draft_path or setup.prepare(draft, offline)
+            elif automatic:
+                automatic = setup.default_dflash(directory, offline)
     if preparing:
         if not args.dry_run:
             print(f"Prepared {name} at {directory}")
@@ -577,12 +593,21 @@ def launch(args):
                 start.extend([f"--{draft}-dir", str(draft_path)])
             elif draft:
                 start.append(f"--{draft}")
+            elif args.no_dflash:
+                start.append("--no-dflash")
             elif args.no_mtp:
                 start.append("--no-mtp")
             print(f"Start with {shlex.join(start)}")
         return
     if draft:
         flags.extend([f"--{draft}-dir", str(draft_path)])
+    elif not bench and name != "qwen35":
+        if automatic:
+            # Keep the native cache search in sync with expanduser/expandvars.
+            # An explicit --dflash-dir would turn a bad cache into a hard error.
+            os.environ["HF_HUB_CACHE"] = str(setup.hub())
+        else:
+            flags.append("--no-dflash")
     cmd = (["zig", "build", "bench-qwen4", "-Doptimize=ReleaseFast", "--", str(directory)]
            if bench else [str(setup.APP), "serve", str(directory)]) + flags
     if args.dry_run:

@@ -66,12 +66,31 @@ pub const Policy = struct {
             13900 + 425 * (rows - 16);
         if (drafted) self.us += if (full) draft_us + 170 else draft_us;
         self.tokens += kept;
-        if (rounds % 32 != 0) return false;
-        const fallback = self.tokens * 1_000_000 < @as(u64, if (full) 258 else 245) * self.us;
-        self.* = .{};
+        // Check expensive full-head proposals early, without forgetting
+        // prior progress after a good check. A brief difficult span in an
+        // otherwise predictable answer shouldn't retire the draft.
+        const end = rounds % 32 == 0;
+        if (!end and (!full or rounds % 4 != 0)) return false;
+        // With the costs above, 258 tokens/s estimates the break-even
+        // point against pipelined single-stream decode on M5 Ultra.
+        const fallback = self.tokens * 1_000_000 < 258 * self.us;
+        if (end) self.* = .{};
         return fallback;
     }
 };
+
+test "the full draft head retires early only on weak verified progress" {
+    var weak: Policy = .{};
+    var good: Policy = .{};
+    var small: Policy = .{};
+    for (1..5) |n| {
+        try std.testing.expectEqual(n == 4, weak.slow(n, 2, 1, true, true));
+        try std.testing.expect(!good.slow(n, 2, 2, true, true));
+        try std.testing.expect(!small.slow(n, 2, 1, true, false));
+    }
+    for (5..9) |n| try std.testing.expect(!good.slow(n, 2, 1, true, true));
+    for (5..33) |n| try std.testing.expectEqual(n == 32, small.slow(n, 2, 1, true, false));
+}
 
 // Skip the high end of the draft vocabulary for streams that rarely
 // use it. Three high token IDs within the last 32 ordinary tokens enable
@@ -170,6 +189,17 @@ pub const Spec = struct {
         defer ahead.drain();
         defer c.cancelEarly();
         const handoff = comptime std.meta.hasMethod(@TypeOf(context), "yieldToBatch");
+        // A one- or two-token answer can end well before the output cap.
+        // In the server, let the target check for EOS before paying for
+        // draft setup. Only extend the seed while its capture still fits.
+        while (handoff and limit - remaining < 3 and s.pos - origin < df.window and !context.yieldToBatch()) {
+            anchor = try c.model.step(c.device, c.queue, &pools[0], s, anchor);
+            remaining -= 1;
+            if (!try context.token(anchor) or remaining == 0) return stats;
+            vocab.include(&self.draft, anchor);
+            lookup.append(anchor);
+            if (use_repeat) repeat.append(anchor);
+        }
         while (remaining != 0) {
             // A single free input row can still produce the last output.
             if (s.capacity - s.pos == 1) break;

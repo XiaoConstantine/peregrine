@@ -23,11 +23,12 @@ terminal to stop.
 
 | Model | Launch command | First run |
 | --- | --- | --- |
-| [Qwen4-35B-A3B](docs/qwen4-serving.md) | `./peregrine serve --model qwen4` | 31 GB download |
+| [Qwen4-35B-A3B](docs/qwen4-serving.md) | `./peregrine serve --model qwen4` | 31 GB + 790 MB for DFlash2 on M5 Ultra |
 | [Qwen3.5-9B](docs/qwen35.md) | `./peregrine serve --model qwen35` | 6 GB download |
 | [yev3-35b-a3b](docs/systemone.md) | `./peregrine serve --model yev3` | 85 GB free for conversion |
 
-Qwen4 keeps about 29 GiB of weights on the GPU, or 18 GiB with CPU lookup.
+Qwen4 starts at about 30.4 GiB with DFlash2 on a 96 GiB M5 Ultra,
+29.1 GiB without it, or 18.1 GiB with CPU lookup.
 Allow additional memory for context and scratch buffers.
 
 In another terminal, run `./peregrine status`, connect an installed Pi client
@@ -56,7 +57,7 @@ for installation, local checkpoints, offline use and troubleshooting.
 | `--max-active-connections N` | Connection limit, also caps batch size | 32 |
 | `--prefix-cache-tokens N` | [RAM cache](docs/qwen4-prefix-cache.md) (`1` disables reuse) | Sized at startup |
 | `--prefix-cache-dir DIR` | Spill evicted prefixes to an existing writable directory | Off |
-| `--dflash` | [DFlash2](docs/qwen4-speculation.md) for greedy decoding with up to 8 streams | Off |
+| `--no-dflash` | [DFlash2](docs/qwen4-speculation.md) for up to 8 greedy streams | On when supported |
 
 Batching and DFlash2 require native M5 Ultra kernels and GPU lookup.
 CPU lookup serves one generation at a time.
@@ -74,8 +75,8 @@ Measured on an M5 Ultra with a 64-core GPU and 96 GiB of memory.
 | 1M-token context, cold / restored from SSD | 155.5 s / 3.6 s |
 | System One, fresh requests from 16 clients | Qwen4 23 req/s, yev3 25 req/s |
 
-The decode benchmarks timed 128 output tokens per stream on earlier Qwen4
-builds. The [1- and 8-stream tests](docs/qwen4-m5-ultra.md#measurements)
+The decode benchmarks timed 128 output tokens per stream without DFlash2
+on earlier Qwen4 builds. The [1- and 8-stream tests](docs/qwen4-m5-ultra.md#measurements)
 used 128 synthetic prefill rows. The [128-stream test](docs/qwen4-m5-ultra.md#short-prompt-groups-and-recurrent-memory)
 used prompts of 60–525 tokens. [Prompt timings](docs/qwen4-serving.md#m5-ultra-measurements)
 and [System One rates](docs/systemone.md#measuring-throughput) come from `46e3530`.

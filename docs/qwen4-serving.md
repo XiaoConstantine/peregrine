@@ -92,9 +92,10 @@ for sizing, eviction and long-session measurements.
 
 ## Speculative decoding
 
-The native M5 Ultra GPU path can verify proposals from Inco DFlash2
-for up to eight concurrent greedy requests. Run `./peregrine serve --model qwen4 --dflash` to download
-the draft, or pass `--dflash-dir DIR` for an existing snapshot.
+On M5 Ultra with GPU lookup, the Qwen4 launcher fetches the 790 MB Inco
+DFlash2 draft by default. The target verifies proposals for up to eight
+concurrent greedy requests. Use `--no-dflash` to skip the draft or
+`--dflash-dir DIR` for an existing snapshot.
 At batch limits above eight, concurrent requests use ordinary batching.
 See [Qwen4 speculative decoding](qwen4-speculation.md) for the
 pinned draft, validation commands and limits.

@@ -55,6 +55,7 @@ pub const Options = struct {
     qwen4_max_batch: ?usize = null,
     keep_warm_seconds: ?u32 = null,
     warm_on_type: bool = true,
+    no_dflash: bool = false,
     dflash_dir: ?[]const u8 = null,
     socket_timeout_seconds: u32 = 30,
     prewarm_prompt_file: ?[]const u8 = null,
@@ -82,6 +83,7 @@ pub const Options = struct {
 
     /// The CLI reports the particular option without duplicating the bounds.
     pub fn problem(self: Options) ?[]const u8 {
+        if (self.no_dflash and self.dflash_dir != null) return "choose either --no-dflash or --dflash-dir";
         const total = self.max_total_tokens orelse qwen4_server.default_context_tokens;
         const batch = self.qwen4_max_batch orelse qwen4_server.default_batch;
         if (total == 0 or total > qwen4_server.max_context_tokens) return "--max-total-tokens must be between 1 and 1048576";
@@ -227,6 +229,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .batch_limit = options.qwen4_max_batch,
         .keep_warm_seconds = options.keep_warm_seconds orelse qwen4_server.default_keep_warm_seconds,
         .warm_on_type = options.warm_on_type,
+        .no_dflash = options.no_dflash,
         .dflash_dir = options.dflash_dir,
         .socket_timeout_seconds = options.socket_timeout_seconds,
     });

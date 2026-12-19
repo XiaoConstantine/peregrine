@@ -23,6 +23,7 @@ pub const Settings = struct {
     keep_warm_seconds: u32 = 0,
     warm_on_type: bool = false,
     draft: []const u8 = "off",
+    dflash_streams: usize = 0,
     systemone: []const u8 = "off",
     prefix_cache_tokens: usize,
     prefix_cache_disk_bytes: u64 = 0,
@@ -86,10 +87,13 @@ pub fn start(server: *net.Server, s: Settings) !Status {
         \\Ready  {s}
         \\  Model     {s}
         \\  Context   {d} tokens   Output up to {d}   Batch up to {d}
-        \\  Metal     {d:.2} GiB at startup   {s} lookup   Draft {s}
-        \\  Cache     {d} tokens   SSD {s}
+        \\  Metal     {d:.2} GiB at startup   {s} lookup
         \\
-    , .{ s.name, s.model, s.max_total_tokens, s.max_new_tokens, s.batch_limit, @as(f64, @floatFromInt(s.metal_bytes_at_start)) / (1 << 30), s.lookup, s.draft, s.prefix_cache_tokens, ssd });
+    , .{ s.name, s.model, s.max_total_tokens, s.max_new_tokens, s.batch_limit, @as(f64, @floatFromInt(s.metal_bytes_at_start)) / (1 << 30), s.lookup });
+    if (s.dflash_streams != 0) {
+        std.debug.print("  Draft     {s}   Up to {d} stream{s}   Disable with --no-dflash\n", .{ s.draft, s.dflash_streams, if (s.dflash_streams == 1) "" else "s" });
+    } else std.debug.print("  Draft     {s}\n", .{s.draft});
+    std.debug.print("  Cache     {d} tokens   SSD {s}\n", .{ s.prefix_cache_tokens, ssd });
     if (s.keep_warm_seconds != 0 or s.warm_on_type) {
         std.debug.print("  Warm      {d}s after requests   Typing hints {s}\n", .{ s.keep_warm_seconds, if (s.warm_on_type) "on" else "off" });
     }

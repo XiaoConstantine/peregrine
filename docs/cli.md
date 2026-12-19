@@ -24,10 +24,10 @@ working set and Qwen4 prefill support. `models --paths` checks the local
 checkpoint files and shows their directories. Use `serve --dry-run` with a
 model to preview a launch.
 
-| Preset | Checkpoint | Optional draft |
+| Preset | Checkpoint | Speculative decoding |
 | --- | --- | --- |
-| `qwen4` | [Qwen4-35B-A3B](qwen4-serving.md) | `--dflash` downloads [DFlash2](qwen4-speculation.md) for the M5 Ultra GPU path |
-| `yev3` | [yev3](systemone.md#setup) converted to 4-bit | Uses Qwen4 serving options |
+| `qwen4` | [Qwen4-35B-A3B](qwen4-serving.md) | [DFlash2](qwen4-speculation.md) by default on M5 Ultra with GPU lookup. Use `--no-dflash` to skip it. |
+| `yev3` | [yev3](systemone.md#setup) converted to 4-bit | Opt in with `--dflash` for generation. System One does not use the draft. |
 | `qwen35` | [Qwen3.5-9B](qwen35.md) | `--mtp` downloads [MTP](qwen35.md#mtp-speculative-decode). A local sidecar is used automatically unless you pass `--no-mtp` |
 
 `--model` also accepts the corresponding Hub ID from `models`. The engines
@@ -58,10 +58,12 @@ requires one. The server has no authentication. Keep the default
 
 ## Pauses between turns
 
-With GPU lookup on M5 Ultra, Qwen4 and yev3 keep the weights warm for
-15 seconds after **Ready** and after the last active request. This shortens
+With GPU lookup on M5 Ultra, Qwen4 and yev3 keep the target weights and
+lookup tables warm for 15 seconds after **Ready** and after the last
+active request. This shortens
 the wait for the next reply, but keeps about 29 GiB of existing model
-memory wired for longer. For a minute between API calls, run
+memory wired for longer. The refresh skips the draft. For a minute
+between API calls, run
 
 ```sh
 ./peregrine serve --model qwen4 --keep-warm 1m
@@ -69,7 +71,7 @@ memory wired for longer. For a minute between API calls, run
 
 Chat can also start warming the model while you write. It sends an empty
 hint on the first edit and at most once every three seconds as you keep
-typing. The server can see when you start typing. Draft text stays in the
+typing. The server can see when you start typing. Unsent text stays in the
 tab until you send it. Hints expire after six seconds and never generate
 tokens, add requests to the dashboard or populate the prefix cache. After a
 long pause, pasting and sending immediately can still mean a cold start.
@@ -104,16 +106,23 @@ different port. Pass Pi flags after `--`, for example
 ## Offline and custom setups
 
 ```sh
-./peregrine setup --model qwen4 --dflash
-./peregrine serve --model qwen4 --dflash --offline --max-context 128K
+./peregrine setup --model qwen4
+./peregrine serve --model qwen4 --offline --max-context 128K
 ```
 
 `setup` builds the server and prepares the weights without opening a port.
-`--offline` requires local tools and complete weights. It also applies when
+`--offline` requires local tools and complete target weights. It also applies when
 `HF_HUB_OFFLINE=1`. The [setup code](../scripts/peregrine_setup.py) pins new
 downloads. For Hub files it checks `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`,
 `HF_HOME` and `XDG_CACHE_HOME` in that order. Zig, the optional Python
 environment and converted yev3 weights live under `~/.cache/peregrine`.
+
+On a compatible Mac the Qwen4 launcher also fetches the pinned 790 MB
+DFlash2 draft. Use `--no-dflash` with `setup` and `serve` to skip it.
+If a download fails, the draft is missing offline or memory is tight,
+the server explains why and continues with ordinary decoding.
+**Ready** and `./peregrine status` show the active draft and its stream limit.
+Use `--dflash` to require the files or `--dflash-dir DIR` to supply your own copy.
 
 The original `scripts/run-qwen4`, `scripts/run-yev3` and `scripts/run-qwen35`
 commands remain available. The Qwen3.5 shortcut is local-only.
@@ -184,7 +193,8 @@ endpoints remain available.
 To test a running local build, run `./scripts/check-server --port 8080`
 from its checkout. It compares JSON with streaming output, checks the
 metrics history and sends two decisions on Qwen4 and yev3. Add `--no-webui`
-when testing an API-only launch.
+when testing an API-only launch. Use `--expect-dflash-streams 8` to check
+an eight-stream DFlash2 server, or `0` to check ordinary decoding.
 On a newly started test server, add `--fresh` to verify the initial counters
 and compare prefill and first-token times for the first request and its repeat.
 For a browser check on macOS, add `--browser`. This uses Swift and WebKit
