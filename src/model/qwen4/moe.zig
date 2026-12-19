@@ -351,8 +351,6 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Mo
     } else try ws.cmd.dispatch1DWithThreadgroup(p.combine, &bindings, rows * hidden, 256);
 }
 
-// Only the routed expert depends on the router. Overlap shared SwiGLU
-// with routing, then its down projection with top-k and gate projection.
 pub fn encodeBatch(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, count: u32, y: metal.Buffer) !void {
     return encodeVerify(ws, p, moe, x, count, y, null, null);
 }
@@ -457,12 +455,13 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
     const g = moe.gate_proj;
     const u = moe.up_proj;
     const d = moe.down_proj;
-    const scaled = if (prepared) |prep| try prep.prepare(ws, x, count * hidden) else x;
     if (group != null and count >= 8 and count % 4 == 0) {
         try gpu.dispatchRows(ws, group.?.router, &.{ moe.router, x, logits }, experts * 32, 256, count / 4);
     } else try gpu.dispatchRows(ws, p.router, &.{ moe.router, x, logits }, experts * 32, 64, count);
     const many = count >= 64 and group != null and prepared != null;
     const tile_shared = many and prepared.?.wide(count);
+    const scaled = if (prepared) |prep| try prep.prepare(ws, x, count * hidden) else x;
+    const shared_pair = [_]metal.Buffer{ sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases, x, sh_act };
     if (tile_shared) {
         const prep = prepared.?;
         const packed_x = try prep.prepareDense(ws, x, count, hidden);
@@ -473,31 +472,38 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
         try prep.project(ws, su, packed_x, count, up_out, false);
         ws.barrier();
         try ws.cmd.dispatch1DWithThreadgroup(p.swiglu, &.{ gate_out, up_out, sh_act, try ws.u32buf(count * inter) }, count * inter, 256);
-    } else try gpu.dispatchRows(ws, native.shared_pair, &.{ sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases, x, sh_act }, inter * 32, 64, count);
+    } else if (many) try gpu.dispatchRows(ws, native.shared_pair, &shared_pair, inter * 32, 64, count);
     ws.barrier();
-    if (group) |grp| {
+
+    const slots = count * top_k;
+    const compact = count > 32;
+    // Each expert leaves at most three empty places in its last job.
+    const jobs = if (compact) compactJobs(slots) else slots;
+    const plan = if (group) |grp| grouped: {
         if (prepared == null or count < 2 or count > gpu.max_batch or grp.tile > 4 or grp.tile < 1) return error.BadExpertPlan;
-        const slots = count * top_k;
-        // Many rows revisit enough experts to pay for the extra
-        // write of grouped down projections before the ordered mix.
-        const wide = grp.adaptive and count >= 16;
-        const compact = count > 32;
-        // Each expert leaves at most three empty places in its last job.
-        const jobs = if (compact) compactJobs(slots) else slots;
-        const plan = grp.audit_plan orelse try ws.scratch(jobs * 8);
-        if (plan.length < jobs * 8) return error.BadExpertPlan;
+        const buf = grp.audit_plan orelse try ws.scratch(jobs * 8);
+        if (buf.length < jobs * 8) return error.BadExpertPlan;
         if (compact) {
             try ws.cmd.dispatch1DWithThreadgroup(native.route_gate, &.{
                 logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale,
             }, count * 64, 64);
             ws.barrier();
-            try grp.planSlots(ws, ids, slots, plan);
+            try grp.planSlots(ws, ids, slots, buf);
         } else {
             const threads = count * if (count > 8) @as(u32, 32) else 64;
             try ws.cmd.dispatch1DWithThreadgroup(if (count > 8) grp.wide else grp.route, &.{
-                logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale, plan, try ws.u32buf(grp.tileFor(count)), try ws.u32buf(count),
+                logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale, buf, try ws.u32buf(grp.tileFor(count)), try ws.u32buf(count),
             }, threads, threads);
         }
+        break :grouped buf;
+    } else direct: {
+        try ws.cmd.dispatch1DWithThreadgroup(native.route_gate, &.{
+            logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale,
+        }, count * 64, 64);
+        break :direct ids;
+    };
+
+    if (many) {
         if (tile_shared) {
             const prep = prepared.?;
             const packed_act = try prep.prepareDense(ws, sh_act, count, inter);
@@ -505,15 +511,29 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
             try prep.project(ws, moe.shared_down_proj, packed_act, count, shared, false);
         } else try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
         ws.barrier();
-        if (many) {
-            const routed = try ws.scratch(slots * hidden * 2);
-            const kernels: PreparedExperts = .{ .groups = grp, .prepared = prepared.? };
-            try kernels.project(ws, moe, plan, slots, scaled, act, routed);
-            return ws.cmd.dispatch1DWithThreadgroup(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(count * hidden) }, count * hidden, 128);
-        }
+        const routed = try ws.scratch(slots * hidden * 2);
+        const kernels: PreparedExperts = .{ .groups = group.?, .prepared = prepared.? };
+        try kernels.project(ws, moe, plan, slots, scaled, act, routed);
+        return ws.cmd.dispatch1DWithThreadgroup(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(count * hidden) }, count * hidden, 128);
+    }
+
+    // On short batches keep routing on the critical path. Overlap the
+    // shared SwiGLU with expert selection, then its down projection with
+    // the routed SwiGLU. Neither pair needs a separate barrier.
+    try gpu.dispatchRows(ws, native.shared_pair, &shared_pair, inter * 32, 64, count);
+    ws.barrier();
+    if (group) |grp| {
         const pair_threads = if (count > 16) @as(u32, 128) else grp.pair_size;
         try gpu.dispatchRows(ws, grp.pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, scaled, act, plan }, inter * 32, pair_threads, jobs);
-        ws.barrier();
+    } else {
+        try gpu.dispatchRows(ws, if (prepared) |prep| prep.routed else native.routed_pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, scaled, act, ids }, top_k * inter * 32, 64, count);
+    }
+    try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
+    ws.barrier();
+    if (group) |grp| {
+        // Many rows revisit enough experts to pay for the extra
+        // write of grouped down projections before the ordered mix.
+        const wide = grp.adaptive and count >= 16;
         if (!grp.adaptive or wide) {
             const routed = try ws.scratch(slots * hidden * 2);
             const pipeline = grp.down[@ctz(grp.features) - 1];
@@ -521,14 +541,6 @@ pub fn encodeVerify(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe,
             ws.barrier();
             return ws.cmd.dispatch1DWithThreadgroup(p.combine, &.{ routed, probs, shared, sh_scale, y, try ws.u32buf(hidden), try ws.u32buf(count * hidden) }, count * hidden, 128);
         }
-    } else {
-        try ws.cmd.dispatch1DWithThreadgroup(native.route_gate, &.{
-            logits, ids, probs, gate.weight, gate.scales, gate.biases, x, sh_scale,
-        }, count * 64, 64);
-        try linear.encodeBatch(ws, p.linear, moe.shared_down_proj, sh_act, count, shared);
-        ws.barrier();
-        try gpu.dispatchRows(ws, if (prepared) |prep| prep.routed else native.routed_pair, &.{ g.weight, g.scales, g.biases, u.weight, u.scales, u.biases, scaled, act, ids }, top_k * inter * 32, 64, count);
-        ws.barrier();
     }
     // Two output features per SIMD group give small batches more parallelism.
     const small = count <= 2;
