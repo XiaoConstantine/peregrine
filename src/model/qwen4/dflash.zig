@@ -321,14 +321,27 @@ pub const Draft = struct {
         return out;
     }
     const Pre = struct { x: Buffer, dynamic: Buffer };
-    fn pre(self: *const Draft, ws: *Workspace, xn: Buffer, f: Filter) !Pre {
-        const dyn = try self.mul(ws, xn, f.kernel, 8);
+    const Input = struct { stream: *const Context, now: Buffer, amount: u32 };
+    const hidden_bytes = 8 * 2048 * 2;
+    const filter_bytes = 8 * 512 * 2;
+
+    fn pre(self: *const Draft, ws: *Workspace, xn: Buffer, f: Filter, n: u32) !Pre {
+        const dyn = try self.mul(ws, xn, f.kernel, 8 * n);
         ws.barrier();
-        const x = try ws.scratch(8 * 2048 * 2);
-        try launch(ws, self.p.pre, &.{ xn, f.base, dyn, x }, 4096, 128);
+        const x = try ws.scratch(n * hidden_bytes);
+        // Each block starts at the anchor with a zero filter history.
+        for (0..n) |i| try gpu.dispatchRow(ws, self.p.pre, i, &.{ xn, f.base, dyn, x }, &.{ hidden_bytes, 0, filter_bytes, hidden_bytes }, 4096, 128);
         ws.barrier();
         return .{ .x = x, .dynamic = dyn };
     }
+
+    fn post(self: *const Draft, ws: *Workspace, n: u32, value: Buffer, base: Buffer, dynamic: Buffer, h: Buffer, norm_w: Buffer, hidden: Buffer, last: bool) !void {
+        const skip = try ws.u32buf(if (last) 512 else 0);
+        const stride: usize = if (last) steps * 2048 * 2 else hidden_bytes;
+        for (0..n) |i| try gpu.dispatchRow(ws, self.p.post, i, &.{ value, base, dynamic, h, norm_w, hidden, skip }, &.{ hidden_bytes, 0, filter_bytes, hidden_bytes, 0, stride, 0 }, 4096, 512);
+        ws.barrier();
+    }
+
     // All five layers use the same normalized target features. Encode
     // the ten independent projections before a single barrier.
     fn extend(self: *const Draft, ws: *Workspace, stream: *const Context, ctx: Buffer, amount: u32, now: Buffer) !void {
@@ -342,74 +355,94 @@ pub const Draft = struct {
             try launch(ws, self.p.keys, &.{ pair[0], pair[1], l.k_norm, cache, now, try ws.u32buf(0) }, amount * 2 * 32, 32);
         }
     }
-    fn block(self: *const Draft, ws: *Workspace, l: *const Layer, stream: *const Context, index: usize, h: Buffer, hidden: Buffer, next_norm: ?Buffer, now: Buffer) !void {
-        const a = try self.pre(ws, hidden, l.attn);
-        const k = try self.mul(ws, a.x, l.k, 8);
-        const v = try self.mul(ws, a.x, l.v, 8);
-        const queries = try self.mul(ws, a.x, l.q, 8);
+    fn block(self: *const Draft, ws: *Workspace, l: *const Layer, inputs: []const Input, index: usize, h: Buffer, hidden: Buffer, next_norm: ?Buffer) !void {
+        const n: u32 = @intCast(inputs.len);
+        const rows = 8 * n;
+        const a = try self.pre(ws, hidden, l.attn, n);
+        const k = try self.mul(ws, a.x, l.k, rows);
+        const v = try self.mul(ws, a.x, l.v, rows);
+        const queries = try self.mul(ws, a.x, l.q, rows);
         ws.barrier();
-        try launch(ws, self.p.keys, &.{ k, v, l.k_norm, stream.kv[index], now, try ws.u32buf(1) }, 8 * 2 * 32, 32);
-        try launch(ws, self.p.query, &.{ queries, l.q_norm, now }, 128 * 32, 32);
+        for (inputs, 0..) |input, i| {
+            const stride = 8 * 256 * 2;
+            try gpu.dispatchRow(ws, self.p.keys, i, &.{ k, v, l.k_norm, input.stream.kv[index], input.now, try ws.u32buf(1) }, &.{ stride, stride, 0, 0, 0, 0 }, 8 * 2 * 32, 32);
+            try gpu.dispatchRow(ws, self.p.query, i, &.{ queries, l.q_norm, input.now }, &.{ hidden_bytes, 0, 0 }, 128 * 32, 32);
+        }
         ws.barrier();
         const parts = try ws.u32buf(attention_parts);
-        const origin = try ws.u32buf(stream.origin);
-        const partial = try ws.scratch(128 * attention_parts * 128 * 4);
-        const stats = try ws.scratch(128 * attention_parts * 8);
-        try launch(ws, self.p.attn, &.{ queries, stream.kv[index], partial, stats, now, parts, origin }, 128 * attention_parts * 32, 32);
+        const partial_bytes = 128 * attention_parts * 128 * 4;
+        const stat_bytes = 128 * attention_parts * 8;
+        const partial = try ws.scratch(n * partial_bytes);
+        const stats = try ws.scratch(n * stat_bytes);
+        for (inputs, 0..) |input, i| {
+            const origin = try ws.u32buf(input.stream.origin);
+            try gpu.dispatchRow(ws, self.p.attn, i, &.{ queries, input.stream.kv[index], partial, stats, input.now, parts, origin }, &.{ hidden_bytes, 0, partial_bytes, stat_bytes, 0, 0, 0 }, 128 * attention_parts * 32, 32);
+        }
         ws.barrier();
-        const attn = try ws.scratch(8 * 2048 * 2);
-        try launch(ws, self.p.merge, &.{ partial, stats, attn, parts }, 128 * 32, 32);
+        const attn = try ws.scratch(n * hidden_bytes);
+        try launch(ws, self.p.merge, &.{ partial, stats, attn, parts }, n * 128 * 32, 32);
         ws.barrier();
-        const value = try self.mul(ws, attn, l.o, 8);
+        const value = try self.mul(ws, attn, l.o, rows);
         ws.barrier();
-        try launch(ws, self.p.post, &.{ value, l.attn.base, a.dynamic, h, l.mlp.norm, hidden, try ws.u32buf(0) }, 4096, 512);
+        try self.post(ws, n, value, l.attn.base, a.dynamic, h, l.mlp.norm, hidden, false);
+        const z = try self.pre(ws, hidden, l.mlp, n);
+        const gate = try self.mul(ws, z.x, l.gate, rows);
+        const up = try self.mul(ws, z.x, l.up, rows);
+        const intermediate = try ws.scratch(rows * 6144 * 2);
         ws.barrier();
-        const z = try self.pre(ws, hidden, l.mlp);
-        const gate = try self.mul(ws, z.x, l.gate, 8);
-        const up = try self.mul(ws, z.x, l.up, 8);
-        const intermediate = try ws.scratch(8 * 6144 * 2);
+        try launch(ws, self.p.silu, &.{ gate, up, intermediate }, rows * 6144, 128);
         ws.barrier();
-        try launch(ws, self.p.silu, &.{ gate, up, intermediate }, 8 * 6144, 128);
+        const down = try self.mul(ws, intermediate, l.down, rows);
         ws.barrier();
-        const down = try self.mul(ws, intermediate, l.down, 8);
-        ws.barrier();
-        try launch(ws, self.p.post, &.{ down, l.mlp.base, z.dynamic, h, next_norm orelse self.final_norm, hidden, try ws.u32buf(if (next_norm == null) 512 else 0) }, 4096, 512);
-        ws.barrier();
+        try self.post(ws, n, down, l.mlp.base, z.dynamic, h, next_norm orelse self.final_norm, hidden, next_norm == null);
     }
 
     fn encode(self: *const Draft, ws: *Workspace, stream: *const Context, now: Buffer, amount: u32) !void {
+        return self.encodeSet(ws, &.{.{ .stream = stream, .now = now, .amount = amount }});
+    }
+
+    // The quantized draft projections consume a 16-row tile. Two
+    // independent 8-row blocks share that tile, including the LM head.
+    fn encodeSet(self: *const Draft, ws: *Workspace, inputs: []const Input) !void {
+        const n: u32 = @intCast(inputs.len);
+        const columns = inputs[0].stream.columns;
         const e = self.target.resident.?.buffers;
-        const h = try ws.scratch(8 * 2048 * 2);
-        try launch(ws, self.p.embed, &.{ e[0], e[1], e[2], h, now }, 8 * 1024, 128);
-        const raw = try self.mul(ws, stream.taps, self.fc, amount);
+        const h = try ws.scratch(n * hidden_bytes);
+        var raw: [2]Buffer = undefined;
+        for (inputs, 0..) |input, i| {
+            try gpu.dispatchRow(ws, self.p.embed, i, &.{ e[0], e[1], e[2], h, input.now }, &.{ 0, 0, 0, hidden_bytes, 0 }, 8 * 1024, 128);
+            raw[i] = try self.mul(ws, input.stream.taps, self.fc, input.amount);
+        }
         ws.barrier();
-        const ctx = try self.norm(ws, raw, self.context_norm, amount);
-        const hidden = try self.norm(ws, h, self.layers[0].attn.norm, 8);
+        var ctx: [2]Buffer = undefined;
+        for (inputs, 0..) |input, i| ctx[i] = try self.norm(ws, raw[i], self.context_norm, input.amount);
+        const hidden = try self.norm(ws, h, self.layers[0].attn.norm, 8 * n);
         ws.barrier();
-        try self.extend(ws, stream, ctx, amount, now);
+        for (inputs, 0..) |input, i| try self.extend(ws, input.stream, ctx[i], input.amount, input.now);
         const mark = ws.scratchMark();
         for (&self.layers, 0..) |*l, i| {
             const next_norm = if (i + 1 < self.layers.len) self.layers[i + 1].attn.norm else null;
-            try self.block(ws, l, stream, i, h, hidden, next_norm, now);
+            try self.block(ws, l, inputs, i, h, hidden, next_norm);
             ws.resetReusableScratchTo(mark);
         }
-        // The final fused normalization drops the anchor.
-        const proj = try self.mul(ws, hidden, self.projection, steps);
+        // The final fused normalization drops the anchor in each block.
+        const rows = n * steps;
+        const proj = try self.mul(ws, hidden, self.projection, rows);
         var head = self.target.weights.lm_head;
-        head.out_dim = stream.columns;
-        var scores = try ws.scratch(steps * stream.columns * 2);
-        try linear.encodeRows(ws, self.target.pipelines.linear, head, hidden, steps, scores);
+        head.out_dim = columns;
+        var scores = try ws.scratch(rows * columns * 2);
+        try linear.encodeRows(ws, self.target.pipelines.linear, head, hidden, rows, scores);
         ws.barrier();
-        var n = stream.columns;
-        while (n > 16) {
-            const groups = (n + 255) / 256;
-            const dest = try ws.scratch(steps * groups * 16 * 8);
-            try gpu.dispatchRows(ws, if (n == stream.columns) self.p.first else self.p.other, &.{ scores, dest, try ws.u32buf(n) }, groups * 32, 32, steps);
+        var size = columns;
+        while (size > 16) {
+            const groups = (size + 255) / 256;
+            const dest = try ws.scratch(rows * groups * 16 * 8);
+            try gpu.dispatchRows(ws, if (size == columns) self.p.first else self.p.other, &.{ scores, dest, try ws.u32buf(size) }, groups * 32, 32, rows);
             ws.barrier();
-            n = groups * 16;
+            size = groups * 16;
             scores = dest;
         }
-        try launch(ws, self.p.select, &.{ scores, proj, self.pred, self.succ, stream.result, now }, 512, 512);
+        for (inputs, 0..) |input, i| try gpu.dispatchRow(ws, self.p.select, i, &.{ scores, proj, self.pred, self.succ, input.stream.result, input.now }, &.{ steps * 16 * 8, steps * 256 * 2, 0, 0, 0, 0 }, 512, 512);
     }
 
     /// Non-owning view of the single-stream buffers.
@@ -428,13 +461,24 @@ pub const Draft = struct {
         ws.grow_intermediates = true;
         {
             errdefer ws.abort();
-            for (requests, 0..) |r, i| {
-                try r.context.check(r.token, r.pos, r.amount);
-                if (i != 0) {
+            var at: usize = 0;
+            while (at < requests.len) {
+                const first = requests[at];
+                // Keep long initial context projections on the single path
+                // to bound scratch independently of the number of clients.
+                const pair = at + 1 < requests.len and first.amount <= 16 and requests[at + 1].amount <= 16 and first.context.columns == requests[at + 1].context.columns;
+                const count: usize = if (pair) 2 else 1;
+                if (at != 0) {
                     ws.barrier();
                     ws.resetReusableScratchTo(0);
                 }
-                try self.encode(&ws, r.context, try ws.valueBuf([3]u32, .{ r.token, r.pos, r.pos - r.amount }), r.amount);
+                var inputs: [2]Input = undefined;
+                for (requests[at..][0..count], 0..) |r, i| {
+                    try r.context.check(r.token, r.pos, r.amount);
+                    inputs[i] = .{ .stream = r.context, .now = try ws.valueBuf([3]u32, .{ r.token, r.pos, r.pos - r.amount }), .amount = r.amount };
+                }
+                try self.encodeSet(&ws, inputs[0..count]);
+                at += count;
             }
         }
         try ws.commitAndWait();
