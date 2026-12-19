@@ -13,7 +13,7 @@ WIDTH = 64
 MAX_CONTEXT = 1 << 20
 
 
-def read_cases(files):
+def read_cases(files, *, minimum=2):
     cases, expected = [], {}
     for path in files:
         data = json.loads(path.read_bytes())
@@ -25,8 +25,8 @@ def read_cases(files):
                 continue
             label = f"input-{len(cases)}"
             ids = job["greedy"]
-            if len(ids) < 2:
-                raise ValueError(f"{name} requires at least two generated tokens")
+            if len(ids) < minimum:
+                raise ValueError(f"{name} requires at least {minimum} generated token(s)")
             digest = hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest()
             expected[label] = (f"{path.name}/{name}", digest, job["logits_sha256"])
             # The verifier receives only the prompt, identifier and output cap.
@@ -70,6 +70,8 @@ def check(log, expected, cases, *, sweep=True):
             name = expected[row[1].removesuffix("-sweep")][0]
             length = len(jobs[row[1]]["ids"])
             print(f"Verified widths 2–{WIDTH} for {name} at {length} inputs, scratch {row[3]} bytes")
+        if row[0] == "PACKED":
+            print(f"Audited {int(row[1])} prompts with packed prefill")
         if row[0] == "SCRATCH":
             scratch = int(row[1])
             if scratch > int(row[2]):
@@ -105,7 +107,7 @@ def main():
     mode.add_argument("--handoff", type=int, metavar="ROUND", help="Switch to ordinary decode after ROUND")
     args = ap.parse_args()
     action = ["audit"] if args.handoff is None else ["handoff", str(args.handoff)]
-    cases, expected = read_cases(args.golden)
+    cases, expected = read_cases(args.golden, minimum=1 if args.batch else 2)
     if not args.batch:
         cases = add_sweeps(cases)
     with tempfile.TemporaryDirectory() as td:

@@ -469,26 +469,60 @@ fn auditStreams(init: std.process.Init, model: *q.Model, d: *metal.Device, queue
         ids: Hash = Hash.init(.{}),
         logits: Hash = Hash.init(.{}),
         left: usize,
+
+        fn finish(self: *@This(), chain: *verify.Chain, steps: *metal.ScratchPool, lane: *multi.Lane, prompt: Prompt) !void {
+            self.state.capture = null;
+            try chain.finishPart(&self.state, &lane.cursor);
+            _ = try chain.model.step(chain.device, chain.queue, steps, &self.state, lane.ids[0]);
+            if (self.state.pos != prompt.ids.len + prompt.limit) return error.BadLength;
+            self.logits.update(self.state.logits.slice(u8)[0 .. inv.vocab * 2]);
+            print("SPEC,{s},{d},{x}\nFULL,{s},{x}\n", .{ prompt.label, prompt.limit, &self.ids.finalResult(), prompt.label, &self.logits.finalResult() });
+        }
     };
     const active = try a.alloc(Stream, count);
+    var packed_inputs: usize = 0;
     var groups = std.mem.window(Prompt, suite.cases, count, count);
     while (groups.next()) |prompts| {
         var live: usize = 0;
         defer for (active[0..live]) |*s| s.state.deinit();
         for (prompts, 0..) |prompt, i| {
             const size = prompt.ids.len + prompt.limit;
-            if (size > inv.max_context_tokens or prompt.ids.len == 0 or prompt.limit < 2) return error.InvalidJob;
+            if (size > inv.max_context_tokens or prompt.ids.len == 0 or prompt.limit == 0) return error.InvalidJob;
             const s = &active[i];
             s.* = .{ .state = try model.initState(d, @intCast(size)), .left = prompt.limit - 1 };
             live += 1;
             const lane = &batch.lanes[i];
             const origin: u32 = @intCast(prompt.ids.len -| df.window);
             s.state.capture = lane.capture(engine, origin);
-            try model.prefill(d, queue, &s.state, prompt.ids);
+        }
+        // Use the same packed prompt path as a queued burst. The model
+        // chooses which lengths can share prefill without changing logits.
+        var begin: usize = 0;
+        while (begin < live) {
+            var pack: [q.max_prompts]q.Prompt = undefined;
+            var n: usize = 0;
+            for (prompts[begin..], begin..) |prompt, i| {
+                if (n == pack.len or !model.canPack(prompt.ids.len)) break;
+                pack[n] = .{ .state = &active[i].state, .ids = prompt.ids };
+                n += 1;
+            }
+            if (n < 2) {
+                try model.prefill(d, queue, &active[begin].state, prompts[begin].ids);
+                begin += 1;
+            } else {
+                var scratch: metal.ScratchPool = .{};
+                defer scratch.deinit();
+                try model.prefillTogether(d, queue, &scratch, pack[0..n], {});
+                begin += n;
+                packed_inputs += n;
+            }
+        }
+        for (prompts, active[0..live], batch.lanes[0..live]) |prompt, *s, *lane| {
             const first = try model.step(d, queue, pool, &s.state, prompt.ids[prompt.ids.len - 1]);
             s.ids.update(std.mem.asBytes(&first));
             s.logits.update(s.state.logits.slice(u8)[0 .. inv.vocab * 2]);
-            lane.begin(engine, origin, prompt.ids, &.{first});
+            lane.begin(engine, s.state.capture.?.origin, prompt.ids, &.{first});
+            if (s.left == 0) try s.finish(&engine.chain, pool, lane, prompt);
         }
         var turn: usize = 0;
         while (true) : (turn += 1) {
@@ -515,15 +549,11 @@ fn auditStreams(init: std.process.Init, model: *q.Model, d: *metal.Device, queue
                 }
                 s.left -= ids.len;
                 if (s.left != 0) continue;
-                s.state.capture = null;
-                try engine.chain.finishPart(&s.state, &lane.cursor);
-                _ = try model.step(d, queue, pool, &s.state, lane.ids[0]);
-                if (s.state.pos != prompt.ids.len + prompt.limit) return error.BadLength;
-                s.logits.update(s.state.logits.slice(u8)[0 .. inv.vocab * 2]);
-                print("SPEC,{s},{d},{x}\nFULL,{s},{x}\n", .{ prompt.label, prompt.limit, &s.ids.finalResult(), prompt.label, &s.logits.finalResult() });
+                try s.finish(&engine.chain, pool, lane, prompt);
             }
         }
     }
+    print("PACKED,{d}\n", .{packed_inputs});
     print("SCRATCH,{d},{d}\nDONE\n", .{ engine.scratchBytes(), spec.Spec.scratch_reserve });
 }
 
