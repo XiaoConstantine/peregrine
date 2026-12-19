@@ -735,12 +735,7 @@ const Slot = struct {
             }
             self.seq.state.capture = null;
         }
-        // A parked prefix can be reused after a stop. Keep its complete
-        // rolling state, as well as the normal path at smaller widths.
-        const stream = (if (self.seq.hold == null)
-            qwen4.DecodeStream.initTerminal(e.device, &self.seq.state, self.seq.last, e.limit())
-        else
-            qwen4.DecodeStream.init(e.device, &self.seq.state, self.seq.last)) catch |err| switch (err) {
+        const stream = self.openStream(e, self.seq.last) catch |err| switch (err) {
             error.BufferCreateFailed => {
                 // A serial fallback owns the worker until it finishes. Keep
                 // this prompt prefilled and out of the batch while older
@@ -755,6 +750,15 @@ const Slot = struct {
         };
         self.stream = stream;
         if (self.gen.n == 0) self.job.admit(self.seq.cached);
+    }
+
+    fn openStream(self: *Slot, e: *Engine, last: u32) !qwen4.DecodeStream {
+        // A parked prefix can be reused after a stop. Keep its complete
+        // rolling state, as well as the normal path at smaller widths.
+        return if (self.seq.hold == null)
+            qwen4.DecodeStream.initTerminal(e.device, &self.seq.state, last, e.limit())
+        else
+            qwen4.DecodeStream.init(e.device, &self.seq.state, last);
     }
 
     fn join(self: *Slot, e: *Engine, lane: *multi.Lane) !void {
@@ -849,6 +853,28 @@ const ShortGroup = struct {
     }
 };
 
+/// Compare verified progress against ordinary batching. Wider batches
+/// amortize a normal step better, so they need a higher acceptance rate.
+/// Check earlier if most drafters score the full vocabulary. No timing
+/// decisions or counters survive a change in the active group.
+const Acceptance = struct {
+    rounds: usize = 0,
+    kept: usize = 0,
+
+    fn slow(self: *Acceptance, width: usize, kept: usize, full: usize) bool {
+        self.rounds += 1;
+        self.kept += kept;
+        const expensive = full * 2 >= width;
+        const window: usize = if (expensive) 4 else 16;
+        if (self.rounds < window) return false;
+        // Break even near 1.5, 1.75 and 2 tokens per client per round.
+        const quarters: usize = if (expensive or width >= 4) 8 else if (width == 1) 6 else 7;
+        const drop = 4 * self.kept < quarters * self.rounds * width;
+        self.* = .{};
+        return drop;
+    }
+};
+
 /// Only one previous round can be awaiting publication. Keep each
 /// submission's own row map even if streams stop or join between them.
 const Rounds = struct {
@@ -857,6 +883,7 @@ const Rounds = struct {
     pending: ?Flight = null,
     short: ShortGroup = .{},
     prepaid: usize = 0,
+    acceptance: Acceptance = .{},
 
     // Wide ordinary batches and speculative groups can share a prefill
     // when more clients are already waiting. Never wait to fill a group.
@@ -884,6 +911,28 @@ const Rounds = struct {
         return selected;
     }
 
+    // Reserve every rolling state first. Allocation failure leaves the
+    // original speculative group intact. Once the journal has been
+    // materialized each stream can start at its own last output token.
+    fn resumeBatch(self: *Rounds, slots: []const *Slot, batch: *multi.Batch) void {
+        for (slots, 0..) |s, i| {
+            s.stream = s.openStream(self.engine, s.lane.?.ids[0]) catch {
+                for (slots[0..i]) |prior| {
+                    prior.stream.?.deinit();
+                    prior.stream = null;
+                }
+                return;
+            };
+        }
+        for (slots) |s| {
+            const lane = s.lane.?;
+            s.seq.state.capture = null;
+            s.lane = null;
+            batch.engine.chain.finishPart(&s.seq.state, &lane.cursor) catch |err| s.fail(err);
+        }
+        std.log.scoped(.peregrine_serve).info("Qwen4 resumed ordinary decode for {d} streams after low acceptance", .{slots.len});
+    }
+
     fn verify(self: *Rounds, batch: *multi.Batch) bool {
         var jobs: [multi.max_streams]multi.Job = undefined;
         var slots: [multi.max_streams]*Slot = undefined;
@@ -894,6 +943,7 @@ const Rounds = struct {
             const lane = s.lane orelse continue;
             if (Request.stopped(s.job)) {
                 s.closed = true;
+                self.acceptance = .{};
                 continue;
             }
             jobs[count] = .{ .lane = lane, .state = &s.seq.state, .remaining = s.gen.out.len - s.gen.n };
@@ -907,9 +957,14 @@ const Rounds = struct {
             return true;
         };
         var fewest: usize = 8;
+        var emitted: usize = 0;
+        var full: usize = 0;
+        var changed = false;
         for (slots[0..count]) |s| {
             const l = s.lane.?;
             fewest = @min(fewest, l.cursor.accepted);
+            emitted += l.cursor.accepted;
+            full += @intFromBool(l.source == .dflash and l.context.columns == inventory.vocab);
             s.job.rounds += 1;
             s.gen.recordRound(null, l.source, l.cursor, l.count, 0, 0);
             for (batch.engine.chain.acceptedTokens(l.cursor)) |id| {
@@ -924,6 +979,12 @@ const Rounds = struct {
                 }
                 l.append(id);
             }
+            changed = changed or s.closed;
+        }
+        if (changed) {
+            self.acceptance = .{};
+        } else if (self.acceptance.slow(count, emitted, full)) {
+            self.resumeBatch(slots[0..count], batch);
         }
         // A full copy can produce dozens of tokens. Count up to eight of
         // them toward the turns due during a prefill, for every live client.
@@ -1655,6 +1716,7 @@ pub const Engine = struct {
             .gen = .{ .out = job.out, .stop_tokens = job.stop_tokens, .sink = job.sinkForWorker(), .scheduler = self },
         };
         const slot = &entry.*.?;
+        rounds.acceptance = .{};
         slot.activate(rounds, rounds.laneFor(entry), joint) catch |err| slot.fail(err);
         // Concurrency can only grow on admission. Avoid scanning or
         // counting on every token, including when a speculative job joins.
@@ -1825,6 +1887,17 @@ test "a wide server never waits to fill a group and resets it after interrupted 
     // The disconnect and failed-prefill paths both call step.
     rounds.step();
     try std.testing.expect(rounds.short.admit(400));
+}
+
+test "check the whole acceptance window and reset after a decision" {
+    var a: Acceptance = .{};
+    for (0..15) |_| try std.testing.expect(!a.slow(4, 8, 0));
+    try std.testing.expect(a.slow(4, 7, 0));
+    for (0..16) |_| try std.testing.expect(!a.slow(4, 8, 0));
+    try std.testing.expectEqual(Acceptance{}, a);
+    for (0..3) |_| try std.testing.expect(!a.slow(2, 3, 2));
+    try std.testing.expect(a.slow(2, 3, 2));
+    try std.testing.expectEqual(Acceptance{}, a);
 }
 
 test "verified tokens pay for intervening prefill turns but never delay normal decode" {
