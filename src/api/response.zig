@@ -141,6 +141,8 @@ pub const Completion = struct {
     reasoning_tokens: usize = 0,
     stop_sequence: ?[]const u8 = null,
     loop: ?LoopReport = null,
+    /// Set only if the detector stopped generation inside the thought.
+    stopped_in_reasoning: bool = false,
     sample_seed: ?u64 = null,
 
     pub fn loopStopped(self: Completion) bool {

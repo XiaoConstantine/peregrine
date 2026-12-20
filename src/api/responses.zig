@@ -202,7 +202,10 @@ pub fn tool(self: *Responses, call: chat.ToolCall) !void {
 }
 
 fn finish(self: *Responses, c: chat.Completion) !events.Final(Response) {
-    const status: Status = if (c.hit_max or c.loopStopped()) .incomplete else .completed;
+    // A complete call remains usable when only subsequent reasoning loops.
+    // An interrupted answer or another unfinished call is still incomplete.
+    const call_ready = c.tool_calls != 0 and c.stopped_in_reasoning;
+    const status: Status = if (c.hit_max or (c.loopStopped() and !call_ready)) .incomplete else .completed;
     try self.close(status);
     var result = self.envelope();
     result.status = status;

@@ -178,7 +178,12 @@ Responses event's `response`, or the Messages `message_delta`.
 On Responses a recovered answer or tool call can finish with status
 `completed` and `closed_thinking.reason` set to `repetition`,
 `reasoning_budget` or `unclosed_thought` (the model stopped inside reasoning).
-An unrecovered loop, an empty result or an exhausted output limit returns
+If a complete tool call is followed by a loop in reasoning, Responses
+keeps the call and returns `completed` with `stopped.reason` set to `repetition`.
+There is no retry. A loop in visible text or a subsequent unfinished call
+still leaves the response incomplete.
+
+An interrupted answer, an empty result or an exhausted output limit returns
 `incomplete` with reason `repetition`, `no_answer` or `max_output_tokens`,
 respectively. An empty result means no non-whitespace text and no complete
 tool call. Chat and Messages use the Peregrine extension `no_answer` as
@@ -190,7 +195,9 @@ tokens or 384 visible tokens. It allows verbatim copies and protects common
 structured formats such as fenced code, tables and lists in visible output.
 These formats can still loop. Reasoning has no formatting exemption.
 Set `"repetition_guard": false` to disable cycle detection, the answer
-reserve and forced closure. Empty results still report `no_answer`.
+reserve and forced closure. An empty model turn still reports `no_answer`.
+If a requested stop string cuts off all text, Chat returns `stop` and
+Messages returns `stop_sequence` with the matching string.
 
 ## Replay tool calls
 

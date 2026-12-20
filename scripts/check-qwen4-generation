@@ -60,8 +60,12 @@ def request(path, prompt, limit, stream=False, status=200, return_seed=False, **
         if loop is None:
             assert b'"peregrine_loop":' not in raw
         if path == RESPONSES and loop and loop["stopped"]:
-            assert reply["status"] == "incomplete"
-            assert reply["incomplete_details"]["reason"] == loop["stopped"]["reason"]
+            if reply["status"] == "completed":
+                assert reply["incomplete_details"] is None and loop["stopped"]["reason"] == "repetition"
+                assert any(i["type"] == "function_call" and i["status"] == "completed" for i in reply["output"])
+            else:
+                assert reply["status"] == "incomplete"
+                assert reply["incomplete_details"]["reason"] == loop["stopped"]["reason"]
         seed = reply.get("peregrine_seed")
         if seed is not None:
             assert isinstance(seed, str) and seed.isdecimal() and 0 <= int(seed) < 2**64

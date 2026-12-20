@@ -947,9 +947,10 @@ const Output = struct {
         try self.reader.finish(self.gpa, &piece);
         try self.publish(&piece);
         const hit_max = self.hit == null and generated.len == max_new and !cut.stopped and !stop_sequences.generatedEndsWith(generated, stop_tokens);
-        // Empty output is incomplete even if the guard was disabled. Keep
-        // an existing, more specific stop cause (length or a detected loop).
-        if (!hit_max and self.hit == null and !self.hasAnswer()) {
+        // A client stop may deliberately cut all text, even on token one.
+        // Only a user-supplied delimiter sets sequence. Internal stops such
+        // as the single-call sentinel must not hide a malformed empty turn.
+        if (cut.sequence == null and !hit_max and self.hit == null and !self.hasAnswer()) {
             if (self.loop == null) self.loop = .{};
             self.loop.?.stopped = .{ .reason = .no_answer, .at_token = generated.len };
         }
@@ -961,6 +962,7 @@ const Output = struct {
             .hit_max = hit_max,
             .loop = self.loop,
             .tool_calls = self.calls.items.len,
+            .stopped_in_reasoning = self.hit != null and self.reader.state == .reasoning,
             .cached_tokens = self.cached,
             .cache_write_tokens = self.cache_write_tokens,
             .reasoning_tokens = if (self.endpoint == .responses and self.thinking) api_response.reasoningTokens(self.tok, generated, true) else 0,
@@ -1521,6 +1523,49 @@ fn replayOutput(tok: *const Tokenizer, job: *const batch.Request, endpoint: api_
     };
 }
 
+const Replay = struct { result: api_response.Completion, bytes: []u8 };
+
+fn replayWire(out: *Output, job: *batch.Request, streaming: bool) !Replay {
+    const a = out.gpa;
+    const params: api_request.ChatParams = .{
+        .endpoint = out.endpoint,
+        .prompt = &.{},
+        .stop = &.{},
+        .max_new_tokens = @intCast(job.out.len),
+        .stream = streaming,
+        .stream_include_usage = true,
+        .thinking_disabled = !out.thinking,
+        .response_format_validation = .none,
+    };
+    var wire: Io.Writer.Allocating = .init(a);
+    defer wire.deinit();
+    var buf: [256]u8 = undefined;
+    var stream: http.BodyWriter = .{
+        .http_protocol_output = &wire.writer,
+        .state = .none,
+        .writer = .{ .buffer = &buf, .vtable = &.{ .drain = http.BodyWriter.noneDrain } },
+    };
+    var encoder = try api_response.Stream.init(a, &params, job.ids.len);
+    defer encoder.deinit(a);
+    defer out.sse = null;
+    if (streaming) {
+        out.sse = .{ .stream = &stream, .metadata = &encoder };
+        try api_response.writeSseRole(a, &stream, &encoder);
+    }
+    const c = try out.consumeWith(job, immediateEos);
+    if (streaming) {
+        try api_response.writeSseFinish(a, &stream, &encoder, api_response.finishReason(c), c, true);
+        try api_response.writeSseDone(&stream, &encoder);
+        try stream.end();
+        return .{ .result = c, .bytes = try wire.toOwnedSlice() };
+    }
+    return .{ .result = c, .bytes = try api_response.buildJsonOutput(a, &params, c, .{
+        .content = c.text,
+        .reasoning_content = if (out.thinking) out.reasoning.items else null,
+        .tool_calls = out.calls.items,
+    }) };
+}
+
 test "Qwen4 unclosed thought reports an empty retry on every wire format" {
     const a = std.testing.allocator;
     const engine = try a.create(batch.Engine);
@@ -1533,26 +1578,6 @@ test "Qwen4 unclosed thought reports an empty retry on every wire format" {
     tok.special_tokens = &specials;
     for ([_]api_request.Endpoint{ .chat, .responses, .messages }) |ep| {
         for ([_]bool{ false, true }) |streaming| {
-            const params: api_request.ChatParams = .{
-                .endpoint = ep,
-                .prompt = &.{},
-                .stop = &.{},
-                .max_new_tokens = 16,
-                .stream = streaming,
-                .stream_include_usage = true,
-                .thinking_disabled = false,
-                .response_format_validation = .none,
-            };
-            var wire: Io.Writer.Allocating = .init(a);
-            defer wire.deinit();
-            var buf: [256]u8 = undefined;
-            var stream: http.BodyWriter = .{
-                .http_protocol_output = &wire.writer,
-                .state = .none,
-                .writer = .{ .buffer = &buf, .vtable = &.{ .drain = http.BodyWriter.noneDrain } },
-            };
-            var encoder = try api_response.Stream.init(a, &params, 1);
-            defer encoder.deinit(a);
             var ids: [16]u32 = undefined;
             ids[0..2].* = .{ 0, 1 };
             var job = replayJob(engine, &.{0}, &ids, 2);
@@ -1561,11 +1586,10 @@ test "Qwen4 unclosed thought reports an empty retry on every wire format" {
             job.sampler = &sampler;
             var out = replayOutput(&tok, &job, ep);
             defer out.deinit();
-            if (streaming) {
-                out.sse = .{ .stream = &stream, .metadata = &encoder };
-                try api_response.writeSseRole(a, &stream, &encoder);
-            }
-            const c = try out.consumeWith(&job, immediateEos);
+            const replay = try replayWire(&out, &job, streaming);
+            const c = replay.result;
+            const bytes = replay.bytes;
+            defer a.free(bytes);
             try std.testing.expectEqualStrings("thinking</function>\n</tool_call>", out.reasoning.items);
             try std.testing.expectEqual(0, c.tool_calls);
             try std.testing.expectEqual(0, c.text.len);
@@ -1573,16 +1597,6 @@ test "Qwen4 unclosed thought reports an empty retry on every wire format" {
             try std.testing.expectEqual(2, ids[2]);
             try std.testing.expectEqual(2, c.loop.?.closed_thinking.?.at_token);
             try std.testing.expectEqual(3, c.loop.?.stopped.?.at_token);
-            if (streaming) {
-                try api_response.writeSseFinish(a, &stream, &encoder, api_response.finishReason(c), c, true);
-                try api_response.writeSseDone(&stream, &encoder);
-                try stream.end();
-            } else {
-                const body = try api_response.buildJsonOutput(a, &params, c, .{ .content = c.text, .reasoning_content = out.reasoning.items });
-                defer a.free(body);
-                try wire.writer.writeAll(body);
-            }
-            const bytes = wire.written();
             try std.testing.expectEqual(1, std.mem.count(u8, bytes, "\"peregrine_seed\":\"18446744073709551615\""));
             if (ep == .messages) try std.testing.expect(std.mem.indexOf(u8, bytes, "thinking</function>") == null);
             try std.testing.expect(std.mem.indexOf(u8, bytes, "\"reason\":\"unclosed_thought\"") != null);
@@ -1598,6 +1612,89 @@ test "Qwen4 unclosed thought reports an empty retry on every wire format" {
                 try std.testing.expect(std.mem.indexOf(u8, bytes, "\"status\":\"incomplete\"") != null);
                 try std.testing.expect(std.mem.indexOf(u8, bytes, "response.completed") == null);
                 if (streaming) try std.testing.expect(std.mem.indexOf(u8, bytes, "event: response.incomplete") != null);
+            }
+        }
+    }
+}
+
+test "Qwen4 client stop before the first text keeps the requested finish reason" {
+    const a = std.testing.allocator;
+    const engine = try a.create(batch.Engine);
+    defer a.destroy(engine);
+    engine.* = batch.Engine.init(std.testing.io, a, undefined, undefined, undefined, 0, 1);
+    var tok: Tokenizer = undefined;
+    var pieces = [_][]const u8{ "STOP", "STOP inside one token", "ST", "OP" };
+    tok.id_to_token = &pieces;
+    tok.special_tokens = &.{};
+    for ([_]api_request.Endpoint{ .chat, .messages }) |ep| {
+        for ([_]bool{ false, true }) |streaming| {
+            for ([_][]const u32{ &.{0}, &.{1}, &.{ 2, 3 } }) |input| {
+                var ids: [2]u32 = undefined;
+                @memcpy(ids[0..input.len], input);
+                var job = replayJob(engine, &.{0}, &ids, input.len);
+                job.stop_tokens = &.{&.{0}};
+                var out = replayOutput(&tok, &job, ep);
+                defer out.deinit();
+                out.thinking = false;
+                out.reader = .{ .tools = false, .state = .content };
+                out.stop = &.{"STOP"};
+                const replay = try replayWire(&out, &job, streaming);
+                defer a.free(replay.bytes);
+                try std.testing.expectEqualStrings("", replay.result.text);
+                try std.testing.expectEqualStrings("STOP", replay.result.stop_sequence.?);
+                try std.testing.expect(!replay.result.hit_max);
+                try std.testing.expect(replay.result.loop == null);
+                const want = if (ep == .chat) "\"finish_reason\":\"stop\"" else "\"stop_reason\":\"stop_sequence\"";
+                try std.testing.expect(std.mem.indexOf(u8, replay.bytes, want) != null);
+                if (ep == .messages) try std.testing.expect(std.mem.indexOf(u8, replay.bytes, "\"stop_sequence\":\"STOP\"") != null);
+                try std.testing.expect(std.mem.indexOf(u8, replay.bytes, "peregrine_loop") == null);
+            }
+        }
+    }
+}
+
+test "Qwen4 complete tool call survives a loop only in trailing reasoning" {
+    const a = std.testing.allocator;
+    const engine = try a.create(batch.Engine);
+    defer a.destroy(engine);
+    engine.* = batch.Engine.init(std.testing.io, a, undefined, undefined, undefined, 0, 1);
+    var tok: Tokenizer = undefined;
+    var pieces = [_][]const u8{ " again", "<tool_call>", "<function=f></function>", "</tool_call>", "</think>" };
+    var specials = [_]@TypeOf(tok.special_tokens[0]){.{ .content = "</think>", .id = 4 }};
+    tok.id_to_token = &pieces;
+    tok.special_tokens = &specials;
+    for ([_]bool{ false, true }) |streaming| {
+        for ([_]Reader.State{ .reasoning, .content, .call }) |state| {
+            var ids = [_]u32{0} ** 512;
+            ids[0..3].* = .{ 1, 2, 3 };
+            ids[3] = switch (state) {
+                .reasoning => 0,
+                .content => 4,
+                .call => 1,
+            };
+            var job = replayJob(engine, &.{2}, &ids, ids.len);
+            var out = replayOutput(&tok, &job, .responses);
+            defer out.deinit();
+            const replay = try replayWire(&out, &job, streaming);
+            defer a.free(replay.bytes);
+            const c = replay.result;
+            try std.testing.expectEqual(state, out.reader.state);
+            try std.testing.expectEqual(1, c.tool_calls);
+            try std.testing.expect(c.loop.?.closed_thinking == null);
+            try std.testing.expectEqual(.repetition, c.loop.?.stopped.?.reason);
+            try std.testing.expectEqual(@as(usize, if (state == .reasoning) 259 else 388), c.completion_tokens);
+            try std.testing.expect(std.mem.indexOf(u8, replay.bytes, "\"type\":\"function_call\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, replay.bytes, "\"reason\":\"repetition\"") != null);
+            const complete = state == .reasoning;
+            if (streaming) {
+                const event = if (complete) "event: response.completed" else "event: response.incomplete";
+                try std.testing.expect(std.mem.indexOf(u8, replay.bytes, event) != null);
+            } else {
+                const json = try std.json.parseFromSlice(std.json.Value, a, replay.bytes, .{});
+                defer json.deinit();
+                const response = json.value.object;
+                try std.testing.expectEqualStrings(if (complete) "completed" else "incomplete", response.get("status").?.string);
+                try std.testing.expectEqual(complete, response.get("incomplete_details").? == .null);
             }
         }
     }
@@ -1629,7 +1726,7 @@ test "Qwen4 unclosed thought respects stops, the output cap, guard opt-out and c
         cap: usize = 16,
         guard: bool = true,
         stop: []const u8 = "STOP",
-        want: enum { empty, length, tool, text, recovered } = .empty,
+        want: enum { empty, length, tool, text, stopped, recovered } = .empty,
     };
     for ([_]Case{
         .{ .ids = &.{0}, .cap = 3, .want = .recovered },
@@ -1638,7 +1735,7 @@ test "Qwen4 unclosed thought respects stops, the output cap, guard opt-out and c
         .{ .ids = &.{0}, .cap = 2 },
         .{ .ids = &.{0}, .cap = 1, .want = .length },
         .{ .ids = &.{0}, .guard = false },
-        .{ .ids = &.{ 0, 6 } },
+        .{ .ids = &.{ 0, 6 }, .want = .stopped },
         .{ .ids = &.{ 0, 1, 2 } },
         .{ .ids = &.{ 0, 1, 4 } },
         .{ .ids = &.{ 0, 4, 5 }, .want = .tool },
@@ -1664,6 +1761,7 @@ test "Qwen4 unclosed thought respects stops, the output cap, guard opt-out and c
             try std.testing.expectEqual(case.ids.len, c.completion_tokens);
             try std.testing.expect(c.loop == null or c.loop.?.closed_thinking == null);
             try std.testing.expectEqual(case.want == .empty, c.noAnswer());
+            try std.testing.expectEqual(case.want == .stopped, c.stop_sequence != null);
             try std.testing.expectEqual(case.want == .length, c.hit_max);
             try std.testing.expectEqual(@as(usize, @intFromBool(case.want == .tool)), c.tool_calls);
             try std.testing.expectEqualStrings(if (case.want == .text) "42" else "", qwen4_chat.trim(c.text));
