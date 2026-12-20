@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Check Qwen4 generation controls on an idle test server with at least a 512-token cap."""
+import argparse
+import http.client
+import json
+
+CHAT, RESPONSES, MESSAGES = "/v1/chat/completions", "/v1/responses", "/v1/messages"
+ENDPOINTS = (CHAT, RESPONSES, MESSAGES)
+
+
+def request(path, prompt, limit, stream=False, status=200, **options):
+    body = dict(stream=stream, **options)
+    if path == RESPONSES:
+        body.update(input=prompt, max_output_tokens=limit)
+    else:
+        body.update(messages=[dict(role="user", content=prompt)], max_tokens=limit)
+    if path == CHAT and stream:
+        body["stream_options"] = dict(include_usage=True)
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
+    try:
+        conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        res = conn.getresponse()
+        raw = res.read()
+        assert res.status == status, (path, res.status, raw[:200])
+        if status != 200:
+            assert json.loads(raw)["error"]
+            return
+        if stream:
+            events = [json.loads(line[6:]) for line in raw.splitlines()
+                      if line.startswith(b"data: ") and line != b"data: [DONE]"]
+            if path == CHAT:
+                assert raw.rstrip().endswith(b"data: [DONE]")
+                reply, = [e for e in events if e["choices"] and e["choices"][0]["finish_reason"]]
+                text = "".join(c["delta"].get("content") or "" for e in events for c in e["choices"])
+                count = events[-1]["usage"]["completion_tokens"]
+            elif path == MESSAGES:
+                assert events[-1]["type"] == "message_stop"
+                reply, = [e for e in events if e["type"] == "message_delta"]
+                text = "".join(e["delta"].get("text", "") for e in events if e["type"] == "content_block_delta")
+                count = reply["usage"]["output_tokens"]
+            else:
+                reply = events[-1]["response"]
+                assert events[-1]["type"] == "response." + reply["status"]
+                text = "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
+                count = reply["usage"]["output_tokens"]
+        else:
+            reply = json.loads(raw)
+            if path == CHAT:
+                text = reply["choices"][0]["message"]["content"]
+                count = reply["usage"]["completion_tokens"]
+            else:
+                blocks = reply["content"] if path == MESSAGES else [
+                    b for item in reply["output"] if item["type"] == "message" for b in item["content"]]
+                text = "".join(b["text"] for b in blocks if b["type"] in ("text", "output_text"))
+                count = reply["usage"]["output_tokens"]
+        loop = reply.get("peregrine_loop")
+        if loop is None:
+            assert b'"peregrine_loop":' not in raw
+        if path == RESPONSES and loop and loop["stopped"]:
+            assert reply["status"] == "incomplete" and reply["incomplete_details"]["reason"] == "repetition"
+        return text, count, loop
+    finally:
+        conn.close()
+
+
+def loops():
+    prompt = ("Repeat the word banana separated by one space exactly 1000 times, all on one line. "
+              "No counts or introduction, just the same word over and over.")
+    for path in ENDPOINTS:
+        full, n, loop = request(path, prompt, 512, repetition_guard=False)
+        assert n == 512 and loop is None
+        guarded = request(path, prompt, 512)
+        assert guarded == request(path, prompt, 512, stream=True)
+        text, count, report = guarded
+        assert 384 <= count < n and text and full.startswith(text)
+        assert report == dict(closed_thinking=None, stopped=dict(at_token=count, period=1))
+        plain = request(path, prompt, 32)
+        assert plain == request(path, prompt, 32, stream=True, repetition_guard=False)
+        assert plain[2] is None
+        print("PASS", path, "JSON, stream, loop at", count, "and explicit opt-out")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, required=True)
+    PORT = parser.parse_args().port
+    loops()

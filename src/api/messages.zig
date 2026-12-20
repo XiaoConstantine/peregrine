@@ -88,7 +88,7 @@ pub fn json(gpa: std.mem.Allocator, c: chat.Completion, assistant: chat.Assistan
     result.stop_reason = reason(c, assistant.tool_call != null or assistant.tool_calls.len > 0);
     if (result.stop_reason == .stop_sequence) result.stop_sequence = c.stop_sequence;
     result.usage.output_tokens = c.completion_tokens;
-    return std.json.Stringify.valueAlloc(gpa, result, .{});
+    return std.json.Stringify.valueAlloc(gpa, events.Final(Message){ .payload = result, .loop = c.loop }, .{});
 }
 
 fn emit(self: *Messages, kind: String, fields: anytype) !void {
@@ -142,10 +142,13 @@ pub fn tool(self: *Messages, call: chat.ToolCall) !void {
 pub fn end(self: *Messages, c: chat.Completion) !void {
     if (self.text_open) try self.stopBlock();
     const stop = reason(c, self.has_calls);
-    try self.emit("message_delta", .{
-        .delta = .{ .stop_reason = stop, .stop_sequence = if (stop == .stop_sequence) c.stop_sequence else null },
-        .usage = .{ .output_tokens = c.completion_tokens },
-    });
+    const finish = .{ .stop_reason = stop, .stop_sequence = if (stop == .stop_sequence) c.stop_sequence else null };
+    const usage = .{ .output_tokens = c.completion_tokens };
+    if (c.loop) |loop| {
+        try self.emit("message_delta", .{ .delta = finish, .usage = usage, .peregrine_loop = loop });
+    } else {
+        try self.emit("message_delta", .{ .delta = finish, .usage = usage });
+    }
     try self.emit("message_stop", .{});
 }
 

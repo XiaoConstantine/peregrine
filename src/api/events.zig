@@ -3,8 +3,30 @@
 const std = @import("std");
 const time = @import("../runtime/time.zig");
 const utf8_prefix = @import("../utf8_prefix.zig");
+const LoopReport = @import("../server/repetition.zig").Report;
 
 var serial = std.atomic.Value(u64).init(0);
+
+/// Preserve the protocol's existing null fields and add the extension only
+/// to an affected reply. Ordinary JSON and event payloads stay unchanged.
+pub fn Final(comptime T: type) type {
+    return struct {
+        payload: T,
+        loop: ?LoopReport,
+
+        pub fn jsonStringify(self: @This(), j: *std.json.Stringify) !void {
+            const loop = self.loop orelse return j.write(self.payload);
+            try j.beginObject();
+            inline for (std.meta.fields(T)) |field| {
+                try j.objectField(field.name);
+                try j.write(@field(self.payload, field.name));
+            }
+            try j.objectField("peregrine_loop");
+            try j.write(loop);
+            try j.endObject();
+        }
+    };
+}
 
 /// Only use with a value already validated or encoded by std.json.
 pub const Json = struct {

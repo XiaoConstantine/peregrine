@@ -100,6 +100,12 @@ At batch limits above eight, concurrent requests use ordinary batching.
 See [Qwen4 speculative decoding](qwen4-speculation.md) for the
 pinned draft, validation commands and limits.
 
+## Repeated output
+
+If Qwen4 repeats a thought, the server closes it once and gives the model
+the rest of its budget to answer. See [repeated output](agent-apis.md#repeated-output)
+for detection limits, response fields and the per-request opt-out.
+
 ## Checks
 
 From another terminal, run `./scripts/check-server` to check the chat page,
@@ -111,6 +117,10 @@ use `--wide` for disconnects during a burst or `--burst "$MODEL"` to time
 128 simultaneous streaming requests against native M5 Ultra references.
 See [the replay and memory checks](qwen4-m5-ultra.md) before raising
 concurrency on long prompts.
+
+On an idle test server with at least 512 output tokens, run
+`./scripts/check-qwen4-generation --port PORT` to check all three APIs
+with and without the repetition guard.
 
 To check Qwen4 against mlx-lm on your GPU, generate cases there with mlx
 0.32.5 and mlx-lm 9e1accb, then run the parity test. Native kernels round

@@ -22,6 +22,7 @@ const api_request = @import("../api/request.zig");
 const api_response = @import("../api/response.zig");
 const errors = @import("errors.zig");
 const generation_limits = @import("generation_limits.zig");
+const repetition = @import("repetition.zig");
 const stop_sequences = @import("../stop_sequences.zig");
 const qwen4_chat = @import("../qwen4_chat.zig");
 const systemone = @import("../systemone.zig");
@@ -729,6 +730,11 @@ const Output = struct {
     endpoint: api_request.Endpoint = .chat,
     single_tool: bool = false,
     thinking: bool = false,
+    prompt: []const u32,
+    detector: ?repetition.Detector,
+    block_start: usize = 0,
+    hit: ?repetition.Hit = null,
+    loop: ?repetition.Report = null,
     sse: ?struct { stream: *http.BodyWriter, metadata: *api_response.Stream } = null,
     pending: std.ArrayList(u8) = .empty,
     consumed: usize = 0,
@@ -757,25 +763,92 @@ const Output = struct {
     fn emit(context: *anyopaque, generated: []const u32) anyerror!void {
         const self: *Output = @ptrCast(@alignCast(context));
         if (self.stop_seen) return;
-        const decoded = try self.tok.decode(self.gpa, generated[self.consumed..]);
-        defer self.gpa.free(decoded);
-        self.consumed = generated.len;
-        try self.pending.appendSlice(self.gpa, decoded);
+        // consume() delivers every new ID in order, including when a whole
+        // speculative block becomes available at once.
+        const id = generated[generated.len - 1];
+        if (id >= self.tok.id_to_token.len) return error.InvalidTokenId;
+        self.consumed += 1;
+        try self.pending.appendSlice(self.gpa, self.tok.id_to_token[id]);
+        const previous = self.reader.state;
         const d = stop_sequences.streamEmitDecision(self.pending.items, self.stop);
         self.stop_seen = d.stop_seen;
-        if (d.emit_len == 0) return;
-        var piece: Reader.Out = .{};
-        defer piece.deinit(self.gpa);
-        try self.reader.feed(self.gpa, self.pending.items[0..d.emit_len], &piece);
-        self.fed += d.emit_len;
-        std.mem.copyForwards(u8, self.pending.items, self.pending.items[d.emit_len..]);
-        self.pending.items.len -= d.emit_len;
-        try self.publish(&piece);
+        if (d.emit_len != 0) {
+            var piece: Reader.Out = .{};
+            defer piece.deinit(self.gpa);
+            try self.reader.feed(self.gpa, self.pending.items[0..d.emit_len], &piece);
+            self.fed += d.emit_len;
+            std.mem.copyForwards(u8, self.pending.items, self.pending.items[d.emit_len..]);
+            self.pending.items.len -= d.emit_len;
+            try self.publish(&piece);
+        }
+        const guard = if (self.detector) |*guard| guard else return;
+        if (self.stop_seen) return;
+        if (previous != self.reader.state) {
+            self.block_start = generated.len;
+            guard.* = .{};
+            return;
+        }
+        // A token can carry only the first bytes of a character. Wait for
+        // the next complete character before ending a block or inserting text.
+        if (self.pending.items.len != 0 and !std.unicode.utf8ValidateSlice(self.pending.items)) return;
+        const text = switch (self.reader.state) {
+            .reasoning => self.reasoning.items,
+            .content => self.content.items,
+            .call => self.reader.call.items,
+        };
+        if (guard.check(generated[self.block_start..], self.reader.state == .reasoning, text, self.prompt)) |p|
+            self.hit = .{ .period = p, .at_token = self.consumed };
     }
 
     fn stopped(context: *anyopaque) bool {
         const self: *Output = @ptrCast(@alignCast(context));
-        return self.stop_seen;
+        return self.stop_seen or self.hit != null;
+    }
+
+    fn consume(self: *Output, job: *batch.Request) !api_response.Completion {
+        const n = try job.consume(self.sink());
+        if (self.hit) |hit| {
+            self.loop = .{};
+            // Stop on a visible loop. A reasoning loop gets one chance to
+            // answer, with room for both the closing marker and an answer.
+            if (self.reader.state == .reasoning and n + 1 < job.out.len) {
+                try self.closeThought(job, n, hit);
+            }
+            if (self.hit) |stop| self.loop.?.stopped = stop;
+        }
+        return self.finish(job.out[0..self.consumed], job.ids.len, @intCast(job.out.len), job.stop_tokens);
+    }
+
+    fn closeThought(self: *Output, job: *batch.Request, n: usize, hit: repetition.Hit) !void {
+        // The reader may be behind an in-flight decode or a partially
+        // consumed speculative round. consume stopped and retired that job.
+        // Resume from exactly the accepted IDs, never the worker's lookahead.
+        const marker = try self.tok.encode(self.gpa, "</think>");
+        defer self.gpa.free(marker);
+        if (marker.len != 1) return;
+        job.out[n] = marker[0];
+        self.hit = null;
+        self.loop.?.closed_thinking = hit;
+        try emit(self, job.out[0 .. n + 1]);
+        if (self.stop_seen) return;
+        self.block_start = 0;
+        self.detector = .{};
+        const ids = try std.mem.concat(self.gpa, u32, &.{ job.ids, job.out[0 .. n + 1] });
+        defer self.gpa.free(ids);
+        var rest: batch.Request = .{
+            .engine = job.engine,
+            .socket = job.socket,
+            .ids = ids,
+            .original_prompt_len = job.ids.len,
+            .out = job.out[n + 1 ..],
+            .stop_tokens = job.stop_tokens,
+        };
+        _ = try rest.submit();
+        defer {
+            rest.close();
+            job.includeContinuation(&rest);
+        }
+        _ = try rest.consume(self.sink());
     }
 
     /// Reads the rest of the output, cut at a stop sequence, and closes it.
@@ -788,14 +861,15 @@ const Output = struct {
         try self.reader.feed(self.gpa, cut.text[@min(self.fed, cut.text.len)..], &piece);
         // Preserve chat's mlx-lm behavior. An agent must never execute an
         // unclosed call if the output limit cut through its arguments.
-        if (self.endpoint == .chat or self.reader.state != .call) try self.reader.finish(self.gpa, &piece);
+        if (self.reader.state != .call or (self.endpoint == .chat and self.hit == null)) try self.reader.finish(self.gpa, &piece);
         try self.publish(&piece);
         return .{
             .text = self.content.items,
             .prompt_tokens = prompt_tokens,
             .completion_tokens = generated.len,
             .stop_sequence = cut.sequence,
-            .hit_max = generated.len == max_new and !cut.stopped and !stop_sequences.generatedEndsWith(generated, stop_tokens),
+            .hit_max = self.hit == null and generated.len == max_new and !cut.stopped and !stop_sequences.generatedEndsWith(generated, stop_tokens),
+            .loop = self.loop,
             .tool_calls = self.calls.items.len,
             .cached_tokens = self.cached,
             .cache_write_tokens = self.cache_write_tokens,
@@ -888,6 +962,8 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
         .endpoint = params.endpoint,
         .single_tool = params.tool_mode == .single,
         .thinking = thinking,
+        .prompt = ids,
+        .detector = if (params.repetition_guard) .{} else null,
     };
     defer out.deinit();
 
@@ -899,8 +975,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     defer job.close();
 
     if (!params.stream) {
-        const n = try job.consume(out.sink());
-        const c = try out.finish(gen[0..n], ids.len, max_new, stop_tokens);
+        const c = try out.consume(&job);
         ctx.status.chatUsage(c.prompt_tokens, c.completion_tokens);
         return api_response.respondJsonOutput(gpa, req, params, c, .{
             .content = out.content.items,
@@ -1069,8 +1144,7 @@ fn streamChat(out: *Output, job: *batch.Request, include_usage: bool, status: *S
     const sse = out.sse.?;
     try api_response.writeSseRole(out.gpa, sse.stream, sse.metadata);
     try api_response.flushSse(sse.stream);
-    const n = try job.consume(out.sink());
-    const c = try out.finish(job.out[0..n], job.ids.len, @intCast(job.out.len), job.stop_tokens);
+    const c = try out.consume(job);
     try api_response.writeSseFinish(out.gpa, sse.stream, sse.metadata, api_response.finishReason(c), c, include_usage);
     status.chatUsage(c.prompt_tokens, c.completion_tokens);
 }
@@ -1264,4 +1338,86 @@ test "a decision question answers the same alone and after another" {
         // Billing, the team question's first option.
         try std.testing.expect(after[2] > 0.5);
     }
+}
+
+// Exercise the same reader, cancellation and continuation paths as a slow
+// client consuming a completed worker buffer. Only the reasoning is supplied.
+// The answer must come from the checkpoint, including after a cache boundary.
+test "a looping thought closes once and leaves room for a real Qwen4 answer" {
+    const dir = std.mem.span(std.c.getenv("PEREGRINE_QWEN4_DIR") orelse return error.SkipZigTest);
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var repo = try safetensors.Repository.open(gpa, io, dir);
+    defer repo.deinit();
+    var device = try metal.Device.create();
+    defer device.destroy();
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var weights_ = try weights.Weights.upload(gpa, &device, &queue, &repo);
+    defer weights_.deinit(gpa);
+    var model = try qwen4.Model.init(&device, library, &weights_, &repo, 4096);
+    defer model.deinit();
+    var tok = try Tokenizer.load(gpa, io, dir);
+    defer tok.deinit();
+    const engine = try gpa.create(batch.Engine);
+    defer gpa.destroy(engine);
+    engine.* = batch.Engine.init(io, gpa, &device, &queue, &model, 8192, 1);
+    const worker = try engine.start();
+    defer engine.shutdown(worker);
+
+    const params = try api_request.parseGeneration(gpa,
+        \\{"input":"What is six times seven? Reply with the number only.","reasoning":{"effort":"xhigh"}}
+    , 4096, 4096, .qwen4, .responses);
+    defer params.deinit(gpa);
+    const prompt = try tok.encode(gpa, params.prompt);
+    defer gpa.free(prompt);
+    const stop = try params.encodeStops(gpa, &tok);
+    defer stop_sequences.freeTokenSequences(gpa, stop);
+    var prelude: std.ArrayList(u8) = .empty;
+    defer prelude.deinit(gpa);
+    for (0..200) |i| try prelude.print(gpa, "Calculation {d} also gives 42.\n", .{i});
+    try prelude.appendSlice(gpa, " The result is 42. I should just give the number." ** 42);
+    const thought = try tok.encode(gpa, prelude.items);
+    defer gpa.free(thought);
+    const buffer = try gpa.alloc(u32, thought.len + 64);
+    defer gpa.free(buffer);
+    // Nonperiodic prelude, then an exact cycle. Exercise the boundary
+    // without sending an extra prompt or committing a reasoning snapshot.
+    @memcpy(buffer[0..thought.len], thought);
+    var job: batch.Request = .{
+        .engine = engine,
+        .socket = -1,
+        .ids = prompt,
+        .out = buffer,
+        .stop_tokens = stop,
+        .produced = thought.len,
+        .done = true,
+        .cached = 0,
+    };
+    var out: Output = .{
+        .gpa = gpa,
+        .tok = &tok,
+        .stop = params.stop,
+        .tools = .null,
+        .reader = .{ .tools = false, .state = .reasoning },
+        .prompt = prompt,
+        .thinking = true,
+        .detector = .{},
+        .endpoint = .responses,
+    };
+    defer out.deinit();
+    const c = try out.consume(&job);
+    const loop = c.loop orelse return error.MissingLoop;
+    const hit = loop.closed_thinking orelse return error.MissingRecovery;
+    try std.testing.expectEqual(null, loop.stopped);
+    try std.testing.expect(hit.at_token > 2048 and hit.at_token < job.produced);
+    try std.testing.expectEqual(hit.at_token, c.reasoning_tokens);
+    try std.testing.expect(c.completion_tokens > hit.at_token + 1 and !c.hit_max);
+    try std.testing.expectEqualStrings("42", std.mem.trim(u8, c.text, " \r\n\t"));
+    const snapshot = engine.snapshot();
+    try std.testing.expectEqual(0, snapshot.cache.cached_tokens);
+    try std.testing.expectEqual(0, snapshot.stats.hits + snapshot.stats.misses);
+    std.debug.print("Qwen4 recovered at {d} reasoning tokens, answer {s}\n", .{ hit.at_token, c.text });
 }

@@ -3,6 +3,7 @@
 test {
     _ = @import("server/status.zig");
     _ = @import("server/generation_limits.zig");
+    _ = @import("server/repetition.zig");
     _ = @import("server/web.zig");
     _ = @import("api/request.zig");
     _ = @import("api/response.zig");

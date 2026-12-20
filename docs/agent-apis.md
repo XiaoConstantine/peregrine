@@ -92,6 +92,27 @@ Both counters use the generation template. They never start a generation
 or populate the prefix cache. The dashboard and `/status` include all three
 generation protocols in the chat totals.
 
+## Repeated output
+
+Qwen4 and yev3 watch for exact cycles within a single reasoning, text or tool
+block. A reasoning loop closes the thought once and lets the model answer
+within the remaining token budget. A visible loop, a looping tool call or a
+loop with no room to recover ends generation. The server discards an unfinished
+call. It cannot retract text already streamed.
+
+Only affected replies include `peregrine_loop`. Its `closed_thinking` and
+`stopped` fields are each null or an object with `at_token` (the output token
+count at detection) and `period` (tokens per repeat). Look at the top level
+in JSON. For a stream, look in the Chat finish chunk, the final Responses
+event's `response`, or the Messages `message_delta`. Responses reports
+`incomplete_details.reason` as `repetition` when the guard stops generation.
+
+The guard looks for periods up to 1,024 tokens over at least 256 reasoning
+tokens or 384 visible tokens. It allows verbatim copies, fenced code and
+common table and list formats. Set `"repetition_guard": false` when you
+deliberately want long repeated output. This heuristic can miss paraphrases
+and loops inside structured text.
+
 ## Replay tool calls
 
 **Responses** accepts flat function definitions in `tools`. Append all

@@ -341,7 +341,7 @@ fn messages(h: *History, src: Object, root: *Object, count: bool) !void {
 pub fn normalize(a: Allocator, endpoint: Endpoint, src: Object) !Object {
     if (endpoint == .chat) return src;
     var root: Object = .empty;
-    for ([_][]const u8{ "model", "stream", "temperature", "top_p", "top_logprobs", "metadata" }) |name| {
+    for ([_][]const u8{ "model", "stream", "temperature", "top_p", "top_logprobs", "metadata", "repetition_guard" }) |name| {
         if (src.get(name)) |v| try root.put(a, name, v);
     }
     if (get(src, "tools") != .null) try root.put(a, "tools", try tools(a, get(src, "tools"), endpoint.anthropic()));

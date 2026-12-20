@@ -201,12 +201,12 @@ pub fn tool(self: *Responses, call: chat.ToolCall) !void {
     try self.done(item);
 }
 
-fn finish(self: *Responses, c: chat.Completion) !Response {
-    const status: Status = if (c.hit_max) .incomplete else .completed;
+fn finish(self: *Responses, c: chat.Completion) !events.Final(Response) {
+    const status: Status = if (c.hit_max or c.loopStopped()) .incomplete else .completed;
     try self.close(status);
     var result = self.envelope();
     result.status = status;
-    if (c.hit_max) result.incomplete_details = .{ .reason = "max_output_tokens" };
+    if (status == .incomplete) result.incomplete_details = .{ .reason = if (c.loopStopped()) "repetition" else "max_output_tokens" };
     result.usage = .{
         .input_tokens = c.prompt_tokens,
         .input_tokens_details = .{ .cached_tokens = c.cached_tokens, .cache_write_tokens = c.cache_write_tokens },
@@ -214,12 +214,12 @@ fn finish(self: *Responses, c: chat.Completion) !Response {
         .output_tokens_details = .{ .reasoning_tokens = c.reasoning_tokens },
         .total_tokens = c.prompt_tokens + c.completion_tokens,
     };
-    return result;
+    return .{ .payload = result, .loop = c.loop };
 }
 
 pub fn end(self: *Responses, c: chat.Completion) !void {
     const result = try self.finish(c);
-    try self.emit(if (c.hit_max) "response.incomplete" else "response.completed", .{ .response = result });
+    try self.emit(if (result.payload.status == .incomplete) "response.incomplete" else "response.completed", .{ .response = result });
 }
 
 pub fn json(gpa: std.mem.Allocator, options: Options, c: chat.Completion, assistant: chat.AssistantOutput) ![]u8 {
@@ -297,4 +297,30 @@ test "Responses marks token limits incomplete and replaces a truncated UTF-8 suf
     const item = o.get("output").?.array.items[0].object;
     try std.testing.expectEqualStrings("incomplete", item.get("status").?.string);
     try std.testing.expectEqualStrings("hi \u{fffd}", item.get("content").?.array.items[0].object.get("text").?.string);
+}
+
+test "Responses distinguishes a recovered thought, an interrupted answer and a normal reply" {
+    const gpa = std.testing.allocator;
+    var c = chat.Completion{ .text = "answer", .prompt_tokens = 5, .completion_tokens = 750, .reasoning_tokens = 256, .hit_max = false };
+    for (0..3) |phase| {
+        if (phase == 1) c.loop = .{ .closed_thinking = .{ .period = 4, .at_token = 256 } };
+        if (phase == 2) c.loop.?.stopped = .{ .period = 7, .at_token = 750 };
+        const body = try json(gpa, .{}, c, .{ .content = c.text, .reasoning_content = "plan" });
+        defer gpa.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
+        defer parsed.deinit();
+        const response = parsed.value.object;
+        try std.testing.expectEqualStrings(if (phase == 2) "incomplete" else "completed", response.get("status").?.string);
+        try std.testing.expectEqual(phase != 0, response.contains("peregrine_loop"));
+        if (phase == 0) continue;
+        const report = response.get("peregrine_loop").?.object;
+        try std.testing.expectEqual(256, report.get("closed_thinking").?.object.get("at_token").?.integer);
+        if (phase == 1) {
+            try std.testing.expect(report.get("stopped").? == .null);
+            try std.testing.expect(response.get("incomplete_details").? == .null);
+        } else {
+            try std.testing.expectEqual(7, report.get("stopped").?.object.get("period").?.integer);
+            try std.testing.expectEqualStrings("repetition", response.get("incomplete_details").?.object.get("reason").?.string);
+        }
+    }
 }

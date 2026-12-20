@@ -202,19 +202,22 @@ pub const Sequence = struct {
         if (ids.len == 0) return error.EmptyInput;
         if (ids[ids.len - 1] >= inventory.vocab) return error.InvalidToken;
         const need = std.math.cast(u32, ids.len + max_new) orelse return error.SequenceTooLong;
-        const ram = cache.lookup(ids);
+        // Replaying a closed thought may restore the original prompt, but
+        // must never save the model's private reasoning as a prompt prefix.
+        const prompt = if (@TypeOf(progress) == Admission) ids[0 .. progress.job.original_prompt_len orelse ids.len] else ids;
+        const ram = cache.lookup(prompt);
         const ram_pos = if (ram) |snap| snap.pos else 0;
         if (need > inventory.max_context_tokens) return error.ContextTooLarge;
         // A new session may get only a share of the RAM cache. Cover
         // the gap between its actual tail and the last reusable chunk.
-        const plan = cache.plan(ids, ram_pos);
-        const boundary = if (cache.disk) |disk| disk.boundary(ids.len, @max(ram_pos, plan.tail)) else 0;
+        const plan = if (prompt.len == ids.len) cache.plan(prompt, ram_pos) else PrefixCache.Plan{};
+        const boundary = if (cache.disk) |disk| disk.boundary(prompt.len, @max(ram_pos, plan.tail)) else 0;
         // Leave room for growth without allocating the full 1M KV at the first
         // turn that crosses a small host budget on a 1M server.
         const capacity = if (boundary == 0) need else @min(cache.disk.?.context, std.math.ceilPowerOfTwoAssert(u32, need));
         if (capacity < need) return error.ContextTooLarge;
         const idle = if (@TypeOf(progress) == void) 1 else progress.idleSlots();
-        const restored = if (cache.disk) |disk| try disk.acquire(model, device, ids, capacity, ram_pos, idle, progress) else null;
+        const restored = if (cache.disk) |disk| try disk.acquire(model, device, prompt, capacity, ram_pos, idle, progress) else null;
         var state = if (restored) |r| r.state else try model.initState(device, capacity);
         var original = if (restored) |r| r.original else null;
         errdefer |err| {
@@ -541,6 +544,8 @@ pub const Request = struct {
     engine: *Engine,
     socket: std.posix.fd_t,
     ids: []const u32,
+    /// Set only for an internal continuation of a request already counted.
+    original_prompt_len: ?usize = null,
     out: []u32,
     stop_tokens: []const []const u32,
     /// Answers a decision instead of generating into `out`, which is empty.
@@ -650,12 +655,27 @@ pub const Request = struct {
         if (self.decision == null) {
             self.peak_batch = 1;
             e.view.active_streams += 1;
+        }
+        if (self.decision == null and self.original_prompt_len == null) {
             const stats = &e.view.stats;
             if (cached != 0) stats.hits += 1 else stats.misses += 1;
             stats.hit_tokens += cached;
             stats.computed_tokens += self.ids.len - cached;
         }
         self.changed.signal(e.io);
+    }
+
+    /// Both jobs have retired. Keep the original TTFT and prompt statistics
+    /// while accounting for the full decode, including the intervention.
+    pub fn includeContinuation(self: *Request, later: *const Request) void {
+        std.debug.assert(self.done and later.done);
+        self.finished_ns = later.finished_ns;
+        self.peak_batch = @max(self.peak_batch, later.peak_batch);
+        self.rounds += later.rounds;
+        self.emitted += later.emitted;
+        self.accepted += later.accepted;
+        self.attempted += later.attempted;
+        self.occupancy = later.occupancy;
     }
 
     fn finish(self: *Request, failure: ?anyerror) void {

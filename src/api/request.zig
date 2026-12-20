@@ -25,6 +25,7 @@ pub const ChatParams = struct {
     stream: bool,
     stream_include_usage: bool,
     thinking_disabled: bool,
+    repetition_guard: bool = true,
     tool_mode: ToolMode = .parallel,
     response_format_validation: response_format.Validation,
     stop: [][]u8,
@@ -97,6 +98,7 @@ pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tok
         .prompt = rendered.text,
         .cache_prefix_prompt = rendered.cache_prefix,
         .max_new_tokens = try requestedChatMaxTokens(&root, default_new_tokens, max_new_tokens),
+        .repetition_guard = if (template == .qwen4) try jsonBoolDefault(&root, "repetition_guard", true) else false,
         .stream = try jsonBool(&root, "stream"),
         .stream_include_usage = try jsonStreamIncludeUsage(&root),
         .thinking_disabled = rendered.thinking_disabled,
@@ -441,9 +443,13 @@ fn requestedChatMaxTokens(root: *const std.json.ObjectMap, default_new_tokens: u
 }
 
 fn jsonBool(root: *const std.json.ObjectMap, field: []const u8) !bool {
-    const value = root.get(field) orelse return false;
+    return jsonBoolDefault(root, field, false);
+}
+
+fn jsonBoolDefault(root: *const std.json.ObjectMap, field: []const u8, default: bool) !bool {
+    const value = root.get(field) orelse return default;
     return switch (value) {
-        .null => false,
+        .null => default,
         .bool => |b| b,
         else => error.InvalidRequestJson,
     };
@@ -477,8 +483,28 @@ test "all generation APIs honor the server default when the client omits its lim
                 const got = try parseGeneration(gpa, if (ep == .responses) input else messages, limit, 4096, t, ep);
                 defer got.deinit(gpa);
                 try std.testing.expectEqual(limit, got.max_new_tokens);
+                try std.testing.expectEqual(t == .qwen4, got.repetition_guard);
             }
         }
+    }
+}
+
+test "Qwen4 guard opt-out works across protocols and validates the flag" {
+    const gpa = std.testing.allocator;
+    for ([_]Endpoint{ .chat, .responses, .messages }) |ep| {
+        const prefix = if (ep == .responses)
+            \\{"input":"hello","repetition_guard":
+        else
+            \\{"messages":[{"role":"user","content":"hello"}],"repetition_guard":
+        ;
+        const body = try std.mem.concat(gpa, u8, &.{ prefix, "false}" });
+        defer gpa.free(body);
+        const got = try parseGeneration(gpa, body, 64, 64, .qwen4, ep);
+        defer got.deinit(gpa);
+        try std.testing.expect(!got.repetition_guard);
+        const bad = try std.mem.concat(gpa, u8, &.{ prefix, "1}" });
+        defer gpa.free(bad);
+        try std.testing.expectError(error.InvalidRequestJson, parseGeneration(gpa, bad, 64, 64, .qwen4, ep));
     }
 }
 
