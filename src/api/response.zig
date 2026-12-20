@@ -145,12 +145,12 @@ pub const Completion = struct {
     /// Set only if the detector stopped generation inside the thought.
     stopped_in_reasoning: bool = false,
     sample_seed: ?u64 = null,
-    tool_loop_turns: u32 = 0,
+    tool_loop: ?@import("tool_loop.zig").Report = null,
 
     pub fn report(self: Completion) events.Report {
         return .{
             .loop = self.loop,
-            .tool_loop = if (self.tool_loop_turns != 0) .{ .identical_turns = self.tool_loop_turns } else null,
+            .tool_loop = self.tool_loop,
             .seed = self.sample_seed,
         };
     }

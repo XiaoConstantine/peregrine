@@ -21,7 +21,9 @@ pub const Prompt = struct {
     /// The request's tools as JSON when the prompt offers them, for typing
     /// the arguments of the calls the model writes.
     tools: ?[]u8 = null,
-    tool_loop_turns: u32 = 0,
+    tool_loop: ?tool_loop.Report = null,
+    /// Whole rendered messages excluded from inference but counted in usage.
+    collapsed: []u8 = &.{},
 };
 
 /// The rendered prompt for a chat request. Without enable_thinking or
@@ -56,10 +58,12 @@ pub fn renderWithToolGuard(gpa: std.mem.Allocator, root: *const std.json.ObjectM
     if (input.len == 0) return error.EmptyMessages;
     const messages = try orderToolResults(gpa, input);
     defer gpa.free(messages);
-    const repeats = try tool_loop.repeatedTurns(gpa, messages, threshold);
+    const plan = try tool_loop.plan(gpa, messages, threshold);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
+    var collapsed: std.ArrayList(u8) = .empty;
+    errdefer collapsed.deinit(gpa);
     var tools_json: ?[]u8 = null;
     errdefer if (tools_json) |t| gpa.free(t);
     try out.print(gpa, "<|im_start|>system\nReasoning effort is set to {s}.", .{@tagName(effort)});
@@ -100,30 +104,41 @@ pub fn renderWithToolGuard(gpa: std.mem.Allocator, root: *const std.json.ObjectM
     };
     var content_len: usize = 0;
     for (messages, 0..) |message, i| {
+        // Render and validate every message exactly once. Both the removed
+        // suffix and the generation prompt start at an im_start token.
+        const dest = if (i < plan.omit_from) &out else &collapsed;
         const obj = switch (message) {
             .object => |o| o,
             else => return error.MalformedChatRequest,
         };
         const role = try qwen_chat.chatMessageRole(&obj);
         if (std.mem.eql(u8, role, "assistant")) {
-            content_len += try appendAssistant(gpa, &out, &obj, effort, preserve or i >= last_user);
+            content_len += try appendAssistant(gpa, dest, &obj, effort, preserve or i >= last_user);
             continue;
         }
         const tool = std.mem.eql(u8, role, "tool");
         const name = if (std.mem.eql(u8, role, "developer")) "system" else role;
         if (!tool and !std.mem.eql(u8, name, "system") and !std.mem.eql(u8, name, "user")) return error.UnsupportedMessageRole;
-        try out.print(gpa, "<|im_start|>{s}\n", .{name});
+        try dest.print(gpa, "<|im_start|>{s}\n", .{name});
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(gpa);
         const content = obj.get("content") orelse if (tool) std.json.Value.null else return error.MissingMessageContent;
         if (content != .null or !tool) try joinText(gpa, &text, content);
-        try qwen_escape.appendSafeContent(gpa, &out, text.items);
+        try qwen_escape.appendSafeContent(gpa, dest, text.items);
         content_len += text.items.len;
-        try out.appendSlice(gpa, if (tool) "\n<|im_end|>\n" else "<|im_end|>\n");
+        try dest.appendSlice(gpa, if (tool) "\n<|im_end|>\n" else "<|im_end|>\n");
     }
     if (content_len == 0) return error.EmptyChatContent;
     try out.appendSlice(gpa, if (effort == .off) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>");
-    return .{ .text = try out.toOwnedSlice(gpa), .effort = effort, .tools = tools_json, .tool_loop_turns = repeats };
+    const omitted = try collapsed.toOwnedSlice(gpa);
+    errdefer gpa.free(omitted);
+    return .{
+        .text = try out.toOwnedSlice(gpa),
+        .effort = effort,
+        .tools = tools_json,
+        .tool_loop = plan.report,
+        .collapsed = omitted,
+    };
 }
 
 /// The messages with each run of tool results sorted into the order of the

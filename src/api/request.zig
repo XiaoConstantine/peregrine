@@ -8,6 +8,7 @@ const Tokenizer = @import("../model/tokenizer.zig").Tokenizer;
 const qwen_chat = @import("../qwen_chat.zig");
 const qwen4_chat = @import("../qwen4_chat.zig");
 const Sampling = @import("../model/qwen4/sampling.zig").Options;
+const ToolLoop = @import("tool_loop.zig").Report;
 const response_format = @import("../response_format.zig");
 const stop_sequences = @import("../stop_sequences.zig");
 
@@ -27,7 +28,8 @@ pub const ChatParams = struct {
     stream_include_usage: bool,
     thinking_disabled: bool,
     repetition_guard: bool = true,
-    tool_loop_turns: u32 = 0,
+    tool_loop: ?ToolLoop = null,
+    collapsed: []u8 = &.{},
     sampling: Sampling = .{},
     tool_mode: ToolMode = .parallel,
     response_format_validation: response_format.Validation,
@@ -50,6 +52,7 @@ pub const ChatParams = struct {
         if (self.response_options.tools) |t| gpa.free(t);
         if (self.tools) |t| gpa.free(t);
         if (self.cache_prefix_prompt) |prefix| gpa.free(prefix);
+        gpa.free(self.collapsed);
         gpa.free(self.prompt);
         stop_sequences.free(gpa, self.stop);
     }
@@ -57,8 +60,17 @@ pub const ChatParams = struct {
     pub fn samplerOptions(self: *const ChatParams, base_seed: ?u64) Sampling {
         // Identical prompts must get independent attempts. An explicit
         // request seed can still reproduce one particular intervention.
-        if (self.tool_loop_turns != 0) return self.sampling;
+        if (self.tool_loop != null) return self.sampling;
         return self.sampling.withBaseSeed(base_seed, self.prompt);
+    }
+
+    /// Qwen4 splits out im_start before BPE. The skipped turns start and
+    /// end at those boundaries, so their count adds exactly to the model's.
+    pub fn collapsedTokens(self: *const ChatParams, gpa: std.mem.Allocator, tok: *const Tokenizer) !usize {
+        if (self.collapsed.len == 0) return 0;
+        const ids = try tok.encode(gpa, self.collapsed);
+        defer gpa.free(ids);
+        return ids.len;
     }
 };
 
@@ -108,13 +120,16 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
 
     var tools: ?[]u8 = null;
     errdefer if (tools) |t| gpa.free(t);
-    var repeated: u32 = 0;
+    var tool_loop: ?ToolLoop = null;
+    var collapsed: []u8 = &.{};
+    errdefer gpa.free(collapsed);
     const rendered: qwen_chat.Prompt = switch (template) {
         .qwen35 => try qwen_chat.renderRequestPrompt(gpa, &root),
         .qwen4 => blk: {
             const p = try qwen4_chat.renderWithToolGuard(gpa, &root, if (endpoint.countOnly()) 0 else threshold);
             tools = p.tools;
-            repeated = p.tool_loop_turns;
+            tool_loop = p.tool_loop;
+            collapsed = p.collapsed;
             break :blk .{ .text = p.text, .thinking_disabled = p.effort == .off };
         },
     };
@@ -123,7 +138,7 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
     const options = if (endpoint == .responses) try agent_input.ResponseOptions.init(gpa, parsed.value.object) else agent_input.ResponseOptions{};
     errdefer if (options.tools) |t| gpa.free(t);
     var sampling = try generationOptions(&root, template, defaults.sample_thinking and !rendered.thinking_disabled);
-    if (repeated != 0) {
+    if (tool_loop != null) {
         const seed = sampling.seed;
         sampling = model_preset;
         sampling.seed = seed;
@@ -135,7 +150,8 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
         .cache_prefix_prompt = rendered.cache_prefix,
         .max_new_tokens = try requestedChatMaxTokens(&root, default_new_tokens, max_new_tokens),
         .repetition_guard = if (template == .qwen4) try jsonBoolDefault(&root, "repetition_guard", true) else false,
-        .tool_loop_turns = repeated,
+        .tool_loop = tool_loop,
+        .collapsed = collapsed,
         .sampling = sampling,
         .stream = try jsonBool(&root, "stream"),
         .stream_include_usage = try jsonStreamIncludeUsage(&root),
@@ -851,28 +867,30 @@ test "Qwen4 tool loop samples only the next reply on each API and leaves the pro
     inline for (.{ chat, responses, messages }, .{ Endpoint.chat, Endpoint.responses, Endpoint.messages }) |body, ep| {
         const off = try parseGeneration(a, body ++ "}", 32, 4096, .qwen4, ep);
         defer off.deinit(a);
-        try std.testing.expect(!off.sampling.enabled() and off.tool_loop_turns == 0);
+        try std.testing.expect(!off.sampling.enabled() and off.tool_loop == null);
         const greedy = try parseGenerationWithDefaults(a, body ++ ",\"tool_loop_threshold\":0}", 32, 4096, .qwen4, ep, defaults);
         defer greedy.deinit(a);
-        try std.testing.expect(!greedy.sampling.enabled() and greedy.tool_loop_turns == 0);
+        try std.testing.expect(!greedy.sampling.enabled() and greedy.tool_loop == null);
         const on = try parseGenerationWithDefaults(a, body ++ ",\"temperature\":0,\"do_sample\":false,\"repetition_guard\":false}", 32, 4096, .qwen4, ep, defaults);
         defer on.deinit(a);
         try std.testing.expectEqualStrings(greedy.prompt, on.prompt);
         try std.testing.expect(!on.repetition_guard);
-        try std.testing.expectEqual(2, on.tool_loop_turns);
+        try std.testing.expectEqual(2, on.tool_loop.?.identical_turns);
+        try std.testing.expectEqual(0, on.tool_loop.?.collapsed_turns);
+        try std.testing.expectEqual(0, on.collapsed.len);
         try std.testing.expectEqualDeep(model_preset, on.samplerOptions(42));
         const seeded = try parseGeneration(a, body ++ ",\"tool_loop_threshold\":2,\"seed\":\"18446744073709551615\"}", 32, 4096, .qwen4, ep);
         defer seeded.deinit(a);
         try std.testing.expectEqualStrings(off.prompt, seeded.prompt);
-        try std.testing.expectEqual(2, seeded.tool_loop_turns);
+        try std.testing.expectEqual(2, seeded.tool_loop.?.identical_turns);
         try std.testing.expectEqual(std.math.maxInt(u64), seeded.samplerOptions(42).seed.?);
         const higher = try parseGenerationWithDefaults(a, body ++ ",\"tool_loop_threshold\":3}", 32, 4096, .qwen4, ep, defaults);
         defer higher.deinit(a);
-        try std.testing.expect(!higher.sampling.enabled() and higher.tool_loop_turns == 0);
+        try std.testing.expect(!higher.sampling.enabled() and higher.tool_loop == null);
     }
     const counted = try parseGenerationWithDefaults(a, responses ++ "}", 32, 4096, .qwen4, .response_tokens, defaults);
     defer counted.deinit(a);
-    try std.testing.expectEqual(0, counted.tool_loop_turns);
+    try std.testing.expect(counted.tool_loop == null);
     inline for (.{ "1", "-1", "2.5", "\"3\"", "true", "4294967296" }) |bad| {
         try std.testing.expectError(error.InvalidToolLoopThreshold, parseGeneration(a, chat ++ ",\"tool_loop_threshold\":" ++ bad ++ "}", 32, 4096, .qwen4, .chat));
     }
@@ -910,7 +928,9 @@ test "Qwen4 tool loop compares only complete consecutive turns with matching act
         defer a.free(body);
         const p = try parseQwen4ChatParams(a, body, 32, 4096);
         defer p.deinit(a);
-        try std.testing.expectEqual(case.n, p.tool_loop_turns);
+        try std.testing.expectEqual(case.n, if (p.tool_loop) |loop| loop.identical_turns else 0);
+        // The matching three-turn run has differing visible commentary.
+        try std.testing.expectEqual(0, p.collapsed.len);
     }
     for ([_][2][]const u8{
         .{ "abc", "abc " },
@@ -925,7 +945,7 @@ test "Qwen4 tool loop compares only complete consecutive turns with matching act
         defer a.free(body);
         const p = try parseQwen4ChatParams(a, body, 32, 4096);
         defer p.deinit(a);
-        try std.testing.expectEqual(0, p.tool_loop_turns);
+        try std.testing.expect(p.tool_loop == null);
     }
 }
 
@@ -944,9 +964,78 @@ test "Qwen4 tool loop reports the full suffix even deep in a run" {
     for ([_]u32{ 0, 2, 74, 75 }, [_]u32{ 0, 74, 74, 0 }) |threshold, want| {
         const p = try parseGenerationWithDefaults(a, body.items, 32, 4096, .qwen4, .responses, .{ .tool_loop_threshold = threshold });
         defer p.deinit(a);
-        try std.testing.expectEqual(want, p.tool_loop_turns);
+        try std.testing.expectEqual(want, if (p.tool_loop) |loop| loop.identical_turns else 0);
+        const removed = want -| 2;
+        try std.testing.expectEqual(removed, if (p.tool_loop) |loop| loop.collapsed_turns else 0);
+        try std.testing.expectEqual(74 - removed, std.mem.count(u8, p.prompt, "<function=check>"));
+        try std.testing.expectEqual(removed, std.mem.count(u8, p.collapsed, "<function=check>"));
+        try std.testing.expectEqual(removed, std.mem.count(u8, p.collapsed, "ready"));
         try std.testing.expectEqual(want != 0, p.sampling.stochastic());
     }
+}
+
+test "Qwen4 tool loop keeps complete parallel turns and counts the original input" {
+    const a = std.testing.allocator;
+    const defaults: GenerationDefaults = .{ .tool_loop_threshold = 3, .drop_reasoning_history = true };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.appendSlice(a, "{\"input\":[{\"role\":\"user\",\"content\":\"check\"}");
+    var keep: usize = 0;
+    for (0..5) |i| {
+        // Call IDs change each turn. The two results arrive in reverse order.
+        try buf.print(a,
+            \\,{{"type":"function_call","name":"read","call_id":"a{0d}","arguments":{{"path":"x"}}}},
+            \\{{"type":"function_call","name":"check","call_id":"b{0d}","arguments":{{}}}},
+            \\{{"type":"function_call_output","call_id":"b{0d}","output":"β"}},
+            \\{{"type":"function_call_output","call_id":"a{0d}","output":"🔎"}}
+        , .{i});
+        if (i == 1) keep = buf.items.len;
+    }
+    const two = try std.mem.concat(a, u8, &.{ buf.items[0..keep], "]}" });
+    defer a.free(two);
+    try buf.appendSlice(a, "]}");
+    const input = buf.items;
+    const short = try parseGeneration(a, two, 64, 4096, .qwen4, .responses);
+    defer short.deinit(a);
+    const guarded = try parseGenerationWithDefaults(a, input, 64, 4096, .qwen4, .responses, defaults);
+    defer guarded.deinit(a);
+    const count = try parseGenerationWithDefaults(a, input, 64, 4096, .qwen4, .response_tokens, defaults);
+    defer count.deinit(a);
+    const off = try parseGeneration(a, input, 64, 4096, .qwen4, .responses);
+    defer off.deinit(a);
+    try std.testing.expectEqual(5, guarded.tool_loop.?.identical_turns);
+    try std.testing.expectEqual(3, guarded.tool_loop.?.collapsed_turns);
+    try std.testing.expectEqualStrings(short.prompt, guarded.prompt);
+    try std.testing.expectEqualStrings(off.prompt, count.prompt);
+    try std.testing.expect(count.tool_loop == null and count.collapsed.len == 0);
+    try std.testing.expectEqual(count.prompt.len, guarded.prompt.len + guarded.collapsed.len);
+    const results = "<|im_start|>tool\n🔎\n<|im_end|>\n<|im_start|>tool\nβ\n<|im_end|>\n";
+    try std.testing.expectEqual(2, std.mem.count(u8, guarded.prompt, results));
+    try std.testing.expectEqual(3, std.mem.count(u8, guarded.collapsed, results));
+
+    // A different result splits the run. Even a malformed result in a
+    // would-be omitted turn has to pass the ordinary history validation.
+    inline for (.{ "a1", "a2", "a4" }, .{ 3, 0, 0 }) |id, expected| {
+        const key = "\"call_id\":\"" ++ id ++ "\",\"output\":";
+        const changed = try std.mem.replaceOwned(u8, a, input, key ++ "\"🔎\"", key ++ "\"diff\"");
+        defer a.free(changed);
+        const p = try parseGenerationWithDefaults(a, changed, 64, 4096, .qwen4, .responses, defaults);
+        defer p.deinit(a);
+        try std.testing.expectEqual(expected, if (p.tool_loop) |loop| loop.identical_turns else 0);
+        try std.testing.expectEqual(1, std.mem.count(u8, p.prompt, "diff"));
+        try std.testing.expectEqual(@as(u32, expected) -| 2, std.mem.count(u8, p.collapsed, results));
+    }
+    const bad = try std.mem.replaceOwned(u8, a, input, "\"a4\",\"output\"", "\"unmatched\",\"output\"");
+    defer a.free(bad);
+    try std.testing.expectError(error.UnmatchedToolCall, parseGenerationWithDefaults(a, bad, 64, 4096, .qwen4, .responses, defaults));
+    const dir = std.c.getenv("PEREGRINE_QWEN4_DIR") orelse return;
+    var tok = try Tokenizer.load(a, std.testing.io, std.mem.span(dir));
+    defer tok.deinit();
+    const full_ids = try tok.encode(a, count.prompt);
+    defer a.free(full_ids);
+    const kept_ids = try tok.encode(a, guarded.prompt);
+    defer a.free(kept_ids);
+    try std.testing.expectEqual(full_ids.len, kept_ids.len + try guarded.collapsedTokens(a, &tok));
 }
 
 test "Qwen4 prior reasoning can be omitted without changing current thinking, tools or token counts" {

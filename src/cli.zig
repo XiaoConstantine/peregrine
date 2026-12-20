@@ -45,7 +45,7 @@ pub const serve =
     \\Qwen4 and yev3
     \\  --sample-thinking             Use the model sampling preset for thinking requests (off)
     \\  --drop-reasoning-history      Omit prior reasoning from agent prompts (off)
-    \\  --tool-loop-threshold N       Sample after N identical tool turns (0 off, N >= 2)
+    \\  --tool-loop-threshold N       Keep two copies and sample after N identical tool turns (0 off, N >= 2)
     \\  --loop-log FILE               Save sensitive replies on guard hits to a new file (off)
     \\  --base-seed N                 Derive sampling seeds per prompt (default random)
     \\  --qwen4-max-batch N           Stream limit, 1 to 128 (auto, up to 8)

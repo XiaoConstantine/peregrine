@@ -7,6 +7,15 @@ const Allocator = std.mem.Allocator;
 pub const Report = struct {
     identical_turns: u32,
     action: enum { sample } = .sample,
+    /// Complete turns left out of the model's input, not the retained two.
+    collapsed_turns: u32,
+};
+
+pub const Plan = struct {
+    report: ?Report = null,
+    /// Index of the first assistant message to omit. Never split a group
+    /// of parallel calls and results or alter the client's message array.
+    omit_from: usize = std.math.maxInt(usize),
 };
 
 const Call = struct {
@@ -18,25 +27,37 @@ const Call = struct {
 /// A turn is one assistant message and exactly one result for each call.
 /// Stop at the first different or incomplete turn, including any new user
 /// message. IDs associate results within a turn but change across turns.
-pub fn repeatedTurns(gpa: Allocator, messages: []const Value, threshold: u32) !u32 {
-    if (threshold == 0 or messages.len / 2 < threshold) return 0;
+pub fn plan(gpa: Allocator, messages: []const Value, threshold: u32) !Plan {
+    if (threshold < 2 or messages.len / 2 < threshold) return .{};
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var end = messages.len;
-    const last = try previous(arena.allocator(), messages, &end) orelse return 0;
+    const last = try previous(arena.allocator(), messages, &end) orelse return .{};
+    const commentary = messages[end].object.get("content") orelse .null;
     var count: u32 = 1;
-    while (end > 0) {
+    var copies: u32 = 1;
+    turns: while (end > 0) {
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
         const prior = try previous(scratch.allocator(), messages, &end) orelse break;
         if (prior.len != last.len) break;
         for (prior, last) |a, b| {
             if (!std.mem.eql(u8, a.name, b.name) or !same(a.arguments, b.arguments, 0) or !same(a.result, b.result, 0))
-                return if (count >= threshold) count else 0;
+                break :turns;
         }
+        // Changed commentary still merits sampling, but never discard a
+        // distinct visible message. Only shorten the identical suffix.
+        if (copies == count and same(messages[end].object.get("content") orelse .null, commentary, 0)) copies += 1;
         count += 1;
     }
-    return if (count >= threshold) count else 0;
+    if (count < threshold) return .{};
+    // A matched turn has one assistant message and last.len results.
+    // Keep the earliest two copies for the longest reusable prefix.
+    const removed = copies -| 2;
+    return .{
+        .report = .{ .identical_turns = count, .collapsed_turns = removed },
+        .omit_from = messages.len - removed * (1 + last.len),
+    };
 }
 
 fn role(message: Value, want: []const u8) bool {

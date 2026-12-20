@@ -133,8 +133,17 @@ Peregrine examines only the supplied history. It compares the consecutive
 completed turns at the end, stopping at a new user message, a changed call
 or result, or a turn without tools. Calls must match in order, name and
 JSON arguments. Object key order and call IDs can change. IDs associate
-each result with its call. Assistant commentary and earlier reasoning are
-ignored. No conversation state is retained by the detector.
+each result with its call. Assistant commentary and earlier reasoning
+do not affect the sampling decision.
+
+When the threshold is met, the model sees the first two copies of the
+repeated sequence. Peregrine omits only whole trailing turns with the
+same visible commentary. It keeps distinct text and every call with its
+result. Keeping the earliest copies lets the prefix cache reuse the
+unchanged input. Token counts, context limits and usage still include all
+the turns supplied by the client, subject to `drop_reasoning_history`.
+The client history stays intact. A different last call or result ends
+the match, so the next request uses its full history again.
 
 On a match, the entire reply uses the model preset below, even if the
 request specified greedy decoding or penalties. Each attempt gets a fresh
@@ -143,13 +152,14 @@ returned `peregrine_seed` as `seed`. This guard is independent of
 `repetition_guard`, which watches for cycles within one reply.
 
 The final response or stream event carries a field such as
-`"peregrine_tool_loop":{"identical_turns":3,"action":"sample"}` alongside
-`peregrine_seed`. The dashboard shows the count in request details.
-`/v1/metrics/history` includes `tool_loop_turns` and `sampled` without
-recording call arguments, results or seeds. The count is the full matched
-suffix, even if the threshold is lower. Sampling can still repeat a call
-or reorder the same actions, especially in a long loop. Agents should
-limit retries and check side effects before executing any action again.
+`"peregrine_tool_loop":{"identical_turns":5,"action":"sample","collapsed_turns":3}`
+alongside `peregrine_seed`. The dashboard shows both counts in request
+details. `/v1/metrics/history` includes `tool_loop_turns`,
+`tool_loop_collapsed_turns`, `tool_loop_collapsed_tokens` and `sampled`
+without recording call arguments, results or seeds. On a completed
+request, reused, computed and omitted tokens add up to `prompt_tokens`.
+Sampling can still repeat a call or reorder the same actions. Agents
+should limit retries and check side effects before executing any action again.
 
 ## Sampling
 

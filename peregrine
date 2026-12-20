@@ -151,7 +151,7 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g = serve.add_argument_group("Qwen4 and yev3")
     g.add_argument("--sample-thinking", action="store_true", help="use the model sampling preset for thinking requests (off)")
     g.add_argument("--drop-reasoning-history", action="store_true", help="omit prior reasoning from agent prompts (off)")
-    g.add_argument("--tool-loop-threshold", type=number(0, 2**32-1), metavar="N", help="sample after N identical tool turns (0 off, N >= 2)")
+    g.add_argument("--tool-loop-threshold", type=number(0, 2**32-1), metavar="N", help="keep two copies and sample after N identical tool turns (0 off, N >= 2)")
     g.add_argument("--loop-log", type=Path, metavar="FILE", help="save sensitive replies on guard hits to a new file (off)")
     g.add_argument("--base-seed", type=number(0, 2**64-1), metavar="N", help="derive sampling seeds per prompt (default random)")
     g.add_argument("--qwen4-max-batch", type=number(1, 128), metavar="N", help="decode streams (auto up to 8)")
@@ -343,7 +343,7 @@ def status(args):
     if s.get("drop_reasoning_history"):
         print("  History   Omit prior reasoning")
     if s.get("tool_loop_threshold"):
-        print(f"  Tool loop Sample after {s['tool_loop_threshold']} identical tool turns")
+        print(f"  Tool loop Keep two copies and sample after {s['tool_loop_threshold']} identical tool turns")
     if s.get("seed_per_prompt"):
         print("  Seeds     Repeatable per prompt when sampling")
     if s.get("keep_warm_seconds") or s.get("warm_on_type"):

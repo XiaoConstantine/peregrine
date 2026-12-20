@@ -314,6 +314,10 @@ function showDetail(r) {
     ["Input tokens", fmtInt(r.prompt_tokens)], ["Reused", fmtInt(r.reuse_tokens)],
     ["Computed", fmtInt(r.computed_tokens)]
   ];
+  if (r.tool_loop_collapsed_turns) {
+    fields.push(["Repeated turns omitted", fmtInt(r.tool_loop_collapsed_turns)],
+      ["Input tokens omitted", fmtInt(r.tool_loop_collapsed_tokens)]);
+  }
   if (r.mode === "systemone") {
     fields.push(["Questions", fmtInt(r.questions)], ["Cached answers", fmtInt(r.cached_questions)],
       ["Scoring", fmtMs(r.score_ms)]);

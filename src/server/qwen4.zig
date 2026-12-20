@@ -760,7 +760,8 @@ const Output = struct {
     block_start: usize = 0,
     hit: ?repetition.Hit = null,
     loop: ?repetition.Report = null,
-    tool_loop_turns: u32 = 0,
+    tool_loop: ?@import("../api/tool_loop.zig").Report = null,
+    collapsed_tokens: usize = 0,
     evidence: ?struct { file: *LoopLog, request_id: u64, started_unix_ms: i64 } = null,
     sse: ?struct { stream: *http.BodyWriter, metadata: *api_response.Stream } = null,
     pending: std.ArrayList(u8) = .empty,
@@ -878,7 +879,7 @@ const Output = struct {
             if (self.loop == null) self.loop = .{};
             self.loop.?.stopped = stop;
         }
-        var result = try self.finish(job.out[0..self.consumed], job.ids.len, @intCast(job.out.len), job.stop_tokens);
+        var result = try self.finish(job.out[0..self.consumed], job.ids.len + self.collapsed_tokens, @intCast(job.out.len), job.stop_tokens);
         if (job.sampler) |sampler| {
             if (sampler.options.stochastic()) result.sample_seed = sampler.initial;
         }
@@ -994,7 +995,7 @@ const Output = struct {
             .stop_sequence = cut.sequence,
             .hit_max = hit_max,
             .loop = self.loop,
-            .tool_loop_turns = self.tool_loop_turns,
+            .tool_loop = self.tool_loop,
             .tool_calls = self.calls.items.len,
             .stopped_in_reasoning = self.hit != null and self.reader.state == .reasoning,
             .cached_tokens = self.cached,
@@ -1041,9 +1042,10 @@ fn recordJob(metric: *metrics_mod.Request, job: *const batch.Request, consumed: 
     // the worker ahead of the connection, so count the consumed prefix.
     const cached = job.cached orelse return;
     const n: u32 = @intCast(consumed);
-    r.prompt_tokens = @intCast(job.ids.len);
+    const model_tokens: u32 = @intCast(job.ids.len);
+    r.prompt_tokens = model_tokens + r.tool_loop_collapsed_tokens;
     r.reuse_tokens = cached;
-    r.computed_tokens = r.prompt_tokens - cached;
+    r.computed_tokens = model_tokens - cached;
     r.generated_tokens = n;
     r.batch_size = job.peak_batch;
     if (n != 0) r.ttft_ms = ms(job.first_ns -| r.started_mono_ns);
@@ -1070,7 +1072,11 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     const gpa = ctx.gpa;
     const ids = try ctx.tok.encode(gpa, params.prompt);
     defer gpa.free(ids);
-    const max_new = try generation_limits.effectiveMaxNewTokens(ids.len, params.max_new_tokens, ctx.options.max_total_tokens);
+    // Context admission and usage describe the client's full history.
+    // Only model IDs reach the batch, cache, sampler and thought retry.
+    const collapsed_tokens = try params.collapsedTokens(gpa, ctx.tok);
+    const input_tokens = ids.len + collapsed_tokens;
+    const max_new = try generation_limits.effectiveMaxNewTokens(input_tokens, params.max_new_tokens, ctx.options.max_total_tokens);
     metric.record.max_new_tokens = max_new;
     const gen = try gpa.alloc(u32, max_new);
     defer gpa.free(gen);
@@ -1090,7 +1096,8 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
         .thinking = thinking,
         .prompt = ids,
         .detector = if (params.repetition_guard) .{} else null,
-        .tool_loop_turns = params.tool_loop_turns,
+        .tool_loop = params.tool_loop,
+        .collapsed_tokens = collapsed_tokens,
         .evidence = if (ctx.loop_log) |*file| .{
             .file = file,
             .request_id = metric.record.request_id,
@@ -1108,7 +1115,11 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
         job.sampler = &sampler;
         if (sampling.stochastic()) {
             metric.record.sampled = true;
-            metric.record.tool_loop_turns = params.tool_loop_turns;
+            if (params.tool_loop) |loop| {
+                metric.record.tool_loop_turns = loop.identical_turns;
+                metric.record.tool_loop_collapsed_turns = loop.collapsed_turns;
+                metric.record.tool_loop_collapsed_tokens = @intCast(collapsed_tokens);
+            }
             metric.setMode(.sampled);
         }
     }
@@ -1128,7 +1139,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
         });
     }
 
-    var encoder = try api_response.Stream.init(gpa, params, ids.len);
+    var encoder = try api_response.Stream.init(gpa, params, input_tokens);
     defer encoder.deinit(gpa);
     const metadata = &encoder;
     var body_buf: [16 * 1024]u8 = undefined;
@@ -1326,8 +1337,12 @@ test "chat metrics account for an interrupted prefill, speculative EOS and hando
     try std.testing.expectEqual(9, metric.record.ttft_ms);
     try std.testing.expectEqual(12, metric.record.decode_ms);
     try std.testing.expectEqual(1, metric.record.computed_tokens);
+    metric.record.tool_loop_collapsed_tokens = 30;
     recordJob(&metric, &job, 10); // seed, five speculative outputs, four in batch
     try std.testing.expectEqual(7, metric.record.decode_steps);
+    try std.testing.expectEqual(33, metric.record.prompt_tokens);
+    try std.testing.expectEqual(2, metric.record.reuse_tokens);
+    try std.testing.expectEqual(1, metric.record.computed_tokens);
 }
 
 test "Qwen4 tokenizes tags quoted in user source like mlx-lm" {
@@ -1586,7 +1601,7 @@ fn replayWire(out: *Output, job: *batch.Request, streaming: bool) !Replay {
         .state = .none,
         .writer = .{ .buffer = &buf, .vtable = &.{ .drain = http.BodyWriter.noneDrain } },
     };
-    var encoder = try api_response.Stream.init(a, &params, job.ids.len);
+    var encoder = try api_response.Stream.init(a, &params, job.ids.len + out.collapsed_tokens);
     defer encoder.deinit(a);
     defer out.sse = null;
     if (streaming) {
@@ -1627,7 +1642,8 @@ test "Qwen4 unclosed thought reports an empty retry on every wire format" {
             job.sampler = &sampler;
             var out = replayOutput(&tok, &job, ep);
             defer out.deinit();
-            out.tool_loop_turns = 3;
+            out.tool_loop = .{ .identical_turns = 3, .collapsed_turns = 1 };
+            out.collapsed_tokens = 10;
             const replay = try replayWire(&out, &job, streaming);
             const c = replay.result;
             const bytes = replay.bytes;
@@ -1636,11 +1652,14 @@ test "Qwen4 unclosed thought reports an empty retry on every wire format" {
             try std.testing.expectEqual(0, c.tool_calls);
             try std.testing.expectEqual(0, c.text.len);
             try std.testing.expectEqual(3, c.completion_tokens);
+            try std.testing.expectEqual(11, c.prompt_tokens);
+            const usage = if (ep == .chat) "\"prompt_tokens\":11" else "\"input_tokens\":11";
+            try std.testing.expect(std.mem.indexOf(u8, bytes, usage) != null);
             try std.testing.expectEqual(2, ids[2]);
             try std.testing.expectEqual(2, c.loop.?.closed_thinking.?.at_token);
             try std.testing.expectEqual(3, c.loop.?.stopped.?.at_token);
             try std.testing.expectEqual(1, std.mem.count(u8, bytes, "\"peregrine_seed\":\"18446744073709551615\""));
-            try std.testing.expectEqual(1, std.mem.count(u8, bytes, "\"peregrine_tool_loop\":{\"identical_turns\":3,\"action\":\"sample\"}"));
+            try std.testing.expectEqual(1, std.mem.count(u8, bytes, "\"peregrine_tool_loop\":{\"identical_turns\":3,\"action\":\"sample\",\"collapsed_turns\":1}"));
             if (ep == .messages) try std.testing.expect(std.mem.indexOf(u8, bytes, "thinking</function>") == null);
             try std.testing.expect(std.mem.indexOf(u8, bytes, "\"reason\":\"unclosed_thought\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, bytes, "\"reason\":\"no_answer\"") != null);

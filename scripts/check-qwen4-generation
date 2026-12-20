@@ -10,7 +10,8 @@ CHAT, RESPONSES, MESSAGES = "/v1/chat/completions", "/v1/responses", "/v1/messag
 ENDPOINTS = (CHAT, RESPONSES, MESSAGES)
 
 
-def request(path, prompt, limit, stream=False, status=200, return_seed=False, tool_turns=0, **options):
+def request(path, prompt, limit, stream=False, status=200, return_seed=False, tool_turns=0,
+            return_input=False, **options):
     body = dict(stream=stream, **options)
     if path == RESPONSES:
         body.update(input=prompt, max_output_tokens=limit)
@@ -36,27 +37,32 @@ def request(path, prompt, limit, stream=False, status=200, return_seed=False, to
                 reply, = [e for e in events if e["choices"] and e["choices"][0]["finish_reason"]]
                 text = "".join(c["delta"].get("content") or "" for e in events for c in e["choices"])
                 count = events[-1]["usage"]["completion_tokens"]
+                input_count = events[-1]["usage"]["prompt_tokens"]
             elif path == MESSAGES:
                 assert events[-1]["type"] == "message_stop"
                 reply, = [e for e in events if e["type"] == "message_delta"]
                 text = "".join(e["delta"].get("text", "") for e in events if e["type"] == "content_block_delta")
                 count = reply["usage"]["output_tokens"]
+                input_count = events[0]["message"]["usage"]["input_tokens"]
             else:
                 reply = events[-1]["response"]
                 assert events[-1]["type"] == "response." + reply["status"]
                 text = "".join(e["delta"] for e in events
                                if e["type"] in ("response.output_text.delta", "response.reasoning_text.delta"))
                 count = reply["usage"]["output_tokens"]
+                input_count = reply["usage"]["input_tokens"]
         else:
             reply = json.loads(raw)
             if path == CHAT:
                 text = reply["choices"][0]["message"]["content"]
                 count = reply["usage"]["completion_tokens"]
+                input_count = reply["usage"]["prompt_tokens"]
             else:
                 blocks = reply["content"] if path == MESSAGES else [
                     b for item in reply["output"] if item["type"] in ("message", "reasoning") for b in item["content"]]
                 text = "".join(b["text"] for b in blocks if b["type"] in ("text", "output_text", "reasoning_text"))
                 count = reply["usage"]["output_tokens"]
+                input_count = reply["usage"]["input_tokens"]
         loop = reply.get("peregrine_loop")
         if loop is None:
             assert b'"peregrine_loop":' not in raw
@@ -69,7 +75,8 @@ def request(path, prompt, limit, stream=False, status=200, return_seed=False, to
                 assert reply["incomplete_details"]["reason"] == loop["stopped"]["reason"]
         seed = reply.get("peregrine_seed")
         if tool_turns:
-            assert reply["peregrine_tool_loop"] == dict(identical_turns=tool_turns, action="sample")
+            assert reply["peregrine_tool_loop"] == dict(identical_turns=tool_turns, action="sample",
+                                                       collapsed_turns=tool_turns - 2)
             assert raw.count(b'"peregrine_tool_loop":') == 1 and seed is not None
         else:
             assert b'"peregrine_tool_loop":' not in raw
@@ -80,6 +87,8 @@ def request(path, prompt, limit, stream=False, status=200, return_seed=False, to
                 assert seed == str(options["seed"])
         else:
             assert b'"peregrine_seed":' not in raw
+        if return_input:
+            return text, count, loop, seed, input_count
         if return_seed:
             return text, count, loop, seed
         return text, count, loop
@@ -107,7 +116,7 @@ def loops():
 def tool_loops():
     for path in ENDPOINTS:
         history = [dict(role="user", content="Check the temperature and tell me what it is.")]
-        for ident in ("one", "two"):
+        for ident in ("one", "two", "three", "four"):
             if path == RESPONSES:
                 history.extend([
                     dict(type="function_call", call_id=ident, name="weather", arguments="{}"),
@@ -120,6 +129,7 @@ def tool_loops():
                 call = dict(id=ident, type="function", function=dict(name="weather", arguments="{}"))
                 history.extend([dict(role="assistant", tool_calls=[call]),
                                 dict(role="tool", tool_call_id=ident, content="18 C")])
+        full, history = history, history[:5]
         for n in (0, 3):
             assert request(path, history, 12, tool_loop_threshold=n, return_seed=True, do_sample=False)[-1] is None
         request(path, history, 12, tool_loop_threshold=1, status=400)
@@ -127,7 +137,14 @@ def tool_loops():
         first = request(path, history, 24, **options)
         assert request(path, history, 24, stream=True, **options)[-1] != first[-1]
         assert request(path, history, 24, stream=True, seed=first[-1], **options) == first
-    print("PASS tool loop threshold, fresh samples and replay on all three APIs")
+        # Two copies and four copies must produce identical draws. The
+        # usage on the wire still counts every turn the client supplied.
+        control = request(path, full, 1, tool_loop_threshold=0, return_input=True)
+        for stream in (False, True):
+            collapsed = request(path, full, 24, stream=stream, seed=first[-1], tool_turns=4,
+                                tool_loop_threshold=3, return_input=True)
+            assert collapsed[:-1] == first and collapsed[-1] == control[-1], path
+    print("PASS tool loop threshold, collapse, full input usage and seed replay on all three APIs")
 
 
 def replay_seeds():
