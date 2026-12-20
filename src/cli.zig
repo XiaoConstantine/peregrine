@@ -38,8 +38,8 @@ pub const serve =
     \\
     \\Generation
     \\  --max-total-tokens N          Prompt plus output (Qwen4 128K, Qwen3.5 8K)
-    \\  --default-new-tokens N        Output if the client omits a limit (512)
-    \\  --max-new-tokens N            Maximum output per request (512)
+    \\  --max-new-tokens N            Output cap, subject to remaining context (4096)
+    \\  --default-new-tokens N        Limit if omitted (defaults to --max-new-tokens)
     \\  --prefix-cache-tokens N       Reuse prompt prefixes (Qwen4 auto, Qwen3.5 8K)
     \\
     \\Qwen4 and yev3
@@ -52,7 +52,7 @@ pub const serve =
     \\  --prefix-cache-disk-gib N     SSD quota when enabled (32G)
     \\
     \\Qwen3.5
-    \\  --agent-optimized             64K context, 24K cache, 4096 output cap
+    \\  --agent-optimized             64K context, 24K cache
     \\  --mtp-dir DIR                 Enable a matching MTP draft (off)
     \\  --prefill-chunk-tokens N      Tokens per chunk (1600)
     \\  --prefill-chunk-group N       Chunks per group (10)

@@ -298,9 +298,10 @@ fn message(h: *History, o: Object) !void {
 fn messages(h: *History, src: Object, root: *Object, count: bool) !void {
     const a = h.a;
     if (!count) {
-        const max = get(src, "max_tokens");
-        if (max == .null) return error.InvalidMaxTokens;
-        try root.put(a, "max_tokens", max);
+        if (src.get("max_tokens")) |max| {
+            if (max == .null) return error.InvalidMaxTokens;
+            try root.put(a, "max_tokens", max);
+        }
     }
     const thinking = get(src, "thinking");
     if (thinking != .null and (thinking != .object or !eq(try required(thinking.object, "type"), "disabled")))

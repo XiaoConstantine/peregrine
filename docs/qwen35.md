@@ -25,7 +25,7 @@ and looks for Zig 0.16.0 on `PATH` or in `~/.cache/peregrine`.
 mode:                 serve
 profile:              agent-optimized
 max total tokens:     65536
-default output:       512 tokens
+default output:       4096 tokens
 max output:           4096 tokens
 prefix cache:         24576 prompt tokens
 prefill chunk:        1600 prompt tokens
@@ -33,7 +33,8 @@ prefill group:        10 chunks
 socket timeout:       30 seconds
 ```
 
-For a shorter context and output cap, run
+For a shorter context with a 1,024-token cap and a 512-token limit when
+the client omits one, run
 
 ```sh
 ./peregrine serve --model qwen35 \

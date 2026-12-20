@@ -196,7 +196,7 @@ fn fitBatch(options: Options, gpu_lookup: bool, working: u64, resident: u64) usi
 }
 
 test "longer Qwen4 contexts trade automatic batch width for KV space" {
-    var opt: Options = .{ .max_total_tokens = 128 * 1024, .default_new_tokens = 512, .max_new_tokens = 4096, .max_active_connections = 32, .socket_timeout_seconds = 30 };
+    var opt: Options = .{ .max_total_tokens = 128 * 1024, .default_new_tokens = 4096, .max_new_tokens = 4096, .max_active_connections = 32, .socket_timeout_seconds = 30 };
     const working = 83_494_174_720;
     const resident = 29 * (1 << 30) + (116 << 20);
     for ([_]usize{ 8, 8, 4, 2 }) |width| {
@@ -215,7 +215,7 @@ test "longer Qwen4 contexts trade automatic batch width for KV space" {
 }
 
 test "wide Qwen4 batches require short contexts and enough connections" {
-    var opt: Options = .{ .max_total_tokens = 8192, .default_new_tokens = 512, .max_new_tokens = 4096, .max_active_connections = 32, .socket_timeout_seconds = 30, .batch_limit = 128 };
+    var opt: Options = .{ .max_total_tokens = 8192, .default_new_tokens = 4096, .max_new_tokens = 4096, .max_active_connections = 32, .socket_timeout_seconds = 30, .batch_limit = 128 };
     const working = 83_494_174_720;
     const resident = 29 * (1 << 30) + (116 << 20);
     try std.testing.expectEqual(32, fitBatch(opt, true, working, resident));

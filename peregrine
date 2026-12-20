@@ -144,8 +144,8 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     tokens = number(1, 1048576, {"k": 1024, "m": 1048576})
     g.add_argument("--max-total-tokens", "--max-context", type=tokens, metavar="N",
                    help="input + output (Qwen4 128K up to 1M, Qwen3.5 64K)")
-    g.add_argument("--default-new-tokens", type=tokens, metavar="N", help="output limit if omitted (512)")
-    g.add_argument("--max-new-tokens", type=tokens, metavar="N", help="maximum output per request (4096)")
+    g.add_argument("--max-new-tokens", type=tokens, metavar="N", help="output cap, subject to remaining context (4096)")
+    g.add_argument("--default-new-tokens", type=tokens, metavar="N", help="limit if omitted (defaults to --max-new-tokens)")
     g.add_argument("--prefix-cache-tokens", type=number(1, 2**63-1, {"k": 1024, "m": 1048576}), metavar="N",
                    help="RAM cache (Qwen4 auto, 1 disables it, Qwen3.5 24K)")
     g = serve.add_argument_group("Qwen4 and yev3")
@@ -157,7 +157,7 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g.add_argument("--prefix-cache-disk-gib", type=number(1, 2**32-1, {"g": 1}), metavar="N",
                    help="SSD quota when enabled (32G)")
     g = serve.add_argument_group("Qwen3.5")
-    g.add_argument("--no-agent-optimized", dest="agent", action="store_false", help="use 8K context and 512 output cap")
+    g.add_argument("--no-agent-optimized", dest="agent", action="store_false", help="use 8K context and 8K prefix cache")
     g.add_argument("--agent-optimized", dest="agent", action="store_true", help=argparse.SUPPRESS)
     g.add_argument("--prefill-chunk-tokens", type=number(1, 1600, {"k": 1024}), metavar="N", help="tokens per chunk (1600)")
     g.add_argument("--prefill-chunk-group", type=number(1, 10), metavar="N", help="chunks per group (10)")
@@ -501,7 +501,7 @@ def serve_flags(name, args):
     if q35 and total > 65536:
         raise setup.SetupError("Qwen3.5 supports --max-total-tokens up to 64K.")
     if not args.max_new_tokens:
-        args.max_new_tokens = min(4096 if agent or not q35 else 512, total)
+        args.max_new_tokens = min(4096, total)
     if args.max_new_tokens > total:
         raise setup.SetupError("--max-new-tokens cannot exceed --max-total-tokens.")
     if args.default_new_tokens and args.default_new_tokens > args.max_new_tokens:

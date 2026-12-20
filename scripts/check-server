@@ -10,7 +10,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check(port, webui, *, fresh=False, expect_dflash_streams=None):
+def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_default_new_tokens=None):
     def request(path, *, accept="*/*", data=None, status=200):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         try:
@@ -38,6 +38,9 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None):
     assert info["service"] == "peregrine" and info["ready"] and s["webui"] == webui
     assert s["model"] == get("/v1/models")["data"][0]["id"]
     assert s["max_total_tokens"] == get("/v1/models/" + s["model"])["max_model_len"]
+    assert 0 < s["default_new_tokens"] <= s["max_new_tokens"] <= s["max_total_tokens"]
+    if expect_default_new_tokens is not None:
+        assert s["default_new_tokens"] == expect_default_new_tokens, s
     assert "prompt" not in info and "path" not in s
     cli = subprocess.check_output([ROOT / "peregrine", "status", "--port", str(port), "--json"])
     assert json.loads(cli)["settings"] == s
@@ -113,19 +116,19 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None):
     assert any(chunk.get("usage") for chunk in chunks)
     assert expected == "".join(choice["delta"].get("content", "")
                                for chunk in chunks for choice in chunk["choices"])
-    request("/v1/responses", data={"input": "Say hello.", "max_output_tokens": 1})
-    request("/v1/messages", data={"messages": payload["messages"], "max_tokens": 1, "stream": True})
     probe = q4 and s["max_new_tokens"] >= 64 and s["max_total_tokens"] >= 256
-    one_word = probe and s["systemone"] == "plain"
     if probe:
         request(path, data={"messages": [{"role": "user", "content": "Write a Python function that sorts a list using merge sort."}],
                             "max_tokens": 64})
-    if one_word:
-        # Termination comes from the model, not the output cap.
-        request(path, data={"messages": [{"role": "user", "content": "Reply with the single word OK."}],
-                            "max_tokens": 64})
+    # The history records the effective limit even when the model stops early.
+    prompt = "Reply with the single word OK."
+    messages = [{"role": "user", "content": prompt}]
+    request(path, data={"messages": messages})
+    request("/v1/responses", data={"input": prompt})
+    request("/v1/messages", data={"messages": messages, "stream": True})
+    generations = 5 + int(probe)
     after = get("/status")
-    assert after["requests"]["chat"] >= info["requests"]["chat"] + 4
+    assert after["requests"]["chat"] >= info["requests"]["chat"] + generations
     for key, field in (("chat_input", "prompt_tokens"), ("chat_output", "completion_tokens")):
         assert after["tokens"][key] >= info["tokens"][key] + 2 * answer["usage"][field]
     metrics, headers = request("/metrics")
@@ -142,7 +145,7 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None):
         raw, headers = request("/v1/metrics/history")
         history = json.loads(raw)
         rows = [r for r in history["records"] if r["request_id"] > initial["requests_total"]]
-        if len(rows) >= (6 if q4 else 4) + int(probe) + int(one_word):
+        if len(rows) >= generations + (2 if q4 else 0):
             break
         time.sleep(.01)
     assert headers["connection"] == "close" and headers["cache-control"] == "no-store"
@@ -158,7 +161,11 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None):
         if r["generated_tokens"] < 2:
             assert r["tok_s"] is None
     chats = [r for r in rows if r["api"] == "chat" and r["ok"]]
-    assert len(chats) >= 2
+    assert len(chats) >= 3 + int(probe)
+    for api in ("chat", "responses", "messages"):
+        last = next(r for r in reversed(rows) if r["api"] == api and r["ok"])
+        remaining = s["max_total_tokens"] - last["prompt_tokens"]
+        assert last["max_new_tokens"] == min(s["default_new_tokens"], remaining), last
     if fresh:
         assert chats[0]["request_id"] == 1
         if q4:
@@ -167,6 +174,7 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None):
             print(f"{label} ({r['prompt_tokens']} tokens)  "
                   f"prefill {r['prefill_ms']:.1f} ms  first token {r['ttft_ms']:.1f} ms")
     for r in chats[:2]:
+        assert r["max_new_tokens"] == min(payload["max_tokens"], s["max_total_tokens"] - r["prompt_tokens"])
         assert r["prompt_tokens"] == r["reuse_tokens"] + r["computed_tokens"] == answer["usage"]["prompt_tokens"]
         assert r["generated_tokens"] == answer["usage"]["completion_tokens"]
         assert 0 < r["ttft_ms"] <= r["duration_ms"]
@@ -184,7 +192,7 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None):
             assert longer["max_new_tokens"] == 64
             assert (longer["mode"] == "dflash") == (longer["attempted"] > 0) == snapshot["dflash_enabled"]
             assert 0 <= longer["accepted"] <= longer["attempted"]
-        if one_word:
+        if probe and s["systemone"] == "plain":
             assert chats[3]["generated_tokens"] == 1 and chats[3]["attempted"] == 0
         assert snapshot["recent"]["mtp_acceptance"] is None
         scores = [r for r in rows if r["mode"] == "systemone" and r["ok"]]
@@ -233,10 +241,12 @@ if __name__ == "__main__":
     parser.add_argument("--fresh", action="store_true", help="check a newly started server before its first request")
     parser.add_argument("--expect-dflash-streams", type=int, choices=range(9),
                         help="check DFlash2 capacity (0 for ordinary decoding)")
+    parser.add_argument("--expect-default-new-tokens", type=int, help="check the limit for requests that omit it")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--no-webui", action="store_true", help="expect an API-only launch")
     mode.add_argument("--browser", action="store_true", help="also exercise chat in a private WebKit view on macOS")
     args = parser.parse_args()
-    check(args.port, not args.no_webui, fresh=args.fresh, expect_dflash_streams=args.expect_dflash_streams)
+    check(args.port, not args.no_webui, fresh=args.fresh, expect_dflash_streams=args.expect_dflash_streams,
+          expect_default_new_tokens=args.expect_default_new_tokens)
     if args.browser:
         subprocess.run(["/usr/bin/swift", ROOT / "scripts/check-chat.swift", str(args.port)], check=True)

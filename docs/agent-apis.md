@@ -10,11 +10,12 @@ runs any tools and keeps the conversation history.
 Start Peregrine and wait for **Ready**.
 
 ```sh
-./peregrine serve --model qwen4 --default-new-tokens 4096
+./peregrine serve --model qwen4
 ```
 
-mu can omit the output limit on Responses requests. The flag above gives
-those requests up to 4,096 tokens instead of the usual 512.
+When mu omits the output limit, Peregrine allows up to `--max-new-tokens`
+(4,096 by default) or the remaining context, whichever is smaller.
+
 On M5 Ultra with GPU lookup, Qwen4 uses [DFlash2](qwen4-speculation.md)
 by default when it fits. To skip the 790 MB draft, add `--no-dflash` to
 the Peregrine command. The mu configuration stays the same.
@@ -53,6 +54,9 @@ mu -provider peregrine -model qwen4-35b-a3b-4bit -continuity=true
 - To use Messages, set `api` to `anthropic-messages`. Keep the same mu
   base URL, including `/v1`. The Anthropic Python SDK takes the server
   root instead, such as `http://127.0.0.1:8080`.
+- With llm-go v0.7.2, mu sends `"max_tokens": 4096` on Messages even
+  when its `maxTokens` setting is lower. Use Responses if you set
+  `--max-new-tokens` below 4,096 or want mu to follow `--default-new-tokens`.
 - Match the model ID, port, context and output limits to `./peregrine status`.
   For Qwen3.5 the launcher defaults to `qwen3.5-9b-4bit` and 65,536 tokens.
   The bare binary's 8K context can be too small for mu's tools and history.
@@ -78,8 +82,11 @@ decoding. Omit sampling options or use `temperature: 0` and `top_p: 1`.
 | --- | --- |
 | `/v1/responses` | Send `instructions` and a string or item array in `input`. Use `max_output_tokens` to cap generation. Streams end with `response.completed` or `response.incomplete`. |
 | `/v1/responses/input_tokens` | Count the full rendered input, including tools. Returns `object` and `input_tokens`. |
-| `/v1/messages` | Send optional `system` text or text blocks, `messages` and required `max_tokens`. Streams use `message_start`, content block events, `message_delta` and `message_stop`. |
+| `/v1/messages` | Send `messages` with optional `system` text or text blocks. Use `max_tokens` to cap generation. Streams use `message_start`, content block events, `message_delta` and `message_stop`. |
 | `/v1/messages/count_tokens` | Count the rendered messages and tools without `max_tokens`. Returns `input_tokens`. |
+
+All three generation APIs accept requests without an output limit.
+Use `--default-new-tokens` to set a lower limit for those requests only.
 
 Both counters use the generation template. They never start a generation
 or populate the prefix cache. The dashboard and `/status` include all three

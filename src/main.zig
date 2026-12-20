@@ -11,8 +11,6 @@ const cli = @import("cli.zig");
 const default_host = "127.0.0.1";
 const default_port: u16 = 8080;
 const agent_optimized_total_tokens: usize = peregrine.model.MAX_CONTEXT_TOKENS;
-const agent_optimized_default_new_tokens: u32 = 512;
-const agent_optimized_max_new_tokens: u32 = 4096;
 const agent_optimized_prefill_chunk_tokens: usize = peregrine.model.DEFAULT_BATCHED_PREFILL_CHUNK_TOKENS;
 const agent_optimized_prefill_chunk_group_size: usize = peregrine.model.DEFAULT_BATCHED_PREFILL_CHUNK_GROUP_SIZE;
 
@@ -33,15 +31,11 @@ const MtpBenchArgs = struct {
 };
 
 const AgentOptimizedOverrides = struct {
-    default_new_tokens: ?u32 = null,
-    max_new_tokens: ?u32 = null,
     prefill_chunk_tokens: ?usize = null,
     prefill_chunk_group_size: ?usize = null,
 
     fn apply(self: AgentOptimizedOverrides, options: *peregrine.server.Options) void {
         options.qwen35_default_total_tokens = agent_optimized_total_tokens;
-        if (self.default_new_tokens == null) options.default_new_tokens = agent_optimized_default_new_tokens;
-        if (self.max_new_tokens == null) options.max_new_tokens = agent_optimized_max_new_tokens;
         options.qwen35_default_prefix_cache_tokens = 24 * 1024;
         if (self.prefill_chunk_tokens == null) options.prefill_chunk_tokens = agent_optimized_prefill_chunk_tokens;
         if (self.prefill_chunk_group_size == null) options.prefill_chunk_group_size = agent_optimized_prefill_chunk_group_size;
@@ -98,10 +92,8 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             out.options.max_total_tokens = try nextInt(usize, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--default-new-tokens")) {
             out.options.default_new_tokens = try nextInt(u32, argv, &i, problem);
-            overrides.default_new_tokens = out.options.default_new_tokens;
         } else if (std.mem.eql(u8, argv[i], "--max-new-tokens")) {
             out.options.max_new_tokens = try nextInt(u32, argv, &i, problem);
-            overrides.max_new_tokens = out.options.max_new_tokens;
         } else if (std.mem.eql(u8, argv[i], "--prefix-cache-tokens")) {
             out.options.prefix_cache_tokens = try nextInt(usize, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--prefix-cache-dir")) {
@@ -143,9 +135,6 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
     if (out.model_dir.len == 0) return problem.fail("serve needs a model directory, e.g. peregrine serve ./my-model");
     if (agent_optimized) {
         overrides.apply(&out.options);
-    }
-    if (overrides.max_new_tokens != null and overrides.default_new_tokens == null and out.options.default_new_tokens > out.options.max_new_tokens) {
-        out.options.default_new_tokens = out.options.max_new_tokens;
     }
     if (out.options.problem()) |msg| {
         const flag = std.mem.sliceTo(msg, ' ');
@@ -195,12 +184,36 @@ test "serve args parse agent optimized defaults" {
     try std.testing.expectEqualStrings("/tmp/qwen3.5-9b-q4", parsed.model_dir);
     try std.testing.expectEqual(peregrine.model.MAX_CONTEXT_TOKENS, parsed.options.contextTokens(.qwen35_9b));
     try std.testing.expectEqual(131_072, parsed.options.contextTokens(.qwen4_35b_a3b));
-    try std.testing.expectEqual(@as(u32, agent_optimized_default_new_tokens), parsed.options.default_new_tokens);
-    try std.testing.expectEqual(@as(u32, agent_optimized_max_new_tokens), parsed.options.max_new_tokens);
+    const caps = parsed.options.tokenCaps(.qwen35_9b);
+    try std.testing.expectEqual(4096, caps.default_new);
+    try std.testing.expectEqual(4096, caps.max_new_cap);
     try std.testing.expectEqual(null, parsed.options.prefix_cache_tokens);
     try std.testing.expectEqual(24 * 1024, parsed.options.qwen35PrefixTokens());
     try std.testing.expectEqual(@as(usize, agent_optimized_prefill_chunk_tokens), parsed.options.prefill_chunk_tokens);
     try std.testing.expectEqual(@as(usize, agent_optimized_prefill_chunk_group_size), parsed.options.prefill_chunk_group_size);
+}
+
+test "serve follows the output cap unless a lower default is supplied" {
+    const base = [_][]const u8{ "peregrine", "serve", "./model" };
+    const plain = (try parseServe(&base)).options;
+    const raised = (try parseServe(&(base ++ .{ "--max-new-tokens", "8K" }))).options;
+    const small = (try parseServe(&(base ++ .{ "--max-context", "1K" }))).options;
+    const custom = (try parseServe(&(base ++ .{ "--default-new-tokens", "256" }))).options;
+    const lower = (try parseServe(&(base ++ .{ "--max-new-tokens", "2K", "--default-new-tokens", "32", "--agent-optimized" }))).options;
+    for ([_]peregrine.config.ModelKind{ .qwen35_9b, .qwen4_35b_a3b }) |kind| {
+        try std.testing.expectEqual(4096, plain.tokenCaps(kind).default_new);
+        try std.testing.expectEqual(8192, raised.tokenCaps(kind).default_new);
+        try std.testing.expectEqual(1024, small.tokenCaps(kind).max_new_cap);
+        try std.testing.expectEqual(1024, small.tokenCaps(kind).default_new);
+        try std.testing.expectEqual(4096, custom.tokenCaps(kind).max_new_cap);
+        try std.testing.expectEqual(256, custom.tokenCaps(kind).default_new);
+        try std.testing.expectEqual(2048, lower.tokenCaps(kind).max_new_cap);
+        try std.testing.expectEqual(32, lower.tokenCaps(kind).default_new);
+    }
+    try std.testing.expectError(error.Usage, parseServe(&(base ++ .{ "--max-context", "1K", "--max-new-tokens", "2K" })));
+    try std.testing.expectError(error.Usage, parseServe(&(base ++ .{ "--default-new-tokens", "33", "--max-new-tokens", "32" })));
+    try std.testing.expectError(error.Usage, parseServe(&(base ++ .{ "--default-new-tokens", "0" })));
+    try std.testing.expectError(error.Usage, parseServe(&(base ++ .{ "--max-new-tokens", "0" })));
 }
 
 test "serve resolves Qwen4 defaults by model and keeps explicit cache budgets" {
@@ -247,8 +260,9 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     const parsed = try parseServe(&args);
 
     try std.testing.expectEqual(@as(usize, 32_768), parsed.options.max_total_tokens);
-    try std.testing.expectEqual(@as(u32, 128), parsed.options.default_new_tokens);
-    try std.testing.expectEqual(@as(u32, 1_024), parsed.options.max_new_tokens);
+    const caps = parsed.options.tokenCaps(.qwen35_9b);
+    try std.testing.expectEqual(128, caps.default_new);
+    try std.testing.expectEqual(1024, caps.max_new_cap);
     try std.testing.expectEqual(@as(usize, 8_192), parsed.options.prefix_cache_tokens);
     try std.testing.expectEqual(@as(usize, 800), parsed.options.prefill_chunk_tokens);
     try std.testing.expectEqual(@as(usize, 4), parsed.options.prefill_chunk_group_size);
@@ -287,7 +301,7 @@ test "serve diagnoses the exact flag and keeps small output overrides" {
     const ok = try parseServe(&(base ++ .{ "--host", "localhost", "--max-total-tokens", "64K", "--max-new-tokens", "12" }));
     try std.testing.expectEqualStrings("127.0.0.1", ok.host);
     try std.testing.expectEqual(65536, ok.options.max_total_tokens.?);
-    try std.testing.expectEqual(12, ok.options.default_new_tokens);
+    try std.testing.expectEqual(12, ok.options.tokenCaps(.qwen4_35b_a3b).default_new);
 }
 
 test "serve accepts a local model path in either CLI spelling" {

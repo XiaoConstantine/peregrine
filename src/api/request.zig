@@ -422,7 +422,8 @@ fn requestedMaxTokens(
 ) !u32 {
     for (fields) |field| {
         if (root.get(field)) |value| {
-            const requested = (try jsonPositiveU32(value)) orelse return default_new_tokens;
+            // A null alias must not hide an explicit limit on a later field.
+            const requested = (try jsonPositiveU32(value)) orelse continue;
             if (requested > max_new_tokens) return error.MaxNewTokensTooLarge;
             return requested;
         }
@@ -460,6 +461,42 @@ fn jsonStreamIncludeUsage(root: *const std.json.ObjectMap) !bool {
         .bool => |b| b,
         else => error.InvalidRequestJson,
     };
+}
+
+test "all generation APIs honor the server default when the client omits its limit" {
+    const gpa = std.testing.allocator;
+    const messages =
+        \\{"messages":[{"role":"user","content":"hello"}]}
+    ;
+    const input =
+        \\{"input":"hello"}
+    ;
+    inline for (.{ Template.qwen35, Template.qwen4 }) |t| {
+        for ([_]Endpoint{ .chat, .responses, .messages }) |ep| {
+            for ([_]u32{ 4096, 32 }) |limit| {
+                const got = try parseGeneration(gpa, if (ep == .responses) input else messages, limit, 4096, t, ep);
+                defer got.deinit(gpa);
+                try std.testing.expectEqual(limit, got.max_new_tokens);
+            }
+        }
+    }
+}
+
+test "explicit chat limits override the default but cannot exceed the cap" {
+    const gpa = std.testing.allocator;
+    const mixed = try parseQwen4ChatParams(gpa,
+        \\{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":null,"max_tokens":7}
+    , 4096, 4096);
+    defer mixed.deinit(gpa);
+    try std.testing.expectEqual(7, mixed.max_new_tokens);
+    inline for (.{ "max_new_tokens", "max_completion_tokens", "max_tokens", "max_output_tokens" }) |field| {
+        const start = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"" ++ field ++ "\":";
+        const got = try parseChatParams(gpa, start ++ "64}", 32, 64);
+        defer got.deinit(gpa);
+        try std.testing.expectEqual(64, got.max_new_tokens);
+        try std.testing.expectError(error.MaxNewTokensTooLarge, parseChatParams(gpa, start ++ "65}", 32, 64));
+        try std.testing.expectError(error.InvalidMaxTokens, parseChatParams(gpa, start ++ "0}", 32, 64));
+    }
 }
 
 test "Responses replay renders the same prompt and tools as chat on both templates" {
@@ -589,7 +626,7 @@ test "Messages validates generation only fields and never drops unsupported bloc
         }
     }.run;
     try std.testing.expectError(error.InvalidMaxTokens, parse(
-        \\{"messages":[{"role":"user","content":"hello"}]}
+        \\{"max_tokens":null,"messages":[{"role":"user","content":"hello"}]}
     ));
     try std.testing.expectError(error.UnsupportedMessageContent, parse(
         \\{"max_tokens":32,"messages":[{"role":"user","content":[{"type":"text","text":"yes"},{"type":"image"}]}]}

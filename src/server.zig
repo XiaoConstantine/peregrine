@@ -40,8 +40,10 @@ pub const Options = struct {
     webui: bool = true,
     max_total_tokens: ?usize = null,
     qwen35_default_total_tokens: usize = 8192,
-    default_new_tokens: u32 = 512,
-    max_new_tokens: u32 = 512,
+    /// An omitted request limit follows the cap unless explicitly overridden.
+    default_new_tokens: ?u32 = null,
+    /// Only the implicit 4096-token cap shrinks to fit a smaller context.
+    max_new_tokens: ?u32 = null,
     /// Null selects the checkpoint's default. Qwen4 sizes the cache after loading.
     prefix_cache_tokens: ?usize = null,
     /// Qwen4 only. Setting a directory opts in to private SSD spill files.
@@ -77,20 +79,35 @@ pub const Options = struct {
         };
     }
 
+    pub fn tokenCaps(self: Options, kind: config.ModelKind) errors.TokenCaps {
+        const total = self.contextTokens(kind);
+        const cap: u32 = self.max_new_tokens orelse @intCast(@min(total, 4096));
+        return .{
+            .max_total = total,
+            .max_new_cap = cap,
+            .default_new = self.default_new_tokens orelse cap,
+        };
+    }
+
     pub fn qwen35PrefixTokens(self: Options) usize {
         return self.prefix_cache_tokens orelse self.qwen35_default_prefix_cache_tokens;
+    }
+
+    fn tokenProblem(caps: errors.TokenCaps) ?[]const u8 {
+        if (caps.max_total == 0 or caps.max_total > qwen4_server.max_context_tokens) return "--max-total-tokens must be between 1 and 1048576";
+        if (caps.max_new_cap == 0) return "--max-new-tokens must be positive";
+        if (caps.default_new == 0) return "--default-new-tokens must be positive";
+        if (caps.default_new > caps.max_new_cap) return "--default-new-tokens cannot exceed --max-new-tokens";
+        if (caps.max_new_cap > caps.max_total) return "--max-new-tokens cannot exceed --max-total-tokens";
+        return null;
     }
 
     /// The CLI reports the particular option without duplicating the bounds.
     pub fn problem(self: Options) ?[]const u8 {
         if (self.no_dflash and self.dflash_dir != null) return "choose either --no-dflash or --dflash-dir";
-        const total = self.max_total_tokens orelse qwen4_server.default_context_tokens;
+        // Use the larger default context until run() detects the checkpoint.
+        if (tokenProblem(self.tokenCaps(.qwen4_35b_a3b))) |msg| return msg;
         const batch = self.qwen4_max_batch orelse qwen4_server.default_batch;
-        if (total == 0 or total > qwen4_server.max_context_tokens) return "--max-total-tokens must be between 1 and 1048576";
-        if (self.default_new_tokens == 0) return "--default-new-tokens must be positive";
-        if (self.max_new_tokens == 0) return "--max-new-tokens must be positive";
-        if (self.default_new_tokens > self.max_new_tokens) return "--default-new-tokens cannot exceed --max-new-tokens";
-        if (self.max_new_tokens > total) return "--max-new-tokens cannot exceed --max-total-tokens";
         if (self.qwen35PrefixTokens() == 0) return "--prefix-cache-tokens must be positive (use 1 to disable Qwen4 caching)";
         if (self.prefix_cache_disk_gib == 0) return "--prefix-cache-disk-gib must be positive";
         if (self.prefix_cache_disk_gib != null and self.prefix_cache_dir == null) return "--prefix-cache-disk-gib requires --prefix-cache-dir DIR";
@@ -179,9 +196,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     try options.validate();
     // Reject unsupported checkpoints before any weight upload.
     const kind = try config.detect(gpa, io, model_dir);
-    const max_total = options.contextTokens(kind);
-    if (options.max_new_tokens > max_total) {
-        log.err("--max-new-tokens cannot exceed this model's context of {d} tokens", .{max_total});
+    const caps = options.tokenCaps(kind);
+    const max_total = caps.max_total;
+    if (Options.tokenProblem(caps)) |msg| {
+        log.err("{s} (model context of {d} tokens)", .{ msg, max_total });
         return error.InvalidServerOptions;
     }
     if (kind == .qwen4_35b_a3b and options.mtp_dir != null) return error.IncompatibleDraftModel;
@@ -220,8 +238,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     if (kind == .qwen4_35b_a3b) return qwen4_server.run(gpa, io, model_dir, &repo, &listener, .{
         .webui = options.webui,
         .max_total_tokens = max_total,
-        .default_new_tokens = options.default_new_tokens,
-        .max_new_tokens = options.max_new_tokens,
+        .default_new_tokens = caps.default_new,
+        .max_new_tokens = caps.max_new_cap,
         .prefix_cache_tokens = options.prefix_cache_tokens,
         .prefix_cache_dir = options.prefix_cache_dir,
         .prefix_cache_disk_bytes = @as(u64, options.prefix_cache_disk_gib orelse 32) << 30,
@@ -273,8 +291,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .mtp = mtp,
         .tok = &tok,
         .max_total = max_total,
-        .default_new = options.default_new_tokens,
-        .max_new_cap = options.max_new_tokens,
+        .default_new = caps.default_new,
+        .max_new_cap = caps.max_new_cap,
         .prefill_chunk_tokens = options.prefill_chunk_tokens,
         .prefill_chunk_group_size = options.prefill_chunk_group_size,
         .prefix_cache = try prefix_state_cache.Cache.init(@min(options.qwen35PrefixTokens(), max_total), options.prefill_chunk_tokens),
@@ -317,8 +335,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .model = api_response.served.id,
         .name = "Qwen3.5-9B (4-bit)",
         .max_total_tokens = max_total,
-        .default_new_tokens = options.default_new_tokens,
-        .max_new_tokens = options.max_new_tokens,
+        .default_new_tokens = caps.default_new,
+        .max_new_tokens = caps.max_new_cap,
         .batch_limit = 1,
         .max_active_connections = options.max_active_connections,
         .lookup = "GPU",

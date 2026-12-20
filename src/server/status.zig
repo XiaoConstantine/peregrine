@@ -197,7 +197,7 @@ test "inspection uses effective settings and counts only inference requests" {
         .model = "test",
         .name = "Qwen4",
         .max_total_tokens = 8192,
-        .default_new_tokens = 512,
+        .default_new_tokens = 4096,
         .max_new_tokens = 4096,
         .batch_limit = 3,
         .max_active_connections = 32,
@@ -216,6 +216,7 @@ test "inspection uses effective settings and counts only inference requests" {
     defer parsed.deinit();
     const root = parsed.value.object;
     try std.testing.expect(root.get("ready").?.bool);
+    try std.testing.expectEqual(4096, root.get("settings").?.object.get("default_new_tokens").?.integer);
     try std.testing.expectEqual(3, root.get("settings").?.object.get("batch_limit").?.integer);
     try std.testing.expectEqual(1, root.get("requests").?.object.get("in_flight").?.integer);
     try std.testing.expectEqual(16, root.get("tokens").?.object.get("systemone_input").?.integer);

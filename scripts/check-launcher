@@ -92,6 +92,8 @@ class Launcher(unittest.TestCase):
             ("--model qwen35 --keep-warm 0", "does not apply"),
             ("--model qwen35 --no-warm-on-type", "does not apply"),
             ("--model qwen4 --max-context 1K --max-new-tokens 2048", "cannot exceed"),
+            ("--model qwen4 --default-new-tokens 65 --max-new-tokens 64", "cannot exceed"),
+            ("--model qwen4 --max-context 1K --default-new-tokens 1025", "cannot exceed"),
             ("--model qwen4 --mtp", "Qwen3.5"), ("--model qwen35 --dflash", "Qwen4"),
             ("--model qwen4 --no-dflash --dflash", "--no-dflash"),
             ("--model qwen4 --dflash-dir DIR --no-dflash", "--dflash-dir"),
@@ -225,6 +227,23 @@ class Launcher(unittest.TestCase):
         (draft / "model.safetensors").write_bytes(bytes(16))
         self.assertIn("incomplete", self.cli("serve", "--model", "qwen4", *args, fails=True))
 
+    def test_output_limits(self):
+        for name in ("qwen4", "yev3", "qwen35"):
+            self.snapshot(name)
+            args = ["serve", "--model", name, "--dry-run"]
+            plan = self.cli(*args)
+            self.assertIn("--max-new-tokens 4096", plan)
+            self.assertNotIn("--default-new-tokens", plan)
+            small = self.cli(*args, "--max-context", "1K")
+            self.assertIn("--max-new-tokens 1024", small)
+            self.assertNotIn("--default-new-tokens", small)
+            raised = self.cli(*args, "--max-new-tokens", "8K")
+            self.assertIn("--max-new-tokens 8192", raised)
+            self.assertNotIn("--default-new-tokens", raised)
+            lower = self.cli(*args, "--max-new-tokens", "2K", "--default-new-tokens", "32")
+            self.assertIn("--max-new-tokens 2048", lower)
+            self.assertIn("--default-new-tokens 32", lower)
+
     def test_shell_completions(self):
         for shell in ("bash", "zsh"):
             if not shutil.which(shell):
@@ -260,7 +279,8 @@ class Launcher(unittest.TestCase):
             *args, "--prefill-chunk-tokens", "1K", command=wrapper))
         bare = self.cli(*args, "--no-mtp", "--no-agent-optimized", command=wrapper)
         self.assertNotIn("--mtp-dir", bare)
-        self.assertIn("--max-new-tokens 512", bare)
+        self.assertNotIn("--agent-optimized", bare)
+        self.assertIn("--max-new-tokens 4096", bare)
         self.env["PEREGRINE_QWEN35_REPO"] = str(self.home / "bad")
         self.assertIn("bad", self.cli(*args, command=wrapper, fails=True))
         self.assertIn(str(q35), self.cli(*args, "--repo", str(q35), command=wrapper))

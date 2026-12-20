@@ -44,11 +44,14 @@ requires one. The server has no authentication. Keep the default
   thinking). Use the sliders next to **Thinking** for a shorter limit.
   If a reply stops at the limit, **Continue** sends a follow-up with the
   partial reply in context. A longer retry applies to that reply only.
-  API clients that omit a limit still get `--default-new-tokens` (512).
   Click a reply’s token count to see input and cached tokens, time to first
   text and output tokens per second including prompt time.
   The page keeps the conversation in the tab until New chat or reload.
   Clearing the page leaves server-side prefix caches intact.
+- Chat Completions, Responses and Messages use `--max-new-tokens` (4,096)
+  when a request omits its output limit. Set `--default-new-tokens` to give
+  those requests a lower limit. Explicit limits can go up to the server cap.
+  Output always fits the space left after the rendered prompt.
 - `./peregrine status` prints live limits, memory at startup and request
   and token counts. Use `--json` for scripts. Pass the same `--port` as the server.
 - Open the [dashboard](#dashboard) from the **Ready** summary, `./peregrine status`
@@ -193,7 +196,8 @@ endpoints remain available.
 To test a running local build, run `./scripts/check-server --port 8080`
 from its checkout. It compares JSON with streaming output, checks the
 metrics history and sends two decisions on Qwen4 and yev3. Add `--no-webui`
-when testing an API-only launch. Use `--expect-dflash-streams 8` to check
+when testing an API-only launch. Use `--expect-default-new-tokens 4096` to
+check the default output limit and `--expect-dflash-streams 8` to check
 an eight-stream DFlash2 server, or `0` to check ordinary decoding.
 On a newly started test server, add `--fresh` to verify the initial counters
 and compare prefill and first-token times for the first request and its repeat.
