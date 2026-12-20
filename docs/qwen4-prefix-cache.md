@@ -70,10 +70,14 @@ allocations with one cached prompt.
    positions.
 2. Pick the largest complete 2,048-token boundary that fits. A lone
    request can use the entire budget. When another conversation joins,
-   cap its first snapshot at a quarter of the budget, with a minimum
-   of one block when caching is enabled.
+   cap its first snapshot at a quarter of the budget or one block
+   beyond the matched header, whichever is larger. If the header and
+   a longer snapshot cannot fit together, replace the header on growth.
 3. Replace the previous private snapshot on growth. Protect up to three
-   recent peers and reclaim older entries in least-recently-used order.
+   peers used in the previous three turns and reclaim older entries in
+   least-recently-used order. A reasoning recovery counts as part of
+   the original turn. Repeated hits on one header therefore cannot
+   protect an idle conversation indefinitely.
    On a miss, leave at least the oldest entry eligible for eviction so
    a full cache can admit new work.
 4. For long system messages and tool definitions, consider a second

@@ -42,6 +42,7 @@ const PrefixCache = struct {
     entries: std.ArrayList(Entry) = .empty,
     tokens: usize = 0,
     evictions: u64 = 0,
+    turn: u64 = 0,
 
     fn snapshot(self: *const PrefixCache) metrics.CacheSnapshot {
         return .{
@@ -56,7 +57,7 @@ const PrefixCache = struct {
         };
     }
 
-    const Entry = struct { ids: []u32, snap: qwen4.Snapshot };
+    const Entry = struct { ids: []u32, snap: qwen4.Snapshot, last_used: u64 };
 
     pub fn deinit(self: *PrefixCache, gpa: std.mem.Allocator) void {
         for (self.entries.items) |*e| free(gpa, e);
@@ -87,27 +88,37 @@ const PrefixCache = struct {
         replace: bool = false,
     };
 
-    /// A lone prompt gets the whole budget. New sessions joining a used
-    /// cache get up to a quarter each. Returning sessions can grow into
-    /// free space and displace stale entries in LRU order.
-    fn plan(self: *const PrefixCache, ids: []const u32, cached: usize) Plan {
+    /// A lone prompt gets the whole budget. Returning sessions can grow
+    /// into free space and displace stale entries in LRU order.
+    fn plan(self: *PrefixCache, ids: []const u32, cached: usize) Plan {
         const step = qwen4.snapshot_step;
         const sessions = protected_sessions;
+        // Count original turns only. A hit refreshes its protection even
+        // when the prompt hasn't crossed the next snapshot boundary.
+        self.turn += 1;
+        const entries = self.entries.items;
+        if (cached != 0) entries[entries.len - 1].last_used = self.turn;
         // The final token belongs to decode. Only complete prefill chunks
         // have exactly the same state as an uninterrupted cold prefill.
         const wanted = @min(ids.len - 1, self.budget) / step * step;
         if (wanted <= cached) return .{};
         const system = systemBoundary(ids);
-        const replace = cached != 0 and cached != system;
-        // Leave up to three recent peers intact. The matched tail is
-        // last in LRU order. On a miss leave at least the oldest entry
-        // available for eviction, even when the cache is completely full.
-        const entries = self.entries.items;
+        // Replace even a shared header if the budget cannot hold both
+        // the header and a snapshot at the very next boundary.
+        const replace = cached != 0 and (cached != system or self.budget - cached < cached + step);
+        // LRU rank alone never changes on repeated hits to the same
+        // header. Only protect peers used in the previous three turns.
+        // On a miss always leave the oldest entry available for eviction.
         const end = entries.len - @intFromBool(replace);
         const keep = @min(sessions - 1, entries.len -| 1);
         var room = self.budget;
-        for (entries[end - keep .. end]) |e| room -= e.ids.len;
-        const limit = if (replace or entries.len == 0) room else @min(room, @max(step, self.budget / sessions));
+        for (entries[end - keep .. end]) |e| {
+            if (self.turn - e.last_used < sessions) room -= e.ids.len;
+        }
+        // A first private snapshot normally gets a quarter. A matched
+        // header already that long needs one more block to make progress.
+        const share = @max(cached + step, self.budget / sessions);
+        const limit = if (replace or entries.len == 0) room else @min(room, share);
         const tail = @min(wanted, limit) / step * step;
         if (tail <= cached) return .{};
         // A shared header is worth the extra copy only if we can still
@@ -171,7 +182,7 @@ const PrefixCache = struct {
     /// Takes ownership; a failed allocation leaves it uncached, since the
     /// cache only speeds requests up.
     fn insert(self: *PrefixCache, gpa: std.mem.Allocator, ids: []const u32, snap: qwen4.Snapshot) void {
-        var e: Entry = .{ .ids = gpa.dupe(u32, ids) catch &.{}, .snap = snap };
+        var e: Entry = .{ .ids = gpa.dupe(u32, ids) catch &.{}, .snap = snap, .last_used = self.turn };
         if (e.ids.len != ids.len) return free(gpa, &e);
         self.entries.append(gpa, e) catch return free(gpa, &e);
         self.tokens += ids.len;
@@ -2103,6 +2114,26 @@ test "Qwen4 cache keeps a shared system and tools prefix only with room for priv
     try std.testing.expectEqual(8192, next.tail);
 }
 
+test "Qwen4 cache can grow past a header as large as a new session's share" {
+    const step = qwen4.snapshot_step;
+    const header = 3 * step;
+    var ids = [_]u32{17} ** (6 * step + 1);
+    ids[0] = 248045;
+    ids[1] = 8678;
+    ids[header] = 248045;
+    ids[header + 1] = 872;
+    for ([_]usize{ 12 * step, 6 * step }) |budget| {
+        var cache: PrefixCache = .{ .budget = budget };
+        defer cache.deinit(std.testing.allocator);
+        try putTestSnapshot(&cache, ids[0..header], false);
+        const plan = cache.plan(&ids, cache.lookup(&ids).?.pos);
+        try std.testing.expect(plan.tail > header);
+        try std.testing.expectEqual(budget < 2 * header + step, plan.replace);
+        try putTestSnapshot(&cache, ids[0..plan.tail], plan.replace);
+        try std.testing.expectEqual(plan.tail, cache.lookup(&ids).?.pos);
+    }
+}
+
 test "Qwen4 cache grows through stale entries and preserves three recent peers" {
     const step = qwen4.snapshot_step;
     var ids = [_]u32{0} ** 29_021;
@@ -2128,6 +2159,78 @@ test "Qwen4 cache grows through stale entries and preserves three recent peers" 
         ids[0] = @intCast(i);
         try std.testing.expectEqual(2 * step, cache.lookup(&ids).?.pos);
     }
+}
+
+test "Qwen4 cache escapes a full cache of shared headers and a stale long prompt" {
+    const gpa = std.testing.allocator;
+    var cache: PrefixCache = .{ .budget = 110_592, .evictions = 20 };
+    defer cache.deinit(gpa);
+    const header = 6144;
+    const ids = try gpa.alloc(u32, 92_160);
+    defer gpa.free(ids);
+    @memset(ids, 17);
+    ids[0] = 248045;
+    ids[1] = 8678;
+    ids[header] = 248045;
+    ids[header + 1] = 872;
+    ids[2] = 0;
+    try putTestSnapshot(&cache, ids[0..header], false);
+    ids[2] = 1;
+    try putTestSnapshot(&cache, ids, false);
+    try putTestSnapshot(&cache, ids[0..header], false);
+    ids[2] = 2;
+    try putTestSnapshot(&cache, ids[0..header], false);
+    const before = cache.snapshot();
+    try std.testing.expectEqual(4, before.resident_entries);
+    try std.testing.expectEqual(110_592, before.cached_tokens);
+    try std.testing.expectEqual(before.max_cache_tokens, before.cached_tokens);
+    try std.testing.expectEqual(20, before.evictions_total);
+
+    // The long prompt rolled over. Reconstruct two growing conversations
+    // using the prompt lengths from requests 846–852 and synthetic IDs.
+    ids[header + 2] = 18;
+    const lengths = [_]usize{ 32_539, 36_197, 10_221, 38_206, 14_489, 41_028, 17_834 };
+    for (lengths, 0..) |len, i| {
+        ids[2] = if (i == 2 or i == 4 or i == 6) 2 else 1;
+        const prompt = ids[0..len];
+        const cached = cache.lookup(prompt).?.pos;
+        if (i == 0) try std.testing.expectEqual(header, cached);
+        if (i == 5) try std.testing.expectEqual(26_624, cached);
+        if (i == 6) try std.testing.expectEqual(14_336, cached);
+        const plan = cache.plan(prompt, cached);
+        if (plan.tail > 0) try putTestSnapshot(&cache, prompt[0..plan.tail], plan.replace);
+        try std.testing.expect(cache.tokens <= cache.budget);
+    }
+    try std.testing.expectEqual(22, cache.snapshot().evictions_total);
+}
+
+test "Qwen4 cache grows a returning session when its peers go idle" {
+    const gpa = std.testing.allocator;
+    var cache: PrefixCache = .{ .budget = 110_592 };
+    defer cache.deinit(gpa);
+    const ids = try gpa.alloc(u32, 112_563);
+    defer gpa.free(ids);
+    @memset(ids, 17);
+    for ([_]usize{ 6144, 6144, 53_248, 45_056 }, 0..) |len, i| {
+        ids[0] = @intCast(i);
+        try putTestSnapshot(&cache, ids[0..len], false);
+    }
+    try std.testing.expectEqual(cache.budget, cache.tokens);
+    // Four active peers must not evict one another, even at full capacity.
+    for (0..12) |i| {
+        ids[0] = @intCast(i % 4);
+        const cached = cache.lookup(ids).?.pos;
+        try std.testing.expectEqual(0, cache.plan(ids, cached).tail);
+    }
+    for ([_]usize{ 92_221, 97_287, 102_367, 107_461 }) |len| {
+        const cached = cache.lookup(ids[0..len]).?.pos;
+        const plan = cache.plan(ids[0..len], cached);
+        if (plan.tail > 0) {
+            try std.testing.expect(plan.replace);
+            try putTestSnapshot(&cache, ids[0..plan.tail], true);
+        }
+    }
+    try std.testing.expect(cache.lookup(ids).?.pos > 45_056);
 }
 
 test "Qwen4 cache admits a long newcomer without evicting every other entry" {
