@@ -302,6 +302,16 @@ fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
         error.InvalidRepetitionPenalty => invalidSampling("Set repetition_penalty to a finite positive number."),
         error.InvalidGenerationSeed => invalidSampling("Set seed to an unsigned 64-bit integer or its decimal string."),
         error.InvalidDoSample => invalidSampling("Set do_sample to true or false."),
+        error.InvalidReasoningHistory => .{
+            .status = .bad_request,
+            .code = "invalid_reasoning_history",
+            .message = "Set drop_reasoning_history to true or false.",
+        },
+        error.ReasoningHistoryRequiresQwen4 => .{
+            .status = .bad_request,
+            .code = "unsupported_reasoning_history",
+            .message = "Use drop_reasoning_history with Qwen4 or yev3.",
+        },
         error.SamplingRequiresQwen4 => .{
             .status = .bad_request,
             .code = "unsupported_sampling_parameter",

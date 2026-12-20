@@ -150,6 +150,7 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
                    help="RAM cache (Qwen4 auto, 1 disables it, Qwen3.5 24K)")
     g = serve.add_argument_group("Qwen4 and yev3")
     g.add_argument("--sample-thinking", action="store_true", help="use the model sampling preset for thinking requests (off)")
+    g.add_argument("--drop-reasoning-history", action="store_true", help="omit prior reasoning from agent prompts (off)")
     g.add_argument("--base-seed", type=number(0, 2**64-1), metavar="N", help="derive sampling seeds per prompt (default random)")
     g.add_argument("--qwen4-max-batch", type=number(1, 128), metavar="N", help="decode streams (auto up to 8)")
     g.add_argument("--keep-warm", type=number(0, 3600, {"s": 1, "m": 60}), metavar="N",
@@ -337,6 +338,8 @@ def status(args):
     print(f"  Draft     {s['draft']}{detail}")
     if s.get("sample_thinking"):
         print("  Sampling  Model preset for thinking requests")
+    if s.get("drop_reasoning_history"):
+        print("  History   Omit prior reasoning")
     if s.get("seed_per_prompt"):
         print("  Seeds     Repeatable per prompt when sampling")
     if s.get("keep_warm_seconds") or s.get("warm_on_type"):
@@ -484,7 +487,7 @@ def serve_flags(name, args):
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
     batching = ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
-                "sample_thinking", "base_seed")
+                "sample_thinking", "drop_reasoning_history", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
                "prewarm_request_file", "prefix_state_file", "no_prefix_state")
     for key in batching if q35 else prewarm:

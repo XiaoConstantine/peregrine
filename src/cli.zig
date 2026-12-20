@@ -44,6 +44,7 @@ pub const serve =
     \\
     \\Qwen4 and yev3
     \\  --sample-thinking             Use the model sampling preset for thinking requests (off)
+    \\  --drop-reasoning-history      Omit prior reasoning from agent prompts (off)
     \\  --base-seed N                 Derive sampling seeds per prompt (default random)
     \\  --qwen4-max-batch N           Stream limit, 1 to 128 (auto, up to 8)
     \\  --keep-warm N                 M5 Ultra idle window (15s, 0 to 60m)

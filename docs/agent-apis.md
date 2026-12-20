@@ -98,6 +98,22 @@ Both counters use the generation template. They never start a generation
 or populate the prefix cache. The dashboard and `/status` include all three
 generation protocols in the chat totals.
 
+## Prior reasoning
+
+In a tool loop, Qwen4 normally sees earlier reasoning since the latest user
+message. It can copy those thoughts and repeat a tool call. With Qwen4 or
+yev3, try `--drop-reasoning-history` on the server or send
+`"drop_reasoning_history": true` on one request. This keeps current thinking,
+visible answers, tool calls and tool results. Any plans recorded only in
+earlier thoughts will be missing. Keep important state in messages or tools.
+
+Responses omits prior reasoning items from the rendered prompt. Chat
+Completions omits the assistant's `reasoning_content` and `reasoning` fields
+even with `preserve_thinking` enabled. Literal text is unchanged. Messages
+already accepts only text and tool blocks. Counts use the same rendering
+as generation. Set `"drop_reasoning_history": false` to use the usual template
+for a request even when the server flag is on. The default is off.
+
 ## Sampling
 
 On Qwen4 and yev3, add `"do_sample": true` to any generation request to use

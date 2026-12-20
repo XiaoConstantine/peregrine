@@ -83,6 +83,27 @@ def responses(payload):
     return result
 
 
+def check_reasoning_history(model, drop_by_default):
+    path = "/v1/responses/input_tokens"
+    history = [dict(role="user", content=USE_TOOL),
+               dict(type="reasoning", content=[dict(type="reasoning_text", text="Look up notes first. " * 8)]),
+               dict(type="function_call", name="read", call_id="c1", arguments='{"path":"notes.txt"}'),
+               dict(type="function_call_output", call_id="c1", output="A blue bird.")]
+    base = dict(model=model, input=history, store=False, do_sample=False, max_output_tokens=32,
+                tools=[dict(TOOL, type="function", parameters=SCHEMA)], reasoning=dict(effort="xhigh"))
+    kept = counted(path, dict(base, drop_reasoning_history=False))
+    short = counted(path, dict(base, input=history[:1] + history[2:]))
+    assert kept > short
+    assert counted(path, base) == (short if drop_by_default else kept)
+    assert counted(path, dict(base, drop_reasoning_history=True)) == short
+    assert responses(dict(base, drop_reasoning_history=True))["usage"]["input_tokens"] == short
+    assert responses(dict(base, drop_reasoning_history=False))["usage"]["input_tokens"] == kept
+    for endpoint in (path, "/v1/responses"):
+        bad = request(endpoint, dict(base, drop_reasoning_history="false"), 400)
+        assert "drop_reasoning_history" in bad["error"]["message"]
+    print("PASS prior reasoning controls match Responses counts and generation")
+
+
 def check_responses(model):
     base = dict(model=model, store=False, max_output_tokens=96)
     before = request("/status")["requests"]["chat"]
@@ -343,5 +364,8 @@ if __name__ == "__main__":
     if args.engine:
         check_engine(request("/status")["settings"])
     model = request("/v1/models")["data"][0]["id"]
+    settings = request("/status")["settings"]
+    if "drop_reasoning_history" in settings and "qwen3.5" not in model.lower():
+        check_reasoning_history(model, settings["drop_reasoning_history"])
     check_responses(model)
     check_messages(model)

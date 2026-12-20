@@ -112,6 +112,8 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             out.options.qwen4_max_batch = try nextInt(usize, argv, &i, problem);
         } else if (cli.eq(argv[i], "--sample-thinking")) {
             out.options.sample_thinking = true;
+        } else if (cli.eq(argv[i], "--drop-reasoning-history")) {
+            out.options.drop_reasoning_history = true;
         } else if (cli.eq(argv[i], "--base-seed")) {
             out.options.base_seed = try nextInt(u64, argv, &i, problem);
         } else if (cli.eq(argv[i], "--keep-warm")) {
@@ -274,6 +276,8 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expect(parsed.options.dflash_dir == null);
     try std.testing.expect(!parsed.options.no_dflash);
     try std.testing.expect(!parsed.options.sample_thinking);
+    try std.testing.expect(!parsed.options.drop_reasoning_history);
+    try std.testing.expect((try parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--drop-reasoning-history" })).options.drop_reasoning_history);
     try std.testing.expectEqual(null, parsed.options.base_seed);
     try std.testing.expectEqual(0, (try parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--base-seed", "0" })).options.base_seed.?);
     try std.testing.expectEqual(std.math.maxInt(u64), (try parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--sample-thinking", "--base-seed", "18446744073709551615" })).options.base_seed.?);

@@ -60,6 +60,7 @@ pub const Options = struct {
     webui: bool = true,
     batch_limit: ?usize = null,
     sample_thinking: bool = false,
+    drop_reasoning_history: bool = false,
     base_seed: ?u64 = null,
     keep_warm_seconds: u32 = default_keep_warm_seconds,
     warm_on_type: bool = true,
@@ -438,6 +439,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .max_new_tokens = options.max_new_tokens,
         .batch_limit = ctx.engine.limit(),
         .sample_thinking = options.sample_thinking,
+        .drop_reasoning_history = options.drop_reasoning_history,
         .seed_per_prompt = options.base_seed != null,
         .max_active_connections = options.max_active_connections,
         .lookup = if (model.resident != null) "GPU" else "CPU",
@@ -559,8 +561,12 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
         else => return e,
     };
     defer gpa.free(body);
+    const defaults: api_request.GenerationDefaults = .{
+        .sample_thinking = ctx.options.sample_thinking,
+        .drop_reasoning_history = ctx.options.drop_reasoning_history,
+    };
     if (ep.countOnly()) {
-        const params = api_request.parseGeneration(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, .qwen4, ep) catch |e|
+        const params = api_request.parseGenerationWithDefaults(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, .qwen4, ep, defaults) catch |e|
             return errors.respondRequestError(gpa, req, ctx.caps(), ep, e);
         defer params.deinit(gpa);
         return api_request.respondCount(gpa, req, ctx.tok, params);
@@ -588,7 +594,7 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
             return errors.respondGenError(gpa, req, ctx.caps(), ep, e);
         };
     }
-    const params = api_request.parseGenerationWithSampling(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, .qwen4, ep, ctx.options.sample_thinking) catch |e| {
+    const params = api_request.parseGenerationWithDefaults(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, .qwen4, ep, defaults) catch |e| {
         metric.record.error_kind = .validation;
         return errors.respondRequestError(gpa, req, ctx.caps(), ep, e);
     };
@@ -1824,7 +1830,7 @@ fn replayUnclosed(path: []const u8, request: ?[]const u8, comptime tokens: usize
         try std.testing.expectEqual(15651, prompt.len);
         try std.testing.expect(!params.thinking_disabled and params.tools != null);
         try std.testing.expectEqual(15, tools.array.items.len);
-        const sampled = try api_request.parseGenerationWithSampling(a, input, 16384, 16384, .qwen4, .responses, true);
+        const sampled = try api_request.parseGenerationWithDefaults(a, input, 16384, 16384, .qwen4, .responses, .{ .sample_thinking = true });
         defer sampled.deinit(a);
         try std.testing.expect(!params.sampling.enabled() and sampled.sampling.stochastic());
         try std.testing.expect(std.mem.eql(u8, params.prompt, sampled.prompt));

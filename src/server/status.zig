@@ -21,6 +21,7 @@ pub const Settings = struct {
     max_active_connections: usize,
     lookup: []const u8,
     sample_thinking: bool = false,
+    drop_reasoning_history: bool = false,
     seed_per_prompt: bool = false,
     keep_warm_seconds: u32 = 0,
     warm_on_type: bool = false,
@@ -96,6 +97,7 @@ pub fn start(server: *net.Server, s: Settings) !Status {
         std.debug.print("  Draft     {s}   Up to {d} stream{s}   Disable with --no-dflash\n", .{ s.draft, s.dflash_streams, if (s.dflash_streams == 1) "" else "s" });
     } else std.debug.print("  Draft     {s}\n", .{s.draft});
     if (s.sample_thinking) std.debug.print("  Sampling  Model preset for thinking requests\n", .{});
+    if (s.drop_reasoning_history) std.debug.print("  History   Omit prior reasoning\n", .{});
     if (s.seed_per_prompt) std.debug.print("  Seeds     Repeatable per prompt when sampling\n", .{});
     std.debug.print("  Cache     {d} tokens   SSD {s}\n", .{ s.prefix_cache_tokens, ssd });
     if (s.keep_warm_seconds != 0 or s.warm_on_type) {

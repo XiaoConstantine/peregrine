@@ -96,6 +96,7 @@ fn parts(a: Allocator, v: Value, kind: []const u8, separator: []const u8) ![]con
 const History = struct {
     a: Allocator,
     messages: Array,
+    drop_reasoning: bool,
     // Position within the batch of parallel calls, or null once resolved.
     calls: std.StringHashMapUnmanaged(?usize) = .empty,
     pending: usize = 0,
@@ -197,7 +198,9 @@ fn responseItem(h: *History, o: Object) !void {
             try parts(h.a, get(o, "content"), "reasoning_text", "\n")
         else
             try parts(h.a, get(o, "summary"), "summary_text", "\n");
-        if (reasoning.len != 0) try (try h.assistant()).put(h.a, "reasoning_content", string(reasoning));
+        // Validate first, then omit the whole item. A standalone reasoning
+        // item must not leave an empty assistant turn in the prompt.
+        if (!h.drop_reasoning and reasoning.len != 0) try (try h.assistant()).put(h.a, "reasoning_content", string(reasoning));
         return;
     }
     return error.UnsupportedResponseInput;
@@ -336,8 +339,20 @@ fn messages(h: *History, src: Object, root: *Object, count: bool) !void {
     }
 }
 
-pub fn normalize(a: Allocator, endpoint: Endpoint, src: Object) !Object {
-    if (endpoint == .chat) return src;
+pub fn normalize(a: Allocator, endpoint: Endpoint, src: Object, drop_reasoning: bool) !Object {
+    if (endpoint == .chat) {
+        // This JSON is private to the request. Only remove the two explicit
+        // assistant fields. Visible text can contain literal thought tags.
+        const messages_in = get(src, "messages");
+        if (drop_reasoning and messages_in == .array) for (messages_in.array.items) |*item| {
+            if (item.* != .object) continue;
+            const role = get(item.object, "role");
+            if (role != .string or !eq(role.string, "assistant")) continue;
+            _ = item.object.orderedRemove("reasoning_content");
+            _ = item.object.orderedRemove("reasoning");
+        };
+        return src;
+    }
     var root: Object = .empty;
     for ([_][]const u8{
         "model",             "stream",             "metadata",  "repetition_guard", "temperature",
@@ -347,7 +362,7 @@ pub fn normalize(a: Allocator, endpoint: Endpoint, src: Object) !Object {
         if (src.get(name)) |v| try root.put(a, name, v);
     }
     if (get(src, "tools") != .null) try root.put(a, "tools", try tools(a, get(src, "tools"), endpoint.anthropic()));
-    var history: History = .{ .a = a, .messages = Array.init(a) };
+    var history: History = .{ .a = a, .messages = Array.init(a), .drop_reasoning = drop_reasoning };
     if (endpoint.anthropic())
         try messages(&history, src, &root, endpoint.countOnly())
     else

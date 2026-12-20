@@ -57,6 +57,9 @@ requires one. The server has no authentication. Keep the default
   thinking enabled. Use `--base-seed N` to [repeat samples](agent-apis.md#reproduce-a-sample)
   for each prompt. This option alone leaves greedy decoding enabled. The
   Ready summary and `./peregrine status` show both settings.
+- For agent tool loops on Qwen4 or yev3, `--drop-reasoning-history` omits
+  [prior thoughts](agent-apis.md#prior-reasoning) from prompts while keeping
+  visible messages, calls and results. This is off by default.
 - `./peregrine status` prints live limits, memory at startup and request
   and token counts. Use `--json` for scripts. Pass the same `--port` as the server.
 - Open the [dashboard](#dashboard) from the **Ready** summary, `./peregrine status`

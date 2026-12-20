@@ -64,16 +64,21 @@ pub fn parseQwen4ChatParams(gpa: std.mem.Allocator, body: []const u8, default_ne
 }
 
 pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32, comptime template: Template, endpoint: Endpoint) !ChatParams {
-    return parseGenerationWithSampling(gpa, body, default_new_tokens, max_new_tokens, template, endpoint, false);
+    return parseGenerationWithDefaults(gpa, body, default_new_tokens, max_new_tokens, template, endpoint, .{});
 }
 
-pub fn parseGenerationWithSampling(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32, comptime template: Template, endpoint: Endpoint, sample_thinking: bool) !ChatParams {
+pub const GenerationDefaults = struct {
+    sample_thinking: bool = false,
+    drop_reasoning_history: bool = false,
+};
+
+pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32, comptime template: Template, endpoint: Endpoint, defaults: GenerationDefaults) !ChatParams {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
     defer parsed.deinit();
-    var root = switch (parsed.value) {
-        .object => |o| try agent_input.normalize(parsed.arena.allocator(), endpoint, o),
-        else => return error.MalformedChatRequest,
-    };
+    if (parsed.value != .object) return error.MalformedChatRequest;
+    const drop = jsonBoolDefault(&parsed.value.object, "drop_reasoning_history", defaults.drop_reasoning_history) catch return error.InvalidReasoningHistory;
+    if (drop and template != .qwen4) return error.ReasoningHistoryRequiresQwen4;
+    var root = try agent_input.normalize(parsed.arena.allocator(), endpoint, parsed.value.object, drop);
     try validateRequestModel(&root);
     try validateChatTextOnlyOptions(&root);
     const mode = toolMode(endpoint, &root);
@@ -104,7 +109,7 @@ pub fn parseGenerationWithSampling(gpa: std.mem.Allocator, body: []const u8, def
         .cache_prefix_prompt = rendered.cache_prefix,
         .max_new_tokens = try requestedChatMaxTokens(&root, default_new_tokens, max_new_tokens),
         .repetition_guard = if (template == .qwen4) try jsonBoolDefault(&root, "repetition_guard", true) else false,
-        .sampling = try generationOptions(&root, template, sample_thinking and !rendered.thinking_disabled),
+        .sampling = try generationOptions(&root, template, defaults.sample_thinking and !rendered.thinking_disabled),
         .stream = try jsonBool(&root, "stream"),
         .stream_include_usage = try jsonStreamIncludeUsage(&root),
         .thinking_disabled = rendered.thinking_disabled,
@@ -784,9 +789,84 @@ test "server thinking sampling can be enabled for mu without changing ordinary c
         , .active = false },
     };
     for (cases) |case| {
-        const params = try parseGenerationWithSampling(a, case.body, 32, 4096, .qwen4, .responses, true);
+        const params = try parseGenerationWithDefaults(a, case.body, 32, 4096, .qwen4, .responses, .{ .sample_thinking = true });
         defer params.deinit(a);
         try std.testing.expectEqual(case.active, params.sampling.enabled());
         if (case.active) try std.testing.expectEqualDeep(Sampling{ .temperature = 1, .top_k = 20, .top_p = 0.95 }, params.sampling);
     }
+}
+
+test "Qwen4 prior reasoning can be omitted without changing current thinking, tools or token counts" {
+    const a = std.testing.allocator;
+    const input =
+        \\{"instructions":"Be helpful.","reasoning":{"effort":"xhigh"},"input":[
+        \\{"role":"user","content":"find it"},
+        \\{"type":"reasoning","content":[{"type":"reasoning_text","text":"prior thought"}]},
+        \\{"type":"function_call","call_id":"a","name":"read","arguments":"{\"path\":\"code.zig\"}"},
+        \\{"type":"function_call_output","call_id":"a","output":"line 123"},
+        \\{"type":"reasoning","summary":[{"type":"summary_text","text":"prior summary"}]},
+        \\{"role":"assistant","content":"found it"},
+        \\{"type":"function_call","call_id":"b","name":"read","arguments":"{\"path\":\"next.zig\"}"},
+        \\{"type":"function_call_output","call_id":"b","output":"line 234"}]
+    ;
+    const without =
+        \\{"instructions":"Be helpful.","reasoning":{"effort":"xhigh"},"input":[
+        \\{"role":"user","content":"find it"},
+        \\{"type":"function_call","call_id":"a","name":"read","arguments":"{\"path\":\"code.zig\"}"},
+        \\{"type":"function_call_output","call_id":"a","output":"line 123"},
+        \\{"role":"assistant","content":"found it"},
+        \\{"type":"function_call","call_id":"b","name":"read","arguments":"{\"path\":\"next.zig\"}"},
+        \\{"type":"function_call_output","call_id":"b","output":"line 234"}]}
+    ;
+    const normal = try parseGeneration(a, input ++ "}", 32, 4096, .qwen4, .responses);
+    defer normal.deinit(a);
+    const stripped = try parseGeneration(a, without, 32, 4096, .qwen4, .responses);
+    defer stripped.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, normal.prompt, "prior thought") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normal.prompt, "prior summary") != null);
+    for ([_]Endpoint{ .responses, .response_tokens }) |ep| {
+        const server = try parseGenerationWithDefaults(a, input ++ "}", 32, 4096, .qwen4, ep, .{ .sample_thinking = true, .drop_reasoning_history = true });
+        defer server.deinit(a);
+        try std.testing.expectEqualStrings(stripped.prompt, server.prompt);
+        try std.testing.expect(!server.thinking_disabled and server.sampling.stochastic());
+        const on = try parseGeneration(a, input ++ ",\"drop_reasoning_history\":true}", 32, 4096, .qwen4, ep);
+        defer on.deinit(a);
+        try std.testing.expectEqualStrings(stripped.prompt, on.prompt);
+        try std.testing.expect(!on.thinking_disabled and !on.sampling.enabled());
+        const off = try parseGenerationWithDefaults(a, input ++ ",\"drop_reasoning_history\":false}", 32, 4096, .qwen4, ep, .{ .drop_reasoning_history = true });
+        defer off.deinit(a);
+        try std.testing.expectEqualStrings(normal.prompt, off.prompt);
+    }
+}
+
+test "prior reasoning removal keeps user and assistant text and creates no phantom turn" {
+    const a = std.testing.allocator;
+    const input =
+        \\{"input":[{"role":"user","content":"first"},{"type":"reasoning","summary":[{"type":"summary_text","text":"secret"}]},
+        \\{"role":"user","content":"next"}],"drop_reasoning_history":true}
+    ;
+    const no_history =
+        \\{"input":[{"role":"user","content":"first"},{"role":"user","content":"next"}]}
+    ;
+    const r = try parseGeneration(a, input, 32, 4096, .qwen4, .responses);
+    defer r.deinit(a);
+    const plain = try parseGeneration(a, no_history, 32, 4096, .qwen4, .responses);
+    defer plain.deinit(a);
+    try std.testing.expectEqualStrings(plain.prompt, r.prompt);
+    const chat =
+        \\{"messages":[{"role":"user","content":"literal <think>text</think>"},
+        \\{"role":"assistant","reasoning":"old private","content":"real answer"},
+        \\{"role":"user","content":"continue"},
+        \\{"role":"assistant","reasoning_content":"more private","content":"next answer"}],
+        \\"preserve_thinking":true,"reasoning_effort":"high","drop_reasoning_history":true}
+    ;
+    const c = try parseGeneration(a, chat, 32, 4096, .qwen4, .chat);
+    defer c.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, c.prompt, "private") == null);
+    for ([_][]const u8{ "literal", "text", "real answer", "continue", "next answer" }) |part|
+        try std.testing.expect(std.mem.indexOf(u8, c.prompt, part) != null);
+    try std.testing.expect(!c.thinking_disabled);
+    try std.testing.expectError(error.InvalidReasoningHistory, parseGeneration(a, "{\"input\":\"hi\",\"drop_reasoning_history\":1}", 32, 4096, .qwen4, .responses));
+    try std.testing.expectError(error.ReasoningHistoryRequiresQwen4, parseGeneration(a, chat, 32, 4096, .qwen35, .chat));
+    try std.testing.expectError(error.UnsupportedResponseInput, parseGeneration(a, "{\"input\":[{\"type\":\"reasoning\",\"encrypted_content\":\"bad\"}],\"drop_reasoning_history\":true}", 32, 4096, .qwen4, .responses));
 }

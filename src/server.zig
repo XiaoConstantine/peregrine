@@ -56,6 +56,7 @@ pub const Options = struct {
     /// Null fits up to eight streams to memory. CPU lookup stays serial.
     qwen4_max_batch: ?usize = null,
     sample_thinking: bool = false,
+    drop_reasoning_history: bool = false,
     base_seed: ?u64 = null,
     keep_warm_seconds: ?u32 = null,
     warm_on_type: bool = true,
@@ -215,8 +216,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         log.err("--qwen4-max-batch requires Qwen4", .{});
         return error.InvalidServerOptions;
     }
-    if (kind == .qwen35_9b and (options.sample_thinking or options.base_seed != null)) {
-        log.err("--sample-thinking and --base-seed require Qwen4 or yev3", .{});
+    if (kind == .qwen35_9b and (options.sample_thinking or options.drop_reasoning_history or options.base_seed != null)) {
+        log.err("--sample-thinking, --drop-reasoning-history and --base-seed require Qwen4 or yev3", .{});
         return error.InvalidServerOptions;
     }
     if (kind == .qwen35_9b and (options.keep_warm_seconds != null or !options.warm_on_type)) {
@@ -252,6 +253,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .max_active_connections = options.max_active_connections,
         .batch_limit = options.qwen4_max_batch,
         .sample_thinking = options.sample_thinking,
+        .drop_reasoning_history = options.drop_reasoning_history,
         .base_seed = options.base_seed,
         .keep_warm_seconds = options.keep_warm_seconds orelse qwen4_server.default_keep_warm_seconds,
         .warm_on_type = options.warm_on_type,
