@@ -70,6 +70,7 @@ class Launcher(unittest.TestCase):
         self.assertIn("--no-dflash", help_text)
         self.assertIn("--sample-thinking", help_text)
         self.assertIn("--drop-reasoning-history", help_text)
+        self.assertIn("--loop-log", help_text)
         self.assertIn("--base-seed", help_text)
         self.assertIn("not installed", self.cli("models"))
         self.assertIn("setup --model qwen4", self.cli("serve", "--model", "qwen4", "--port", "0", fails=True))
@@ -96,6 +97,7 @@ class Launcher(unittest.TestCase):
             ("--model qwen35 --no-warm-on-type", "does not apply"),
             ("--model qwen35 --sample-thinking", "does not apply"),
             ("--model qwen35 --drop-reasoning-history", "does not apply"),
+            ("--model qwen35 --loop-log log.jsonl", "does not apply"),
             ("--model qwen4 --max-context 1K --max-new-tokens 2048", "cannot exceed"),
             ("--model qwen4 --default-new-tokens 65 --max-new-tokens 64", "cannot exceed"),
             ("--model qwen4 --max-context 1K --default-new-tokens 1025", "cannot exceed"),
@@ -218,6 +220,15 @@ class Launcher(unittest.TestCase):
         argv = shlex.split(cmd.split("dry-run command: ")[1])
         self.assertNotIn("--sample-thinking", argv)
         self.assertNotIn("--drop-reasoning-history", argv)
+        self.assertNotIn("--loop-log", argv)
+        capture = self.home / "loop capture.jsonl"
+        plan = self.cli("serve", str(folder), "--dry-run", "--loop-log", str(capture))
+        self.assertIn(str(capture), shlex.split(plan.split("dry-run command: ")[1]))
+        self.assertFalse(capture.exists())
+        capture.write_text("existing")
+        self.assertIn("new --loop-log", self.cli("serve", str(folder), "--dry-run", "--loop-log", str(capture), fails=True))
+        self.assertEqual(capture.read_text(), "existing")
+        capture.unlink()
         self.assertIn("--drop-reasoning-history", self.cli("serve", str(folder), "--dry-run", "--drop-reasoning-history"))
         self.assertIn("--sample-thinking", self.cli("serve", str(folder), "--dry-run", "--sample-thinking"))
         self.assertEqual(argv[1:3], ["serve", str(folder)])

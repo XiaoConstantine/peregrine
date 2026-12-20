@@ -215,6 +215,25 @@ reserve and forced closure. An empty model turn still reports `no_answer`.
 If a requested stop string cuts off all text, Chat returns `stop` and
 Messages returns `stop_sequence` with the matching string.
 
+### Local loop evidence
+
+With Qwen4 or yev3, start a private diagnostic session with
+`--loop-log FILE` to record replies that include `peregrine_loop`.
+Logging is off by default. Only the server operator can enable it.
+**The file can contain sensitive reasoning, copied data and tool arguments
+from every client.** Use a new file in a private directory and remove it
+when the investigation is done.
+
+Peregrine creates the file with mode 0600 and refuses an existing path.
+Each JSON line includes the metrics request ID, start time, API, output
+token count, guard report and final channel (`reasoning`, `content` or
+`call`). The `reply` field holds generated text before tool parsing, including
+unfinished markup and any forced thinking closer. Invalid UTF-8 is stored
+as an array of bytes. The last 1 MiB is retained per reply, with
+`omitted_bytes` for a skipped prefix. Capture stops at 64 MiB or on a write
+error. Serving continues. Request bodies and headers are excluded, and
+the log is never served over HTTP.
+
 ## Replay tool calls
 
 **Responses** accepts flat function definitions in `tools`. Append all

@@ -24,6 +24,7 @@ const api_response = @import("../api/response.zig");
 const errors = @import("errors.zig");
 const generation_limits = @import("generation_limits.zig");
 const repetition = @import("repetition.zig");
+const LoopLog = @import("loop_log.zig");
 const stop_sequences = @import("../stop_sequences.zig");
 const qwen4_chat = @import("../qwen4_chat.zig");
 const systemone = @import("../systemone.zig");
@@ -61,6 +62,7 @@ pub const Options = struct {
     batch_limit: ?usize = null,
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
+    loop_log: ?[]const u8 = null,
     base_seed: ?u64 = null,
     keep_warm_seconds: u32 = default_keep_warm_seconds,
     warm_on_type: bool = true,
@@ -102,6 +104,7 @@ const Context = struct {
     /// How decision questions are rendered and read, from decisionFormat.
     decision_format: systemone.Format = .plain,
     decisions: DecisionCache = .{},
+    loop_log: ?LoopLog = null,
     options: Options,
     connection_slots: Io.Semaphore,
 
@@ -426,6 +429,14 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     }
     const worker = try ctx.engine.start();
     defer ctx.engine.shutdown(worker);
+    if (options.loop_log) |path| {
+        ctx.loop_log = LoopLog.create(io, Io.Dir.cwd(), path) catch |err| {
+            log.err("Cannot create --loop-log ({s}). Choose a new file in a private directory.", .{@errorName(err)});
+            return err;
+        };
+        std.debug.print("Sensitive logging enabled. On guard interventions --loop-log records replies from all clients, including reasoning and tool arguments.\n", .{});
+    }
+    defer if (ctx.loop_log) |*file| file.close();
     log.info("Qwen4 decode batch limit: {d}", .{ctx.engine.limit()});
     const calibrated = ctx.decision_format == .yev;
     const name: []const u8 = if (!calibrated) "Qwen4-35B-A3B (4-bit)" else if (std.mem.startsWith(u8, std.fs.path.basename(model_dir), "yev3")) "yev3-35B-A3B (4-bit)" else "Qwen4 (yev calibration)";
@@ -746,6 +757,7 @@ const Output = struct {
     block_start: usize = 0,
     hit: ?repetition.Hit = null,
     loop: ?repetition.Report = null,
+    evidence: ?struct { file: *LoopLog, request_id: u64, started_unix_ms: i64 } = null,
     sse: ?struct { stream: *http.BodyWriter, metadata: *api_response.Stream } = null,
     pending: std.ArrayList(u8) = .empty,
     consumed: usize = 0,
@@ -960,6 +972,17 @@ const Output = struct {
             if (self.loop == null) self.loop = .{};
             self.loop.?.stopped = .{ .reason = .no_answer, .at_token = generated.len };
         }
+        if (self.evidence) |trace| {
+            if (self.loop) |report| trace.file.record(self.gpa, .{
+                .request_id = trace.request_id,
+                .started_unix_ms = trace.started_unix_ms,
+                .endpoint = @tagName(self.endpoint),
+                .output_tokens = generated.len,
+                .end_channel = @tagName(self.reader.state),
+                .peregrine_loop = report,
+                .reply = cut.text,
+            });
+        }
         return .{
             .text = self.content.items,
             .prompt_tokens = prompt_tokens,
@@ -1062,6 +1085,11 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
         .thinking = thinking,
         .prompt = ids,
         .detector = if (params.repetition_guard) .{} else null,
+        .evidence = if (ctx.loop_log) |*file| .{
+            .file = file,
+            .request_id = metric.record.request_id,
+            .started_unix_ms = metric.record.started_unix_ms,
+        } else null,
     };
     defer out.deinit();
 
@@ -1621,6 +1649,51 @@ test "Qwen4 unclosed thought reports an empty retry on every wire format" {
             }
         }
     }
+}
+
+test "loop evidence includes an incomplete call without the request or any ordinary reply" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var evidence = try LoopLog.create(io, tmp.dir, "test.jsonl");
+    defer evidence.close();
+    const engine = try a.create(batch.Engine);
+    defer a.destroy(engine);
+    engine.* = batch.Engine.init(io, a, undefined, undefined, undefined, 0, 1);
+    var tok: Tokenizer = undefined;
+    var pieces = [_][]const u8{ " again", "<tool_call>", "private request", "</think>ordinary reply" };
+    tok.id_to_token = &pieces;
+    tok.special_tokens = &.{};
+    for ([_]bool{ false, true }) |streaming| {
+        for ([_]bool{ false, true }) |looping| {
+            var ids = [_]u32{0} ** 512;
+            ids[0] = if (looping) 1 else 3;
+            var job = replayJob(engine, &.{2}, &ids, if (looping) ids.len else 1);
+            var out = replayOutput(&tok, &job, .responses);
+            defer out.deinit();
+            out.evidence = .{ .file = &evidence, .request_id = if (streaming) 72 else 70, .started_unix_ms = 5 };
+            const reply = try replayWire(&out, &job, streaming);
+            defer a.free(reply.bytes);
+            try std.testing.expectEqual(looping, reply.result.loop != null);
+            try std.testing.expectEqual(0, reply.result.tool_calls);
+            try std.testing.expect(std.mem.indexOf(u8, reply.bytes, " again") == null);
+        }
+    }
+    const bytes = try tmp.dir.readFileAlloc(io, "test.jsonl", a, .limited(16384));
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "private request") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "ordinary reply") == null);
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    for ([_]u64{ 70, 72 }) |id| {
+        const row = try std.json.parseFromSlice(LoopLog.Entry, a, lines.next().?, .{});
+        defer row.deinit();
+        try std.testing.expectEqual(id, row.value.request_id);
+        try std.testing.expectEqualStrings("call", row.value.end_channel);
+        try std.testing.expect(std.mem.startsWith(u8, row.value.reply, "<tool_call> again"));
+        try std.testing.expectEqual(row.value.peregrine_loop.stopped.?.at_token, row.value.output_tokens);
+    }
+    try std.testing.expect(lines.next() == null);
 }
 
 test "Qwen4 client stop before the first text keeps the requested finish reason" {

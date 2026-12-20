@@ -60,6 +60,9 @@ requires one. The server has no authentication. Keep the default
 - For agent tool loops on Qwen4 or yev3, `--drop-reasoning-history` omits
   [prior thoughts](agent-apis.md#prior-reasoning) from prompts while keeping
   visible messages, calls and results. This is off by default.
+- For a private diagnostic session only, `--loop-log FILE` saves
+  [sensitive replies after guard interventions](agent-apis.md#local-loop-evidence)
+  from all Qwen4 or yev3 clients. This is off by default.
 - `./peregrine status` prints live limits, memory at startup and request
   and token counts. Use `--json` for scripts. Pass the same `--port` as the server.
 - Open the [dashboard](#dashboard) from the **Ready** summary, `./peregrine status`

@@ -57,6 +57,7 @@ pub const Options = struct {
     qwen4_max_batch: ?usize = null,
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
+    loop_log: ?[]const u8 = null,
     base_seed: ?u64 = null,
     keep_warm_seconds: ?u32 = null,
     warm_on_type: bool = true,
@@ -220,6 +221,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         log.err("--sample-thinking, --drop-reasoning-history and --base-seed require Qwen4 or yev3", .{});
         return error.InvalidServerOptions;
     }
+    if (kind == .qwen35_9b and options.loop_log != null) {
+        log.err("--loop-log requires Qwen4 or yev3", .{});
+        return error.InvalidServerOptions;
+    }
     if (kind == .qwen35_9b and (options.keep_warm_seconds != null or !options.warm_on_type)) {
         log.err("--keep-warm and --no-warm-on-type require Qwen4", .{});
         return error.InvalidServerOptions;
@@ -254,6 +259,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .batch_limit = options.qwen4_max_batch,
         .sample_thinking = options.sample_thinking,
         .drop_reasoning_history = options.drop_reasoning_history,
+        .loop_log = options.loop_log,
         .base_seed = options.base_seed,
         .keep_warm_seconds = options.keep_warm_seconds orelse qwen4_server.default_keep_warm_seconds,
         .warm_on_type = options.warm_on_type,
