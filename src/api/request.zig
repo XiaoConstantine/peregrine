@@ -891,9 +891,15 @@ test "Qwen4 tool loop compares only complete consecutive turns with matching act
         \\{"role":"tool","tool_call_id":"s","content":"ok"},
         \\{"role":"tool","tool_call_id":"r","content":"abc"}
     ;
+    const reversed =
+        \\{"role":"assistant","tool_calls":[{"id":"s","function":{"name":"check","arguments":{}}},{"id":"r","function":{"name":"read","arguments":{"offsets":[1,2],"path":"x"}}}]},
+        \\{"role":"tool","tool_call_id":"s","content":"ok"},
+        \\{"role":"tool","tool_call_id":"r","content":"abc"}
+    ;
     const prefix = "{\"tool_loop_threshold\":2,\"messages\":[{\"role\":\"user\",\"content\":\"check\"}," ++ first ++ ",";
     const cases = [_]struct { suffix: []const u8, n: u32 }{
         .{ .suffix = next ++ "," ++ first, .n = 3 },
+        .{ .suffix = reversed, .n = 0 },
         .{ .suffix = "{\"role\":\"user\",\"content\":\"retry\"}," ++ next, .n = 0 },
         .{ .suffix = next ++ ",{\"role\":\"user\",\"content\":\"new\"}", .n = 0 },
         .{ .suffix = next ++ ",{\"role\":\"assistant\",\"content\":\"done\"}", .n = 0 },
@@ -907,7 +913,10 @@ test "Qwen4 tool loop compares only complete consecutive turns with matching act
         try std.testing.expectEqual(case.n, p.tool_loop_turns);
     }
     for ([_][2][]const u8{
-        .{ "abc", "abc " },                                      .{ "read", "write" }, .{ "[1,2]", "[2,1]" }, .{ "[1,2]", "[1,\"2\"]" },
+        .{ "abc", "abc " },
+        .{ "read", "write" },
+        .{ "[1,2]", "[2,1]" },
+        .{ "[1,2]", "[1,\"2\"]" },
         .{ "\"tool_call_id\":\"r\"", "\"tool_call_id\":\"s\"" },
     }) |edit| {
         const changed = try std.mem.replaceOwned(u8, a, next, edit[0], edit[1]);
@@ -917,6 +926,26 @@ test "Qwen4 tool loop compares only complete consecutive turns with matching act
         const p = try parseQwen4ChatParams(a, body, 32, 4096);
         defer p.deinit(a);
         try std.testing.expectEqual(0, p.tool_loop_turns);
+    }
+}
+
+test "Qwen4 tool loop reports the full suffix even deep in a run" {
+    const a = std.testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    try body.appendSlice(a, "{\"input\":[{\"role\":\"user\",\"content\":\"check\"}");
+    for (0..74) |i| {
+        try body.print(a,
+            \\,{{"type":"function_call","name":"check","call_id":"c{d}","arguments":{{}}}},
+            \\{{"type":"function_call_output","call_id":"c{d}","output":"ready"}}
+        , .{ i, i });
+    }
+    try body.appendSlice(a, "]}");
+    for ([_]u32{ 0, 2, 74, 75 }, [_]u32{ 0, 74, 74, 0 }) |threshold, want| {
+        const p = try parseGenerationWithDefaults(a, body.items, 32, 4096, .qwen4, .responses, .{ .tool_loop_threshold = threshold });
+        defer p.deinit(a);
+        try std.testing.expectEqual(want, p.tool_loop_turns);
+        try std.testing.expectEqual(want != 0, p.sampling.stochastic());
     }
 }
 

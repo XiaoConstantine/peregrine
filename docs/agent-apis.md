@@ -122,6 +122,13 @@ same results. The default is 0 (off). Set `tool_loop_threshold` on Chat
 Completions, Responses or Messages to override it for one request. Use 0
 for intentional polling or an integer of at least 2 to enable it.
 
+For example, to skip earlier thoughts and intervene on a repeated
+tool turn while keeping normal replies greedy, run
+
+```sh
+./peregrine serve --model qwen4 --drop-reasoning-history --tool-loop-threshold 2
+```
+
 Peregrine examines only the supplied history. It compares the consecutive
 completed turns at the end, stopping at a new user message, a changed call
 or result, or a turn without tools. Calls must match in order, name and
@@ -139,9 +146,10 @@ The final response or stream event carries a field such as
 `"peregrine_tool_loop":{"identical_turns":3,"action":"sample"}` alongside
 `peregrine_seed`. The dashboard shows the count in request details.
 `/v1/metrics/history` includes `tool_loop_turns` and `sampled` without
-recording call arguments, results or seeds. A sample can still repeat
-the call. Agents should limit retries and check side effects before
-executing any action again.
+recording call arguments, results or seeds. The count is the full matched
+suffix, even if the threshold is lower. Sampling can still repeat a call
+or reorder the same actions, especially in a long loop. Agents should
+limit retries and check side effects before executing any action again.
 
 ## Sampling
 
@@ -181,7 +189,8 @@ same build, model and GPU. In JSON, read it at the top level. In a stream,
 read the Chat finish chunk, the last Responses event's `response`, or the
 Messages `message_delta`. Greedy replies omit the field.
 
-Without a request seed, `--base-seed N` computes XXH64 over the exact UTF-8
+Except during [tool-loop recovery](#repeated-tool-turns), if no request
+seed is present, `--base-seed N` computes XXH64 over the exact UTF-8
 bytes of the rendered prompt, using N as the hash seed. The same prompt gets
 the same draws regardless of other traffic, batching, or prefix cache hits.
 Changing a tool description or conversation history can change the seed.
