@@ -120,7 +120,9 @@ concurrency on long prompts.
 
 On an idle test server with at least 512 output tokens, run
 `./scripts/check-qwen4-generation --port PORT` to check all three APIs
-with and without the repetition guard.
+with and without the [repetition guard and answer reserve](agent-apis.md#repeated-output).
+Use `./scripts/check-mu --port PORT --api openai-responses --thinking xhigh`
+for a three-turn mu session with two verified file reads in a temporary home.
 
 To check Qwen4 against mlx-lm on your GPU, generate cases there with mlx
 0.32.5 and mlx-lm 9e1accb, then run the parity test. Native kernels round
@@ -130,6 +132,11 @@ differently on each GPU, so cases made on another Mac do not apply.
 python src/model/qwen4/testdata/qwen4_golden.py "$CKPT" 20 2048 4097 > cases.json
 PEREGRINE_QWEN4_DIR="$CKPT" PEREGRINE_QWEN4_PARITY=$PWD/cases.json zig build test --summary line
 ```
+
+For the optional 65,536-token runaway regression, also set
+`PEREGRINE_QWEN4_LOOP_SSE` to the local path of the original gzipped
+`022-runaway.sse.gz` recording. The test checks every reasoning delta and
+the first intervention. The recording stays outside the repository.
 
 ## Benchmarks
 

@@ -206,7 +206,7 @@ fn finish(self: *Responses, c: chat.Completion) !events.Final(Response) {
     try self.close(status);
     var result = self.envelope();
     result.status = status;
-    if (status == .incomplete) result.incomplete_details = .{ .reason = if (c.loopStopped()) "repetition" else "max_output_tokens" };
+    if (status == .incomplete) result.incomplete_details = .{ .reason = if (c.loopStopped()) @tagName(c.loop.?.stopped.?.reason) else "max_output_tokens" };
     result.usage = .{
         .input_tokens = c.prompt_tokens,
         .input_tokens_details = .{ .cached_tokens = c.cached_tokens, .cache_write_tokens = c.cache_write_tokens },

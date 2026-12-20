@@ -3,7 +3,11 @@
 //! per-token allocations or GPU synchronization.
 const std = @import("std");
 
-pub const Hit = struct { at_token: usize, period: usize };
+pub const Hit = struct {
+    at_token: usize,
+    reason: enum { repetition, reasoning_budget, no_answer } = .repetition,
+    period: ?usize = null,
+};
 pub const Report = struct {
     closed_thinking: ?Hit = null,
     stopped: ?Hit = null,
@@ -11,6 +15,12 @@ pub const Report = struct {
 
 const stride = 8;
 const max_period = 1024;
+
+/// Keep the closing marker and the answer inside the original effective
+/// cap. Preserve small, deliberately truncated completions and probes.
+pub fn thinkingLimit(cap: usize) usize {
+    return if (cap < 1024) cap else cap - @min(2048, cap / 8);
+}
 
 pub const Detector = struct {
     // Back off on a deliberate copy, table or source listing. A block change
@@ -43,7 +53,9 @@ pub const Detector = struct {
             if (last != ids[n - p - 1]) continue;
             const start = n - required;
             if (!std.mem.eql(u32, ids[start .. n - p], ids[start + p ..])) continue;
-            if (structured(text, required)) {
+            // List-shaped thoughts and unclosed fences are just as prone
+            // to looping as prose. Protect structured *output* only.
+            if (!thinking and structured(text, required)) {
                 self.next = n + 64;
                 return null;
             }
@@ -110,6 +122,22 @@ test "an exact 194-token reasoning cycle is caught within 500 tokens" {
         }
     }
     return error.MissingLoop;
+}
+
+test "reserve a bounded answer budget only on long requests" {
+    try std.testing.expectEqual(96, thinkingLimit(96));
+    try std.testing.expectEqual(896, thinkingLimit(1024));
+    try std.testing.expectEqual(3584, thinkingLimit(4096));
+    try std.testing.expectEqual(14336, thinkingLimit(16384));
+    try std.testing.expectEqual(63488, thinkingLimit(65536));
+}
+
+test "an open fence or list cannot suppress a reasoning cycle" {
+    const ids = [_]u32{ 1, 2, 3, 4 } ** 64;
+    inline for (.{ "- Think again.\n", "1. Check again.\n", "foo();\n", "~~~\n" ++ "again\n" ** 64 }) |line| {
+        var d: Detector = .{};
+        try std.testing.expectEqual(4, d.check(&ids, true, line ** 65, &.{}).?);
+    }
 }
 
 test "cycles must be contiguous, substantial and exact" {

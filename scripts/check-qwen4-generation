@@ -73,7 +73,7 @@ def loops():
         assert guarded == request(path, prompt, 512, stream=True)
         text, count, report = guarded
         assert 384 <= count < n and text and full.startswith(text)
-        assert report == dict(closed_thinking=None, stopped=dict(at_token=count, period=1))
+        assert report == dict(closed_thinking=None, stopped=dict(at_token=count, period=1, reason="repetition"))
         plain = request(path, prompt, 32)
         assert plain == request(path, prompt, 32, stream=True, repetition_guard=False)
         assert plain[2] is None

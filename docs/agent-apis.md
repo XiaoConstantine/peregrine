@@ -94,24 +94,38 @@ generation protocols in the chat totals.
 
 ## Repeated output
 
-Qwen4 and yev3 watch for exact cycles within a single reasoning, text or tool
-block. A reasoning loop closes the thought once and lets the model answer
-within the remaining token budget. A visible loop, a looping tool call or a
-loop with no room to recover ends generation. The server discards an unfinished
-call. It cannot retract text already streamed.
+Qwen4 and yev3 watch for exact cycles within one reasoning, text or tool
+block. If reasoning loops, Peregrine closes the thought once and lets the
+model answer. For output limits of at least 1,024 tokens, it also reserves
+one eighth of the effective limit, up to 2,048 tokens, for the closing marker
+and answer. At a 16,384-token limit a thought can use 14,336 tokens. This
+handles paraphrased loops too, but can interrupt legitimate long reasoning.
+
+The server resumes from the original prompt and accepted thought, which adds
+prefill time. The marker and continuation count toward the same output limit.
+A visible loop, a looping tool call or a loop with no room to recover ends
+generation. The server discards an unfinished call. It cannot retract text
+already streamed.
 
 Only affected replies include `peregrine_loop`. Its `closed_thinking` and
-`stopped` fields are each null or an object with `at_token` (the output token
-count at detection) and `period` (tokens per repeat). Look at the top level
-in JSON. For a stream, look in the Chat finish chunk, the final Responses
-event's `response`, or the Messages `message_delta`. Responses reports
-`incomplete_details.reason` as `repetition` when the guard stops generation.
+`stopped` fields are each null or an object with `at_token` (output token
+count), `reason` and `period` (tokens per repeat, otherwise null). Look at
+the top level in JSON. For streams, look in the Chat finish chunk, the final
+Responses event's `response`, or the Messages `message_delta`.
+
+On Responses a recovered answer or tool call can finish with status
+`completed` and `closed_thinking.reason` set to `repetition` or
+`reasoning_budget`. Check the output before treating a turn as successful.
+An unrecovered loop, an empty recovery or an exhausted output limit returns
+`incomplete` with reason `repetition`, `no_answer` or `max_output_tokens`,
+respectively.
 
 The guard looks for periods up to 1,024 tokens over at least 256 reasoning
-tokens or 384 visible tokens. It allows verbatim copies, fenced code and
-common table and list formats. Set `"repetition_guard": false` when you
-deliberately want long repeated output. This heuristic can miss paraphrases
-and loops inside structured text.
+tokens or 384 visible tokens. It allows verbatim copies and protects common
+structured formats such as fenced code, tables and lists in visible output.
+These formats can still loop. Reasoning has no formatting exemption.
+Set `"repetition_guard": false` to disable both cycle detection and the
+answer reserve.
 
 ## Replay tool calls
 

@@ -732,6 +732,7 @@ const Output = struct {
     thinking: bool = false,
     prompt: []const u32,
     detector: ?repetition.Detector,
+    thinking_limit: usize = std.math.maxInt(usize),
     block_start: usize = 0,
     hit: ?repetition.Hit = null,
     loop: ?repetition.Report = null,
@@ -796,8 +797,12 @@ const Output = struct {
             .content => self.content.items,
             .call => self.reader.call.items,
         };
-        if (guard.check(generated[self.block_start..], self.reader.state == .reasoning, text, self.prompt)) |p|
+        const reasoning = self.reader.state == .reasoning;
+        if (guard.check(generated[self.block_start..], reasoning, text, self.prompt)) |p| {
             self.hit = .{ .period = p, .at_token = self.consumed };
+        } else if (reasoning and self.consumed >= self.thinking_limit and self.calls.items.len == 0) {
+            self.hit = .{ .reason = .reasoning_budget, .at_token = self.consumed };
+        }
     }
 
     fn stopped(context: *anyopaque) bool {
@@ -806,6 +811,8 @@ const Output = struct {
     }
 
     fn consume(self: *Output, job: *batch.Request) !api_response.Completion {
+        const limit = repetition.thinkingLimit(job.out.len);
+        if (limit < job.out.len) self.thinking_limit = limit;
         const n = try job.consume(self.sink());
         if (self.hit) |hit| {
             self.loop = .{};
@@ -823,10 +830,10 @@ const Output = struct {
         // The reader may be behind an in-flight decode or a partially
         // consumed speculative round. consume stopped and retired that job.
         // Resume from exactly the accepted IDs, never the worker's lookahead.
-        const marker = try self.tok.encode(self.gpa, "</think>");
-        defer self.gpa.free(marker);
-        if (marker.len != 1) return;
-        job.out[n] = marker[0];
+        // Only insert an actual special token, never a string of pieces.
+        job.out[n] = for (self.tok.special_tokens) |t| {
+            if (std.mem.eql(u8, t.content, "</think>")) break t.id;
+        } else return error.InvalidThinkingMarker;
         self.hit = null;
         self.loop.?.closed_thinking = hit;
         try emit(self, job.out[0 .. n + 1]);
@@ -861,14 +868,22 @@ const Output = struct {
         try self.reader.feed(self.gpa, cut.text[@min(self.fed, cut.text.len)..], &piece);
         // Preserve chat's mlx-lm behavior. An agent must never execute an
         // unclosed call if the output limit cut through its arguments.
-        if (self.reader.state != .call or (self.endpoint == .chat and self.hit == null)) try self.reader.finish(self.gpa, &piece);
+        if (self.reader.state != .call or (self.endpoint == .chat and self.loop == null)) try self.reader.finish(self.gpa, &piece);
         try self.publish(&piece);
+        const hit_max = self.hit == null and generated.len == max_new and !cut.stopped and !stop_sequences.generatedEndsWith(generated, stop_tokens);
+        if (self.loop) |*report| {
+            // Do not certify an immediate EOS or an unfinished tool as an
+            // answer merely because the forced closing marker was accepted.
+            if (report.closed_thinking != null and report.stopped == null and !hit_max and
+                self.calls.items.len == 0 and qwen4_chat.trim(self.content.items).len == 0)
+                report.stopped = .{ .reason = .no_answer, .at_token = generated.len };
+        }
         return .{
             .text = self.content.items,
             .prompt_tokens = prompt_tokens,
             .completion_tokens = generated.len,
             .stop_sequence = cut.sequence,
-            .hit_max = self.hit == null and generated.len == max_new and !cut.stopped and !stop_sequences.generatedEndsWith(generated, stop_tokens),
+            .hit_max = hit_max,
             .loop = self.loop,
             .tool_calls = self.calls.items.len,
             .cached_tokens = self.cached,
@@ -1340,6 +1355,47 @@ test "a decision question answers the same alone and after another" {
     }
 }
 
+test "Qwen4 token pieces preserve split characters and literal special tokens" {
+    const dir = std.testing.environ.getPosix("PEREGRINE_QWEN4_DIR") orelse return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tok = try Tokenizer.load(gpa, std.testing.io, dir);
+    defer tok.deinit();
+    const original = "龘 𠮷 🐦 🦅 🧑🏽‍💻 <think>Q</think> <|fim_prefix|>hello<|fim_suffix|> <tool_call></tool_call>";
+    const ids = try tok.encode(gpa, original);
+    defer gpa.free(ids);
+    const decoded = try tok.decode(gpa, ids);
+    defer gpa.free(decoded);
+    try std.testing.expectEqualStrings(original, decoded);
+    var split = false;
+    var special = false;
+    for (ids) |id| {
+        const bytes = tok.id_to_token[id];
+        split = split or !std.unicode.utf8ValidateSlice(bytes);
+        special = special or std.mem.eql(u8, bytes, "</think>");
+    }
+    try std.testing.expect(split and special);
+    for ([_]api_request.Endpoint{ .chat, .responses, .messages }) |endpoint| {
+        var out: Output = .{
+            .gpa = gpa,
+            .tok = &tok,
+            .stop = &.{},
+            .tools = .null,
+            .reader = .{ .tools = false, .state = .content },
+            .prompt = &.{},
+            .detector = .{},
+            .endpoint = endpoint,
+        };
+        defer out.deinit();
+        for (1..ids.len + 1) |n| {
+            try Output.emit(&out, ids[0..n]);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(out.content.items));
+        }
+        try std.testing.expectEqual(null, out.hit);
+        try std.testing.expectEqual(0, out.pending.items.len);
+        try std.testing.expectEqualStrings(decoded, out.content.items);
+    }
+}
+
 // Exercise the same reader, cancellation and continuation paths as a slow
 // client consuming a completed worker buffer. Only the reasoning is supplied.
 // The answer must come from the checkpoint, including after a cache boundary.
@@ -1381,43 +1437,94 @@ test "a looping thought closes once and leaves room for a real Qwen4 answer" {
     try prelude.appendSlice(gpa, " The result is 42. I should just give the number." ** 42);
     const thought = try tok.encode(gpa, prelude.items);
     defer gpa.free(thought);
-    const buffer = try gpa.alloc(u32, thought.len + 64);
+    const buffer = try gpa.alloc(u32, thought.len + 512);
     defer gpa.free(buffer);
     // Nonperiodic prelude, then an exact cycle. Exercise the boundary
     // without sending an extra prompt or committing a reasoning snapshot.
-    @memcpy(buffer[0..thought.len], thought);
-    var job: batch.Request = .{
-        .engine = engine,
-        .socket = -1,
-        .ids = prompt,
-        .out = buffer,
-        .stop_tokens = stop,
-        .produced = thought.len,
-        .done = true,
-        .cached = 0,
-    };
-    var out: Output = .{
-        .gpa = gpa,
-        .tok = &tok,
-        .stop = params.stop,
-        .tools = .null,
-        .reader = .{ .tools = false, .state = .reasoning },
-        .prompt = prompt,
-        .thinking = true,
-        .detector = .{},
-        .endpoint = .responses,
-    };
+    for ([_]usize{ buffer.len, 1024 }) |cap| {
+        @memcpy(buffer[0..thought.len], thought);
+        var job: batch.Request = .{
+            .engine = engine,
+            .socket = -1,
+            .ids = prompt,
+            .out = buffer[0..cap],
+            .stop_tokens = stop,
+            .produced = @min(cap, thought.len),
+            .done = true,
+            .cached = 0,
+        };
+        var out: Output = .{
+            .gpa = gpa,
+            .tok = &tok,
+            .stop = params.stop,
+            .tools = .null,
+            .reader = .{ .tools = false, .state = .reasoning },
+            .prompt = prompt,
+            .thinking = true,
+            .detector = .{},
+            .endpoint = .responses,
+        };
+        defer out.deinit();
+        const c = try out.consume(&job);
+        const loop = c.loop orelse return error.MissingLoop;
+        const hit = loop.closed_thinking orelse return error.MissingRecovery;
+        if (cap == 1024) {
+            try std.testing.expect(hit.reason == .reasoning_budget);
+            try std.testing.expectEqual(896, hit.at_token);
+        } else {
+            try std.testing.expect(hit.reason == .repetition);
+            try std.testing.expect(hit.at_token > 2048 and hit.at_token < job.produced);
+        }
+        try std.testing.expectEqual(null, loop.stopped);
+        try std.testing.expectEqual(hit.at_token, c.reasoning_tokens);
+        try std.testing.expect(c.completion_tokens > hit.at_token + 1 and !c.hit_max);
+        try std.testing.expectEqualStrings("42", std.mem.trim(u8, c.text, " \r\n\t"));
+        const snapshot = engine.snapshot();
+        try std.testing.expectEqual(0, snapshot.cache.cached_tokens);
+        try std.testing.expectEqual(0, snapshot.stats.hits + snapshot.stats.misses);
+        std.debug.print("Qwen4 recovered at {d} reasoning tokens, answer {s}\n", .{ hit.at_token, c.text });
+    }
+}
+
+// The private SSE file stays outside the tree. Encoding the concatenation
+// alone is insufficient: a delta may include a previously held marker prefix.
+// Replay one ID at a time through the actual streaming reader and check every
+// delta, including the remainder after the first hit.
+test "Qwen4 replays the captured 65536-token reasoning stream" {
+    const path = std.testing.environ.getPosix("PEREGRINE_QWEN4_LOOP_SSE") orelse return error.SkipZigTest;
+    const dir = std.testing.environ.getPosix("PEREGRINE_QWEN4_DIR") orelse return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try Tokenizer.load(a, io, dir);
+    defer tok.deinit();
+    const archive = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20));
+    var in: Io.Reader = .fixed(archive);
+    var gz: std.compress.flate.Decompress = .init(&in, .gzip, try a.alloc(u8, 65536));
+    const stream = try gz.reader.allocRemaining(a, .limited(64 << 20));
+    var lines = std.mem.tokenizeAny(u8, stream, "\r\n");
+    var text: std.ArrayList(u8) = .empty;
+    var ends: std.ArrayList(usize) = .empty;
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: {\"type\":\"response.reasoning_text.delta\"")) continue;
+        const data = try std.json.parseFromSliceLeaky(struct { delta: []const u8 }, a, line[6..], .{ .ignore_unknown_fields = true });
+        try text.appendSlice(a, data.delta);
+        try ends.append(a, text.items.len);
+    }
+    const ids = try tok.encode(a, text.items);
+    try std.testing.expectEqual(65536, ids.len);
+    try std.testing.expectEqual(ids.len, ends.items.len);
+    var out: Output = .{ .gpa = a, .tok = &tok, .stop = &.{}, .tools = .null, .reader = .{ .tools = true, .state = .reasoning }, .prompt = &.{}, .thinking = true, .detector = .{}, .endpoint = .responses };
     defer out.deinit();
-    const c = try out.consume(&job);
-    const loop = c.loop orelse return error.MissingLoop;
-    const hit = loop.closed_thinking orelse return error.MissingRecovery;
-    try std.testing.expectEqual(null, loop.stopped);
-    try std.testing.expect(hit.at_token > 2048 and hit.at_token < job.produced);
-    try std.testing.expectEqual(hit.at_token, c.reasoning_tokens);
-    try std.testing.expect(c.completion_tokens > hit.at_token + 1 and !c.hit_max);
-    try std.testing.expectEqualStrings("42", std.mem.trim(u8, c.text, " \r\n\t"));
-    const snapshot = engine.snapshot();
-    try std.testing.expectEqual(0, snapshot.cache.cached_tokens);
-    try std.testing.expectEqual(0, snapshot.stats.hits + snapshot.stats.misses);
-    std.debug.print("Qwen4 recovered at {d} reasoning tokens, answer {s}\n", .{ hit.at_token, c.text });
+    for (ends.items, 1..) |end, n| {
+        try Output.emit(&out, ids[0..n]);
+        try std.testing.expectEqual(end, out.reasoning.items.len);
+        if (out.hit != null) out.detector = null;
+    }
+    try std.testing.expect(std.mem.eql(u8, text.items, out.reasoning.items));
+    const hit = out.hit orelse return error.MissingLoop;
+    try std.testing.expectEqual(7536, hit.at_token);
+    try std.testing.expectEqual(380, hit.period.?);
+    std.debug.print("Qwen4 recorded replay: {d} deltas match, detected period {d} at output {d}\n", .{ ids.len, hit.period.?, hit.at_token });
 }
