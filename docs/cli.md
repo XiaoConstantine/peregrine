@@ -52,6 +52,10 @@ requires one. The server has no authentication. Keep the default
   when a request omits its output limit. Set `--default-new-tokens` to give
   those requests a lower limit. Explicit limits can go up to the server cap.
   Output always fits the space left after the rendered prompt.
+- On Qwen4 and yev3, `--max-thinking-tokens 12K` [limits reasoning](agent-apis.md#thinking-limit)
+  independently of total output. With tools and a 16K output limit, the
+  automatic setting already leaves 4K for the closing marker and the reply.
+  The flag keeps the 12K thinking limit even if you increase total output.
 - Qwen4 and yev3 use greedy decoding by default. Add `--sample-thinking` to
   apply the [model sampling preset](agent-apis.md#sampling) to requests with
   thinking enabled. Use `--base-seed N` to [repeat samples](agent-apis.md#reproduce-a-sample)
@@ -179,6 +183,15 @@ The history lives in memory and resets on restart. It stores counts, timings
 and fixed categories. It never stores prompts, replies, questions or answers.
 The charts and averages exclude failed requests. Concurrent requests can
 finish in a different order from their IDs.
+
+Open a request to see how much output went to reasoning and why generation
+ended. Each generated reply in `/v1/metrics/history` has `reasoning_tokens`,
+`closed_thinking_reason` (null unless the server closed the thought) and
+`stop_reason`. A reply can have both `reasoning_budget` and `length` if it
+runs out of space after the forced close. `generated_tokens` minus
+`reasoning_tokens` includes markers and tool arguments as well as visible text.
+The `ok` flag tracks request handling, so check `stop_reason` for truncation.
+System One scores options without generating a reply and omits these fields.
 
 A one-token answer has a first-token time but no decode rate. A prefix
 computed during a request counts as new input. It can count as reused on

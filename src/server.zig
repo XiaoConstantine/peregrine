@@ -55,6 +55,7 @@ pub const Options = struct {
     max_active_connections: usize = 32,
     /// Null fits up to eight streams to memory. CPU lookup stays serial.
     qwen4_max_batch: ?usize = null,
+    max_thinking_tokens: ?u32 = null,
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
     tool_loop_threshold: u32 = 0,
@@ -121,6 +122,9 @@ pub const Options = struct {
         if (self.prefill_chunk_group_size == 0 or self.prefill_chunk_group_size > model_mod.MAX_BATCHED_PREFILL_CHUNK_GROUP_SIZE) return "--prefill-chunk-group must be between 1 and 10";
         if (self.max_active_connections == 0) return "--max-active-connections must be positive";
         if (batch == 0 or batch > qwen4_server.max_batch) return "--qwen4-max-batch must be between 1 and 128";
+        if (self.max_thinking_tokens) |n| {
+            if (n == 0 or n > qwen4_server.max_context_tokens) return "--max-thinking-tokens must be between 1 and 1048576";
+        }
         if (self.tool_loop_threshold == 1) return "--tool-loop-threshold must be 0 (off) or at least 2";
         if ((self.keep_warm_seconds orelse 0) > 3600) return "--keep-warm must be between 0 and 3600 seconds";
         if (self.socket_timeout_seconds == 0 or self.socket_timeout_seconds > MAX_SOCKET_TIMEOUT_SECONDS) return "--socket-timeout-s must be between 1 and 3600 seconds";
@@ -219,8 +223,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         log.err("--qwen4-max-batch requires Qwen4", .{});
         return error.InvalidServerOptions;
     }
-    if (kind == .qwen35_9b and (options.sample_thinking or options.drop_reasoning_history or options.tool_loop_threshold != 0 or options.base_seed != null)) {
-        log.err("--sample-thinking, --drop-reasoning-history, --tool-loop-threshold and --base-seed require Qwen4 or yev3", .{});
+    if (kind == .qwen35_9b and (options.max_thinking_tokens != null or options.sample_thinking or options.drop_reasoning_history or options.tool_loop_threshold != 0 or options.base_seed != null)) {
+        log.err("--max-thinking-tokens, --sample-thinking, --drop-reasoning-history, --tool-loop-threshold and --base-seed require Qwen4 or yev3", .{});
         return error.InvalidServerOptions;
     }
     if (kind == .qwen35_9b and options.loop_log != null) {
@@ -259,6 +263,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .prefix_cache_disk_bytes = @as(u64, options.prefix_cache_disk_gib orelse 32) << 30,
         .max_active_connections = options.max_active_connections,
         .batch_limit = options.qwen4_max_batch,
+        .max_thinking_tokens = options.max_thinking_tokens,
         .sample_thinking = options.sample_thinking,
         .drop_reasoning_history = options.drop_reasoning_history,
         .tool_loop_threshold = options.tool_loop_threshold,
@@ -547,17 +552,24 @@ fn handleChat(req: *http.Server.Request, ctx: *Context, body: []const u8, ep: ap
         return;
     }
 
-    const c = complete(ctx, &params) catch |e| {
+    var result = complete(ctx, &params) catch |e| {
         return errors.respondGenError(gpa, req, tokenCaps(ctx), ep, e);
     };
+    const c = &result.reply;
     defer gpa.free(c.text);
-
     ctx.status.chatUsage(c.prompt_tokens, c.completion_tokens);
-    if (ep == .chat) return api_response.respondChatJson(gpa, req, c, !params.thinking_disabled, params.response_format_validation);
-    return api_response.respondAgentJson(gpa, req, &params, c) catch |e| switch (e) {
-        error.InvalidToolCall => return errors.respondGenError(gpa, req, tokenCaps(ctx), ep, e),
-        else => return e,
+    const sent = if (ep == .chat)
+        api_response.respondChatJson(gpa, req, c, !params.thinking_disabled, params.response_format_validation)
+    else
+        api_response.respondAgentJson(gpa, req, &params, c);
+    // The response parser knows which calls were complete.
+    result.metric.setReply(c.*);
+    sent catch |e| {
+        result.metric.finishError(metrics_mod.errorKind(e));
+        if (e == error.InvalidToolCall) return errors.respondGenError(gpa, req, tokenCaps(ctx), ep, e);
+        return e;
     };
+    result.metric.finish();
 }
 
 fn handlePrefixWarmup(req: *http.Server.Request, ctx: *Context, body: []const u8) !void {
@@ -796,7 +808,7 @@ fn respondChatSseStreaming(
         .tool_mode = params.tool_mode,
     };
     defer sink.deinit();
-    const result = generateWithStaticPrefixCache(ctx, ids, params, gen, .{
+    var result = generateWithStaticPrefixCache(ctx, ids, params, gen, .{
         .context = &sink,
         .emit = api_response.ChatTokenSink.emitOpaque,
         .progress = api_response.ChatTokenSink.progressOpaque,
@@ -819,9 +831,13 @@ fn respondChatSseStreaming(
         ids.len,
         effective_max_new,
         params,
-        result,
+        &result,
         stop_tokens,
-    ) catch |e| return finishChatSseWithError(&stream, metadata, e);
+    ) catch |e| {
+        result.metric.finishError(metrics_mod.errorKind(e));
+        return finishChatSseWithError(&stream, metadata, e);
+    };
+    result.metric.finish();
 }
 
 fn finishChatSse(
@@ -834,7 +850,7 @@ fn finishChatSse(
     prompt_tokens: usize,
     effective_max_new: usize,
     params: *const api_request.ChatParams,
-    result: Generated,
+    result: *Generated,
     stop_tokens: []const []const u32,
 ) !void {
     const text = try ctx.tok.decode(gpa, generated);
@@ -845,13 +861,13 @@ fn finishChatSse(
     const stopped = stop_sequences.apply(text, params.stop);
     const stopped_by_token_sequence = stop_sequences.generatedEndsWith(generated, stop_tokens);
 
-    const c: Completion = .{
+    var c: Completion = .{
         .text = text,
         .prompt_tokens = prompt_tokens,
         .completion_tokens = generated.len,
         .cached_tokens = result.reused,
         .cache_write_tokens = result.written,
-        .reasoning_tokens = if (params.endpoint == .responses and !params.thinking_disabled) api_response.reasoningTokens(ctx.tok, generated, false) else 0,
+        .reasoning_tokens = if (!params.thinking_disabled) api_response.reasoningTokens(ctx.tok, generated, .qwen35) else 0,
         .stop_sequence = stopped.sequence,
         .hit_max = generated.len == effective_max_new and !stopped.stopped and !stopped_by_token_sequence,
     };
@@ -862,7 +878,7 @@ fn finishChatSse(
             .{ sink.emitted_len, sink.pending_bytes.items.len, sink.assistant_bytes.items.len },
         );
     }
-    var reason = api_response.finishReason(c);
+    c.tool_calls = sink.tool_call_count;
     if (params.endpoint == .chat) {
         var assistant = try api_response.parseAssistantOutputOrContent(gpa, stopped.text, !params.thinking_disabled);
         defer assistant.deinit(gpa);
@@ -873,11 +889,13 @@ fn finishChatSse(
         }
         if (assistant.tool_call) |call| {
             if (!sink.emitted_tool_call) try api_response.writeSseToolCall(gpa, stream, metadata, call, 0);
-            reason = "tool_calls";
+            c.tool_calls = 1;
         } else if (!sink.stop_seen and sink.emitted_len < assistant.content.len) {
             try api_response.writeSseContent(gpa, stream, metadata, assistant.content[sink.emitted_len..]);
         }
     }
+    result.metric.setReply(c);
+    const reason = if (c.tool_calls != 0) "tool_calls" else api_response.finishReason(c);
     try api_response.writeSseFinish(gpa, stream, metadata, reason, c, params.stream_include_usage);
     ctx.status.chatUsage(c.prompt_tokens, c.completion_tokens);
     try api_response.writeSseDone(stream, metadata);
@@ -887,7 +905,8 @@ fn finishChatSse(
     }
 }
 
-const Generated = struct { n: usize, reused: usize = 0, written: usize = 0 };
+// The connection completes the record after parsing stops and calls.
+const Generated = struct { n: usize, reused: usize = 0, written: usize = 0, metric: metrics_mod.Request };
 
 fn generateWithStaticPrefixCache(
     ctx: *Context,
@@ -906,15 +925,13 @@ fn generateWithStaticPrefixCache(
     mreq.record.endpoint = params.endpoint;
     mreq.record.stream = params.stream;
     const request_start_ns = monotonicNowNs();
-    const prewarm = prewarmStaticPromptTokenPrefixLocked(ctx, prompt_ids, params.cache_prefix_prompt, callback) catch |e| {
-        mreq.finishError(metrics_mod.errorKind(e));
-        return e;
-    };
+    errdefer |e| mreq.finishError(metrics_mod.errorKind(e));
+    const prewarm = try prewarmStaticPromptTokenPrefixLocked(ctx, prompt_ids, params.cache_prefix_prompt, callback);
     const n = try generateWithPrefixCacheLocked(ctx, prompt_ids, out, callback, prewarm, stop_token_sequences, request_start_ns, &mreq);
-    if (params.endpoint != .responses) return .{ .n = n };
+    if (params.endpoint != .responses) return .{ .n = n, .metric = mreq };
     const reused = mreq.record.reuse_tokens;
     const stored = if (ctx.prefix_cache.findPrefix(prompt_ids)) |p| p.len else 0;
-    return .{ .n = n, .reused = reused, .written = stored -| reused };
+    return .{ .n = n, .reused = reused, .written = stored -| reused, .metric = mreq };
 }
 
 const PrefixReuse = struct {
@@ -938,28 +955,16 @@ fn generateWithPrefixCacheLocked(
     request_start_ns: u64,
     mreq: *metrics_mod.Request,
 ) !usize {
-    if (prompt_ids.len == 0 or out.len == 0) {
-        mreq.finishError(.validation);
-        return error.EmptyInput;
-    }
-    _ = generation_limits.effectiveMaxNewTokens(prompt_ids.len, @intCast(out.len), ctx.max_total) catch |e| {
-        mreq.finishError(.validation);
-        return e;
-    };
-    const requested = std.math.add(usize, prompt_ids.len, out.len) catch {
-        mreq.finishError(.validation);
-        return error.SequenceTooLong;
-    };
+    if (prompt_ids.len == 0 or out.len == 0) return error.EmptyInput;
+    _ = try generation_limits.effectiveMaxNewTokens(prompt_ids.len, @intCast(out.len), ctx.max_total);
+    const requested = std.math.add(usize, prompt_ids.len, out.len) catch return error.SequenceTooLong;
     // decode_metrics is always populated so structured metrics can capture
     // first-emit/decode-step/acceptance data independent of trace_prefill.
     var decode_metrics = decode_loop.Metrics{ .request_start_ns = request_start_ns, .time_emits = ctx.trace_prefill };
     const metrics_ptr: ?*decode_loop.Metrics = &decode_metrics;
 
     const cache_store_limit = prewarm.limit;
-    const prefix_reuse = resolveReusablePrefix(ctx, prompt_ids, callback, cache_store_limit) catch |e| {
-        mreq.finishError(metrics_mod.errorKind(e));
-        return e;
-    };
+    const prefix_reuse = try resolveReusablePrefix(ctx, prompt_ids, callback, cache_store_limit);
     const local_capacity = requested - prefix_reuse.reuse_len;
     // The model can use a checkpoint just computed during this request.
     // Only its previously resident part is a hit. A longer match, if
@@ -978,11 +983,6 @@ fn generateWithPrefixCacheLocked(
         @intCast(reused_tokens),
         @intCast(computed_tokens),
     );
-    // On any error return after this point, record the request as failed.
-    // Success paths call mreq.finish() explicitly before returning and set
-    // `mreq_finished` to suppress this errdefer.
-    var mreq_finished = false;
-    errdefer if (!mreq_finished) mreq.finishError(.generation);
     if (ctx.trace_prefill) {
         const hit_ratio = if (prompt_ids.len > 0)
             @as(f64, @floatFromInt(reused_tokens)) / @as(f64, @floatFromInt(prompt_ids.len))
@@ -1106,7 +1106,7 @@ fn generateWithPrefixCacheLocked(
             .metrics = metrics_ptr,
         });
         if (ctx.trace_prefill) logDecodeMetrics("mtp", &decode_metrics, prompt_ids.len, out.len, generated, prefill_done_ns, ctx.prefix_cache.stats());
-        finishMetricsRequest(ctx, mreq, .mtp, &decode_metrics, prefill_done_ns, generated, drafter_seed_ms, &mreq_finished);
+        recordDecodeMetrics(ctx, mreq, .mtp, &decode_metrics, prefill_done_ns, generated, drafter_seed_ms);
         return generated;
     }
     if (metrics_ptr) |metrics| metrics.decode_start_ns = monotonicNowNs();
@@ -1128,7 +1128,7 @@ fn generateWithPrefixCacheLocked(
         .metrics = metrics_ptr,
     });
     if (ctx.trace_prefill) logDecodeMetrics("greedy", &decode_metrics, prompt_ids.len, out.len, generated, prefill_done_ns, ctx.prefix_cache.stats());
-    finishMetricsRequest(ctx, mreq, .greedy, &decode_metrics, prefill_done_ns, generated, fallback_drafter_seed_ms, &mreq_finished);
+    recordDecodeMetrics(ctx, mreq, .greedy, &decode_metrics, prefill_done_ns, generated, fallback_drafter_seed_ms);
     return generated;
 }
 
@@ -1182,11 +1182,8 @@ fn computeDecodeMetricValues(
     };
 }
 
-/// Populate `mreq` with decode timing/throughput/MTP values, capture a
-/// prefix-cache occupancy snapshot (safe: the decode lock is still held),
-/// and append the record as successful. Sets `*finished = true` so the
-/// caller's errdefer does not double-record.
-fn finishMetricsRequest(
+/// Capture decode timings and cache occupancy while the decode lock is held.
+fn recordDecodeMetrics(
     ctx: *Context,
     mreq: *metrics_mod.Request,
     mode: metrics_mod.DecodeMode,
@@ -1194,7 +1191,6 @@ fn finishMetricsRequest(
     prefill_done_ns: u64,
     generated: usize,
     drafter_seed_ms: ?f64,
-    finished: *bool,
 ) void {
     const v = computeDecodeMetricValues(decode_metrics, generated, prefill_done_ns);
     mreq.setMode(mode);
@@ -1226,8 +1222,6 @@ fn finishMetricsRequest(
         .cached_logits = ctx.prefix_cache.activeCachedNextTokenValid(),
         .evictions_total = cs.evictions,
     });
-    mreq.finish();
-    finished.* = true;
 }
 
 fn logDecodeMetrics(
@@ -1746,7 +1740,7 @@ fn prefillStaticPrefixCacheOnly(
     return storePromptPrefixCache(ctx, prefix_ids, prefix_match, work_state, work_hidden, 0, work_next_token, pinned);
 }
 
-fn complete(ctx: *Context, params: *const api_request.ChatParams) !Completion {
+fn complete(ctx: *Context, params: *const api_request.ChatParams) !struct { reply: Completion, metric: metrics_mod.Request } {
     const prompt = params.prompt;
     const stop = params.stop;
     const max_new = params.max_new_tokens;
@@ -1761,7 +1755,8 @@ fn complete(ctx: *Context, params: *const api_request.ChatParams) !Completion {
     const stop_tokens = try params.encodeStops(gpa, ctx.tok);
     defer stop_sequences.freeTokenSequences(gpa, stop_tokens);
 
-    const result = try generateWithStaticPrefixCache(ctx, ids, params, gen, null, stop_tokens);
+    var result = try generateWithStaticPrefixCache(ctx, ids, params, gen, null, stop_tokens);
+    errdefer |e| result.metric.finishError(metrics_mod.errorKind(e));
     const n = result.n;
     const decoded = try ctx.tok.decode(gpa, gen[0..n]);
     errdefer gpa.free(decoded);
@@ -1772,14 +1767,14 @@ fn complete(ctx: *Context, params: *const api_request.ChatParams) !Completion {
         gpa.free(decoded);
         break :blk trimmed;
     };
-    return .{
+    return .{ .metric = result.metric, .reply = .{
         .text = text,
         .prompt_tokens = ids.len,
         .completion_tokens = n,
         .cached_tokens = result.reused,
         .cache_write_tokens = result.written,
-        .reasoning_tokens = if (params.endpoint == .responses and !params.thinking_disabled) api_response.reasoningTokens(ctx.tok, gen[0..n], false) else 0,
+        .reasoning_tokens = if (!params.thinking_disabled) api_response.reasoningTokens(ctx.tok, gen[0..n], .qwen35) else 0,
         .stop_sequence = stopped.sequence,
         .hit_max = n == effective_max_new and !stopped.stopped and !stopped_by_token_sequence,
-    };
+    } };
 }

@@ -110,6 +110,8 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             out.options.max_active_connections = try nextInt(usize, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--qwen4-max-batch")) {
             out.options.qwen4_max_batch = try nextInt(usize, argv, &i, problem);
+        } else if (cli.eq(argv[i], "--max-thinking-tokens")) {
+            out.options.max_thinking_tokens = try nextInt(u32, argv, &i, problem);
         } else if (cli.eq(argv[i], "--sample-thinking")) {
             out.options.sample_thinking = true;
         } else if (cli.eq(argv[i], "--drop-reasoning-history")) {
@@ -279,6 +281,12 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expectEqual(null, parsed.options.qwen4_max_batch);
     try std.testing.expect(parsed.options.dflash_dir == null);
     try std.testing.expect(!parsed.options.no_dflash);
+    try std.testing.expectEqual(null, parsed.options.max_thinking_tokens);
+    const think = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--max-thinking-tokens" };
+    try std.testing.expectEqual(12288, (try parseServe(&(think ++ .{"12K"}))).options.max_thinking_tokens.?);
+    try std.testing.expectError(error.Usage, parseServe(&think));
+    try std.testing.expectError(error.Usage, parseServe(&(think ++ .{"0"})));
+    try std.testing.expectError(error.Usage, parseServe(&(think ++ .{"1048577"})));
     try std.testing.expect(!parsed.options.sample_thinking);
     try std.testing.expect(!parsed.options.drop_reasoning_history);
     try std.testing.expectEqual(0, parsed.options.tool_loop_threshold);

@@ -3,9 +3,10 @@
 //! per-token allocations or GPU synchronization.
 const std = @import("std");
 
+pub const Reason = enum { repetition, reasoning_budget, unclosed_thought, no_answer };
 pub const Hit = struct {
     at_token: usize,
-    reason: enum { repetition, reasoning_budget, unclosed_thought, no_answer } = .repetition,
+    reason: Reason = .repetition,
     period: ?usize = null,
 };
 pub const Report = struct {
@@ -16,10 +17,20 @@ pub const Report = struct {
 const stride = 8;
 const max_period = 1024;
 
-/// Keep the closing marker and the answer inside the original effective
-/// cap. Preserve small, deliberately truncated completions and probes.
-pub fn thinkingLimit(cap: usize) usize {
-    return if (cap < 1024) cap else cap - @min(2048, cap / 8);
+/// Use the effective output cap after clamping to the remaining context.
+/// An explicit limit can shorten the thought even on a small request. A
+/// forced close needs one slot for the marker and at least one for a reply.
+pub fn thinkingLimit(cap: usize, options: struct {
+    max_tokens: ?u32 = null,
+    tools: bool = false,
+    guard: bool = true,
+}) ?usize {
+    const reserve = if (options.guard and cap >= 1024) @min(2048, cap / 8) else 0;
+    // Long tool arguments can exceed 2K. Grow the automatic reserve to
+    // 4K before giving thoughts more than 12K. Leave short turns alone.
+    const automatic = if (options.guard and options.tools) @max(12 * 1024, cap -| 4096) else cap;
+    const limit = @min(cap - reserve, options.max_tokens orelse automatic);
+    return if (limit < cap -| 1) limit else null;
 }
 
 pub const Detector = struct {
@@ -125,11 +136,35 @@ test "an exact 194-token reasoning cycle is caught within 500 tokens" {
 }
 
 test "reserve a bounded answer budget only on long requests" {
-    try std.testing.expectEqual(96, thinkingLimit(96));
-    try std.testing.expectEqual(896, thinkingLimit(1024));
-    try std.testing.expectEqual(3584, thinkingLimit(4096));
-    try std.testing.expectEqual(14336, thinkingLimit(16384));
-    try std.testing.expectEqual(63488, thinkingLimit(65536));
+    try std.testing.expectEqual(null, thinkingLimit(96, .{}));
+    try std.testing.expectEqual(896, thinkingLimit(1024, .{}).?);
+    try std.testing.expectEqual(3584, thinkingLimit(4096, .{}).?);
+    try std.testing.expectEqual(14336, thinkingLimit(16384, .{}).?);
+    try std.testing.expectEqual(63488, thinkingLimit(65536, .{}).?);
+}
+
+test "an explicit thinking limit leaves the remainder for the answer" {
+    for ([_]usize{ 16384, 65536 }) |cap| try std.testing.expectEqual(12288, thinkingLimit(cap, .{ .max_tokens = 12288 }).?);
+    try std.testing.expectEqual(3584, thinkingLimit(4096, .{ .max_tokens = 12288 }).?);
+    try std.testing.expectEqual(31, thinkingLimit(96, .{ .max_tokens = 31 }).?);
+    try std.testing.expectEqual(null, thinkingLimit(2, .{ .max_tokens = 1 }));
+    try std.testing.expectEqual(1, thinkingLimit(3, .{ .max_tokens = 1 }).?);
+    try std.testing.expectEqual(null, thinkingLimit(16384, .{ .guard = false }));
+    try std.testing.expectEqual(1024, thinkingLimit(16384, .{ .max_tokens = 1024, .guard = false }).?);
+}
+
+test "tool-enabled replies have room for arguments without reducing short thoughts" {
+    for ([_]usize{ 96, 1024, 4096, 8192, 12288 }) |cap| {
+        try std.testing.expectEqual(thinkingLimit(cap, .{}), thinkingLimit(cap, .{ .tools = true }));
+    }
+    for ([_]usize{ 14336, 15360, 16384 }) |cap| {
+        try std.testing.expectEqual(12288, thinkingLimit(cap, .{ .tools = true }).?);
+    }
+    try std.testing.expectEqual(12289, thinkingLimit(16385, .{ .tools = true }).?);
+    try std.testing.expectEqual(28672, thinkingLimit(32768, .{ .tools = true }).?);
+    try std.testing.expectEqual(6144, thinkingLimit(32768, .{ .tools = true, .max_tokens = 6144 }).?);
+    try std.testing.expectEqual(14336, thinkingLimit(16384, .{ .tools = true, .max_tokens = 16384 }).?);
+    try std.testing.expectEqual(null, thinkingLimit(16384, .{ .tools = true, .guard = false }));
 }
 
 test "an open fence or list cannot suppress a reasoning cycle" {

@@ -127,7 +127,7 @@ tbody tr { cursor: pointer; }
 tbody tr:hover td, tbody tr:focus-within td { background: var(--hover); }
 .muted, .mode { color: var(--muted); }
 .result { color: var(--leaf); font-weight: 550; }
-.failed .result { color: var(--accent); }
+.failed .result, .interrupted .result { color: var(--accent); }
 #request-summary { margin: 6px 0 14px; }
 #request-summary time { display: block; }
 #breakdown { margin: 0; }

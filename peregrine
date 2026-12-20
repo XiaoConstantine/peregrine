@@ -149,6 +149,7 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g.add_argument("--prefix-cache-tokens", type=number(1, 2**63-1, {"k": 1024, "m": 1048576}), metavar="N",
                    help="RAM cache (Qwen4 auto, 1 disables it, Qwen3.5 24K)")
     g = serve.add_argument_group("Qwen4 and yev3")
+    g.add_argument("--max-thinking-tokens", type=tokens, metavar="N", help="close Qwen4 thinking early to leave room for the answer (auto)")
     g.add_argument("--sample-thinking", action="store_true", help="use the model sampling preset for thinking requests (off)")
     g.add_argument("--drop-reasoning-history", action="store_true", help="omit prior reasoning from agent prompts (off)")
     g.add_argument("--tool-loop-threshold", type=number(0, 2**32-1), metavar="N", help="keep two copies and sample after N identical tool turns (0 off, N >= 2)")
@@ -338,6 +339,8 @@ def status(args):
     n = s.get("dflash_streams")
     detail = f"   Up to {n} stream{'s' if n > 1 else ''}   Disable with --no-dflash" if n else ""
     print(f"  Draft     {s['draft']}{detail}")
+    if s.get("max_thinking_tokens"):
+        print(f"  Thinking  Up to {s['max_thinking_tokens']:,} tokens, subject to the output limit")
     if s.get("sample_thinking"):
         print("  Sampling  Model preset for thinking requests")
     if s.get("drop_reasoning_history"):
@@ -491,7 +494,7 @@ def serve_flags(name, args):
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
     batching = ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
-                "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
+                "max_thinking_tokens", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
                "prewarm_request_file", "prefix_state_file", "no_prefix_state")
     for key in batching if q35 else prewarm:

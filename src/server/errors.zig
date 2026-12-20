@@ -302,6 +302,16 @@ fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
         error.InvalidRepetitionPenalty => invalidSampling("Set repetition_penalty to a finite positive number."),
         error.InvalidGenerationSeed => invalidSampling("Set seed to an unsigned 64-bit integer or its decimal string."),
         error.InvalidDoSample => invalidSampling("Set do_sample to true or false."),
+        error.InvalidThinkingLimit => .{
+            .status = .bad_request,
+            .code = "invalid_max_thinking_tokens",
+            .message = "Set max_thinking_tokens to an integer from 1 to 1048576.",
+        },
+        error.ThinkingLimitRequiresQwen4 => .{
+            .status = .bad_request,
+            .code = "unsupported_max_thinking_tokens",
+            .message = "Use max_thinking_tokens with Qwen4 or yev3.",
+        },
         error.InvalidToolLoopThreshold => .{
             .status = .bad_request,
             .code = "invalid_tool_loop_threshold",

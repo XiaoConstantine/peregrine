@@ -9,6 +9,11 @@ const modes = {mtp: "MTP", greedy: "Greedy", sampled: "Sampled", dflash: "DFlash
 const apis = {chat: "Chat", responses: "Responses", messages: "Messages", systemone: "System One"};
 const failures = {client_disconnect: "Disconnected", validation: "Invalid", generation: "Failed", internal: "Internal error"};
 
+// A request can succeed over HTTP but still run out of output tokens.
+const interruptions = {length: "Output limit", no_answer: "No answer", repetition: "Repetition"};
+const reasons = {...interruptions, stop: "End of turn", tool_calls: "Tool call", stop_sequence: "Client stop",
+  reasoning_budget: "Thinking limit", unclosed_thought: "Unclosed thought"};
+
 // A single 2,048-token entry can use less than 1% of the RAM budget.
 function pct(v) {
   if (!isNum(v)) return dash;
@@ -272,8 +277,9 @@ function showRows() {
   body.replaceChildren(...rows.map(r => {
     const decision = r.mode === "systemone";
     const mode = Object.hasOwn(modes, r.mode) ? r.mode : "greedy";
-    const outcome = r.ok ? "OK" : failures[r.error_kind] || "Failed";
-    const tr = node("tr", r.ok ? "" : "failed");
+    const interruption = interruptions[r.stop_reason];
+    const outcome = r.ok ? interruption || "OK" : failures[r.error_kind] || "Failed";
+    const tr = node("tr", !r.ok ? "failed" : interruption ? "interrupted" : "");
     tr.dataset.id = r.request_id;
     const button = node("button", "", "#" + r.request_id);
     button.setAttribute("aria-haspopup", "dialog");
@@ -300,7 +306,7 @@ function showRows() {
 function showDetail(r) {
   if (!r) return;
   $("request-title").textContent = `Request #${r.request_id}`;
-  const result = r.ok ? "Completed" : failures[r.error_kind] || "Failed";
+  const result = r.ok ? interruptions[r.stop_reason] || "Completed" : failures[r.error_kind] || "Failed";
   const when = new Date(r.completed_unix_ms);
   const stamp = node("time", "", when.toLocaleString());
   stamp.dateTime = when.toISOString();
@@ -322,7 +328,14 @@ function showDetail(r) {
     fields.push(["Questions", fmtInt(r.questions)], ["Cached answers", fmtInt(r.cached_questions)],
       ["Scoring", fmtMs(r.score_ms)]);
   } else {
-    fields.push(["Generated tokens", fmtInt(r.generated_tokens)], ["Peak streams", fmtInt(r.batch_size || null)],
+    fields.push(["Generated tokens", fmtInt(r.generated_tokens)], ["Output limit", fmtInt(r.max_new_tokens || null)]);
+    if (isNum(r.reasoning_tokens)) {
+      fields.push(["Reasoning tokens", fmtInt(r.reasoning_tokens)],
+        ["Other output tokens", fmtInt(r.generated_tokens - r.reasoning_tokens)]);
+    }
+    if (r.closed_thinking_reason) fields.push(["Thinking closed by", reasons[r.closed_thinking_reason] || r.closed_thinking_reason]);
+    if (r.stop_reason) fields.push(["Stop reason", reasons[r.stop_reason] || r.stop_reason]);
+    fields.push(["Peak streams", fmtInt(r.batch_size || null)],
       ["Setup", fmtMs(r.setup_ms)], ["Prefill", fmtMs(r.prefill_ms)], ["First token", fmtMs(r.ttft_ms)],
       ["Decode time", fmtMs(r.decode_ms)], ["Tokens per second", fmt(r.tok_s)],
       ["Decode steps", fmtInt(r.decode_steps)], ["Tokens per step", fmt(r.tokens_per_step, 2)],

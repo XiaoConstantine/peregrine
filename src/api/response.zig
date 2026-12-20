@@ -134,7 +134,7 @@ pub const Completion = struct {
     prompt_tokens: usize,
     completion_tokens: usize,
     hit_max: bool,
-    /// Tool calls in the output (Qwen4); Qwen3.5 reports its call itself.
+    /// Complete tool calls, filled in once the output has been parsed.
     tool_calls: usize = 0,
     /// Prompt tokens restored from the prefix cache (Qwen4).
     cached_tokens: usize = 0,
@@ -164,17 +164,26 @@ pub const Completion = struct {
     }
 };
 
-/// Count generated IDs inside the thought, excluding the markers. Qwen4
-/// opens the thought in its prompt, Qwen3.5 generates the opening marker.
-pub fn reasoningTokens(tok: *const Tokenizer, generated: []const u32, already_open: bool) usize {
-    var start: ?usize = if (already_open) 0 else null;
-    for (generated, 0..) |id, i| {
+/// Count accepted reasoning IDs once at completion. Qwen4 opens the
+/// thought in the prompt and may emit tool calls inside it. The reader
+/// returns to reasoning after each call. Markers occupy their own IDs.
+pub fn reasoningTokens(tok: *const Tokenizer, generated: []const u32, mode: enum { qwen35, qwen4, qwen4_tools }) usize {
+    var open = mode != .qwen35;
+    var call = false;
+    var count: usize = 0;
+    for (generated) |id| {
         const token = tok.id_to_token[id];
-        if (start) |offset| {
-            if (std.mem.eql(u8, token, "</think>")) return i - offset;
-        } else if (std.mem.eql(u8, token, "<think>")) start = i + 1;
+        if (!open) {
+            open = std.mem.eql(u8, token, "<think>");
+        } else if (call) {
+            call = !std.mem.eql(u8, token, "</tool_call>");
+        } else if (std.mem.eql(u8, token, "</think>")) {
+            break;
+        } else if (mode == .qwen4_tools and std.mem.eql(u8, token, "<tool_call>")) {
+            call = true;
+        } else count += 1;
     }
-    return generated.len - (start orelse generated.len);
+    return count;
 }
 
 pub const ToolCall = struct {
@@ -426,7 +435,7 @@ pub const ChatTokenSink = struct {
 
 /// Qwen3.5 chat JSON historically keeps the first tool call. Agent JSON
 /// needs all of them, in the same order as the streaming reader.
-pub fn respondAgentJson(gpa: std.mem.Allocator, req: *http.Server.Request, params: *const ChatParams, c: Completion) !void {
+pub fn respondAgentJson(gpa: std.mem.Allocator, req: *http.Server.Request, params: *const ChatParams, c: *Completion) !void {
     var sink: ChatTokenSink = .{
         .gpa = gpa,
         .destination = .{ .collected = .{} },
@@ -437,7 +446,8 @@ pub fn respondAgentJson(gpa: std.mem.Allocator, req: *http.Server.Request, param
     try sink.assistant_bytes.appendSlice(gpa, c.text);
     try sink.processAssistantBytes(true);
     const out = sink.destination.collected;
-    try respondJsonOutput(gpa, req, params, c, .{
+    c.tool_calls = out.calls.items.len;
+    try respondJsonOutput(gpa, req, params, c.*, .{
         .content = out.content.items,
         .reasoning_content = if (params.thinking_disabled) null else out.reasoning.items,
         .tool_calls = out.calls.items,
@@ -447,7 +457,7 @@ pub fn respondAgentJson(gpa: std.mem.Allocator, req: *http.Server.Request, param
 pub fn respondChatJson(
     gpa: std.mem.Allocator,
     req: *http.Server.Request,
-    c: Completion,
+    c: *Completion,
     expose_reasoning: bool,
     response_format_validation: response_format.Validation,
 ) !void {
@@ -471,14 +481,15 @@ pub fn respondChatJson(
 
 fn buildChatJson(
     gpa: std.mem.Allocator,
-    c: Completion,
+    c: *Completion,
     expose_reasoning: bool,
     response_format_validation: response_format.Validation,
 ) ![]u8 {
     const output_text = try response_format.validateOutput(gpa, c.text, response_format_validation);
     var assistant = try parseAssistantOutputOrContent(gpa, output_text, expose_reasoning);
     defer assistant.deinit(gpa);
-    return buildChatJsonOutput(gpa, c, assistant);
+    c.tool_calls = @intFromBool(assistant.tool_call != null);
+    return buildChatJsonOutput(gpa, c.*, assistant);
 }
 
 /// Responds with an already split assistant output, without response-format
@@ -807,8 +818,8 @@ fn appendSseUsage(gpa: std.mem.Allocator, out: *std.ArrayList(u8), metadata: Cha
 fn appendUsageValue(gpa: std.mem.Allocator, out: *std.ArrayList(u8), c: Completion) !void {
     try out.print(
         gpa,
-        "{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens_details\":{{\"reasoning_tokens\":0,\"audio_tokens\":0,\"accepted_prediction_tokens\":0,\"rejected_prediction_tokens\":0}}}}",
-        .{ c.prompt_tokens, c.completion_tokens, c.prompt_tokens + c.completion_tokens, c.cached_tokens },
+        "{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{d},\"audio_tokens\":0,\"accepted_prediction_tokens\":0,\"rejected_prediction_tokens\":0}}}}",
+        .{ c.prompt_tokens, c.completion_tokens, c.prompt_tokens + c.completion_tokens, c.cached_tokens, c.reasoning_tokens },
     );
 }
 
@@ -1033,9 +1044,22 @@ test "model responses report max_model_len" {
     try std.testing.expectEqualStrings("{\"id\":\"qwen3.5-9b-4bit\",\"object\":\"model\",\"created\":0,\"owned_by\":\"peregrine\",\"max_model_len\":8192}", one);
 }
 
+test "reasoning usage counts accepted thought IDs without tool arguments or markers" {
+    var tok: Tokenizer = undefined;
+    var pieces = [_][]const u8{ "<think>", "thought", "<tool_call>", "arguments", "</tool_call>", "</think>", "answer" };
+    tok.id_to_token = &pieces;
+    try std.testing.expectEqual(2, reasoningTokens(&tok, &.{ 0, 1, 1, 5, 6 }, .qwen35));
+    try std.testing.expectEqual(0, reasoningTokens(&tok, &.{6}, .qwen35));
+    try std.testing.expectEqual(1, reasoningTokens(&tok, &.{ 0, 1 }, .qwen35));
+    const ids = [_]u32{ 1, 2, 3, 4, 1, 5, 6 };
+    try std.testing.expectEqual(5, reasoningTokens(&tok, &ids, .qwen4));
+    try std.testing.expectEqual(2, reasoningTokens(&tok, &ids, .qwen4_tools));
+    try std.testing.expectEqual(1, reasoningTokens(&tok, ids[0..3], .qwen4_tools));
+}
+
 test "buildChatJson emits valid tool call response JSON" {
     const gpa = std.testing.allocator;
-    const body = try buildChatJson(gpa, .{
+    var completion = Completion{
         .text =
         \\<tool_call>
         \\<function=lookup>
@@ -1048,8 +1072,10 @@ test "buildChatJson emits valid tool call response JSON" {
         .prompt_tokens = 3,
         .completion_tokens = 9,
         .hit_max = false,
-    }, false, .none);
+    };
+    const body = try buildChatJson(gpa, &completion, false, .none);
     defer gpa.free(body);
+    try std.testing.expectEqual(1, completion.tool_calls);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
     defer parsed.deinit();
@@ -1082,6 +1108,27 @@ test "Qwen3.5 agent output keeps parallel calls and ignores an unfinished one" {
         \\<tool_call><function=read><parameter=path>incomplete
     ;
     const gpa = std.testing.allocator;
+    for ([_]@import("request.zig").Endpoint{ .responses, .messages }) |endpoint| {
+        var in = std.Io.Reader.fixed("POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        var wire: std.Io.Writer.Allocating = .init(gpa);
+        defer wire.deinit();
+        var server = http.Server.init(&in, &wire.writer);
+        var req = try server.receiveHead();
+        var c = Completion{ .text = raw, .prompt_tokens = 3, .completion_tokens = 40, .reasoning_tokens = 1, .hit_max = false };
+        try respondAgentJson(gpa, &req, &.{
+            .endpoint = endpoint,
+            .prompt = &.{},
+            .stop = &.{},
+            .max_new_tokens = 64,
+            .stream = false,
+            .stream_include_usage = true,
+            .thinking_disabled = false,
+            .response_format_validation = .none,
+        }, &c);
+        try std.testing.expectEqual(2, c.tool_calls);
+        const marker = if (endpoint == .responses) "\"type\":\"function_call\"" else "\"type\":\"tool_use\"";
+        try std.testing.expectEqual(2, std.mem.count(u8, wire.written(), marker));
+    }
     for ([_]usize{ 1, 3, raw.len }) |size| {
         var sink: ChatTokenSink = .{ .gpa = gpa, .destination = .{ .collected = .{} }, .expose_reasoning = true };
         defer sink.deinit();

@@ -7,6 +7,7 @@ const agent_input = @import("agent_input.zig");
 const Tokenizer = @import("../model/tokenizer.zig").Tokenizer;
 const qwen_chat = @import("../qwen_chat.zig");
 const qwen4_chat = @import("../qwen4_chat.zig");
+const max_context_tokens = @import("../model/qwen4/inventory.zig").max_context_tokens;
 const Sampling = @import("../model/qwen4/sampling.zig").Options;
 const ToolLoop = @import("tool_loop.zig").Report;
 const response_format = @import("../response_format.zig");
@@ -27,6 +28,7 @@ pub const ChatParams = struct {
     stream: bool,
     stream_include_usage: bool,
     thinking_disabled: bool,
+    max_thinking_tokens: ?u32 = null,
     repetition_guard: bool = true,
     tool_loop: ?ToolLoop = null,
     collapsed: []u8 = &.{},
@@ -88,6 +90,7 @@ pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tok
 }
 
 pub const GenerationDefaults = struct {
+    max_thinking_tokens: ?u32 = null,
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
     tool_loop_threshold: u32 = 0,
@@ -101,6 +104,12 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
     if (parsed.value != .object) return error.MalformedChatRequest;
     const drop = jsonBoolDefault(&parsed.value.object, "drop_reasoning_history", defaults.drop_reasoning_history) catch return error.InvalidReasoningHistory;
     if (drop and template != .qwen4) return error.ReasoningHistoryRequiresQwen4;
+    const max_thinking: ?u32 = switch (parsed.value.object.get("max_thinking_tokens") orelse .null) {
+        .null => defaults.max_thinking_tokens,
+        .integer => |n| if (n > 0 and n <= max_context_tokens) @intCast(n) else return error.InvalidThinkingLimit,
+        else => return error.InvalidThinkingLimit,
+    };
+    if (max_thinking != null and template != .qwen4) return error.ThinkingLimitRequiresQwen4;
     const threshold: u32 = switch (parsed.value.object.get("tool_loop_threshold") orelse .null) {
         .null => defaults.tool_loop_threshold,
         .integer => |n| std.math.cast(u32, n) orelse return error.InvalidToolLoopThreshold,
@@ -149,6 +158,7 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
         .prompt = rendered.text,
         .cache_prefix_prompt = rendered.cache_prefix,
         .max_new_tokens = try requestedChatMaxTokens(&root, default_new_tokens, max_new_tokens),
+        .max_thinking_tokens = max_thinking,
         .repetition_guard = if (template == .qwen4) try jsonBoolDefault(&root, "repetition_guard", true) else false,
         .tool_loop = tool_loop,
         .collapsed = collapsed,
@@ -836,6 +846,40 @@ test "server thinking sampling can be enabled for mu without changing ordinary c
         defer params.deinit(a);
         try std.testing.expectEqual(case.active, params.sampling.enabled());
         if (case.active) try std.testing.expectEqualDeep(Sampling{ .temperature = 1, .top_k = 20, .top_p = 0.95 }, params.sampling);
+    }
+}
+
+test "Qwen4 thinking limit is a per-request override on all generation APIs" {
+    const a = std.testing.allocator;
+    const defaults = GenerationDefaults{ .max_thinking_tokens = 12288 };
+    const chat =
+        \\{"messages":[{"role":"user","content":"hello"}]
+    ;
+    inline for (.{ Endpoint.chat, Endpoint.responses, Endpoint.messages }, .{ chat, "{\"input\":\"hello\"", chat }) |ep, body| {
+        const auto = try parseGeneration(a, body ++ "}", 4096, 16384, .qwen4, ep);
+        defer auto.deinit(a);
+        try std.testing.expectEqual(null, auto.max_thinking_tokens);
+        const inherited = try parseGenerationWithDefaults(a, body ++ "}", 4096, 16384, .qwen4, ep, defaults);
+        defer inherited.deinit(a);
+        try std.testing.expectEqual(12288, inherited.max_thinking_tokens.?);
+        try std.testing.expectEqualStrings(auto.prompt, inherited.prompt);
+        const unspecified = try parseGenerationWithDefaults(a, body ++ ",\"max_thinking_tokens\":null}", 4096, 16384, .qwen4, ep, defaults);
+        defer unspecified.deinit(a);
+        try std.testing.expectEqual(inherited.max_thinking_tokens, unspecified.max_thinking_tokens);
+        const overridden = try parseGenerationWithDefaults(a, body ++ ",\"max_thinking_tokens\":256}", 4096, 16384, .qwen4, ep, defaults);
+        defer overridden.deinit(a);
+        try std.testing.expectEqual(256, overridden.max_thinking_tokens.?);
+        try std.testing.expectEqualStrings(auto.prompt, overridden.prompt);
+        try std.testing.expect(overridden.thinking_disabled);
+        try std.testing.expectEqual(auto.max_new_tokens, overridden.max_new_tokens);
+        try std.testing.expectEqualDeep(auto.sampling, overridden.sampling);
+        const raised = try parseGenerationWithDefaults(a, body ++ ",\"max_thinking_tokens\":16384}", 4096, 16384, .qwen4, ep, defaults);
+        defer raised.deinit(a);
+        try std.testing.expectEqual(16384, raised.max_thinking_tokens.?);
+        inline for (.{ "0", "-1", "1.5", "true", "\"12K\"", "1048577", "4294967296" }) |bad| {
+            try std.testing.expectError(error.InvalidThinkingLimit, parseGeneration(a, body ++ ",\"max_thinking_tokens\":" ++ bad ++ "}", 4096, 16384, .qwen4, ep));
+        }
+        try std.testing.expectError(error.ThinkingLimitRequiresQwen4, parseGeneration(a, body ++ ",\"max_thinking_tokens\":1}", 4096, 16384, .qwen35, ep));
     }
 }
 

@@ -68,6 +68,7 @@ class Launcher(unittest.TestCase):
         help_text = self.cli("serve", "--help")
         self.assertIn("--max-total-tokens", help_text)
         self.assertIn("--no-dflash", help_text)
+        self.assertIn("--max-thinking-tokens", help_text)
         self.assertIn("--sample-thinking", help_text)
         self.assertIn("--drop-reasoning-history", help_text)
         self.assertIn("--tool-loop-threshold", help_text)
@@ -96,6 +97,9 @@ class Launcher(unittest.TestCase):
             ("--model qwen4 --keep-warm 1K", "--keep-warm"),
             ("--model qwen35 --keep-warm 0", "does not apply"),
             ("--model qwen35 --no-warm-on-type", "does not apply"),
+            ("--model qwen35 --max-thinking-tokens 12K", "does not apply"),
+            ("--model qwen4 --max-thinking-tokens 0", "--max-thinking-tokens"),
+            ("--model qwen4 --max-thinking-tokens 1048577", "--max-thinking-tokens"),
             ("--model qwen35 --sample-thinking", "does not apply"),
             ("--model qwen35 --drop-reasoning-history", "does not apply"),
             ("--model qwen35 --tool-loop-threshold 2", "does not apply"),
@@ -221,6 +225,8 @@ class Launcher(unittest.TestCase):
         cmd = self.cli("serve", "--model", "qwen4", *args)
         self.assertEqual(cmd, self.cli("serve", *args, command=ROOT / "scripts/run-qwen4"))
         argv = shlex.split(cmd.split("dry-run command: ")[1])
+        self.assertNotIn("--max-thinking-tokens", argv)
+        self.assertIn("--max-thinking-tokens 12288", self.cli("serve", str(folder), "--dry-run", "--max-thinking-tokens", "12K"))
         self.assertNotIn("--sample-thinking", argv)
         self.assertNotIn("--drop-reasoning-history", argv)
         self.assertNotIn("--tool-loop-threshold", argv)

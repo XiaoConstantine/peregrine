@@ -186,7 +186,7 @@ def sampling():
         assert fixed == request(path, prompt, 96, stream=True, **preset)
         for invalid in [dict(temperature=-1), dict(top_p=0), dict(top_k=1.5), dict(seed=-1),
                         dict(frequency_penalty=-3), dict(presence_penalty=3),
-                        dict(repetition_penalty=0), dict(do_sample=1)]:
+                        dict(repetition_penalty=0), dict(do_sample=1), dict(max_thinking_tokens=0)]:
             request(path, prompt, 1, status=400, **invalid)
         print("PASS", path, "seeded JSON, stream, preset and invalid controls")
 

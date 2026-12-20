@@ -12,6 +12,8 @@
 const std = @import("std");
 const Io = std.Io;
 const runtime_time = @import("../runtime/time.zig");
+const Completion = @import("../api/response.zig").Completion;
+const repetition = @import("repetition.zig");
 
 const monotonicNowNs = runtime_time.monotonicNowNs;
 const unixNowMs = runtime_time.unixNowMs;
@@ -53,6 +55,32 @@ pub fn errorKind(err: anyerror) ErrorKind {
     };
 }
 
+const Reply = struct {
+    reasoning_tokens: u32,
+    closed_thinking_reason: ?repetition.Reason,
+    stop_reason: Stop,
+
+    const Stop = enum { stop, stop_sequence, length, tool_calls, repetition, no_answer, reasoning_budget, unclosed_thought };
+
+    fn from(c: Completion) Reply {
+        const loop: repetition.Report = c.loop orelse .{};
+        return .{
+            .reasoning_tokens = @intCast(c.reasoning_tokens),
+            .closed_thinking_reason = if (loop.closed_thinking) |h| h.reason else null,
+            .stop_reason = if (loop.stopped) |h| switch (h.reason) {
+                inline else => |reason| @field(Stop, @tagName(reason)),
+            } else if (c.hit_max)
+                .length
+            else if (c.stop_sequence != null)
+                .stop_sequence
+            else if (c.tool_calls > 0)
+                .tool_calls
+            else
+                .stop,
+        };
+    }
+};
+
 /// Fixed-size record for one completed (or failed) generation attempt. Stored
 /// verbatim in the ring; no prompt/completion text is retained.
 pub const RequestMetricsRecord = struct {
@@ -88,6 +116,9 @@ pub const RequestMetricsRecord = struct {
     prompt_tokens: u32,
     max_new_tokens: u32,
     generated_tokens: u32,
+    /// A forced close and a terminal stop can occur in the same reply.
+    /// Only bounded counters and enums survive in the ring.
+    reply: ?Reply = null,
 
     /// Prompt tokens reused from the prefix cache. For System One this
     /// includes the logical input covered by saved answers.
@@ -154,6 +185,10 @@ pub const RequestMetricsRecord = struct {
 pub const Request = struct {
     metrics: *MetricsState,
     record: RequestMetricsRecord,
+
+    pub fn setReply(self: *Request, c: Completion) void {
+        self.record.reply = Reply.from(c);
+    }
 
     pub fn setMode(self: *Request, mode: DecodeMode) void {
         self.record.mode = mode;
@@ -646,6 +681,11 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
     const api = if (r.mode == .systemone) "systemone" else @tagName(r.endpoint);
     try out.print(gpa, "\"api\":\"{s}\",\"stream\":{f},", .{ api, std.json.fmt(r.stream, .{}) });
     try out.print(gpa, "\"prompt_tokens\":{d},\"max_new_tokens\":{d},\"generated_tokens\":{d},", .{ r.prompt_tokens, r.max_new_tokens, r.generated_tokens });
+    if (r.reply) |reply| {
+        try out.print(gpa, "\"reasoning_tokens\":{d},\"closed_thinking_reason\":{f},\"stop_reason\":\"{s}\",", .{
+            reply.reasoning_tokens, std.json.fmt(reply.closed_thinking_reason, .{}), @tagName(reply.stop_reason),
+        });
+    }
     try out.print(gpa, "\"reuse_tokens\":{d},\"computed_tokens\":{d},", .{ r.reuse_tokens, r.computed_tokens });
     if (r.mode != .systemone and r.prompt_tokens > 0) {
         const ratio = @as(f64, @floatFromInt(r.reuse_tokens)) / @as(f64, @floatFromInt(r.prompt_tokens));
@@ -945,6 +985,73 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
     try std.testing.expectEqual(5, rows[1].object.get("tool_loop_collapsed_turns").?.integer);
     try std.testing.expectEqual(45, rows[1].object.get("tool_loop_collapsed_tokens").?.integer);
     try std.testing.expectEqualStrings("dflash", rows[1].object.get("mode").?.string);
+}
+
+test "reply metrics keep the forced close and final stop separate without saving text" {
+    var state = MetricsState.init(testIo());
+    var c = Completion{
+        .text = "private reply",
+        .prompt_tokens = 100,
+        .completion_tokens = 16384,
+        .reasoning_tokens = 14336,
+        .hit_max = true,
+        .loop = .{ .closed_thinking = .{ .at_token = 14336, .reason = .reasoning_budget } },
+    };
+    const record = struct {
+        fn add(s: *MetricsState, result: Completion) void {
+            var req = s.beginRequest(16384);
+            req.record.generated_tokens = @intCast(result.completion_tokens);
+            req.setReply(result);
+            req.finish();
+        }
+    }.add;
+    record(&state, c);
+    c.hit_max = false;
+    c.tool_calls = 1;
+    c.reasoning_tokens = 12288;
+    c.completion_tokens = 14776;
+    c.loop.?.closed_thinking.?.at_token = 12288;
+    record(&state, c);
+    c.tool_calls = 0;
+    c.loop = .{
+        .closed_thinking = .{ .reason = .unclosed_thought, .at_token = 12288 },
+        .stopped = .{ .reason = .repetition, .at_token = 14776 },
+    };
+    record(&state, c);
+    c.loop = .{ .stopped = .{ .reason = .no_answer, .at_token = 0 } };
+    c.reasoning_tokens = 0;
+    c.completion_tokens = 0;
+    record(&state, c);
+    c.loop = null;
+    c.stop_sequence = "private stop";
+    record(&state, c);
+    c.stop_sequence = null;
+    record(&state, c);
+    var decision = state.beginRequest(0);
+    decision.setMode(.systemone);
+    decision.finish();
+
+    var buf: [HISTORY_CAPACITY]RequestMetricsRecord = undefined;
+    const n = state.snapshotHistory(&buf);
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try renderMetricsHistory(&out, a, buf[0..n]);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "private") == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, out.items, .{});
+    defer parsed.deinit();
+    const rows = parsed.value.object.get("records").?.array.items;
+    try std.testing.expectEqual(7, rows.len);
+    for (rows[0..6], [_][]const u8{ "length", "tool_calls", "repetition", "no_answer", "stop_sequence", "stop" }) |r, stop| {
+        try std.testing.expectEqualStrings(stop, r.object.get("stop_reason").?.string);
+    }
+    try std.testing.expectEqual(14336, rows[0].object.get("reasoning_tokens").?.integer);
+    try std.testing.expectEqual(16384, rows[0].object.get("generated_tokens").?.integer);
+    for (rows[0..2]) |r| try std.testing.expectEqualStrings("reasoning_budget", r.object.get("closed_thinking_reason").?.string);
+    try std.testing.expectEqualStrings("unclosed_thought", rows[2].object.get("closed_thinking_reason").?.string);
+    try std.testing.expectEqual(.null, rows[5].object.get("closed_thinking_reason").?);
+    try std.testing.expectEqual(0, rows[5].object.get("reasoning_tokens").?.integer);
+    try std.testing.expect(!rows[6].object.contains("stop_reason"));
 }
 
 test "renderMetricsSnapshot output is valid JSON (busy and non-busy)" {

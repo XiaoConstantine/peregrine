@@ -88,6 +88,10 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_defaul
     q4 = s["systemone"] != "off"
     if expect_dflash_streams is not None:
         assert s["dflash_streams"] == expect_dflash_streams, s
+    thinking_limit = s["max_thinking_tokens"]
+    if thinking_limit is not None:
+        assert q4 and 0 < thinking_limit <= 1048576
+        assert f"Up to {thinking_limit:,} tokens".encode() in status
     assert 0 <= s["dflash_streams"] <= min(8, s["batch_limit"])
     assert bool(s["dflash_streams"]) == (s["draft"] == "DFlash2") == (b"--no-dflash" in status)
     if s["dflash_streams"]:
@@ -152,9 +156,16 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_defaul
     assert history["object"] == "metrics.history" and history["count"] == len(history["records"]) <= 256
     snapshot = get("/v1/metrics")
     assert snapshot["recent"]["window_count"] == snapshot["history"]["count"]
+    categories = {"mode", "api", "error_kind", "closed_thinking_reason", "stop_reason"}
     for r in rows:
-        assert not any(isinstance(v, str) and k not in ("mode", "api", "error_kind") for k, v in r.items())
+        assert not any(isinstance(v, str) and k not in categories for k, v in r.items())
         assert r["api"] in ("chat", "responses", "messages", "systemone")
+        if r["api"] == "systemone":
+            assert not {"reasoning_tokens", "closed_thinking_reason", "stop_reason"}.intersection(r)
+        elif r["ok"]:
+            assert 0 <= r["reasoning_tokens"] <= r["generated_tokens"]
+            assert r["closed_thinking_reason"] in (None, "reasoning_budget", "repetition", "unclosed_thought")
+            assert r["stop_reason"] in ("stop", "length", "tool_calls", "stop_sequence", "repetition", "no_answer")
     served = {(r["api"], r["stream"]) for r in rows if r["ok"]}
     assert {("chat", False), ("chat", True), ("responses", False), ("messages", True)} <= served
     for r in rows:
@@ -177,6 +188,8 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_defaul
         assert r["max_new_tokens"] == min(payload["max_tokens"], s["max_total_tokens"] - r["prompt_tokens"])
         assert r["prompt_tokens"] == r["reuse_tokens"] + r["computed_tokens"] == answer["usage"]["prompt_tokens"]
         assert r["generated_tokens"] == answer["usage"]["completion_tokens"]
+        assert r["reasoning_tokens"] == answer["usage"]["completion_tokens_details"]["reasoning_tokens"] == 0
+        assert r["closed_thinking_reason"] is None
         assert 0 < r["ttft_ms"] <= r["duration_ms"]
         if r["generated_tokens"] > 1:
             assert r["tok_s"] > 0

@@ -211,6 +211,36 @@ The dashboard's request details show **Sampled** for random draws.
 `/v1/metrics/history` records `"sampled": true` even when the mode is
 `dflash`. The history omits random seeds, token IDs and message text.
 
+## Thinking limit
+
+For Qwen4 and yev3, `--max-thinking-tokens 12K` caps a thought at 12,288
+tokens even if the output cap is higher. Override it for a single request
+with `"max_thinking_tokens": 8192`. Use an integer from 1 to 1,048,576.
+Omitting it or sending `null` inherits the server setting. This option
+does not turn thinking on or change the total output limit. It affects
+thinking-enabled Chat Completions and Responses. Messages accepts the
+parameter but currently runs with thinking disabled.
+
+Peregrine first clamps output to the remaining context. At 1,024 tokens or
+more, it reserves one eighth of that space, up to 2,048 tokens, for the
+closing marker and the reply. The lower of the remaining budget and an
+explicit thinking limit wins. Without an explicit limit, requests offering
+tools grow the reserve to 4,096 before allowing more than 12,288 thinking
+tokens. A higher explicit limit replaces this extra tool reserve while
+keeping the standard one.
+
+| Effective output limit | Automatic, no tools | Automatic, tools offered | Explicit `12K` |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 3,584 | 3,584 | 3,584 |
+| 16,384 | 14,336 | 12,288 | 12,288 |
+| 32,768 | 30,720 | 28,672 | 12,288 |
+
+The last three columns show when Peregrine closes a thought. With tools
+and a 16,384-token output limit, the automatic setting
+leaves 4,095 tokens for a reply after the one-token `</think>` marker.
+Closing waits for a complete character and any pending client stop sequence.
+It can interrupt legitimate long reasoning. It never splits a tool call.
+
 ## Repeated output
 
 Qwen4 and yev3 watch for exact cycles within one reasoning, text or tool
@@ -218,10 +248,8 @@ block. If reasoning loops or the model ends a thought without an answer,
 Peregrine can insert `</think>` and give the model one chance to answer.
 This requires room for the marker and at least one more token. It never
 overrides a client stop sequence or retries after a complete tool call.
-For output limits of at least 1,024 tokens, it also reserves
-one eighth of the effective limit, up to 2,048 tokens, for the closing marker
-and answer. At a 16,384-token limit a thought can use 14,336 tokens. This
-handles paraphrased loops too, but can interrupt legitimate long reasoning.
+The [thinking limit](#thinking-limit) uses the same recovery path even if
+the thought never repeats.
 
 The server resumes from the original prompt and accepted thought, which adds
 prefill time. The marker and continuation count toward the same output limit.
@@ -258,8 +286,9 @@ The guard looks for periods up to 1,024 tokens over at least 256 reasoning
 tokens or 384 visible tokens. It allows verbatim copies and protects common
 structured formats such as fenced code, tables and lists in visible output.
 These formats can still loop. Reasoning has no formatting exemption.
-Set `"repetition_guard": false` to disable cycle detection, the answer
-reserve and forced closure. An empty model turn still reports `no_answer`.
+Set `"repetition_guard": false` to disable cycle detection, the automatic
+reserve and retries on an unclosed thought. An explicit thinking limit
+still applies. An empty model turn still reports `no_answer`.
 If a requested stop string cuts off all text, Chat returns `stop` and
 Messages returns `stop_sequence` with the matching string.
 

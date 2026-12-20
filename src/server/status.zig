@@ -20,6 +20,7 @@ pub const Settings = struct {
     batch_limit: usize,
     max_active_connections: usize,
     lookup: []const u8,
+    max_thinking_tokens: ?u32 = null,
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
     tool_loop_threshold: u32 = 0,
@@ -97,6 +98,7 @@ pub fn start(server: *net.Server, s: Settings) !Status {
     if (s.dflash_streams != 0) {
         std.debug.print("  Draft     {s}   Up to {d} stream{s}   Disable with --no-dflash\n", .{ s.draft, s.dflash_streams, if (s.dflash_streams == 1) "" else "s" });
     } else std.debug.print("  Draft     {s}\n", .{s.draft});
+    if (s.max_thinking_tokens) |n| std.debug.print("  Thinking  Up to {d} tokens, subject to the output limit\n", .{n});
     if (s.sample_thinking) std.debug.print("  Sampling  Model preset for thinking requests\n", .{});
     if (s.drop_reasoning_history) std.debug.print("  History   Omit prior reasoning\n", .{});
     if (s.tool_loop_threshold != 0) std.debug.print("  Tool loop Keep two copies and sample after {d} identical tool turns\n", .{s.tool_loop_threshold});
@@ -207,6 +209,7 @@ test "inspection uses effective settings and counts only inference requests" {
         .max_total_tokens = 8192,
         .default_new_tokens = 4096,
         .max_new_tokens = 4096,
+        .max_thinking_tokens = 2048,
         .batch_limit = 3,
         .max_active_connections = 32,
         .lookup = "GPU",
@@ -225,6 +228,7 @@ test "inspection uses effective settings and counts only inference requests" {
     const root = parsed.value.object;
     try std.testing.expect(root.get("ready").?.bool);
     try std.testing.expectEqual(4096, root.get("settings").?.object.get("default_new_tokens").?.integer);
+    try std.testing.expectEqual(2048, root.get("settings").?.object.get("max_thinking_tokens").?.integer);
     try std.testing.expectEqual(3, root.get("settings").?.object.get("batch_limit").?.integer);
     try std.testing.expectEqual(1, root.get("requests").?.object.get("in_flight").?.integer);
     try std.testing.expectEqual(16, root.get("tokens").?.object.get("systemone_input").?.integer);

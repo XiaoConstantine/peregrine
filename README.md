@@ -53,6 +53,7 @@ for installation, local checkpoints, offline use and troubleshooting.
 | `--max-total-tokens N` | [Context](docs/qwen4-long-context.md) including output | 131,072 |
 | `--max-new-tokens N` | Maximum output per request, limited by remaining context | 4,096 |
 | `--default-new-tokens N` | Output limit when an API client omits it | `--max-new-tokens` |
+| `--max-thinking-tokens N` | [Reasoning budget](docs/agent-apis.md#thinking-limit) within the output limit | Automatic |
 | `--qwen4-max-batch N` | Simultaneous decode streams (1–128) | Up to 8 |
 | `--max-active-connections N` | Connection limit, also caps batch size | 32 |
 | `--prefix-cache-tokens N` | [RAM cache](docs/qwen4-prefix-cache.md) (`1` disables reuse) | Sized at startup |

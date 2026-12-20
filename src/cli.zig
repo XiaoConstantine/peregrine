@@ -43,6 +43,7 @@ pub const serve =
     \\  --prefix-cache-tokens N       Reuse prompt prefixes (Qwen4 auto, Qwen3.5 8K)
     \\
     \\Qwen4 and yev3
+    \\  --max-thinking-tokens N       Close thinking early to leave room for the answer (auto)
     \\  --sample-thinking             Use the model sampling preset for thinking requests (off)
     \\  --drop-reasoning-history      Omit prior reasoning from agent prompts (off)
     \\  --tool-loop-threshold N       Keep two copies and sample after N identical tool turns (0 off, N >= 2)
