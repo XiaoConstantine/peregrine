@@ -10,12 +10,13 @@ CHAT, RESPONSES, MESSAGES = "/v1/chat/completions", "/v1/responses", "/v1/messag
 ENDPOINTS = (CHAT, RESPONSES, MESSAGES)
 
 
-def request(path, prompt, limit, stream=False, status=200, return_seed=False, **options):
+def request(path, prompt, limit, stream=False, status=200, return_seed=False, tool_turns=0, **options):
     body = dict(stream=stream, **options)
     if path == RESPONSES:
         body.update(input=prompt, max_output_tokens=limit)
     else:
-        body.update(messages=[dict(role="user", content=prompt)], max_tokens=limit)
+        messages = prompt if isinstance(prompt, list) else [dict(role="user", content=prompt)]
+        body.update(messages=messages, max_tokens=limit)
     if path == CHAT and stream:
         body["stream_options"] = dict(include_usage=True)
     conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
@@ -67,6 +68,11 @@ def request(path, prompt, limit, stream=False, status=200, return_seed=False, **
                 assert reply["status"] == "incomplete"
                 assert reply["incomplete_details"]["reason"] == loop["stopped"]["reason"]
         seed = reply.get("peregrine_seed")
+        if tool_turns:
+            assert reply["peregrine_tool_loop"] == dict(identical_turns=tool_turns, action="sample")
+            assert raw.count(b'"peregrine_tool_loop":') == 1 and seed is not None
+        else:
+            assert b'"peregrine_tool_loop":' not in raw
         if seed is not None:
             assert isinstance(seed, str) and seed.isdecimal() and 0 <= int(seed) < 2**64
             assert raw.count(b'"peregrine_seed":') == 1
@@ -96,6 +102,32 @@ def loops():
         assert plain == request(path, prompt, 32, stream=True, repetition_guard=False)
         assert plain[2] is None
         print("PASS", path, "JSON, stream, loop at", count, "and explicit opt-out")
+
+
+def tool_loops():
+    for path in ENDPOINTS:
+        history = [dict(role="user", content="Check the temperature and tell me what it is.")]
+        for ident in ("one", "two"):
+            if path == RESPONSES:
+                history.extend([
+                    dict(type="function_call", call_id=ident, name="weather", arguments="{}"),
+                    dict(type="function_call_output", call_id=ident, output="18 C")])
+            elif path == MESSAGES:
+                history.extend([
+                    dict(role="assistant", content=[dict(type="tool_use", id=ident, name="weather", input={})]),
+                    dict(role="user", content=[dict(type="tool_result", tool_use_id=ident, content="18 C")])])
+            else:
+                call = dict(id=ident, type="function", function=dict(name="weather", arguments="{}"))
+                history.extend([dict(role="assistant", tool_calls=[call]),
+                                dict(role="tool", tool_call_id=ident, content="18 C")])
+        for n in (0, 3):
+            assert request(path, history, 12, tool_loop_threshold=n, return_seed=True, do_sample=False)[-1] is None
+        request(path, history, 12, tool_loop_threshold=1, status=400)
+        options = dict(tool_loop_threshold=2, tool_turns=2, return_seed=True)
+        first = request(path, history, 24, **options)
+        assert request(path, history, 24, stream=True, **options)[-1] != first[-1]
+        assert request(path, history, 24, stream=True, seed=first[-1], **options) == first
+    print("PASS tool loop threshold, fresh samples and replay on all three APIs")
 
 
 def replay_seeds():
@@ -171,5 +203,6 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, required=True)
     PORT = parser.parse_args().port
     loops()
+    tool_loops()
     replay_seeds()
     sampling()
