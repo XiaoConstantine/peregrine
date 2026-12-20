@@ -525,12 +525,18 @@ pub const DecodeStream = struct {
         self.other.destroyRolling(self.recurrence);
     }
 
-    fn lane(self: *DecodeStream) !Lane {
-        return switch (self.pending) {
+    fn lane(self: *DecodeStream, width: usize) !Lane {
+        var l: Lane = switch (self.pending) {
             0 => .{ .src = self.state, .dst = &self.other, .first = self.first },
             1 => .{ .src = &self.other, .dst = self.state },
-            else => error.TooManyPendingSteps,
+            else => return error.TooManyPendingSteps,
         };
+        // Updates follow the stream across reordering and compaction.
+        // Finish a started cycle even if the batch shrinks to one.
+        if (self.updates) |u| {
+            if (width >= min_deferred_streams or u.phase != 0) l.updates = u;
+        }
+        return l;
     }
 
     /// Accept only after the corresponding command has completed.
@@ -875,17 +881,6 @@ pub const Model = struct {
         return s.next.slice(u32)[0];
     }
 
-    /// A sampled serial suffix must wait for each target row. This includes
-    /// handoffs from speculation and fallback when a decode stream won't fit.
-    pub fn decodeWithSampler(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, sampler: ?*Sampler, context: anytype) !void {
-        if (sampler == null) return self.decodeBounded(device, queue, pools, s, first, limit, context);
-        var id = first;
-        for (0..limit) |_| {
-            id = s.choose(sampler, try self.step(device, queue, &pools[0], s, id));
-            if (!try context.token(id)) break;
-        }
-    }
-
     /// Generate greedily from the last prompt token until context.token
     /// says to stop. With resident tables, queue the next GPU command
     /// before waiting for this token. Otherwise only encode it ahead.
@@ -898,18 +893,24 @@ pub const Model = struct {
     /// As decode, with a known token cap so the final callback needs no
     /// extra GPU submission. Stopping earlier is always supported.
     pub fn decodeBounded(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, context: anytype) !void {
+        return self.decodeWithSampler(device, queue, pools, s, first, limit, null, context);
+    }
+
+    /// Sampled suffixes can encode ahead, but only the CPU knows which
+    /// token to bind at submission, even with resident lookup tables.
+    pub fn decodeWithSampler(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, sampler: ?*Sampler, context: anytype) !void {
         if (limit == 0) return;
         if (s.pos >= s.capacity) return error.ContextFull;
         if (first >= inv.vocab) return error.InvalidToken;
-        if (self.resident != null and limit > 1) {
+        if (sampler == null and self.resident != null and limit > 1) {
             var stream = DecodeStream.init(device, s, first) catch |err| switch (err) {
-                error.BufferCreateFailed => return self.decodeStaged(device, queue, pools, s, first, limit, context),
+                error.BufferCreateFailed => return self.decodeStaged(device, queue, pools, s, first, limit, null, context),
                 else => return err,
             };
             defer stream.deinit();
             return self.decodeQueued(device, queue, pools, &stream, limit, context);
         }
-        return self.decodeStaged(device, queue, pools, s, first, limit, context);
+        return self.decodeStaged(device, queue, pools, s, first, limit, sampler, context);
     }
 
     // Benchmark consumers can observe Metal times for accepted commands.
@@ -953,18 +954,39 @@ pub const Model = struct {
     /// change row between commands. Up to two commands can be in flight,
     /// with separate scratch pools, on the same queue.
     pub fn submitBatch(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, streams: []const *DecodeStream) !metal.PendingCommandBuffer {
+        var batch = try self.prepareBatch(device, queue, pool, streams);
+        return batch.commit();
+    }
+
+    const EncodedBatch = struct {
+        ws: metal.Workspace,
+        streams: []const *DecodeStream,
+
+        pub fn commit(self: *EncodedBatch) metal.PendingCommandBuffer {
+            for (self.streams) |stream| {
+                // accept() may have swapped the states since encoding. The
+                // same Metal buffers now live at the opposite addresses.
+                const lane = stream.lane(self.streams.len) catch unreachable;
+                lane.dst.pos = lane.src.pos + 1;
+                if (lane.updates != null) stream.updates.?.phase +%= 1;
+                stream.first = null;
+                stream.pending += 1;
+            }
+            return self.ws.commitPooled();
+        }
+    };
+
+    /// Bind the predecessor's next buffer without reading its token. Keep
+    /// the stream list and pool alive until commit or ws.abort. In between,
+    /// callers may accept the preceding step and publish its sampled ID.
+    pub fn prepareBatch(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, streams: []const *DecodeStream) !EncodedBatch {
         if (streams.len == 0 or streams.len > max_batch) return error.InvalidBatch;
         const tables = if (self.resident) |*t| t else return error.UnsupportedDevice;
         var lanes: [max_batch]Lane = undefined;
         var capacity: u32 = 0;
         for (streams, 0..) |stream, i| {
             for (streams[0..i]) |prev| if (stream.state == prev.state) return error.DuplicateStream;
-            lanes[i] = try stream.lane();
-            // Updates follow the stream across reordering and compaction.
-            // Finish a started cycle even if the batch shrinks to one.
-            if (stream.updates) |u| {
-                if (streams.len >= DecodeStream.min_deferred_streams or u.phase != 0) lanes[i].updates = u;
-            }
+            lanes[i] = try stream.lane(streams.len);
             if (lanes[i].src.pos >= lanes[i].src.capacity) return error.ContextFull;
             capacity = @max(capacity, lanes[i].src.capacity);
         }
@@ -982,15 +1004,7 @@ pub const Model = struct {
         } else {
             try self.encodeBatch(&ws, tables, lanes[0..streams.len]);
         }
-        for (streams, lanes[0..streams.len]) |stream, lane| {
-            lane.dst.pos = lane.src.pos + 1;
-            // Count submitted commands, including the queued successor.
-            // A failed encode leaves the next phase unchanged.
-            if (lane.updates != null) stream.updates.?.phase +%= 1;
-            stream.first = null;
-            stream.pending += 1;
-        }
-        return ws.commitPooled();
+        return .{ .ws = ws, .streams = streams };
     }
 
     fn encodeBatchHidden(self: *const Model, ws: *metal.Workspace, tables: *const lookup.Tables, lanes: []const Lane) !metal.Buffer {
@@ -1124,25 +1138,25 @@ pub const Model = struct {
         }
     }
 
-    fn decodeStaged(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, context: anytype) !void {
+    fn decodeStaged(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, sampler: ?*Sampler, context: anytype) !void {
         var e = try self.encodeStep(device, queue, &pools[0], s);
         var pending = try self.submit(&e, s, first);
         var i: usize = 1;
         while (true) : (i += 1) {
-            var ahead: ?Encoded = null;
-            if (s.pos < s.capacity and i < limit) ahead = self.encodeStep(device, queue, &pools[i % 2], s) catch |err| {
-                pending.wait() catch {};
-                return err;
+            // Only surface a lookahead failure if the consumer wants that
+            // step. The pending token still gets its draw and callback.
+            var ahead = if (i < limit) self.encodeStep(device, queue, &pools[i % 2], s) else error.ContextFull;
+            var more = false;
+            defer if (!more) {
+                if (ahead) |*a| a.ws.abort() else |_| {}
             };
-            errdefer if (ahead) |*a| a.ws.abort();
             try waitDecode(&pending, context);
-            if (!try context.token(s.next.slice(u32)[0]) or i == limit) {
-                if (ahead) |*a| a.ws.abort();
-                return;
-            }
-            var a = ahead orelse return error.ContextFull;
-            ahead = null;
-            pending = try self.submit(&a, s, s.next.slice(u32)[0]);
+            const id = s.choose(sampler, s.next.slice(u32)[0]);
+            more = try context.token(id) and i < limit;
+            if (!more) return;
+            if (ahead) |*a| {
+                pending = try self.submit(a, s, id);
+            } else |err| return err;
         }
     }
 
@@ -1471,7 +1485,7 @@ test "the greedy head picks as mlx-lm's sampler does" {
 // Exercise odd and even stops, a failing consumer, and continuation after
 // all three. In particular, the step after EOS must ignore the older id.
 // Compare the entire persistent prefix with a sequence advanced serially.
-fn checkDecodeStops(gpa: std.mem.Allocator, model: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool, pos: u32) !void {
+fn checkDecodeStops(gpa: std.mem.Allocator, model: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, pools: *[2]metal.ScratchPool, pos: u32, sampler: ?*Sampler) !void {
     const Sink = struct {
         expected: []const u32,
         fail: bool,
@@ -1500,21 +1514,22 @@ fn checkDecodeStops(gpa: std.mem.Allocator, model: *const Model, device: *metal.
         defer snap.deinit(gpa);
         try queued.restore(&snap);
     }
+    var reference = if (sampler) |s| try Sampler.init(gpa, std.testing.io, s.options, inv.vocab, &.{}) else null;
+    defer if (reference) |*r| r.deinit(gpa);
     const inputs = [_]u32{ inv.vocab - 1, ple.eos, 0, 1 };
     for (inputs, [_]usize{ 1, 2, 3, 1 }, 0..) |first, count, i| {
         var expected: [3]u32 = undefined;
         var id = first;
         for (expected[0..count]) |*t| {
             id = try model.step(device, queue, pool, &serial, id);
+            if (reference) |*r| id = r.next(serial.logits.slice(u16));
             t.* = id;
         }
         var sink: Sink = .{ .expected = expected[0..count], .fail = i == 2 };
-        if (sink.fail) {
-            try std.testing.expectError(error.ConsumerClosed, model.decode(device, queue, pools, &queued, first, &sink));
-        } else {
-            try model.decode(device, queue, pools, &queued, first, &sink);
-        }
+        const result = model.decodeWithSampler(device, queue, pools, &queued, first, count + 1, sampler, &sink);
+        if (sink.fail) try std.testing.expectError(error.ConsumerClosed, result) else try result;
         try std.testing.expectEqual(count, sink.n);
+        try std.testing.expectEqual(id, queued.next.slice(u32)[0]);
         try std.testing.expectEqual(serial.pos, queued.pos);
         try std.testing.expectEqual(serial.ple.history, queued.ple.history);
         try std.testing.expectEqualSlices(u8, serial.logits.slice(u8), queued.logits.slice(u8));
@@ -1774,6 +1789,12 @@ fn checkDecodeBatches(gpa: std.mem.Allocator, model: *const Model, device: *meta
             }
             var batch: [max_batch]*DecodeStream = undefined;
             for (order, 0..) |j, k| batch[k] = &cases[j].stream;
+            // Abandon a successor with both fresh and pending streams.
+            // Retrying must still use the first IDs and update phase zero.
+            if (order.len == 8) {
+                var aborted = try model.prepareBatch(device, queue, &pools[r % 2], batch[0..order.len]);
+                aborted.ws.abort();
+            }
             pending = try model.submitBatch(device, queue, &pools[r % 2], batch[0..order.len]);
         }
         if (prev) |cmd| {
@@ -1934,12 +1955,15 @@ test "qwen4 greedy decode matches mlx-lm token for token" {
     }
 
     const before_stops = device.memory.current;
-    try checkDecodeStops(gpa, &model, &device, &queue, &pool, pools, 0);
+    try checkDecodeStops(gpa, &model, &device, &queue, &pool, pools, 0, null);
+    var sampler = try Sampler.init(gpa, io, .{ .seed = 42, .temperature = 2, .top_k = 20, .frequency_penalty = 0.5 }, inv.vocab, &.{});
+    defer sampler.deinit(gpa);
+    try checkDecodeStops(gpa, &model, &device, &queue, &pool, pools, 0, &sampler);
     if (model.resident != null) {
         // Stop and continue around the two-pass, sparse and rank/sort
         // transitions, including an in-flight successor on the other route.
         for ([_]u32{ 1023, 2049, 8194 }) |pos|
-            try checkDecodeStops(gpa, &model, &device, &queue, &pool, pools, pos);
+            try checkDecodeStops(gpa, &model, &device, &queue, &pool, pools, pos, null);
         std.debug.print("Qwen4 stop and resume: persistent state verified at 1023, 2049, 8194\n", .{});
     }
     // The three pools may have grown, but no spare rolling state may leak.

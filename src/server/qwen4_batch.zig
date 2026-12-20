@@ -849,7 +849,6 @@ const Flight = struct {
     cmd: metal.PendingCommandBuffer,
     slots: [qwen4.max_batch]*Slot,
     count: usize,
-    sampled: bool = false,
 
     fn complete(self: *Flight) void {
         self.cmd.wait() catch |err| {
@@ -861,8 +860,10 @@ const Flight = struct {
         };
         for (self.slots[0..self.count]) |s| {
             const stream = &s.stream.?;
-            if (s.closed) {
-                // The previous step ended this stream. Discard its successor.
+            // A prefill can drain the command without another admission
+            // scan. Discard a cancelled row before advancing its sampler.
+            if (s.closed or Request.stopped(s.job)) {
+                s.closed = true;
                 stream.pending -= 1;
                 continue;
             }
@@ -1061,9 +1062,15 @@ const Rounds = struct {
         if (done == 1) self.drain();
     }
 
-    fn drain(self: *Rounds) void {
+    // An encoded successor can still reference a slot that just stopped.
+    // Release slots only after that command has been committed or aborted.
+    fn complete(self: *Rounds) void {
         if (self.pending) |*prior| prior.complete();
         self.pending = null;
+    }
+
+    fn drain(self: *Rounds) void {
+        self.complete();
         // Let finished connections return even in the middle of a long prompt.
         for (self.active) |*entry| {
             const s = if (entry.*) |*slot| slot else continue;
@@ -1079,10 +1086,7 @@ const Rounds = struct {
         if (self.engine.spec_batch) |batch| {
             if (self.verify(batch)) return self.drain();
         }
-        // Only greedy rounds know the next input on the GPU. Wait for
-        // sampled IDs before encoding a batch that consumes them.
-        if (self.pending != null and self.pending.?.sampled) self.drain();
-        const next = self.engine.submitRound(self.active);
+        const next = self.engine.submitRound(self);
         self.drain();
         self.pending = next;
     }
@@ -1896,10 +1900,11 @@ pub const Engine = struct {
         }
     }
 
-    fn submitRound(self: *Engine, active: []?Slot) ?Flight {
+    fn submitRound(self: *Engine, rounds: *Rounds) ?Flight {
         var streams: [qwen4.max_batch]*qwen4.DecodeStream = undefined;
         var flight: Flight = .{ .cmd = undefined, .slots = undefined, .count = 0 };
-        for (active) |*entry| {
+        var needs_sample = false;
+        for (rounds.active) |*entry| {
             const s = if (entry.*) |*slot| slot else continue;
             if (s.closed or s.stream == null) continue;
             if (Request.stopped(s.job)) {
@@ -1908,19 +1913,30 @@ pub const Engine = struct {
             }
             const stream = &s.stream.?;
             if (s.gen.n + stream.pending >= s.gen.out.len) continue;
-            if (s.job.sampler != null) {
-                std.debug.assert(stream.pending == 0);
-                flight.sampled = true;
-            }
+            if (stream.pending != 0 and s.job.sampler != null) needs_sample = true;
             streams[flight.count] = stream;
             flight.slots[flight.count] = s;
             flight.count += 1;
         }
         if (flight.count == 0) return null;
-        flight.cmd = self.model.submitBatch(self.device, self.queue, &self.pools[self.turn], streams[0..flight.count]) catch |err| {
-            for (flight.slots[0..flight.count]) |s| s.fail(err);
+        var batch = self.model.prepareBatch(self.device, self.queue, &self.pools[self.turn], streams[0..flight.count]) catch |err| {
+            rounds.complete();
+            for (flight.slots[0..flight.count]) |s| if (!s.closed) s.fail(err);
             return null;
         };
+        // Greedy rows and new arrivals can queue immediately. Otherwise
+        // publish the sampled IDs into the already bound lookup buffers.
+        if (needs_sample) {
+            rounds.complete();
+            for (flight.slots[0..flight.count]) |s| {
+                if (!s.closed) continue;
+                // A stop or failure changed the row map. Repack once,
+                // with no prior command and the same unused pool.
+                batch.ws.abort();
+                return self.submitRound(rounds);
+            }
+        }
+        flight.cmd = batch.commit();
         self.turn ^= 1;
         return flight;
     }
@@ -2266,7 +2282,11 @@ fn checkShortAdmission(model: *const qwen4.Model, device: *metal.Device, queue: 
     var scratch: metal.ScratchPool = .{};
     defer scratch.deinit();
     var requests: [6]Request = undefined;
-    var replies: [requests.len][3]u32 = undefined;
+    var replies: [requests.len][5]u32 = undefined;
+    var early = try Sampler.init(gpa, std.testing.io, .{ .seed = 17, .temperature = 2, .top_k = 250, .frequency_penalty = 0.5 }, inventory.vocab, &.{});
+    defer early.deinit(gpa);
+    var late = try Sampler.init(gpa, std.testing.io, .{ .seed = 219, .temperature = 2, .top_p = 0.95 }, inventory.vocab, &.{});
+    defer late.deinit(gpa);
     defer {
         rounds.drain();
         for (slots) |*entry| if (entry.*) |*slot| slot.release();
@@ -2276,11 +2296,40 @@ fn checkShortAdmission(model: *const qwen4.Model, device: *metal.Device, queue: 
             .engine = engine,
             .socket = -1,
             .ids = ids[i * 128 ..][0..n],
-            .out = out,
+            .out = if (i == 5) out else out[0..3],
             .stop_tokens = &.{},
             .next = if (i + 1 < requests.len) &requests[i + 1] else null,
         };
     }
+    // Stop the penalized shortlist after two tokens. The unlimited nucleus
+    // must survive the repack, then discard its last row on cancellation.
+    requests[4].sampler = &early;
+    requests[5].sampler = &late;
+    var reference: @TypeOf(replies) = undefined;
+    var expected: [requests.len][]const u32 = undefined;
+    for (&requests, &reference, &expected) |*job, *tokens, *want| {
+        var state = try model.initState(device, @intCast(job.ids.len + job.out.len));
+        defer state.deinit();
+        try model.prefill(device, queue, &state, job.ids);
+        var token = job.ids[job.ids.len - 1];
+        const limit = job.out.len - @intFromBool(job.sampler != null);
+        var n: usize = 0;
+        while (n < limit) : (n += 1) {
+            token = try model.step(device, queue, &engine.pools[0], &state, token);
+            if (job.sampler) |s| token = s.next(state.logits.slice(u16));
+            if (std.mem.indexOfScalar(u32, &eos, token) != null) break;
+            tokens[n] = token;
+        }
+        want.* = tokens[0..n];
+    }
+    const early_rng = early.rng;
+    const late_rng = late.rng;
+    const early_counts = try gpa.dupe(u32, early.counts);
+    defer gpa.free(early_counts);
+    early.reset(requests[4].ids, &.{});
+    late.reset(requests[5].ids, &.{});
+    try std.testing.expectEqual(2, expected[4].len);
+    requests[4].stop_tokens = expected[4..5];
     engine.head = &requests[0];
     engine.tail = &requests[requests.len - 1];
     // Fail after allocating two states. No request may have been admitted.
@@ -2312,25 +2361,26 @@ fn checkShortAdmission(model: *const qwen4.Model, device: *metal.Device, queue: 
         try std.testing.expect(rounds.pending != null);
     }
     try std.testing.expect(engine.head == null and engine.tail == null);
-    for (0..replies[0].len) |_| rounds.step();
+    for (0..requests[5].out.len - 1) |i| {
+        rounds.step();
+        if (i == 0) continue;
+        try std.testing.expect(requests[4].done and rounds.pending != null);
+        try std.testing.expectEqual(1, rounds.pending.?.count);
+        try std.testing.expect(rounds.pending.?.slots[0].job == &requests[5]);
+    }
+    // A prefill may drain that last command without a new scheduler scan.
+    requests[5].cancelled = true;
+    rounds.drain();
     try std.testing.expect(!rounds.hasStreams() and rounds.pending == null);
     try std.testing.expectEqual(0, engine.snapshot().active_streams);
     try std.testing.expectEqual(requests.len, engine.snapshot().stats.misses);
-    for (&requests) |*job| {
+    try std.testing.expectEqual(early_rng, early.rng);
+    try std.testing.expectEqualSlices(u32, early_counts, early.counts);
+    try std.testing.expectEqual(late_rng, late.rng);
+    for (&requests, expected) |*job, want| {
         try std.testing.expect(job.done and job.failure == null);
         try std.testing.expectEqual(requests.len, job.peak_batch);
-        var state = try model.initState(device, @intCast(job.ids.len + job.out.len));
-        defer state.deinit();
-        try model.prefill(device, queue, &state, job.ids);
-        var token = job.ids[job.ids.len - 1];
-        var n: usize = 0;
-        while (n < job.out.len) : (n += 1) {
-            token = try model.step(device, queue, &scratch, &state, token);
-            if (std.mem.indexOfScalar(u32, &eos, token) != null) break;
-            try std.testing.expect(n < job.produced);
-            try std.testing.expectEqual(token, job.out[n]);
-        }
-        try std.testing.expectEqual(n, job.produced);
+        try std.testing.expectEqualSlices(u32, want, job.out[0..job.produced]);
     }
     std.debug.print("Qwen4 packed admission: FIFO rollback, overlapping groups and six isolated replies verified\n", .{});
 }

@@ -44,7 +44,7 @@ const Item = struct {
     }
 };
 
-const small_k = 128;
+const small_k = 256;
 const in_prompt: u32 = 1 << 31;
 
 pub const Sampler = struct {
@@ -61,7 +61,8 @@ pub const Sampler = struct {
         const k = if (!options.stochastic()) 1 else if (options.top_k == 0) vocab else @min(options.top_k, vocab);
         const counts = try gpa.alloc(u32, if (options.penalties()) vocab else 0);
         errdefer gpa.free(counts);
-        const ranked = try gpa.alloc(Item, if (k <= small_k) k else vocab);
+        const ranked_len = if (k <= small_k) k else if (k == vocab and counts.len == 0) 0 else vocab;
+        const ranked = try gpa.alloc(Item, ranked_len);
         errdefer gpa.free(ranked);
         const buckets = try gpa.alloc(u32, if (k <= small_k) 0 else 1 << 16);
         var seed: u64 = undefined;
@@ -144,12 +145,15 @@ pub const Sampler = struct {
         return self.ranked[0..used];
     }
 
-    // High 16 bits in descending numeric order. Unpenalized values within
-    // a bucket are identical, so only a penalty can require a finer sort.
+    // Flipping the magnitude bits of positive words maps BF16 to descending
+    // numeric order. The same operation maps the index back to the word.
+    fn descending(word: u16) u16 {
+        return if (word >= 0x8000) word else word ^ 0x7fff;
+    }
+
     fn bucket(value: f32) u16 {
         if (value == 0) return 0x7fff;
-        const high: u16 = @truncate(@as(u32, @bitCast(value)) >> 16);
-        return if (high >= 0x8000) high else high ^ 0x7fff;
+        return descending(bits(value));
     }
 
     fn wide(self: *Sampler, logits: []const u16) []const Item {
@@ -183,9 +187,63 @@ pub const Sampler = struct {
         return self.ranked[0..@min(size, self.k)];
     }
 
+    const BucketPrefix = struct { mass: f64 = 0, word: u16 = 0, nth: u32 = 0 };
+
+    fn bucketPrefix(self: *const Sampler, goal: f64, comptime inclusive: bool) BucketPrefix {
+        var result: BucketPrefix = .{};
+        var peak: f64 = undefined;
+        // Both infinities and all NaNs lie outside this range.
+        for (bucket(std.math.floatMax(f32))..bucket(-std.math.inf(f32))) |index| {
+            const word = descending(@intCast(index));
+            const count = self.buckets[word];
+            if (count == 0) continue;
+            const value: f32 = @bitCast(@as(u32, word) << 16);
+            if (result.nth == 0) peak = value;
+            const weight = @exp((value - peak) / self.options.temperature);
+            result.word = word;
+            result.nth = 0;
+            // Multiplying by count would round differently at a crossing.
+            while (result.nth < count) {
+                result.mass += weight;
+                result.nth += 1;
+                if (if (inclusive) result.mass >= goal else result.mass > goal) return result;
+            }
+        }
+        return result;
+    }
+
+    // Without penalties each BF16 word has a single weight. Only the chosen
+    // occurrence needs a token ID, so don't scatter the whole vocabulary.
+    fn drawUnlimited(self: *Sampler, logits: []const u16, uniform: f64) u32 {
+        @memset(self.buckets, 0);
+        for (logits) |word| self.buckets[word] += 1;
+        // The two zeros share a rank. Ignore their sign in the ID scan too.
+        self.buckets[0] += self.buckets[0x8000];
+        self.buckets[0x8000] = 0;
+
+        const all = self.bucketPrefix(std.math.inf(f64), true);
+        if (all.nth == 0) return 0;
+        const top_p = self.options.top_p;
+        const keep = if (top_p == 1) all else self.bucketPrefix(all.mass * top_p, true);
+        // A uniform below 1 crosses strictly within the kept prefix.
+        var pick = self.bucketPrefix(keep.mass * uniform, false);
+        const mask: u16 = if (pick.word == 0) 0x7fff else 0xffff;
+        for (logits, 0..) |word, id| {
+            if (word & mask != pick.word) continue;
+            pick.nth -= 1;
+            if (pick.nth == 0) return @intCast(id);
+        }
+        unreachable;
+    }
+
     pub fn next(self: *Sampler, logits: []const u16) u32 {
-        const items = if (self.k <= small_k) self.shortlist(logits) else self.wide(logits);
         const u = @as(f64, @floatFromInt(self.rng.next() >> 11)) * 0x1p-53;
+        const items = if (self.k <= small_k)
+            self.shortlist(logits)
+        else if (self.ranked.len == 0)
+            return self.drawUnlimited(logits, u)
+        else
+            self.wide(logits);
         const id = draw(items, self.options.temperature, self.options.top_p, u);
         if (self.counts.len != 0) self.counts[id] += 1;
         return id;
@@ -237,6 +295,44 @@ test "temperature and nucleus use post-top-k mass including the crossing token" 
     try std.testing.expectEqual(7, draw(&items, 1e-305, 1, 0.99));
 }
 
+test "unlimited nucleus and draw boundaries split signed-zero ties in ID order" {
+    const a = std.testing.allocator;
+    const logits = [_]u16{ 0x7f80, 0x8000, 0xff80, 0, 0x8000, 0 } ++ [_]u16{0x7fc0} ** 256;
+    var s = try Sampler.init(a, std.testing.io, .{ .seed = 0, .temperature = 1, .top_p = 0.5 }, logits.len, &.{});
+    defer s.deinit(a);
+    // Exactly two of the four finite tokens survive. Their intervals meet at 0.5.
+    try std.testing.expectEqual(1, s.drawUnlimited(&logits, 0));
+    try std.testing.expectEqual(3, s.drawUnlimited(&logits, 0.5));
+    try std.testing.expectEqual(3, s.drawUnlimited(&logits, 1 - 0x1p-53));
+}
+
+test "unlimited mass rounds after each token in a bucket" {
+    const a = std.testing.allocator;
+    const logits = [_]u16{bits(-40)} ** 256 ++ [_]u16{bits(0)};
+    var s = try Sampler.init(a, std.testing.io, .{ .seed = 0, .temperature = 1 }, logits.len, &.{});
+    defer s.deinit(a);
+    // Adding exp(-40) never changes 1, but adding 256 * exp(-40) would.
+    try std.testing.expectEqual(256, s.drawUnlimited(&logits, 1 - 0x1p-53));
+}
+
+test "unlimited sampling consumes a draw even for empty and singleton rows" {
+    const a = std.testing.allocator;
+    var logits = [_]u16{0xff80} ** 257;
+    var s = try Sampler.init(a, std.testing.io, .{ .seed = 219, .temperature = 1, .top_p = 0.95 }, logits.len, &.{});
+    defer s.deinit(a);
+    try std.testing.expectEqual(0, s.next(&logits));
+    logits[7] = 0xff7f;
+    try std.testing.expectEqual(7, s.next(&logits));
+
+    // All finite entries now fit on the shortlist. Replay from the same position.
+    const finite = logits[0..256];
+    for (finite, 0..) |*word, i| word.* = bits(@as(f32, @floatFromInt(i % 9)) / 4 - 1);
+    var short = try Sampler.init(a, std.testing.io, s.options, finite.len, &.{});
+    defer short.deinit(a);
+    short.reset(&.{}, &.{ 0, 7 });
+    for (0..16) |_| try std.testing.expectEqual(short.next(finite), s.next(&logits));
+}
+
 test "penalties distinguish prompt, generated frequency and negative logits" {
     const a = std.testing.allocator;
     var s = try Sampler.init(a, std.testing.io, .{ .seed = 0, .repetition_penalty = 2, .presence_penalty = 0.5, .frequency_penalty = 0.25 }, 4, &.{ 0, 0, 3 });
@@ -254,9 +350,9 @@ test "penalties distinguish prompt, generated frequency and negative logits" {
 
 test "ranking keeps full penalty precision and stable ties at both widths" {
     const a = std.testing.allocator;
-    var logits: [257]u16 = undefined;
+    var logits: [289]u16 = undefined;
     for (&logits, 0..) |*v, i| v.* = bits(@as(f32, @floatFromInt(i % 31)) - 17);
-    for ([_]usize{ 1, 20, 64, 128, 129, 0 }) |k| {
+    for ([_]usize{ 1, 20, 64, 128, 129, 250, 256, 257, 0 }) |k| {
         var s = try Sampler.init(a, std.testing.io, .{ .seed = 42, .temperature = 1, .top_k = k, .frequency_penalty = 0.0001 }, logits.len, &.{});
         defer s.deinit(a);
         var sorted: [logits.len]Item = undefined;
