@@ -1,9 +1,16 @@
 # Qwen4 speculative decoding on M5 Ultra
 
 Qwen4 serving uses DFlash2 by default on M5 Ultra with GPU lookup and
-enough spare memory. It supports up to eight concurrent greedy requests.
+enough spare memory. It supports up to eight concurrent requests.
 Peregrine checks each proposed token against the full target model
 before it can reach a client. The API and target checkpoint stay the same.
+
+With [sampling](agent-apis.md#sampling), each request draws from the
+target logits in order. The first mismatch supplies the next token and
+ends that draft round. Unused rows never consume random draws or change
+penalties. A fixed seed gives the same result with and without the draft.
+Sampling can accept fewer proposals. The GPU also has to wait for the CPU
+to choose a sampled token before starting the next draft for that request.
 
 ## Run it
 

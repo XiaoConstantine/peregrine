@@ -214,7 +214,7 @@ fn finish(self: *Responses, c: chat.Completion) !events.Final(Response) {
         .output_tokens_details = .{ .reasoning_tokens = c.reasoning_tokens },
         .total_tokens = c.prompt_tokens + c.completion_tokens,
     };
-    return .{ .payload = result, .loop = c.loop };
+    return .{ .payload = result, .loop = c.loop, .sample_seed = c.sample_seed };
 }
 
 pub fn end(self: *Responses, c: chat.Completion) !void {

@@ -94,7 +94,8 @@ for sizing, eviction and long-session measurements.
 
 On M5 Ultra with GPU lookup, the Qwen4 launcher fetches the 790 MB Inco
 DFlash2 draft by default. The target verifies proposals for up to eight
-concurrent greedy requests. Use `--no-dflash` to skip the draft or
+concurrent requests, including a mix of greedy and
+[sampled](agent-apis.md#sampling) outputs. Use `--no-dflash` to skip the draft or
 `--dflash-dir DIR` for an existing snapshot.
 At batch limits above eight, concurrent requests use ordinary batching.
 See [Qwen4 speculative decoding](qwen4-speculation.md) for the
@@ -102,8 +103,9 @@ pinned draft, validation commands and limits.
 
 ## Repeated output
 
-If Qwen4 repeats a thought, the server closes it once and gives the model
-the rest of its budget to answer. See [repeated output](agent-apis.md#repeated-output)
+If Qwen4 repeats a thought or approaches the end of a long output budget,
+the server closes the thought once and gives the model the remaining
+tokens to answer. See [repeated output](agent-apis.md#repeated-output)
 for detection limits, response fields and the per-request opt-out.
 
 ## Checks
@@ -119,8 +121,8 @@ See [the replay and memory checks](qwen4-m5-ultra.md) before raising
 concurrency on long prompts.
 
 On an idle test server with at least 512 output tokens, run
-`./scripts/check-qwen4-generation --port PORT` to check all three APIs
-with and without the [repetition guard and answer reserve](agent-apis.md#repeated-output).
+`./scripts/check-qwen4-generation --port PORT` to check all three APIs,
+seeded sampling, mixed batches and the [repetition guard](agent-apis.md#repeated-output).
 Use `./scripts/check-mu --port PORT --api openai-responses --thinking xhigh`
 for a three-turn mu session with two verified file reads in a temporary home.
 
@@ -136,7 +138,15 @@ PEREGRINE_QWEN4_DIR="$CKPT" PEREGRINE_QWEN4_PARITY=$PWD/cases.json zig build tes
 For the optional 65,536-token runaway regression, also set
 `PEREGRINE_QWEN4_LOOP_SSE` to the local path of the original gzipped
 `022-runaway.sse.gz` recording. The test checks every reasoning delta and
-the first intervention. The recording stays outside the repository.
+the first intervention. For the 13,603-token unclosed-thought case, set
+`PEREGRINE_QWEN4_UNCLOSED_SSE` to the uncompressed `258.sse` file. This
+replays the recorded text through the reader with a simulated second EOS.
+For the 1,351-token case, also set `PEREGRINE_QWEN4_ORPHAN_SSE` and
+`PEREGRINE_QWEN4_ORPHAN_REQUEST` to `029.sse` and `029.req.json`.
+Only the latter case has the original input. Both reconstruct output IDs
+from the individual stream deltas. A separate model test checks that a
+forced close can lead to a real answer. All recordings stay outside the
+repository.
 
 ## Benchmarks
 

@@ -55,6 +55,8 @@ pub const Options = struct {
     max_active_connections: usize = 32,
     /// Null fits up to eight streams to memory. CPU lookup stays serial.
     qwen4_max_batch: ?usize = null,
+    sample_thinking: bool = false,
+    base_seed: ?u64 = null,
     keep_warm_seconds: ?u32 = null,
     warm_on_type: bool = true,
     no_dflash: bool = false,
@@ -213,6 +215,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         log.err("--qwen4-max-batch requires Qwen4", .{});
         return error.InvalidServerOptions;
     }
+    if (kind == .qwen35_9b and (options.sample_thinking or options.base_seed != null)) {
+        log.err("--sample-thinking and --base-seed require Qwen4 or yev3", .{});
+        return error.InvalidServerOptions;
+    }
     if (kind == .qwen35_9b and (options.keep_warm_seconds != null or !options.warm_on_type)) {
         log.err("--keep-warm and --no-warm-on-type require Qwen4", .{});
         return error.InvalidServerOptions;
@@ -245,6 +251,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .prefix_cache_disk_bytes = @as(u64, options.prefix_cache_disk_gib orelse 32) << 30,
         .max_active_connections = options.max_active_connections,
         .batch_limit = options.qwen4_max_batch,
+        .sample_thinking = options.sample_thinking,
+        .base_seed = options.base_seed,
         .keep_warm_seconds = options.keep_warm_seconds orelse qwen4_server.default_keep_warm_seconds,
         .warm_on_type = options.warm_on_type,
         .no_dflash = options.no_dflash,

@@ -58,7 +58,7 @@ def number(low, high, units=None):
                 value = int(match[1]) * scale
                 if low <= value <= high:
                     return value
-        expected = f"{low}–{high}" if high <= 1048576 else "a positive integer"
+        expected = f"{low}–{high}" if low == 0 or high <= 1048576 else "a positive integer"
         if units:
             expected += " (optional " + " or ".join(units) + " suffix)"
         raise argparse.ArgumentTypeError(f"expected {expected}, got {raw!r}")
@@ -149,6 +149,8 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g.add_argument("--prefix-cache-tokens", type=number(1, 2**63-1, {"k": 1024, "m": 1048576}), metavar="N",
                    help="RAM cache (Qwen4 auto, 1 disables it, Qwen3.5 24K)")
     g = serve.add_argument_group("Qwen4 and yev3")
+    g.add_argument("--sample-thinking", action="store_true", help="use the model sampling preset for thinking requests (off)")
+    g.add_argument("--base-seed", type=number(0, 2**64-1), metavar="N", help="derive sampling seeds per prompt (default random)")
     g.add_argument("--qwen4-max-batch", type=number(1, 128), metavar="N", help="decode streams (auto up to 8)")
     g.add_argument("--keep-warm", type=number(0, 3600, {"s": 1, "m": 60}), metavar="N",
                    help="M5 Ultra idle window after a request (15s, 0 to 60m)")
@@ -333,6 +335,10 @@ def status(args):
     n = s.get("dflash_streams")
     detail = f"   Up to {n} stream{'s' if n > 1 else ''}   Disable with --no-dflash" if n else ""
     print(f"  Draft     {s['draft']}{detail}")
+    if s.get("sample_thinking"):
+        print("  Sampling  Model preset for thinking requests")
+    if s.get("seed_per_prompt"):
+        print("  Seeds     Repeatable per prompt when sampling")
     if s.get("keep_warm_seconds") or s.get("warm_on_type"):
         print(f"  Warm      {s['keep_warm_seconds']}s after requests   Typing hints {'on' if s['warm_on_type'] else 'off'}")
     decisions = s.get("systemone", "off") != "off"
@@ -477,7 +483,8 @@ def serve_flags(name, args):
     agent = q35 if args.agent is None else args.agent
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
-    batching = ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type")
+    batching = ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
+                "sample_thinking", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
                "prewarm_request_file", "prefix_state_file", "no_prefix_state")
     for key in batching if q35 else prewarm:

@@ -12,6 +12,7 @@ const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
 const safetensors = @import("../safetensors.zig");
 const inv = @import("inventory.zig");
+const Sampler = @import("sampling.zig").Sampler;
 const weights = @import("weights.zig");
 const linear = @import("linear.zig");
 const hyper = @import("hyper.zig");
@@ -168,6 +169,15 @@ pub const State = struct {
     ple: ple.State,
     pos: u32 = 0,
     capacity: u32,
+
+    /// The next GPU lookup consumes this word directly. A sampled step
+    /// must publish its chosen ID before the successor can be submitted.
+    pub fn choose(self: *State, sampler: ?*Sampler, greedy: u32) u32 {
+        const s = sampler orelse return greedy;
+        const token = s.next(self.logits.slice(u16)[0..inv.vocab]);
+        self.next.slice(u32)[0] = token;
+        return token;
+    }
 
     // The lookup kernel expects the current token and two predecessors,
     // most recent first. PLE history itself is in chronological order.
@@ -863,6 +873,17 @@ pub const Model = struct {
         var pending = try self.submit(&e, s, id);
         try pending.wait();
         return s.next.slice(u32)[0];
+    }
+
+    /// A sampled serial suffix must wait for each target row. This includes
+    /// handoffs from speculation and fallback when a decode stream won't fit.
+    pub fn decodeWithSampler(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, sampler: ?*Sampler, context: anytype) !void {
+        if (sampler == null) return self.decodeBounded(device, queue, pools, s, first, limit, context);
+        var id = first;
+        for (0..limit) |_| {
+            id = s.choose(sampler, try self.step(device, queue, &pools[0], s, id));
+            if (!try context.token(id)) break;
+        }
     }
 
     /// Generate greedily from the last prompt token until context.token

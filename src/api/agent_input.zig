@@ -309,8 +309,6 @@ fn messages(h: *History, src: Object, root: *Object, count: bool) !void {
     const output = get(src, "output_config");
     if (get(src, "output_format") != .null or (output != .null and (output != .object or get(output.object, "format") != .null)))
         return error.UnsupportedMessageFormat;
-    const k = get(src, "top_k");
-    if (k != .null and (k != .integer or k.integer != 1)) return error.UnsupportedSamplingParameter;
     if (src.get("stop_sequences")) |v| {
         if (v != .null and v != .array) return error.UnsupportedSamplingParameter;
         try root.put(a, "stop", v);
@@ -341,7 +339,11 @@ fn messages(h: *History, src: Object, root: *Object, count: bool) !void {
 pub fn normalize(a: Allocator, endpoint: Endpoint, src: Object) !Object {
     if (endpoint == .chat) return src;
     var root: Object = .empty;
-    for ([_][]const u8{ "model", "stream", "temperature", "top_p", "top_logprobs", "metadata", "repetition_guard" }) |name| {
+    for ([_][]const u8{
+        "model",             "stream",             "metadata",  "repetition_guard", "temperature",
+        "top_p",             "top_k",              "do_sample", "seed",             "presence_penalty",
+        "frequency_penalty", "repetition_penalty", "logprobs",  "top_logprobs",     "n",
+    }) |name| {
         if (src.get(name)) |v| try root.put(a, name, v);
     }
     if (get(src, "tools") != .null) try root.put(a, "tools", try tools(a, get(src, "tools"), endpoint.anthropic()));

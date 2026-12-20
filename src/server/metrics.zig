@@ -22,6 +22,7 @@ pub const HISTORY_CAPACITY: usize = 256;
 pub const DecodeMode = enum {
     mtp,
     greedy,
+    sampled,
     dflash,
     speculative, // local proposals only
     systemone,
@@ -73,6 +74,8 @@ pub const RequestMetricsRecord = struct {
     ok: bool,
     error_kind: ErrorKind,
     mode: DecodeMode,
+    /// Selection is independent of the draft used to propose candidates.
+    sampled: bool = false,
     endpoint: @import("../api/agent_input.zig").Endpoint = .chat,
     /// Unset if validation failed before the request options were known.
     stream: ?bool = null,
@@ -631,6 +634,7 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
         try out.print(gpa, "\"{s}\",", .{@tagName(r.error_kind)});
     }
     try out.print(gpa, "\"mode\":\"{s}\",", .{@tagName(r.mode)});
+    if (r.sampled) try out.appendSlice(gpa, "\"sampled\":true,");
     const api = if (r.mode == .systemone) "systemone" else @tagName(r.endpoint);
     try out.print(gpa, "\"api\":\"{s}\",\"stream\":{f},", .{ api, std.json.fmt(r.stream, .{}) });
     try out.print(gpa, "\"prompt_tokens\":{d},\"max_new_tokens\":{d},\"generated_tokens\":{d},", .{ r.prompt_tokens, r.max_new_tokens, r.generated_tokens });
@@ -896,6 +900,12 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
         req.setCacheSnapshot(snap);
         req.finish();
     }
+    {
+        var req = state.beginRequest(128);
+        req.setMode(.dflash);
+        req.record.sampled = true;
+        req.finish();
+    }
     var buf: [HISTORY_CAPACITY]RequestMetricsRecord = undefined;
     const n = state.snapshotHistory(&buf);
 
@@ -915,7 +925,11 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
     // commas, bad nullability rendering).
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    _ = try std.json.parseFromSlice(std.json.Value, arena.allocator(), out.items, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), out.items, .{});
+    const rows = parsed.value.object.get("records").?.array.items;
+    try std.testing.expect(!rows[0].object.contains("sampled"));
+    try std.testing.expect(rows[1].object.get("sampled").?.bool);
+    try std.testing.expectEqualStrings("dflash", rows[1].object.get("mode").?.string);
 }
 
 test "renderMetricsSnapshot output is valid JSON (busy and non-busy)" {

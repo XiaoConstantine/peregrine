@@ -1,11 +1,11 @@
 //! The OpenAI-compatible chat server for Qwen4-35B-A3B: GET /health,
 //! /v1/models and /v1/models/{id}; text generation as JSON or SSE.
-//! Greedy decode on mlx-lm's generate_step schedule, so the output
-//! matches mlx-lm token for token, and tool calls in the format of Qwen4's
+//! Greedy decode on mlx-lm's generate_step schedule, optional sampling
+//! from target logits, and tool calls in the format of Qwen4's
 //! template. With GPU lookup, active requests decode in batches. Prompts
 //! resume from snapshots taken at 2048-token prefill boundaries of earlier
 //! prompts, where a cold prefill starts a call too, so a cached request
-//! matches a cold one bit for bit. Greedy requests can share DFlash2 verification.
+//! matches a cold one bit for bit. Requests can share DFlash2 verification.
 
 const std = @import("std");
 const Io = std.Io;
@@ -17,6 +17,7 @@ const Tokenizer = @import("../model/tokenizer.zig").Tokenizer;
 const inventory = @import("../model/qwen4/inventory.zig");
 const weights = @import("../model/qwen4/weights.zig");
 const qwen4 = @import("../model/qwen4/model.zig");
+const Sampler = @import("../model/qwen4/sampling.zig").Sampler;
 const api_error = @import("../api/error.zig");
 const api_request = @import("../api/request.zig");
 const api_response = @import("../api/response.zig");
@@ -58,6 +59,8 @@ pub const max_batch = qwen4.max_batch;
 pub const Options = struct {
     webui: bool = true,
     batch_limit: ?usize = null,
+    sample_thinking: bool = false,
+    base_seed: ?u64 = null,
     keep_warm_seconds: u32 = default_keep_warm_seconds,
     warm_on_type: bool = true,
     no_dflash: bool = false,
@@ -434,6 +437,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .default_new_tokens = options.default_new_tokens,
         .max_new_tokens = options.max_new_tokens,
         .batch_limit = ctx.engine.limit(),
+        .sample_thinking = options.sample_thinking,
+        .seed_per_prompt = options.base_seed != null,
         .max_active_connections = options.max_active_connections,
         .lookup = if (model.resident != null) "GPU" else "CPU",
         .keep_warm_seconds = ctx.engine.keep_warm_seconds,
@@ -583,7 +588,7 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
             return errors.respondGenError(gpa, req, ctx.caps(), ep, e);
         };
     }
-    const params = api_request.parseGeneration(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, .qwen4, ep) catch |e| {
+    const params = api_request.parseGenerationWithSampling(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, .qwen4, ep, ctx.options.sample_thinking) catch |e| {
         metric.record.error_kind = .validation;
         return errors.respondRequestError(gpa, req, ctx.caps(), ep, e);
     };
@@ -596,10 +601,10 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
     };
 }
 
-/// Qwen4's output split as mlx-lm's text reader splits it with tools:
+/// Qwen4's output split into the same blocks as mlx-lm's text reader:
 /// reasoning (with thinking on) until the first </think>, then content.
 /// With tools offered, each <tool_call>...</tool_call>, in content or
-/// reasoning, is one call, stripped; one left open ends with the output; and
+/// reasoning, is one call, stripped. An unfinished call is discarded, and
 /// newlines right after a call or the reasoning are dropped. Any other marker, such as a
 /// later <think>, stays text.
 const Reader = struct {
@@ -676,11 +681,10 @@ const Reader = struct {
         self.held.items.len -= pos;
     }
 
-    /// Reads the held tail and closes an open call.
+    /// Only an explicit closing marker can publish a tool call.
     fn finish(self: *Reader, gpa: std.mem.Allocator, out: *Out) !void {
-        try self.add(gpa, self.held.items, out);
+        if (self.state != .call) try self.add(gpa, self.held.items, out);
         self.held.clearRetainingCapacity();
-        try self.close(gpa, out);
     }
 
     fn add(self: *Reader, gpa: std.mem.Allocator, text: []const u8, out: *Out) !void {
@@ -811,46 +815,120 @@ const Output = struct {
     }
 
     fn consume(self: *Output, job: *batch.Request) !api_response.Completion {
+        return self.consumeWith(job, batch.Request.submit);
+    }
+
+    fn hasAnswer(self: *const Output) bool {
+        return self.calls.items.len != 0 or qwen4_chat.trim(self.content.items).len != 0;
+    }
+
+    fn canCloseThought(self: *const Output, job: *const batch.Request, n: usize) bool {
+        if (self.detector == null or self.reader.state != .reasoning or self.hasAnswer()) return false;
+        if (n + 1 >= job.out.len or self.stop_seen or stop_sequences.generatedEndsWith(job.out[0..n], job.stop_tokens)) return false;
+        // A stop prefix can temporarily hide a completed thought or tool
+        // call from the reader. Let finish release those bytes first.
+        if (self.pending.items.len != 0) {
+            if (!std.unicode.utf8ValidateSlice(self.pending.items)) return false;
+            for (self.reader.markers()) |m| {
+                if (std.mem.indexOf(u8, self.pending.items, m.text) != null or
+                    (self.reader.held.items.len > 0 and std.mem.startsWith(u8, m.text, self.reader.held.items) and
+                        std.mem.startsWith(u8, self.pending.items, m.text[self.reader.held.items.len..]))) return false;
+            }
+        }
+        return true;
+    }
+
+    const Submit = fn (*batch.Request) anyerror!u32;
+
+    fn consumeWith(self: *Output, job: *batch.Request, comptime submit: Submit) !api_response.Completion {
         const limit = repetition.thinkingLimit(job.out.len);
         if (limit < job.out.len) self.thinking_limit = limit;
         const n = try job.consume(self.sink());
-        if (self.hit) |hit| {
+        // The worker consumes EOS without publishing it. A short first pass
+        // still in reasoning can therefore end without ever hitting a guard.
+        // Never override a client stop, or retry after a complete tool call.
+        if (self.canCloseThought(job, n)) {
             self.loop = .{};
-            // Stop on a visible loop. A reasoning loop gets one chance to
-            // answer, with room for both the closing marker and an answer.
-            if (self.reader.state == .reasoning and n + 1 < job.out.len) {
-                try self.closeThought(job, n, hit);
-            }
-            if (self.hit) |stop| self.loop.?.stopped = stop;
+            const hit = self.hit orelse repetition.Hit{ .reason = .unclosed_thought, .at_token = n };
+            try self.closeThought(job, n, hit, submit);
         }
-        return self.finish(job.out[0..self.consumed], job.ids.len, @intCast(job.out.len), job.stop_tokens);
+        if (self.hit) |stop| {
+            if (self.loop == null) self.loop = .{};
+            self.loop.?.stopped = stop;
+        }
+        var result = try self.finish(job.out[0..self.consumed], job.ids.len, @intCast(job.out.len), job.stop_tokens);
+        if (job.sampler) |sampler| {
+            if (sampler.options.stochastic()) result.sample_seed = sampler.initial;
+        }
+        return result;
     }
 
-    fn closeThought(self: *Output, job: *batch.Request, n: usize, hit: repetition.Hit) !void {
+    /// With tools enabled the reader consumes matched tool tags. A closing
+    /// tag left in reasoning at EOS has no opener. Keep it in the transcript
+    /// and usage. Omit it from the context used for the retry.
+    /// Only omit a trailing run of whole tokens. Never infer a tool or cut
+    /// off a quote while the model is still generating.
+    fn retryThought(self: *const Output, ids: []const u32) []const u32 {
+        if (!self.reader.tools or self.reader.held.items.len != 0 or self.pending.items.len != 0) return ids;
+        const text = self.reasoning.items;
+        const tool = "</tool_call>";
+        const function = "</function>";
+        const param = "</parameter>";
+        var prefix = std.mem.trimEnd(u8, text, " \r\n\t");
+        if (!std.mem.endsWith(u8, prefix, tool)) return ids;
+        prefix = std.mem.trimEnd(u8, prefix[0 .. prefix.len - tool.len], " \r\n\t");
+        if (std.mem.endsWith(u8, prefix, function)) {
+            prefix = std.mem.trimEnd(u8, prefix[0 .. prefix.len - function.len], " \r\n\t");
+            // The orphaned first parameter closer can be followed by
+            // complete parameter blocks, e.g. a timeout and a directory.
+            while (std.mem.endsWith(u8, prefix, param)) {
+                prefix = prefix[0 .. prefix.len - param.len];
+                const open = std.mem.lastIndexOf(u8, prefix, "<parameter=") orelse break;
+                if (std.mem.indexOf(u8, prefix[open..], param) != null) break;
+                const prior = std.mem.trimEnd(u8, prefix[0..open], " \r\n\t");
+                if (!std.mem.endsWith(u8, prior, param)) break;
+                prefix = prior;
+            }
+        }
+        var tail = text[prefix.len..];
+        var n = ids.len;
+        while (n != 0 and tail.len != 0) {
+            n -= 1;
+            const piece = self.tok.id_to_token[ids[n]];
+            if (!std.mem.endsWith(u8, tail, piece)) return ids;
+            tail = tail[0 .. tail.len - piece.len];
+        }
+        return if (tail.len == 0) ids[0..n] else ids;
+    }
+
+    fn closeThought(self: *Output, job: *batch.Request, n: usize, hit: repetition.Hit, comptime submit: Submit) !void {
         // The reader may be behind an in-flight decode or a partially
         // consumed speculative round. consume stopped and retired that job.
-        // Resume from exactly the accepted IDs, never the worker's lookahead.
+        // Only consider accepted IDs, never the worker's lookahead.
         // Only insert an actual special token, never a string of pieces.
         job.out[n] = for (self.tok.special_tokens) |t| {
             if (std.mem.eql(u8, t.content, "</think>")) break t.id;
         } else return error.InvalidThinkingMarker;
+        const thought = if (hit.reason == .unclosed_thought) self.retryThought(job.out[0..n]) else job.out[0..n];
         self.hit = null;
         self.loop.?.closed_thinking = hit;
         try emit(self, job.out[0 .. n + 1]);
         if (self.stop_seen) return;
         self.block_start = 0;
         self.detector = .{};
-        const ids = try std.mem.concat(self.gpa, u32, &.{ job.ids, job.out[0 .. n + 1] });
+        const ids = try std.mem.concat(self.gpa, u32, &.{ job.ids, thought, job.out[n .. n + 1] });
         defer self.gpa.free(ids);
+        if (job.sampler) |sampler| sampler.reset(job.ids, job.out[0 .. n + 1]);
         var rest: batch.Request = .{
             .engine = job.engine,
             .socket = job.socket,
             .ids = ids,
             .original_prompt_len = job.ids.len,
+            .sampler = job.sampler,
             .out = job.out[n + 1 ..],
             .stop_tokens = job.stop_tokens,
         };
-        _ = try rest.submit();
+        _ = try submit(&rest);
         defer {
             rest.close();
             job.includeContinuation(&rest);
@@ -866,17 +944,14 @@ const Output = struct {
         var piece: Reader.Out = .{};
         defer piece.deinit(self.gpa);
         try self.reader.feed(self.gpa, cut.text[@min(self.fed, cut.text.len)..], &piece);
-        // Preserve chat's mlx-lm behavior. An agent must never execute an
-        // unclosed call if the output limit cut through its arguments.
-        if (self.reader.state != .call or (self.endpoint == .chat and self.loop == null)) try self.reader.finish(self.gpa, &piece);
+        try self.reader.finish(self.gpa, &piece);
         try self.publish(&piece);
         const hit_max = self.hit == null and generated.len == max_new and !cut.stopped and !stop_sequences.generatedEndsWith(generated, stop_tokens);
-        if (self.loop) |*report| {
-            // Do not certify an immediate EOS or an unfinished tool as an
-            // answer merely because the forced closing marker was accepted.
-            if (report.closed_thinking != null and report.stopped == null and !hit_max and
-                self.calls.items.len == 0 and qwen4_chat.trim(self.content.items).len == 0)
-                report.stopped = .{ .reason = .no_answer, .at_token = generated.len };
+        // Empty output is incomplete even if the guard was disabled. Keep
+        // an existing, more specific stop cause (length or a detected loop).
+        if (!hit_max and self.hit == null and !self.hasAnswer()) {
+            if (self.loop == null) self.loop = .{};
+            self.loop.?.stopped = .{ .reason = .no_answer, .at_token = generated.len };
         }
         return .{
             .text = self.content.items,
@@ -984,6 +1059,17 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
 
     // A refusal during admission or prefill is still a plain HTTP error.
     var job: batch.Request = .{ .engine = &ctx.engine, .socket = socket, .ids = ids, .out = gen, .stop_tokens = stop_tokens };
+    var sampler: Sampler = undefined;
+    if (params.sampling.enabled()) {
+        const sampling = params.sampling.withBaseSeed(ctx.options.base_seed, params.prompt);
+        sampler = try Sampler.init(gpa, ctx.io, sampling, inventory.vocab, ids);
+        job.sampler = &sampler;
+        if (sampling.stochastic()) {
+            metric.record.sampled = true;
+            metric.setMode(.sampled);
+        }
+    }
+    defer if (job.sampler != null) sampler.deinit(gpa);
     defer recordJob(metric, &job, out.consumed);
     out.cached = try job.submit();
     out.cache_write_tokens = job.cache_write_tokens;
@@ -1235,7 +1321,7 @@ test "Reader splits reasoning, content and tool calls as mlx-lm does" {
     const cases = [_]struct { text: []const u8, tools: bool, thinking: bool, reasoning: []const u8, content: []const u8, calls: []const []const u8 }{
         .{ .text = "Let me check.\n\n<tool_call>\n<function=f>\n</function>\n</tool_call>\r\n\nDone", .tools = true, .thinking = false, .reasoning = "", .content = "Let me check.\n\nDone", .calls = &.{"<function=f>\n</function>"} },
         .{ .text = "R<tool_call>x</tool_call>\nS</think>A<tool_call>y</tool_call><tool_call>  </tool_call>", .tools = true, .thinking = true, .reasoning = "R\nS", .content = "A", .calls = &.{ "x", "y" } },
-        .{ .text = "A<tool_call>\n<function=f>\n", .tools = true, .thinking = false, .reasoning = "", .content = "A", .calls = &.{"<function=f>"} },
+        .{ .text = "A<tool_call>\n<function=f>\n", .tools = true, .thinking = false, .reasoning = "", .content = "A", .calls = &.{} },
         .{ .text = "<tool_call>x</tool_call>", .tools = false, .thinking = false, .reasoning = "", .content = "<tool_call>x</tool_call>", .calls = &.{} },
         .{ .text = "R</think>A<think>B</think>C<tool_call", .tools = true, .thinking = true, .reasoning = "R", .content = "A<think>B</think>C<tool_call", .calls = &.{} },
         .{ .text = "R</think>\r\n\n Done", .tools = true, .thinking = true, .reasoning = "R", .content = " Done", .calls = &.{} },
@@ -1396,6 +1482,292 @@ test "Qwen4 token pieces preserve split characters and literal special tokens" {
     }
 }
 
+// CPU-only completed worker buffer. Generation.token consumes EOS
+// without publishing that ID to the connection. Only the continuation
+// submission is replaced, so the real reader sees both end-of-pass events.
+fn immediateEos(rest: *batch.Request) !u32 {
+    try std.testing.expect(rest.original_prompt_len != null);
+    try std.testing.expect(rest.out.len > 0);
+    rest.produced = 0;
+    rest.done = true;
+    rest.cached = 0;
+    return 0;
+}
+
+fn replayJob(engine: *batch.Engine, prompt: []const u32, ids: []u32, n: usize) batch.Request {
+    return .{
+        .engine = engine,
+        .socket = -1,
+        .ids = prompt,
+        .out = ids,
+        .stop_tokens = &.{},
+        .done = true,
+        .produced = n,
+        .cached = 0,
+    };
+}
+
+fn replayOutput(tok: *const Tokenizer, job: *const batch.Request, endpoint: api_request.Endpoint) Output {
+    return .{
+        .gpa = job.engine.gpa,
+        .tok = tok,
+        .stop = &.{},
+        .tools = .null,
+        .reader = .{ .tools = true, .state = .reasoning },
+        .prompt = job.ids,
+        .thinking = true,
+        .detector = .{},
+        .endpoint = endpoint,
+    };
+}
+
+test "Qwen4 unclosed thought reports an empty retry on every wire format" {
+    const a = std.testing.allocator;
+    const engine = try a.create(batch.Engine);
+    defer a.destroy(engine);
+    engine.* = batch.Engine.init(std.testing.io, a, undefined, undefined, undefined, 0, 1);
+    var tok: Tokenizer = undefined;
+    var pieces = [_][]const u8{ "thinking", "</function>\n</tool_call>", "</think>" };
+    var specials = [_]@TypeOf(tok.special_tokens[0]){.{ .content = "</think>", .id = 2 }};
+    tok.id_to_token = &pieces;
+    tok.special_tokens = &specials;
+    for ([_]api_request.Endpoint{ .chat, .responses, .messages }) |ep| {
+        for ([_]bool{ false, true }) |streaming| {
+            const params: api_request.ChatParams = .{
+                .endpoint = ep,
+                .prompt = &.{},
+                .stop = &.{},
+                .max_new_tokens = 16,
+                .stream = streaming,
+                .stream_include_usage = true,
+                .thinking_disabled = false,
+                .response_format_validation = .none,
+            };
+            var wire: Io.Writer.Allocating = .init(a);
+            defer wire.deinit();
+            var buf: [256]u8 = undefined;
+            var stream: http.BodyWriter = .{
+                .http_protocol_output = &wire.writer,
+                .state = .none,
+                .writer = .{ .buffer = &buf, .vtable = &.{ .drain = http.BodyWriter.noneDrain } },
+            };
+            var encoder = try api_response.Stream.init(a, &params, 1);
+            defer encoder.deinit(a);
+            var ids: [16]u32 = undefined;
+            ids[0..2].* = .{ 0, 1 };
+            var job = replayJob(engine, &.{0}, &ids, 2);
+            var sampler = try Sampler.init(a, std.testing.io, .{ .temperature = 1, .seed = std.math.maxInt(u64) }, pieces.len, job.ids);
+            defer sampler.deinit(a);
+            job.sampler = &sampler;
+            var out = replayOutput(&tok, &job, ep);
+            defer out.deinit();
+            if (streaming) {
+                out.sse = .{ .stream = &stream, .metadata = &encoder };
+                try api_response.writeSseRole(a, &stream, &encoder);
+            }
+            const c = try out.consumeWith(&job, immediateEos);
+            try std.testing.expectEqualStrings("thinking</function>\n</tool_call>", out.reasoning.items);
+            try std.testing.expectEqual(0, c.tool_calls);
+            try std.testing.expectEqual(0, c.text.len);
+            try std.testing.expectEqual(3, c.completion_tokens);
+            try std.testing.expectEqual(2, ids[2]);
+            try std.testing.expectEqual(2, c.loop.?.closed_thinking.?.at_token);
+            try std.testing.expectEqual(3, c.loop.?.stopped.?.at_token);
+            if (streaming) {
+                try api_response.writeSseFinish(a, &stream, &encoder, api_response.finishReason(c), c, true);
+                try api_response.writeSseDone(&stream, &encoder);
+                try stream.end();
+            } else {
+                const body = try api_response.buildJsonOutput(a, &params, c, .{ .content = c.text, .reasoning_content = out.reasoning.items });
+                defer a.free(body);
+                try wire.writer.writeAll(body);
+            }
+            const bytes = wire.written();
+            try std.testing.expectEqual(1, std.mem.count(u8, bytes, "\"peregrine_seed\":\"18446744073709551615\""));
+            if (ep == .messages) try std.testing.expect(std.mem.indexOf(u8, bytes, "thinking</function>") == null);
+            try std.testing.expect(std.mem.indexOf(u8, bytes, "\"reason\":\"unclosed_thought\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, bytes, "\"reason\":\"no_answer\"") != null);
+            const result = switch (ep) {
+                .chat => "\"finish_reason\":\"no_answer\"",
+                .messages => "\"stop_reason\":\"no_answer\"",
+                .responses => "\"incomplete_details\":{\"reason\":\"no_answer\"}",
+                else => unreachable,
+            };
+            try std.testing.expect(std.mem.indexOf(u8, bytes, result) != null);
+            if (ep == .responses) {
+                try std.testing.expect(std.mem.indexOf(u8, bytes, "\"status\":\"incomplete\"") != null);
+                try std.testing.expect(std.mem.indexOf(u8, bytes, "response.completed") == null);
+                if (streaming) try std.testing.expect(std.mem.indexOf(u8, bytes, "event: response.incomplete") != null);
+            }
+        }
+    }
+}
+
+test "Qwen4 unclosed thought respects stops, the output cap, guard opt-out and complete calls" {
+    const a = std.testing.allocator;
+    const engine = try a.create(batch.Engine);
+    defer a.destroy(engine);
+    engine.* = batch.Engine.init(std.testing.io, a, undefined, undefined, undefined, 0, 1);
+    var tok: Tokenizer = undefined;
+    var pieces = [_][]const u8{
+        "reasoning", "</think>", " \n", "42", "<tool_call><function=f></function>", "</tool_call>", "STOP",
+    };
+    var specials = [_]@TypeOf(tok.special_tokens[0]){.{ .content = "</think>", .id = 1 }};
+    tok.id_to_token = &pieces;
+    tok.special_tokens = &specials;
+    const Worker = struct {
+        fn answer(rest: *batch.Request) !u32 {
+            try std.testing.expectEqualSlices(u32, &.{ 3, 0, 1 }, rest.ids);
+            _ = try immediateEos(rest);
+            rest.out[0] = 3;
+            rest.produced = 1;
+            return 0;
+        }
+    };
+    const Case = struct {
+        ids: []const u32,
+        cap: usize = 16,
+        guard: bool = true,
+        stop: []const u8 = "STOP",
+        want: enum { empty, length, tool, text, recovered } = .empty,
+    };
+    for ([_]Case{
+        .{ .ids = &.{0}, .cap = 3, .want = .recovered },
+        .{ .ids = &.{ 0, 5 }, .want = .recovered },
+        .{ .ids = &.{ 0, 5, 1, 3 }, .want = .text },
+        .{ .ids = &.{0}, .cap = 2 },
+        .{ .ids = &.{0}, .cap = 1, .want = .length },
+        .{ .ids = &.{0}, .guard = false },
+        .{ .ids = &.{ 0, 6 } },
+        .{ .ids = &.{ 0, 1, 2 } },
+        .{ .ids = &.{ 0, 1, 4 } },
+        .{ .ids = &.{ 0, 4, 5 }, .want = .tool },
+        .{ .ids = &.{ 0, 1, 3 }, .want = .text },
+        .{ .ids = &.{ 0, 1, 3 }, .want = .text, .stop = "</think>42end" },
+    }) |case| {
+        var ids: [16]u32 = undefined;
+        @memcpy(ids[0..case.ids.len], case.ids);
+        var job = replayJob(engine, &.{3}, ids[0..case.cap], case.ids.len);
+        job.stop_tokens = &.{&.{6}};
+        var out = replayOutput(&tok, &job, .chat);
+        out.stop = &.{case.stop};
+        if (!case.guard) out.detector = null;
+        defer out.deinit();
+        const c = try out.consumeWith(&job, Worker.answer);
+        if (case.want == .recovered) {
+            try std.testing.expectEqual(.unclosed_thought, c.loop.?.closed_thinking.?.reason);
+            try std.testing.expectEqualStrings("42", c.text);
+            try std.testing.expectEqual(case.ids.len + 2, c.completion_tokens);
+            try std.testing.expectEqual(case.cap == c.completion_tokens, c.hit_max);
+            try std.testing.expect(!c.loopStopped());
+        } else {
+            try std.testing.expectEqual(case.ids.len, c.completion_tokens);
+            try std.testing.expect(c.loop == null or c.loop.?.closed_thinking == null);
+            try std.testing.expectEqual(case.want == .empty, c.noAnswer());
+            try std.testing.expectEqual(case.want == .length, c.hit_max);
+            try std.testing.expectEqual(@as(usize, @intFromBool(case.want == .tool)), c.tool_calls);
+            try std.testing.expectEqualStrings(if (case.want == .text) "42" else "", qwen4_chat.trim(c.text));
+        }
+    }
+}
+
+// Replay private evidence without copying prompts, output or model data
+// into the repository. Re-encoding whole thoughts merges IDs across delta
+// boundaries. The traces only contain text.
+test "Qwen4 unclosed thought replays the captured 13603-token response" {
+    const path = std.testing.environ.getPosix("PEREGRINE_QWEN4_UNCLOSED_SSE") orelse return error.SkipZigTest;
+    try replayUnclosed(path, null, 13603, 13597, 55151, 55);
+}
+
+test "Qwen4 unclosed thought replays the captured 1351-token response and full request" {
+    const path = std.testing.environ.getPosix("PEREGRINE_QWEN4_ORPHAN_SSE") orelse return error.SkipZigTest;
+    const req = std.testing.environ.getPosix("PEREGRINE_QWEN4_ORPHAN_REQUEST") orelse return error.SkipZigTest;
+    try replayUnclosed(path, req, 1351, 1348, 5498, 9);
+}
+
+fn replayUnclosed(path: []const u8, request: ?[]const u8, comptime tokens: usize, delta_count: usize, byte_count: usize, comptime tail: usize) !void {
+    const dir = std.testing.environ.getPosix("PEREGRINE_QWEN4_DIR") orelse return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try Tokenizer.load(a, io, dir);
+    defer tok.deinit();
+    const capture = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20));
+    var lines = std.mem.tokenizeAny(u8, capture, "\r\n");
+    var text: std.ArrayList(u8) = .empty;
+    const ids = try a.alloc(u32, 16384);
+    var n: usize = 0;
+    var deltas: usize = 0;
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: {\"type\":\"response.reasoning_text.delta\"")) continue;
+        const data = try std.json.parseFromSliceLeaky(struct { delta: []const u8 }, a, line[6..], .{ .ignore_unknown_fields = true });
+        try text.appendSlice(a, data.delta);
+        const part = try tok.encode(a, data.delta);
+        if (n + part.len > ids.len) return error.UnexpectedTokenCount;
+        @memcpy(ids[n..][0..part.len], part);
+        n += part.len;
+        deltas += 1;
+    }
+    try std.testing.expectEqual(delta_count, deltas);
+    try std.testing.expectEqual(tokens, n);
+    try std.testing.expectEqual(byte_count, text.items.len);
+    const engine = try a.create(batch.Engine);
+    engine.* = batch.Engine.init(io, a, undefined, undefined, undefined, 0, 1);
+    const input = if (request) |file| try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(1 << 20)) else "{\"input\":\"test\"}";
+    const previous = api_response.served;
+    api_response.served = api_response.qwen4_35b_a3b;
+    defer api_response.served = previous;
+    const params = try api_request.parseGeneration(a, input, 16384, 16384, .qwen4, .responses);
+    defer params.deinit(a);
+    const prompt = if (request != null) try tok.encode(a, params.prompt) else &.{};
+    const tools = if (params.tools) |json| try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) else std.json.Value.null;
+    if (request != null) {
+        try std.testing.expectEqual(15651, prompt.len);
+        try std.testing.expect(!params.thinking_disabled and params.tools != null);
+        try std.testing.expectEqual(15, tools.array.items.len);
+        const sampled = try api_request.parseGenerationWithSampling(a, input, 16384, 16384, .qwen4, .responses, true);
+        defer sampled.deinit(a);
+        try std.testing.expect(!params.sampling.enabled() and sampled.sampling.stochastic());
+        try std.testing.expect(std.mem.eql(u8, params.prompt, sampled.prompt));
+        const one = sampled.sampling.withBaseSeed(101, sampled.prompt).seed.?;
+        const two = sampled.sampling.withBaseSeed(102, sampled.prompt).seed.?;
+        try std.testing.expect(one != two);
+    }
+    const Worker = struct {
+        fn submit(rest: *batch.Request) !u32 {
+            try std.testing.expectEqual(tokens - tail + 1, rest.ids.len - rest.original_prompt_len.?);
+            try std.testing.expectEqual(16384 - tokens - 1, rest.out.len);
+            return immediateEos(rest);
+        }
+    };
+    for ([_]bool{ true, false }) |guard| {
+        var job = replayJob(engine, prompt, ids, n);
+        var out = replayOutput(&tok, &job, .responses);
+        out.tools = tools;
+        out.stop = params.stop;
+        if (!guard) out.detector = null;
+        defer out.deinit();
+        const c = try out.consumeWith(&job, Worker.submit);
+        try std.testing.expect(std.mem.eql(u8, text.items, out.reasoning.items));
+        try std.testing.expectEqual(n, c.reasoning_tokens);
+        try std.testing.expectEqual(n + @as(usize, @intFromBool(guard)), c.completion_tokens);
+        try std.testing.expectEqual(0, c.tool_calls);
+        try std.testing.expect(c.noAnswer());
+        try std.testing.expectEqual(guard, c.loop.?.closed_thinking != null);
+        if (guard) {
+            try std.testing.expectEqual(.unclosed_thought, c.loop.?.closed_thinking.?.reason);
+            try std.testing.expectEqual(n, c.loop.?.closed_thinking.?.at_token);
+        }
+        const body = try api_response.buildJsonOutput(a, &params, c, .{ .content = c.text, .reasoning_content = out.reasoning.items });
+        const json = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
+        try std.testing.expectEqualStrings("incomplete", json.get("status").?.string);
+        try std.testing.expect(!json.contains("peregrine_seed"));
+        try std.testing.expectEqualStrings("no_answer", json.get("incomplete_details").?.object.get("reason").?.string);
+        std.debug.print("Qwen4 replay: {d} deltas, {d} reasoning tokens, guard={}, {d} output, {d} orphan tokens omitted from retry, incomplete/no_answer\n", .{ deltas, n, guard, c.completion_tokens, if (guard) @as(usize, tail) else 0 });
+    }
+}
+
 // Exercise the same reader, cancellation and continuation paths as a slow
 // client consuming a completed worker buffer. Only the reasoning is supplied.
 // The answer must come from the checkpoint, including after a cache boundary.
@@ -1434,6 +1806,8 @@ test "a looping thought closes once and leaves room for a real Qwen4 answer" {
     var prelude: std.ArrayList(u8) = .empty;
     defer prelude.deinit(gpa);
     for (0..200) |i| try prelude.print(gpa, "Calculation {d} also gives 42.\n", .{i});
+    const unclosed = try tok.encode(gpa, prelude.items);
+    defer gpa.free(unclosed);
     try prelude.appendSlice(gpa, " The result is 42. I should just give the number." ** 42);
     const thought = try tok.encode(gpa, prelude.items);
     defer gpa.free(thought);
@@ -1441,15 +1815,22 @@ test "a looping thought closes once and leaves room for a real Qwen4 answer" {
     defer gpa.free(buffer);
     // Nonperiodic prelude, then an exact cycle. Exercise the boundary
     // without sending an extra prompt or committing a reasoning snapshot.
-    for ([_]usize{ buffer.len, 1024 }) |cap| {
-        @memcpy(buffer[0..thought.len], thought);
+    const Case = struct { cap: usize, ids: []const u32, natural_eos: bool = false };
+    for ([_]Case{
+        .{ .cap = buffer.len, .ids = thought },
+        .{ .cap = 1024, .ids = thought },
+        .{ .cap = buffer.len, .ids = unclosed, .natural_eos = true },
+    }) |case| {
+        const cap = case.cap;
+        const initial = case.ids;
+        @memcpy(buffer[0..initial.len], initial);
         var job: batch.Request = .{
             .engine = engine,
             .socket = -1,
             .ids = prompt,
             .out = buffer[0..cap],
             .stop_tokens = stop,
-            .produced = @min(cap, thought.len),
+            .produced = @min(cap, initial.len),
             .done = true,
             .cached = 0,
         };
@@ -1468,7 +1849,10 @@ test "a looping thought closes once and leaves room for a real Qwen4 answer" {
         const c = try out.consume(&job);
         const loop = c.loop orelse return error.MissingLoop;
         const hit = loop.closed_thinking orelse return error.MissingRecovery;
-        if (cap == 1024) {
+        if (case.natural_eos) {
+            try std.testing.expect(hit.reason == .unclosed_thought);
+            try std.testing.expectEqual(unclosed.len, hit.at_token);
+        } else if (cap == 1024) {
             try std.testing.expect(hit.reason == .reasoning_budget);
             try std.testing.expectEqual(896, hit.at_token);
         } else {
@@ -1482,7 +1866,7 @@ test "a looping thought closes once and leaves room for a real Qwen4 answer" {
         const snapshot = engine.snapshot();
         try std.testing.expectEqual(0, snapshot.cache.cached_tokens);
         try std.testing.expectEqual(0, snapshot.stats.hits + snapshot.stats.misses);
-        std.debug.print("Qwen4 recovered at {d} reasoning tokens, answer {s}\n", .{ hit.at_token, c.text });
+        std.debug.print("Qwen4 recovered from {s} at {d} reasoning tokens, answer {s}\n", .{ @tagName(hit.reason), hit.at_token, c.text });
     }
 }
 

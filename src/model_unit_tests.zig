@@ -27,6 +27,7 @@ test {
     _ = @import("model/qwen4/model.zig");
     _ = @import("model/qwen4/moe.zig");
     _ = @import("model/qwen4/ple.zig");
+    _ = @import("model/qwen4/sampling.zig");
     _ = @import("model/qwen4/weights.zig");
     _ = @import("model/safetensors.zig");
     _ = @import("model/state.zig");

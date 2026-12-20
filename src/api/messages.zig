@@ -29,7 +29,7 @@ const Block = union(enum) {
     }
 };
 
-const Stop = enum { end_turn, max_tokens, tool_use, stop_sequence };
+const Stop = enum { end_turn, max_tokens, tool_use, stop_sequence, no_answer };
 const Message = struct {
     id: String,
     type: String = "message",
@@ -55,6 +55,7 @@ pub fn deinit(self: *Messages) void {
 
 fn reason(c: chat.Completion, has_calls: bool) Stop {
     if (has_calls) return .tool_use;
+    if (c.noAnswer()) return .no_answer;
     if (c.stop_sequence != null) return .stop_sequence;
     return if (c.hit_max) .max_tokens else .end_turn;
 }
@@ -88,7 +89,7 @@ pub fn json(gpa: std.mem.Allocator, c: chat.Completion, assistant: chat.Assistan
     result.stop_reason = reason(c, assistant.tool_call != null or assistant.tool_calls.len > 0);
     if (result.stop_reason == .stop_sequence) result.stop_sequence = c.stop_sequence;
     result.usage.output_tokens = c.completion_tokens;
-    return std.json.Stringify.valueAlloc(gpa, events.Final(Message){ .payload = result, .loop = c.loop }, .{});
+    return std.json.Stringify.valueAlloc(gpa, events.Final(Message){ .payload = result, .loop = c.loop, .sample_seed = c.sample_seed }, .{});
 }
 
 fn emit(self: *Messages, kind: String, fields: anytype) !void {
@@ -144,11 +145,7 @@ pub fn end(self: *Messages, c: chat.Completion) !void {
     const stop = reason(c, self.has_calls);
     const finish = .{ .stop_reason = stop, .stop_sequence = if (stop == .stop_sequence) c.stop_sequence else null };
     const usage = .{ .output_tokens = c.completion_tokens };
-    if (c.loop) |loop| {
-        try self.emit("message_delta", .{ .delta = finish, .usage = usage, .peregrine_loop = loop });
-    } else {
-        try self.emit("message_delta", .{ .delta = finish, .usage = usage });
-    }
+    try events.emitWithReport(self.writer, "message_delta", null, .{ .delta = finish, .usage = usage }, c.loop, c.sample_seed);
     try self.emit("message_stop", .{});
 }
 

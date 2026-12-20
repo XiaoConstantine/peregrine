@@ -60,6 +60,12 @@ mu -provider peregrine -model qwen4-35b-a3b-4bit -continuity=true
 - Match the model ID, port, context and output limits to `./peregrine status`.
   For Qwen3.5 the launcher defaults to `qwen3.5-9b-4bit` and 65,536 tokens.
   The bare binary's 8K context can be too small for mu's tools and history.
+- For Qwen4 reasoning over Responses, add `"reasoning": true` to the model
+  entry and pass `-thinking xhigh` to mu. To enable the model preset for
+  those requests, pass `--sample-thinking` to Peregrine. This keeps mu's
+  continuity mode enabled without sending sampling parameters from mu.
+  Add `--base-seed 101` for a reproducible run. Use a different base for
+  each independent trial, for example 101, 102 and 103.
 - `local` is a placeholder. The server has no authentication. Keep it on
   loopback and use tools only in trusted workspaces.
 
@@ -76,7 +82,7 @@ curl -sS http://127.0.0.1:8080/v1/messages \
 ```
 
 Set `"stream":true` for server-sent events. All three APIs use greedy
-decoding. Omit sampling options or use `temperature: 0` and `top_p: 1`.
+decoding by default.
 
 | POST | Request and result |
 | --- | --- |
@@ -92,17 +98,73 @@ Both counters use the generation template. They never start a generation
 or populate the prefix cache. The dashboard and `/status` include all three
 generation protocols in the chat totals.
 
+## Sampling
+
+On Qwen4 and yev3, add `"do_sample": true` to any generation request to use
+the checkpoint preset. It sets temperature to 1, top-k to 20 and top-p to
+0.95. The server option `--sample-thinking` selects this preset only when
+thinking is enabled. It applies to the entire reply, including the answer.
+System One is unaffected. Qwen3.5 supports greedy decoding only.
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"Suggest three names for a bookshop.","do_sample":true,"seed":219}'
+```
+
+| Field | Effect |
+| --- | --- |
+| `temperature` | 0 to 2. Use 0, `"do_sample": false` or `"top_k": 1` for deterministic selection. |
+| `top_k` | Keep the highest-scoring k tokens. 0 removes this limit. |
+| `top_p` | Keep the smallest prefix reaching this probability after top-k. Must be greater than 0 and at most 1. |
+| `seed` | Unsigned 64-bit integer or decimal string. Overrides `--base-seed` for one request. |
+| `repetition_penalty` | Positive multiplier for tokens in the prompt or output. Values above 1 discourage repeats. Default 1. |
+| `presence_penalty`, `frequency_penalty` | From −2 to 2. Subtract the first once per distinct generated token and the second per occurrence. Both default to 0. |
+
+Explicit values override the preset. Without it, top-k is unlimited and
+top-p is 1. Specifying top-k above 1 or top-p below 1 implies temperature 1
+if omitted. Penalties apply even at temperature 0. A seed alone leaves the
+decoding mode unchanged. Some fields are Peregrine extensions and may need
+to be sent as extra JSON through an SDK.
+
+### Reproduce a sample
+
+Sampled replies return `peregrine_seed` as a decimal string so clients can
+preserve all 64 bits. Copy it directly into the next request's `seed` field
+and resend the same input, tools, sampling controls and output cap on the
+same build, model and GPU. In JSON, read it at the top level. In a stream,
+read the Chat finish chunk, the last Responses event's `response`, or the
+Messages `message_delta`. Greedy replies omit the field.
+
+Without a request seed, `--base-seed N` computes XXH64 over the exact UTF-8
+bytes of the rendered prompt, using N as the hash seed. The same prompt gets
+the same draws regardless of other traffic, batching, or prefix cache hits.
+Changing a tool description or conversation history can change the seed.
+With neither option, the server draws a fresh random seed per sampled
+request. A thought recovery keeps the original seed and draw position.
+
+The dashboard's request details show **Sampled** for random draws.
+`/v1/metrics/history` records `"sampled": true` even when the mode is
+`dflash`. The history omits random seeds, token IDs and message text.
+
 ## Repeated output
 
 Qwen4 and yev3 watch for exact cycles within one reasoning, text or tool
-block. If reasoning loops, Peregrine closes the thought once and lets the
-model answer. For output limits of at least 1,024 tokens, it also reserves
+block. If reasoning loops or the model ends a thought without an answer,
+Peregrine can insert `</think>` and give the model one chance to answer.
+This requires room for the marker and at least one more token. It never
+overrides a client stop sequence or retries after a complete tool call.
+For output limits of at least 1,024 tokens, it also reserves
 one eighth of the effective limit, up to 2,048 tokens, for the closing marker
 and answer. At a 16,384-token limit a thought can use 14,336 tokens. This
 handles paraphrased loops too, but can interrupt legitimate long reasoning.
 
 The server resumes from the original prompt and accepted thought, which adds
 prefill time. The marker and continuation count toward the same output limit.
+With tools enabled, an unmatched `</tool_call>` inside a thought stays text.
+If the model stops there, Peregrine omits the orphaned tool suffix from the
+retry context when it can do so on token boundaries. The original reasoning
+and token counts stay intact. No tool call is inferred from a fragment.
 A visible loop, a looping tool call or a loop with no room to recover ends
 generation. The server discards an unfinished call. It cannot retract text
 already streamed.
@@ -114,18 +176,21 @@ the top level in JSON. For streams, look in the Chat finish chunk, the final
 Responses event's `response`, or the Messages `message_delta`.
 
 On Responses a recovered answer or tool call can finish with status
-`completed` and `closed_thinking.reason` set to `repetition` or
-`reasoning_budget`. Check the output before treating a turn as successful.
-An unrecovered loop, an empty recovery or an exhausted output limit returns
+`completed` and `closed_thinking.reason` set to `repetition`,
+`reasoning_budget` or `unclosed_thought` (the model stopped inside reasoning).
+An unrecovered loop, an empty result or an exhausted output limit returns
 `incomplete` with reason `repetition`, `no_answer` or `max_output_tokens`,
-respectively.
+respectively. An empty result means no non-whitespace text and no complete
+tool call. Chat and Messages use the Peregrine extension `no_answer` as
+`finish_reason` and `stop_reason` respectively. All three include
+`peregrine_loop.stopped.reason` for that case, even without a retry.
 
 The guard looks for periods up to 1,024 tokens over at least 256 reasoning
 tokens or 384 visible tokens. It allows verbatim copies and protects common
 structured formats such as fenced code, tables and lists in visible output.
 These formats can still loop. Reasoning has no formatting exemption.
-Set `"repetition_guard": false` to disable both cycle detection and the
-answer reserve.
+Set `"repetition_guard": false` to disable cycle detection, the answer
+reserve and forced closure. Empty results still report `no_answer`.
 
 ## Replay tool calls
 

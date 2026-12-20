@@ -52,6 +52,11 @@ requires one. The server has no authentication. Keep the default
   when a request omits its output limit. Set `--default-new-tokens` to give
   those requests a lower limit. Explicit limits can go up to the server cap.
   Output always fits the space left after the rendered prompt.
+- Qwen4 and yev3 use greedy decoding by default. Add `--sample-thinking` to
+  apply the [model sampling preset](agent-apis.md#sampling) to requests with
+  thinking enabled. Use `--base-seed N` to [repeat samples](agent-apis.md#reproduce-a-sample)
+  for each prompt. This option alone leaves greedy decoding enabled. The
+  Ready summary and `./peregrine status` show both settings.
 - `./peregrine status` prints live limits, memory at startup and request
   and token counts. Use `--json` for scripts. Pass the same `--port` as the server.
 - Open the [dashboard](#dashboard) from the **Ready** summary, `./peregrine status`

@@ -5,7 +5,7 @@ const std = @import("std");
 
 pub const Hit = struct {
     at_token: usize,
-    reason: enum { repetition, reasoning_budget, no_answer } = .repetition,
+    reason: enum { repetition, reasoning_budget, unclosed_thought, no_answer } = .repetition,
     period: ?usize = null,
 };
 pub const Report = struct {

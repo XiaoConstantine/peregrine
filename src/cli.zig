@@ -43,6 +43,8 @@ pub const serve =
     \\  --prefix-cache-tokens N       Reuse prompt prefixes (Qwen4 auto, Qwen3.5 8K)
     \\
     \\Qwen4 and yev3
+    \\  --sample-thinking             Use the model sampling preset for thinking requests (off)
+    \\  --base-seed N                 Derive sampling seeds per prompt (default random)
     \\  --qwen4-max-batch N           Stream limit, 1 to 128 (auto, up to 8)
     \\  --keep-warm N                 M5 Ultra idle window (15s, 0 to 60m)
     \\  --no-warm-on-type             Disable chat typing hints

@@ -1,9 +1,10 @@
-//! Same-sequence Qwen4 greedy verification for live or replayed proposals.
+//! Same-sequence Qwen4 verification for live or replayed proposals.
 //! Callers may only observe the result once all submitted commands are done.
 const std = @import("std");
 const metal = @import("../../runtime/metal.zig");
 const q = @import("model.zig");
 const inv = @import("inventory.zig");
+const Sampler = @import("sampling.zig").Sampler;
 const weights = @import("weights.zig");
 const linear = @import("linear.zig");
 const Inputs = @import("prepared.zig").Inputs;
@@ -123,6 +124,7 @@ pub const Cursor = struct {
 pub const Part = struct {
     state: *q.State,
     cursor: *Cursor,
+    sampler: ?*Sampler = null,
     // A new stream can submit just its last prompt token.
     ids: []const u32,
     limit: usize,
@@ -638,10 +640,24 @@ pub const Chain = struct {
     }
 
     pub fn verify(self: *Chain, state: *q.State, anchor: u32, proposals: []const u32, limit: usize) !Result {
-        return self.verifyThen(state, anchor, proposals, limit, null);
+        return self.verifyThen(state, anchor, proposals, limit, null, null);
     }
 
-    pub fn verifyThen(self: *Chain, state: *q.State, anchor: u32, proposals: []const u32, limit: usize, after: anytype) !Result {
+    /// A proposal is just a guess. Draw from each target distribution in
+    /// order until the first mismatch, including that correction. Unreachable
+    /// rows must never change the RNG or penalties of a later position.
+    fn choose(self: *Chain, row: usize, input: []const u32, predictions: []u32, limit: usize, sampler: ?*Sampler) u32 {
+        const count = @min(input.len, limit);
+        var n: u32 = 0;
+        while (n < count) {
+            if (sampler) |s| predictions[n] = s.next(self.logits.slice(u16)[(row + n) * inv.vocab ..][0..inv.vocab]);
+            n += 1;
+            if (n < count and predictions[n - 1] != input[n]) break;
+        }
+        return n;
+    }
+
+    pub fn verifyThen(self: *Chain, state: *q.State, anchor: u32, proposals: []const u32, limit: usize, sampler: ?*Sampler, after: anytype) !Result {
         if (proposals.len < 1 or proposals.len >= width or limit == 0) return error.InvalidBatch;
         const count = proposals.len + 1;
         if (count > 8 and self.mode != .adaptive) return error.InvalidBatch;
@@ -670,14 +686,14 @@ pub const Chain = struct {
         result.stats.sent = pending.sent;
         result.stats.committed = prg_chain_clock();
         if (comptime @TypeOf(after) != @TypeOf(null)) {
-            if (limit > count) try after.submit(self.device, self.queue, self.next, state.pos, proposals);
+            if (sampler == null and limit > count) try after.submit(self.device, self.queue, self.next, state.pos, proposals);
         }
         try pending.wait(&result.stats);
         result.stats.returned = prg_chain_clock();
         @memcpy(result.next[0..count], self.next.slice(u32)[0..count]);
         // Commit the input rows generating the visible outputs. The final
         // output is the corrected or bonus token (next round's anchor).
-        while (result.accepted < @min(limit, count) and result.next[result.accepted - 1] == input[result.accepted]) result.accepted += 1;
+        result.accepted = self.choose(0, input[0..count], result.next[0..count], limit, sampler);
         self.keep(state, input[0..count], result.accepted);
         result.stats.done = prg_chain_clock();
         return result;
@@ -720,8 +736,7 @@ pub const Chain = struct {
         for (parts, 0..) |part, i| {
             const region = layout.regions[i];
             const predictions = next[region.row..][0..part.ids.len];
-            var n: u32 = 1;
-            while (n < @min(part.limit, part.ids.len) and predictions[n - 1] == part.ids[n]) n += 1;
+            const n = self.choose(region.row, part.ids, predictions, part.limit, part.sampler);
             part.cursor.* = .{ .region = region, .accepted = n, .epoch = self.epoch };
             const state = part.state;
             state.ple.history = .{ if (n == 1) state.ple.history[1] else part.ids[n - 2], part.ids[n - 1] };

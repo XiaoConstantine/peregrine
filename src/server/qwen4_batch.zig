@@ -9,6 +9,7 @@ const metrics = @import("metrics.zig");
 const metal = @import("../runtime/metal.zig");
 const inventory = @import("../model/qwen4/inventory.zig");
 const qwen4 = @import("../model/qwen4/model.zig");
+const Sampler = @import("../model/qwen4/sampling.zig").Sampler;
 const Disk = @import("qwen4_disk.zig");
 const Spec = @import("../model/qwen4/spec.zig").Spec;
 const multi = @import("../model/qwen4/spec_batch.zig");
@@ -546,6 +547,7 @@ pub const Request = struct {
     ids: []const u32,
     /// Set only for an internal continuation of a request already counted.
     original_prompt_len: ?usize = null,
+    sampler: ?*Sampler = null,
     out: []u32,
     stop_tokens: []const []const u32,
     /// Answers a decision instead of generating into `out`, which is empty.
@@ -741,7 +743,7 @@ const Slot = struct {
             const single = self.seq.state.capture.?.buffer.handle == e.spec.?.draft.taps.handle;
             if (single and !joint and !rounds.hasStreams() and (!e.queued() or e.limit() == 1)) {
                 self.job.admit(self.seq.cached);
-                const stats = try e.spec.?.generate(&e.pools, &self.seq.state, self.job.ids, self.gen.out.len, &self.gen);
+                const stats = try e.spec.?.generateWithSampler(&e.pools, &self.seq.state, self.job.ids, self.gen.out.len, self.job.sampler, &self.gen);
                 self.job.rounds = @intCast(stats.rounds);
                 self.job.emitted = @intCast(stats.emitted);
                 std.log.scoped(.peregrine_serve).info("Qwen4 DFlash2 rounds={d} verified_rows={d} emitted_after_seed={d} prompt_rounds={d} prompt_emitted={d} resume={any} repeat_rounds={d} repeat_emitted={d}", .{ stats.rounds, stats.rows, stats.emitted, stats.prompt_rounds, stats.prompt_emitted, stats.next_anchor != null, stats.repeat_rounds, stats.repeat_emitted });
@@ -797,13 +799,14 @@ const Slot = struct {
     }
 
     fn seed(self: *Slot, e: *Engine) !void {
-        const id = try e.model.step(e.device, e.queue, &e.pools[0], &self.seq.state, self.seq.last);
+        const greedy = try e.model.step(e.device, e.queue, &e.pools[0], &self.seq.state, self.seq.last);
+        const id = self.seq.state.choose(self.job.sampler, greedy);
         if (try self.gen.token(id)) self.lane.?.append(id) else self.closed = true;
     }
 
     fn runAlone(self: *Slot, e: *Engine) !void {
         if (self.gen.n == 0) self.job.admit(self.seq.cached);
-        try e.model.decodeBounded(e.device, e.queue, &e.pools, &self.seq.state, self.seq.last, self.gen.out.len - self.gen.n, &self.gen);
+        try e.model.decodeWithSampler(e.device, e.queue, &e.pools, &self.seq.state, self.seq.last, self.gen.out.len - self.gen.n, self.job.sampler, &self.gen);
         self.closed = true;
     }
 
@@ -835,6 +838,7 @@ const Flight = struct {
     cmd: metal.PendingCommandBuffer,
     slots: [qwen4.max_batch]*Slot,
     count: usize,
+    sampled: bool = false,
 
     fn complete(self: *Flight) void {
         self.cmd.wait() catch |err| {
@@ -851,7 +855,9 @@ const Flight = struct {
                 stream.pending -= 1;
                 continue;
             }
-            const more = s.gen.token(stream.accept()) catch |err| {
+            const greedy = stream.accept();
+            const id = stream.state.choose(s.job.sampler, greedy);
+            const more = s.gen.token(id) catch |err| {
                 s.fail(err);
                 continue;
             };
@@ -972,6 +978,7 @@ const Rounds = struct {
             jobs[count] = .{
                 .lane = lane,
                 .state = &s.seq.state,
+                .sampler = s.job.sampler,
                 .remaining = s.gen.out.len - s.gen.n,
                 .seed = if (s.gen.n == 0) s.seq.last else null,
             };
@@ -1061,7 +1068,9 @@ const Rounds = struct {
         if (self.engine.spec_batch) |batch| {
             if (self.verify(batch)) return self.drain();
         }
-        // Commit N+1 before waiting for N.
+        // Only greedy rounds know the next input on the GPU. Wait for
+        // sampled IDs before encoding a batch that consumes them.
+        if (self.pending != null and self.pending.?.sampled) self.drain();
         const next = self.engine.submitRound(self.active);
         self.drain();
         self.pending = next;
@@ -1888,6 +1897,10 @@ pub const Engine = struct {
             }
             const stream = &s.stream.?;
             if (s.gen.n + stream.pending >= s.gen.out.len) continue;
+            if (s.job.sampler != null) {
+                std.debug.assert(stream.pending == 0);
+                flight.sampled = true;
+            }
             streams[flight.count] = stream;
             flight.slots[flight.count] = s;
             flight.count += 1;

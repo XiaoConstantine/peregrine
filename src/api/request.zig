@@ -7,6 +7,7 @@ const agent_input = @import("agent_input.zig");
 const Tokenizer = @import("../model/tokenizer.zig").Tokenizer;
 const qwen_chat = @import("../qwen_chat.zig");
 const qwen4_chat = @import("../qwen4_chat.zig");
+const Sampling = @import("../model/qwen4/sampling.zig").Options;
 const response_format = @import("../response_format.zig");
 const stop_sequences = @import("../stop_sequences.zig");
 
@@ -26,6 +27,7 @@ pub const ChatParams = struct {
     stream_include_usage: bool,
     thinking_disabled: bool,
     repetition_guard: bool = true,
+    sampling: Sampling = .{},
     tool_mode: ToolMode = .parallel,
     response_format_validation: response_format.Validation,
     stop: [][]u8,
@@ -62,6 +64,10 @@ pub fn parseQwen4ChatParams(gpa: std.mem.Allocator, body: []const u8, default_ne
 }
 
 pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32, comptime template: Template, endpoint: Endpoint) !ChatParams {
+    return parseGenerationWithSampling(gpa, body, default_new_tokens, max_new_tokens, template, endpoint, false);
+}
+
+pub fn parseGenerationWithSampling(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32, comptime template: Template, endpoint: Endpoint, sample_thinking: bool) !ChatParams {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
     defer parsed.deinit();
     var root = switch (parsed.value) {
@@ -69,7 +75,6 @@ pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tok
         else => return error.MalformedChatRequest,
     };
     try validateRequestModel(&root);
-    try validateGreedyGenerationOptions(&root);
     try validateChatTextOnlyOptions(&root);
     const mode = toolMode(endpoint, &root);
     // Agent readers handle single-call turns. The Qwen4 chat template
@@ -99,6 +104,7 @@ pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tok
         .cache_prefix_prompt = rendered.cache_prefix,
         .max_new_tokens = try requestedChatMaxTokens(&root, default_new_tokens, max_new_tokens),
         .repetition_guard = if (template == .qwen4) try jsonBoolDefault(&root, "repetition_guard", true) else false,
+        .sampling = try generationOptions(&root, template, sample_thinking and !rendered.thinking_disabled),
         .stream = try jsonBool(&root, "stream"),
         .stream_include_usage = try jsonStreamIncludeUsage(&root),
         .thinking_disabled = rendered.thinking_disabled,
@@ -198,15 +204,55 @@ fn validateChatTextOnlyOptions(root: *const std.json.ObjectMap) !void {
     try validateOptionalEmptyObject(root, "logit_bias");
 }
 
-fn validateGreedyGenerationOptions(root: *const std.json.ObjectMap) !void {
-    try validateOptionalNoopPenalty(root, "presence_penalty");
-    try validateOptionalNoopPenalty(root, "frequency_penalty");
+fn generationOptions(root: *const std.json.ObjectMap, comptime template: Template, preset_default: bool) !Sampling {
     try validateOptionalChoiceCount(root);
     try validateOptionalLogprobs(root, "logprobs", true);
     try validateOptionalLogprobs(root, "top_logprobs", false);
-    try validateOptionalGreedySampling(root);
-    try validateOptionalSeed(root);
     try validateOptionalFalseBool(root, "store");
+
+    // do_sample selects the pinned Qwen4/yev3 generation_config.json.
+    // Explicit knobs override the preset. Plain requests remain greedy.
+    const sample: ?bool = switch (root.get("do_sample") orelse .null) {
+        .null => null,
+        .bool => |v| v,
+        else => return error.InvalidDoSample,
+    };
+    const preset = sample orelse preset_default;
+    const k: usize = switch (root.get("top_k") orelse .null) {
+        .null => if (preset) 20 else 0,
+        .integer => |n| if (n >= 0) @intCast(n) else return error.InvalidTopK,
+        else => return error.InvalidTopK,
+    };
+    const p = jsonOptionalF64(root, "top_p", if (preset) 0.95 else 1) catch return error.InvalidTopP;
+    if (!(p > 0 and p <= 1)) return error.InvalidTopP;
+    const auto = preset or k > 1 or p < 1;
+    const t = jsonOptionalF64(root, "temperature", if (auto) 1 else 0) catch return error.InvalidTemperature;
+    if (!(t >= 0 and t <= 2)) return error.InvalidTemperature;
+    const repetition: f32 = @floatCast(jsonOptionalF64(root, "repetition_penalty", 1) catch return error.InvalidRepetitionPenalty);
+    if (!(repetition > 0 and std.math.isFinite(repetition))) return error.InvalidRepetitionPenalty;
+    // std.json retains integers above i64 as number_string. Never round
+    // distinct seeds to the same floating-point value.
+    const seed: ?u64 = switch (root.get("seed") orelse .null) {
+        .null => null,
+        .integer => |n| if (n >= 0) @intCast(n) else return error.InvalidGenerationSeed,
+        .number_string, .string => |digits| blk: {
+            if (digits.len == 0 or std.mem.indexOfNone(u8, digits, "0123456789") != null)
+                return error.InvalidGenerationSeed;
+            break :blk std.fmt.parseInt(u64, digits, 10) catch return error.InvalidGenerationSeed;
+        },
+        else => return error.InvalidGenerationSeed,
+    };
+    const options: Sampling = .{
+        .temperature = if (sample == false) 0 else t,
+        .top_k = k,
+        .top_p = p,
+        .presence_penalty = try penalty(root, "presence_penalty"),
+        .frequency_penalty = try penalty(root, "frequency_penalty"),
+        .repetition_penalty = repetition,
+        .seed = seed,
+    };
+    if (template == .qwen35 and (options.enabled() or preset or t != 0 or k > 1 or p < 1)) return error.SamplingRequiresQwen4;
+    return options;
 }
 
 fn validateOptionalMetadata(root: *const std.json.ObjectMap) !void {
@@ -310,10 +356,10 @@ fn validateOptionalChoiceCount(root: *const std.json.ObjectMap) !void {
     if (count != 1) return error.UnsupportedSamplingParameter;
 }
 
-fn validateOptionalNoopPenalty(root: *const std.json.ObjectMap, field: []const u8) !void {
-    const value = root.get(field) orelse return;
-    if (value == .null) return;
-    if (try jsonF64(value) != 0) return error.UnsupportedSamplingParameter;
+fn penalty(root: *const std.json.ObjectMap, field: []const u8) !f32 {
+    const v = jsonOptionalF64(root, field, 0) catch return error.InvalidPenalty;
+    if (!(v >= -2 and v <= 2)) return error.InvalidPenalty;
+    return @floatCast(v);
 }
 
 fn validateOptionalLogprobs(root: *const std.json.ObjectMap, field: []const u8, allow_bool: bool) !void {
@@ -326,19 +372,6 @@ fn validateOptionalLogprobs(root: *const std.json.ObjectMap, field: []const u8, 
         .integer, .float => if (try jsonF64(value) != 0) return error.UnsupportedSamplingParameter,
         else => return error.UnsupportedSamplingParameter,
     }
-}
-
-fn validateOptionalGreedySampling(root: *const std.json.ObjectMap) !void {
-    const temperature = try jsonOptionalF64(root, "temperature", 0);
-    const top_p = try jsonOptionalF64(root, "top_p", 1);
-    if (temperature != 0) return error.UnsupportedSamplingParameter;
-    if (top_p != 1) return error.UnsupportedSamplingParameter;
-}
-
-fn validateOptionalSeed(root: *const std.json.ObjectMap) !void {
-    const value = root.get("seed") orelse return;
-    if (value == .null) return;
-    _ = try jsonUsize(value);
 }
 
 fn validateOptionalModalities(root: *const std.json.ObjectMap) !void {
@@ -377,7 +410,7 @@ fn jsonUsize(value: std.json.Value) !usize {
             break :blk @as(usize, @intCast(n));
         },
         .float => |n| blk: {
-            if (n < 0 or @floor(n) != n) return error.InvalidRequestJson;
+            if (!(n >= 0 and n < 0x1p64) or @floor(n) != n) return error.InvalidRequestJson;
             break :blk @as(usize, @intFromFloat(n));
         },
         else => error.InvalidRequestJson,
@@ -666,4 +699,94 @@ test "Messages validates generation only fields and never drops unsupported bloc
     try std.testing.expectError(error.UnsupportedAgentTool, parse(
         \\{"max_tokens":32,"messages":[],"tools":[{"name":"x","type":"web_search_20250305"}]}
     ));
+}
+
+test "Qwen4 sampling defaults and neutral controls preserve greedy generation" {
+    const a = std.testing.allocator;
+    const Parse = struct {
+        fn run(body: []const u8, comptime template: Template) !Sampling {
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+            defer parsed.deinit();
+            return generationOptions(&parsed.value.object, template, false);
+        }
+    };
+    for ([_][]const u8{
+        "{}",
+        \\{"temperature":0,"seed":42,"top_p":1,"top_k":0}
+        ,
+        \\{"do_sample":true,"temperature":0}
+        ,
+        \\{"top_k":1,"temperature":1,"presence_penalty":0,"frequency_penalty":0,"repetition_penalty":1}
+        ,
+        \\{"do_sample":false,"temperature":1,"top_k":20,"top_p":0.95}
+        ,
+    }) |body| try std.testing.expect(!(try Parse.run(body, .qwen4)).enabled());
+    const thought = try parseGeneration(a,
+        \\{"input":"hello","reasoning":{"effort":"xhigh"},"do_sample":true}
+    , 4096, 4096, .qwen4, .responses);
+    defer thought.deinit(a);
+    try std.testing.expect(!thought.thinking_disabled);
+    try std.testing.expectEqualDeep(Sampling{ .temperature = 1, .top_p = 0.95, .top_k = 20 }, thought.sampling);
+    try std.testing.expect((try Parse.run("{\"top_p\":0.5}", .qwen4)).stochastic());
+    try std.testing.expect((try Parse.run("{\"top_k\":2}", .qwen4)).stochastic());
+    try std.testing.expectError(error.SamplingRequiresQwen4, Parse.run("{\"temperature\":0.5}", .qwen35));
+    try std.testing.expectError(error.InvalidDoSample, Parse.run("{\"do_sample\":\"true\"}", .qwen4));
+    try std.testing.expectError(error.InvalidTemperature, Parse.run("{\"temperature\":2.01}", .qwen4));
+    try std.testing.expectError(error.InvalidTopK, Parse.run("{\"top_k\":1.5}", .qwen4));
+    try std.testing.expectError(error.InvalidTopP, Parse.run("{\"top_p\":0}", .qwen4));
+    try std.testing.expectError(error.InvalidPenalty, Parse.run("{\"presence_penalty\":-2.01}", .qwen4));
+    try std.testing.expectError(error.InvalidPenalty, Parse.run("{\"frequency_penalty\":3}", .qwen4));
+    try std.testing.expectError(error.InvalidRepetitionPenalty, Parse.run("{\"repetition_penalty\":0}", .qwen4));
+    try std.testing.expectError(error.InvalidGenerationSeed, Parse.run("{\"seed\":1e40}", .qwen4));
+    try std.testing.expectError(error.InvalidGenerationSeed, Parse.run("{\"seed\":0.25}", .qwen4));
+    try std.testing.expectError(error.InvalidGenerationSeed, Parse.run("{\"seed\":18446744073709551616}", .qwen4));
+    try std.testing.expectEqual(std.math.maxInt(u64), (try Parse.run("{\"seed\":18446744073709551615}", .qwen4)).seed.?);
+    try std.testing.expectEqual(std.math.maxInt(u64), (try Parse.run("{\"seed\":\"18446744073709551615\"}", .qwen4)).seed.?);
+    try std.testing.expectEqual(0, (try Parse.run("{\"seed\":\"0\"}", .qwen4)).seed.?);
+    try std.testing.expectError(error.InvalidGenerationSeed, Parse.run("{\"seed\":\"18446744073709551616\"}", .qwen4));
+    try std.testing.expectError(error.InvalidGenerationSeed, Parse.run("{\"seed\":\"1_2\"}", .qwen4));
+    try std.testing.expectError(error.InvalidGenerationSeed, Parse.run("{\"seed\":\"\"}", .qwen4));
+}
+
+test "all three Qwen4 APIs pass sampling parameters through unchanged" {
+    const a = std.testing.allocator;
+    for ([_]Endpoint{ .chat, .responses, .messages }) |ep| {
+        const prefix = if (ep == .responses)
+            \\{"input":"hello",
+        else
+            \\{"messages":[{"role":"user","content":"hello"}],
+        ;
+        const controls =
+            \\"temperature":0.6,"top_k":10,"top_p":0.88,"seed":0,"presence_penalty":2,"frequency_penalty":-2,"repetition_penalty":1.2}
+        ;
+        const body = try std.mem.concat(a, u8, &.{ prefix, controls });
+        defer a.free(body);
+        const params = try parseGeneration(a, body, 32, 4096, .qwen4, ep);
+        defer params.deinit(a);
+        try std.testing.expectEqualDeep(Sampling{ .temperature = 0.6, .top_k = 10, .top_p = 0.88, .seed = 0, .presence_penalty = 2, .frequency_penalty = -2, .repetition_penalty = 1.2 }, params.sampling);
+    }
+}
+
+test "server thinking sampling can be enabled for mu without changing ordinary chat or explicit greedy" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { body: []const u8, active: bool }{
+        .{ .body =
+        \\{"input":"hello","reasoning":{"effort":"xhigh"}}
+        , .active = true },
+        .{ .body =
+        \\{"input":"hello","reasoning":{"effort":"high"},"temperature":0}
+        , .active = false },
+        .{ .body =
+        \\{"input":"hello","reasoning":{"effort":"low"},"do_sample":false}
+        , .active = false },
+        .{ .body =
+        \\{"input":"hello"}
+        , .active = false },
+    };
+    for (cases) |case| {
+        const params = try parseGenerationWithSampling(a, case.body, 32, 4096, .qwen4, .responses, true);
+        defer params.deinit(a);
+        try std.testing.expectEqual(case.active, params.sampling.enabled());
+        if (case.active) try std.testing.expectEqualDeep(Sampling{ .temperature = 1, .top_k = 20, .top_p = 0.95 }, params.sampling);
+    }
 }

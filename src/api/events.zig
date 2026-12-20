@@ -13,19 +13,32 @@ pub fn Final(comptime T: type) type {
     return struct {
         payload: T,
         loop: ?LoopReport,
+        sample_seed: ?u64,
 
         pub fn jsonStringify(self: @This(), j: *std.json.Stringify) !void {
-            const loop = self.loop orelse return j.write(self.payload);
+            if (self.loop == null and self.sample_seed == null) return j.write(self.payload);
             try j.beginObject();
             inline for (std.meta.fields(T)) |field| {
                 try j.objectField(field.name);
                 try j.write(@field(self.payload, field.name));
             }
-            try j.objectField("peregrine_loop");
-            try j.write(loop);
+            try appendReport(j, self.loop, self.sample_seed);
             try j.endObject();
         }
     };
+}
+
+fn appendReport(j: *std.json.Stringify, loop: ?LoopReport, seed: ?u64) !void {
+    if (loop) |report| {
+        try j.objectField("peregrine_loop");
+        try j.write(report);
+    }
+    if (seed) |n| {
+        // A JSON number can lose precision in clients using binary64.
+        try j.objectField("peregrine_seed");
+        var buf: [20]u8 = undefined;
+        try j.write(std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable);
+    }
 }
 
 /// Only use with a value already validated or encoded by std.json.
@@ -58,6 +71,10 @@ pub const Identity = struct {
 };
 
 pub fn emit(w: *std.Io.Writer, kind: []const u8, sequence: ?usize, fields: anytype) !void {
+    return emitWithReport(w, kind, sequence, fields, null, null);
+}
+
+pub fn emitWithReport(w: *std.Io.Writer, kind: []const u8, sequence: ?usize, fields: anytype, loop: ?LoopReport, seed: ?u64) !void {
     try w.print("event: {s}\ndata: ", .{kind});
     var j: std.json.Stringify = .{ .writer = w, .options = .{} };
     try j.beginObject();
@@ -71,6 +88,7 @@ pub fn emit(w: *std.Io.Writer, kind: []const u8, sequence: ?usize, fields: anyty
         try j.objectField(f.name);
         try j.write(@field(fields, f.name));
     }
+    try appendReport(&j, loop, seed);
     try j.endObject();
     try w.writeAll("\n\n");
 }

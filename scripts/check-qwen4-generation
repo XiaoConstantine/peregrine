@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Check Qwen4 generation controls on an idle test server with at least a 512-token cap."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
+from threading import Barrier
 
 CHAT, RESPONSES, MESSAGES = "/v1/chat/completions", "/v1/responses", "/v1/messages"
 ENDPOINTS = (CHAT, RESPONSES, MESSAGES)
 
 
-def request(path, prompt, limit, stream=False, status=200, **options):
+def request(path, prompt, limit, stream=False, status=200, return_seed=False, **options):
     body = dict(stream=stream, **options)
     if path == RESPONSES:
         body.update(input=prompt, max_output_tokens=limit)
@@ -41,7 +43,8 @@ def request(path, prompt, limit, stream=False, status=200, **options):
             else:
                 reply = events[-1]["response"]
                 assert events[-1]["type"] == "response." + reply["status"]
-                text = "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
+                text = "".join(e["delta"] for e in events
+                               if e["type"] in ("response.output_text.delta", "response.reasoning_text.delta"))
                 count = reply["usage"]["output_tokens"]
         else:
             reply = json.loads(raw)
@@ -50,14 +53,25 @@ def request(path, prompt, limit, stream=False, status=200, **options):
                 count = reply["usage"]["completion_tokens"]
             else:
                 blocks = reply["content"] if path == MESSAGES else [
-                    b for item in reply["output"] if item["type"] == "message" for b in item["content"]]
-                text = "".join(b["text"] for b in blocks if b["type"] in ("text", "output_text"))
+                    b for item in reply["output"] if item["type"] in ("message", "reasoning") for b in item["content"]]
+                text = "".join(b["text"] for b in blocks if b["type"] in ("text", "output_text", "reasoning_text"))
                 count = reply["usage"]["output_tokens"]
         loop = reply.get("peregrine_loop")
         if loop is None:
             assert b'"peregrine_loop":' not in raw
         if path == RESPONSES and loop and loop["stopped"]:
-            assert reply["status"] == "incomplete" and reply["incomplete_details"]["reason"] == "repetition"
+            assert reply["status"] == "incomplete"
+            assert reply["incomplete_details"]["reason"] == loop["stopped"]["reason"]
+        seed = reply.get("peregrine_seed")
+        if seed is not None:
+            assert isinstance(seed, str) and seed.isdecimal() and 0 <= int(seed) < 2**64
+            assert raw.count(b'"peregrine_seed":') == 1
+            if "seed" in options:
+                assert seed == str(options["seed"])
+        else:
+            assert b'"peregrine_seed":' not in raw
+        if return_seed:
+            return text, count, loop, seed
         return text, count, loop
     finally:
         conn.close()
@@ -80,8 +94,78 @@ def loops():
         print("PASS", path, "JSON, stream, loop at", count, "and explicit opt-out")
 
 
+def replay_seeds():
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    try:
+        conn.request("GET", "/status")
+        settings = json.load(conn.getresponse())["settings"]
+    finally:
+        conn.close()
+    prompt = "Give a short example of a test for a date parser."
+    cases = [(path, dict(do_sample=True)) for path in ENDPOINTS]
+    if settings["sample_thinking"]:
+        # Same controls mu can send. No sampling fields on the first turn.
+        cases.append((RESPONSES, dict(reasoning=dict(effort="xhigh"))))
+    for path, options in cases:
+        original = request(path, prompt, 48, return_seed=True, **options)
+        seed = original[-1]
+        assert seed is not None
+        assert original == request(path, prompt, 48, stream=True, return_seed=True, seed=seed, **options)
+        if settings["seed_per_prompt"]:
+            assert original == request(path, prompt, 48, stream=True, return_seed=True, **options)
+            assert request(path, prompt + " Use Go.", 8, return_seed=True, **options)[-1] != seed
+        large = request(path, prompt, 8, seed=2**64-1, return_seed=True, **options)
+        assert large[-1] == str(2**64-1)
+        assert request(path, prompt, 8, seed=13, temperature=0, return_seed=True, **options)[-1] is None
+    print("PASS replay of reported seeds, per-prompt =", settings["seed_per_prompt"],
+          "thinking preset =", settings["sample_thinking"])
+
+
+def sampling():
+    prompt = "Design a command line tool for birdwatchers. List 50 inventive feature ideas with examples."
+    preset = dict(seed=219, do_sample=True)
+    manual = dict(seed=219, temperature=1, top_k=20, top_p=0.95)
+    fixed = request(RESPONSES, prompt, 96, **preset)
+    assert fixed[0] and fixed[2] is None
+    assert fixed != request(RESPONSES, prompt, 96, **dict(preset, seed=220))
+    for path in ENDPOINTS:
+        assert fixed == request(path, prompt, 96, **manual)
+        assert fixed == request(path, prompt, 96, stream=True, **preset)
+        for invalid in [dict(temperature=-1), dict(top_p=0), dict(top_k=1.5), dict(seed=-1),
+                        dict(frequency_penalty=-3), dict(presence_penalty=3),
+                        dict(repetition_penalty=0), dict(do_sample=1)]:
+            request(path, prompt, 1, status=400, **invalid)
+        print("PASS", path, "seeded JSON, stream, preset and invalid controls")
+
+    # Mix greedy, sampled, penalized and thinking requests, including two
+    # clients that must get the same sample regardless of their batch row.
+    jobs = [(CHAT, {}), (MESSAGES, preset), (RESPONSES, preset),
+            (RESPONSES, dict(preset, reasoning=dict(effort="xhigh"))),
+            (CHAT, dict(preset, frequency_penalty=0.4, presence_penalty=0.3, repetition_penalty=1.1)),
+            (MESSAGES, dict(temperature=0, presence_penalty=1)),
+            (CHAT, dict(seed=12, temperature=0.7, top_p=0.95)),
+            (RESPONSES, dict(seed=33, temperature=0.6, top_k=250, frequency_penalty=0.2))]
+    isolated = [request(path, prompt, 96, **kw) for path, kw in jobs]
+    assert isolated[0] == request(CHAT, prompt, 96, **dict(preset, temperature=0))
+    assert isolated[0] == request(CHAT, prompt, 96, **dict(preset, top_k=1))
+    assert isolated[1] == isolated[2] == fixed
+    assert isolated[3][0] and isolated[4] != fixed and isolated[5] != isolated[0]
+    start = Barrier(len(jobs), timeout=15)
+
+    def run(job):
+        path, kw = job
+        start.wait()
+        return request(path, prompt, 96, stream=True, **kw)
+
+    with ThreadPoolExecutor(len(jobs)) as pool:
+        assert list(pool.map(run, jobs)) == isolated
+    print("PASS eight concurrent streams match isolated JSON responses, including xhigh and penalties")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
     PORT = parser.parse_args().port
     loops()
+    replay_seeds()
+    sampling()

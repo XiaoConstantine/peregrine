@@ -110,6 +110,10 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             out.options.max_active_connections = try nextInt(usize, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--qwen4-max-batch")) {
             out.options.qwen4_max_batch = try nextInt(usize, argv, &i, problem);
+        } else if (cli.eq(argv[i], "--sample-thinking")) {
+            out.options.sample_thinking = true;
+        } else if (cli.eq(argv[i], "--base-seed")) {
+            out.options.base_seed = try nextInt(u64, argv, &i, problem);
         } else if (cli.eq(argv[i], "--keep-warm")) {
             out.options.keep_warm_seconds = try nextInt(u32, argv, &i, problem);
         } else if (cli.eq(argv[i], "--no-warm-on-type")) {
@@ -269,6 +273,12 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expectEqual(null, parsed.options.qwen4_max_batch);
     try std.testing.expect(parsed.options.dflash_dir == null);
     try std.testing.expect(!parsed.options.no_dflash);
+    try std.testing.expect(!parsed.options.sample_thinking);
+    try std.testing.expectEqual(null, parsed.options.base_seed);
+    try std.testing.expectEqual(0, (try parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--base-seed", "0" })).options.base_seed.?);
+    try std.testing.expectEqual(std.math.maxInt(u64), (try parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--sample-thinking", "--base-seed", "18446744073709551615" })).options.base_seed.?);
+    try std.testing.expectError(error.BadNumber, parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--base-seed", "18446744073709551616" }));
+    try std.testing.expect((try parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--sample-thinking" })).options.sample_thinking);
     const draft = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--dflash-dir" };
     try std.testing.expectError(error.Usage, parseServe(&draft));
     try std.testing.expectEqualStrings("/tmp/draft", (try parseServe(&(draft ++ .{"/tmp/draft"}))).options.dflash_dir.?);

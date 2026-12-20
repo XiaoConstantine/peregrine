@@ -5,7 +5,7 @@ const dash = "–";
 const fmt = (v, digits = 1) => isNum(v) ? v.toFixed(digits) : dash;
 const fmtInt = v => isNum(v) ? v.toLocaleString() : dash;
 const time = ms => new Date(ms).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
-const modes = {mtp: "MTP", greedy: "Greedy", dflash: "DFlash2", speculative: "Local draft", systemone: "Scoring"};
+const modes = {mtp: "MTP", greedy: "Greedy", sampled: "Sampled", dflash: "DFlash2", speculative: "Local draft", systemone: "Scoring"};
 const apis = {chat: "Chat", responses: "Responses", messages: "Messages", systemone: "System One"};
 const failures = {client_disconnect: "Disconnected", validation: "Invalid", generation: "Failed", internal: "Internal error"};
 
@@ -304,7 +304,9 @@ function showDetail(r) {
   const when = new Date(r.completed_unix_ms);
   const stamp = node("time", "", when.toLocaleString());
   stamp.dateTime = when.toISOString();
-  $("request-summary").replaceChildren([apis[r.api], modes[r.mode], result].join(" · "), stamp);
+  const summary = [apis[r.api], modes[r.mode]];
+  if (r.sampled && r.mode !== "sampled") summary.push("Sampled");
+  $("request-summary").replaceChildren([...summary, result].join(" · "), stamp);
   const fields = [
     ["Response format", r.stream == null ? dash : r.stream ? "Streaming (SSE)" : "JSON"],
     ["Total duration", fmtMs(r.duration_ms)], ["Queue time", fmtMs(r.queue_ms)],

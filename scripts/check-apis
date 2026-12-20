@@ -103,7 +103,7 @@ def check_responses(model):
     history = [user, *result["output"], dict(type="function_call_output", call_id=call["call_id"], output="A blue bird.")]
     responses(dict(base, input=history, tools=tools))
     for invalid in [dict(previous_response_id="unknown"), dict(store=True),
-                    dict(input=[dict(type="item_reference", id="fake")]), dict(temperature=0.7),
+                    dict(input=[dict(type="item_reference", id="fake")]), dict(temperature=-0.7),
                     dict(input=[history[-1]]), dict(input=history + [history[-1]]),
                     dict(input=[dict(role="user", content=[dict(type="input_image")])]),
                     dict(tools=[dict(type="web_search")]), dict(model="wrong")]:
@@ -190,7 +190,7 @@ def check_messages(model):
     messages(dict(base, messages=history, tools=tools))
     for invalid in [dict(max_tokens=None), dict(thinking={"type": "enabled", "budget_tokens": 1024}),
                     dict(messages=[history[-1]]), dict(messages=[dict(role="user", content=[dict(type="image")])]),
-                    dict(tools=[dict(type="web_search_20250305")]), dict(model="wrong"), dict(temperature=0.6)]:
+                    dict(tools=[dict(type="web_search_20250305")]), dict(model="wrong"), dict(temperature=-0.6)]:
         error = request("/v1/messages", {**base, **invalid}, 400)
         assert error["type"] == "error" and error["error"]["type"] == "invalid_request_error"
     assert request("/v1/messages/count_tokens", dict(messages=[]), 400)["type"] == "error"

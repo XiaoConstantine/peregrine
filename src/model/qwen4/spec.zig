@@ -4,6 +4,7 @@ const metal = @import("../../runtime/metal.zig");
 const safetensors = @import("../safetensors.zig");
 const q = @import("model.zig");
 const inv = @import("inventory.zig");
+const Sampler = @import("sampling.zig").Sampler;
 const Repeater = @import("repeat.zig").Repeater;
 const Lookup = @import("prompt.zig").Lookup;
 const df = @import("dflash.zig");
@@ -157,6 +158,10 @@ pub const Spec = struct {
     }
 
     pub fn generate(self: *Spec, pools: *[2]metal.ScratchPool, s: *q.State, prompt: []const u32, limit: usize, context: anytype) !Stats {
+        return self.generateWithSampler(pools, s, prompt, limit, null, context);
+    }
+
+    pub fn generateWithSampler(self: *Spec, pools: *[2]metal.ScratchPool, s: *q.State, prompt: []const u32, limit: usize, sampler: ?*Sampler, context: anytype) !Stats {
         const c = &self.chain;
         var stats: Stats = .{};
         defer s.capture = null;
@@ -171,7 +176,7 @@ pub const Spec = struct {
         var vocab: Vocabulary = .{};
         self.draft.columns = df.short_vocab;
         for (prompt) |id| vocab.include(&self.draft, id);
-        const first = try c.model.step(c.device, c.queue, &pools[0], s, prompt[prompt.len - 1]);
+        const first = s.choose(sampler, try c.model.step(c.device, c.queue, &pools[0], s, prompt[prompt.len - 1]));
         if (comptime std.meta.hasMethod(@TypeOf(context), "observe")) context.observe(s.logits.slice(u8)[0 .. inv.vocab * 2], self.draft.taps.slice(u8)[0 .. (s.pos - s.capture.?.origin) * df.features * 2]);
         if (!try context.token(first) or limit == 1) return stats;
         var anchor = first;
@@ -193,7 +198,11 @@ pub const Spec = struct {
         // In the server, let the target check for EOS before paying for
         // draft setup. Only extend the seed while its capture still fits.
         while (handoff and limit - remaining < 3 and s.pos - origin < df.window and !context.yieldToBatch()) {
-            anchor = try c.model.step(c.device, c.queue, &pools[0], s, anchor);
+            anchor = s.choose(sampler, try c.model.step(c.device, c.queue, &pools[0], s, anchor));
+            if (comptime std.meta.hasMethod(@TypeOf(context), "observe")) {
+                const row = (s.pos - origin - 1) * df.features * 2;
+                context.observe(s.logits.slice(u8)[0 .. inv.vocab * 2], self.draft.taps.slice(u8)[row..][0 .. df.features * 2]);
+            }
             remaining -= 1;
             if (!try context.token(anchor) or remaining == 0) return stats;
             vocab.include(&self.draft, anchor);
@@ -233,7 +242,10 @@ pub const Spec = struct {
             s.capture = self.capture(origin);
             const offset = s.pos - origin;
             const ready = prg_chain_clock();
-            const result = if (span.len != 0 or invalid) try c.verify(s, anchor, proposals[0 .. width - 1], remaining) else try c.verifyThen(s, anchor, proposals[0 .. width - 1], remaining, &ahead);
+            const result = if (span.len != 0 or invalid)
+                try c.verifyThen(s, anchor, proposals[0 .. width - 1], remaining, sampler, null)
+            else
+                try c.verifyThen(s, anchor, proposals[0 .. width - 1], remaining, sampler, &ahead);
             const end = prg_chain_clock();
             stats.rounds += 1;
             stats.rows += width;
@@ -290,7 +302,7 @@ pub const Spec = struct {
                 }
             };
             var rest: Rest = .{ .ctx = context, .state = s };
-            try c.model.decodeBounded(c.device, c.queue, pools, s, anchor, remaining, &rest);
+            try c.model.decodeWithSampler(c.device, c.queue, pools, s, anchor, remaining, sampler, &rest);
         }
         return stats;
     }

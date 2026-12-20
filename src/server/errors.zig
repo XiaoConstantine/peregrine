@@ -71,12 +71,10 @@ pub fn respondRequestError(
             error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidRequestJson, error.MalformedChatRequest => "Supply a valid Messages request with text or tool blocks.",
             error.UnsupportedMessageRole => "Use user and assistant roles. Supply system instructions in the top-level system field.",
             error.UnsupportedMessageContent => "Use text, tool_use and tool_result blocks. Media and signed thinking are unavailable.",
-            error.UnsupportedSamplingParameter => "Use greedy decoding (temperature 0 and top_p 1) and at most four nonempty stop sequences.",
             else => response.message,
         } else switch (err) {
             error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidRequestJson, error.MalformedChatRequest, error.MissingPrompt => "Supply input as a string or a nonempty array of Responses items.",
             error.UnsupportedMessageContent => "Use input_text for input and output_text for assistant replies. Media is unavailable.",
-            error.UnsupportedSamplingParameter => "Use greedy decoding (temperature 0 and top_p 1). Omit logprobs and penalties.",
             else => response.message,
         },
     };
@@ -175,6 +173,10 @@ fn isChatCompletionStoragePath(path: []const u8) bool {
     }
 
     return std.mem.indexOfScalar(u8, suffix, '/') == null;
+}
+
+fn invalidSampling(message: []const u8) Response {
+    return .{ .status = .bad_request, .code = "invalid_sampling_parameter", .message = message };
 }
 
 fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
@@ -293,10 +295,22 @@ fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
             .code = "unsupported_chat_parameter",
             .message = "Chat completions currently support text-only generation, post-validated non-streaming JSON response formatting, custom function tool definitions as prompt context, and no forced tool calls, audio, prediction, or non-empty logit bias",
         },
+        error.InvalidTemperature => invalidSampling("Set temperature between 0 and 2."),
+        error.InvalidTopP => invalidSampling("Set top_p above 0 and at most 1."),
+        error.InvalidTopK => invalidSampling("Set top_k to a nonnegative integer. Zero includes the full vocabulary."),
+        error.InvalidPenalty => invalidSampling("Set presence_penalty and frequency_penalty between -2 and 2."),
+        error.InvalidRepetitionPenalty => invalidSampling("Set repetition_penalty to a finite positive number."),
+        error.InvalidGenerationSeed => invalidSampling("Set seed to an unsigned 64-bit integer or its decimal string."),
+        error.InvalidDoSample => invalidSampling("Set do_sample to true or false."),
+        error.SamplingRequiresQwen4 => .{
+            .status = .bad_request,
+            .code = "unsupported_sampling_parameter",
+            .message = "Qwen3.5 serves greedy requests. Use temperature 0 and top_p 1 without penalties, or use Qwen4 for sampling.",
+        },
         error.UnsupportedSamplingParameter => .{
             .status = .bad_request,
             .code = "unsupported_sampling_parameter",
-            .message = "supported sampling controls are greedy temperature 0, top_p 1, n 1, and OpenAI stop sequences; omit logprobs and penalties",
+            .message = "Request one reply with at most four nonempty stop sequences. Omit logprobs and storage options.",
         },
         error.UnsafeChatContent => .{
             .status = .bad_request,

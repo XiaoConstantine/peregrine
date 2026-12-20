@@ -57,7 +57,8 @@ for installation, local checkpoints, offline use and troubleshooting.
 | `--max-active-connections N` | Connection limit, also caps batch size | 32 |
 | `--prefix-cache-tokens N` | [RAM cache](docs/qwen4-prefix-cache.md) (`1` disables reuse) | Sized at startup |
 | `--prefix-cache-dir DIR` | Spill evicted prefixes to an existing writable directory | Off |
-| `--no-dflash` | [DFlash2](docs/qwen4-speculation.md) for up to 8 greedy streams | On when supported |
+| `--no-dflash` | [DFlash2](docs/qwen4-speculation.md) for up to 8 streams | On when supported |
+| `--sample-thinking` | [Qwen4 sampling preset](docs/agent-apis.md#sampling) for thinking requests | Off |
 
 Batching and DFlash2 require native M5 Ultra kernels and GPU lookup.
 CPU lookup serves one generation at a time.

@@ -141,9 +141,14 @@ pub const Completion = struct {
     reasoning_tokens: usize = 0,
     stop_sequence: ?[]const u8 = null,
     loop: ?LoopReport = null,
+    sample_seed: ?u64 = null,
 
     pub fn loopStopped(self: Completion) bool {
         return if (self.loop) |r| r.stopped != null else false;
+    }
+
+    pub fn noAnswer(self: Completion) bool {
+        return self.loopStopped() and self.loop.?.stopped.?.reason == .no_answer;
     }
 };
 
@@ -467,14 +472,18 @@ fn buildChatJson(
 /// Responds with an already split assistant output, without response-format
 /// validation.
 pub fn respondJsonOutput(gpa: std.mem.Allocator, req: *http.Server.Request, params: *const ChatParams, c: Completion, assistant: AssistantOutput) !void {
-    const body = switch (params.endpoint) {
+    const body = try buildJsonOutput(gpa, params, c, assistant);
+    defer gpa.free(body);
+    try req.respond(body, .{ .keep_alive = true, .extra_headers = &json_ct });
+}
+
+pub fn buildJsonOutput(gpa: std.mem.Allocator, params: *const ChatParams, c: Completion, assistant: AssistantOutput) ![]u8 {
+    return switch (params.endpoint) {
         .chat => try buildChatJsonOutput(gpa, c, assistant),
         .responses => try Responses.json(gpa, params.response_options, c, assistant),
         .messages => try Messages.json(gpa, c, assistant),
         .response_tokens, .message_tokens => unreachable,
     };
-    defer gpa.free(body);
-    try req.respond(body, .{ .keep_alive = true, .extra_headers = &json_ct });
 }
 
 fn buildChatJsonOutput(gpa: std.mem.Allocator, c: Completion, assistant: AssistantOutput) ![]u8 {
@@ -488,7 +497,7 @@ fn buildChatJsonOutput(gpa: std.mem.Allocator, c: Completion, assistant: Assista
     try out.appendSlice(gpa, "\",\"object\":\"chat.completion\",\"created\":");
     try out.print(gpa, "{d}", .{metadata.created});
     try appendModelField(gpa, &out);
-    try appendLoop(gpa, &out, c.loop);
+    try appendReport(gpa, &out, c.loop, c.sample_seed);
     try out.appendSlice(gpa, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",");
     if (assistant.tool_call) |call| {
         try out.appendSlice(gpa, "\"content\":null");
@@ -561,7 +570,7 @@ pub fn writeSseReasoning(gpa: std.mem.Allocator, stream: *http.BodyWriter, metad
     switch (metadata.*) {
         .chat => |m| try writeSseStringDelta(gpa, stream, m, "reasoning_content", text),
         .responses => |*r| try r.delta(text, true),
-        .messages => unreachable, // never request unsigned thinking
+        .messages => {}, // As in JSON, never expose unsigned thinking.
     }
 }
 
@@ -620,7 +629,7 @@ fn appendSseToolCallChunk(gpa: std.mem.Allocator, out: *std.ArrayList(u8), metad
 pub fn writeSseFinish(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: *Stream, reason: []const u8, c: Completion, include_usage: bool) !void {
     switch (metadata.*) {
         .chat => |m| {
-            try writeSseChunk(gpa, stream, m, "{}", .{ .reason = reason, .loop = c.loop });
+            try writeSseChunk(gpa, stream, m, "{}", .{ .reason = reason, .loop = c.loop, .sample_seed = c.sample_seed });
             if (include_usage) try writeSseUsage(gpa, stream, m, c);
         },
         inline else => |*m| try m.end(c),
@@ -659,6 +668,7 @@ pub fn writeSseDone(stream: *http.BodyWriter, metadata: *Stream) !void {
 
 pub fn finishReason(c: Completion) []const u8 {
     if (c.hit_max) return "length";
+    if (c.noAnswer()) return "no_answer";
     return if (c.tool_calls > 0) "tool_calls" else "stop";
 }
 
@@ -720,14 +730,16 @@ fn appendChatSsePrefix(gpa: std.mem.Allocator, out: *std.ArrayList(u8), metadata
     try out.print(gpa, "{d}", .{metadata.created});
 }
 
-const ChatFinish = struct { reason: []const u8, loop: ?LoopReport };
+const ChatFinish = struct { reason: []const u8, loop: ?LoopReport, sample_seed: ?u64 };
 
-fn appendLoop(gpa: std.mem.Allocator, out: *std.ArrayList(u8), loop: ?LoopReport) !void {
-    const report = loop orelse return;
-    const bytes = try std.json.Stringify.valueAlloc(gpa, report, .{});
-    defer gpa.free(bytes);
-    try out.appendSlice(gpa, ",\"peregrine_loop\":");
-    try out.appendSlice(gpa, bytes);
+fn appendReport(gpa: std.mem.Allocator, out: *std.ArrayList(u8), loop: ?LoopReport, seed: ?u64) !void {
+    if (loop) |report| {
+        const bytes = try std.json.Stringify.valueAlloc(gpa, report, .{});
+        defer gpa.free(bytes);
+        try out.appendSlice(gpa, ",\"peregrine_loop\":");
+        try out.appendSlice(gpa, bytes);
+    }
+    if (seed) |n| try out.print(gpa, ",\"peregrine_seed\":\"{d}\"", .{n});
 }
 
 fn writeSseChunk(
@@ -752,7 +764,7 @@ fn appendSseChunk(
 ) !void {
     try appendChatSsePrefix(gpa, out, metadata);
     try appendModelField(gpa, out);
-    if (finish_reason) |f| try appendLoop(gpa, out, f.loop);
+    if (finish_reason) |f| try appendReport(gpa, out, f.loop, f.sample_seed);
     try out.appendSlice(gpa, ",\"choices\":[{\"index\":0,\"delta\":");
     try out.appendSlice(gpa, delta_json);
     try out.appendSlice(gpa, ",\"finish_reason\":");
