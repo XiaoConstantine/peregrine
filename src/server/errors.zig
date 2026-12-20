@@ -302,6 +302,16 @@ fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
         error.InvalidRepetitionPenalty => invalidSampling("Set repetition_penalty to a finite positive number."),
         error.InvalidGenerationSeed => invalidSampling("Set seed to an unsigned 64-bit integer or its decimal string."),
         error.InvalidDoSample => invalidSampling("Set do_sample to true or false."),
+        error.InvalidToolLoopThreshold => .{
+            .status = .bad_request,
+            .code = "invalid_tool_loop_threshold",
+            .message = "Set tool_loop_threshold to 0 (off) or an integer from 2 to 4294967295.",
+        },
+        error.ToolLoopRequiresQwen4 => .{
+            .status = .bad_request,
+            .code = "unsupported_tool_loop_threshold",
+            .message = "Use tool_loop_threshold with Qwen4 or yev3.",
+        },
         error.InvalidReasoningHistory => .{
             .status = .bad_request,
             .code = "invalid_reasoning_history",

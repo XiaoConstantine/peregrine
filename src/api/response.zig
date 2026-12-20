@@ -7,6 +7,7 @@ const runtime_time = @import("../runtime/time.zig");
 const Tokenizer = @import("../model/tokenizer.zig").Tokenizer;
 const api_error = @import("error.zig");
 const ChatParams = @import("request.zig").ChatParams;
+const events = @import("events.zig");
 const Responses = @import("responses.zig");
 const Messages = @import("messages.zig");
 const response_format = @import("../response_format.zig");
@@ -144,6 +145,15 @@ pub const Completion = struct {
     /// Set only if the detector stopped generation inside the thought.
     stopped_in_reasoning: bool = false,
     sample_seed: ?u64 = null,
+    tool_loop_turns: u32 = 0,
+
+    pub fn report(self: Completion) events.Report {
+        return .{
+            .loop = self.loop,
+            .tool_loop = if (self.tool_loop_turns != 0) .{ .identical_turns = self.tool_loop_turns } else null,
+            .seed = self.sample_seed,
+        };
+    }
 
     pub fn loopStopped(self: Completion) bool {
         return if (self.loop) |r| r.stopped != null else false;
@@ -499,7 +509,7 @@ fn buildChatJsonOutput(gpa: std.mem.Allocator, c: Completion, assistant: Assista
     try out.appendSlice(gpa, "\",\"object\":\"chat.completion\",\"created\":");
     try out.print(gpa, "{d}", .{metadata.created});
     try appendModelField(gpa, &out);
-    try appendReport(gpa, &out, c.loop, c.sample_seed);
+    try appendReport(gpa, &out, c.report());
     try out.appendSlice(gpa, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",");
     if (assistant.tool_call) |call| {
         try out.appendSlice(gpa, "\"content\":null");
@@ -631,7 +641,7 @@ fn appendSseToolCallChunk(gpa: std.mem.Allocator, out: *std.ArrayList(u8), metad
 pub fn writeSseFinish(gpa: std.mem.Allocator, stream: *http.BodyWriter, metadata: *Stream, reason: []const u8, c: Completion, include_usage: bool) !void {
     switch (metadata.*) {
         .chat => |m| {
-            try writeSseChunk(gpa, stream, m, "{}", .{ .reason = reason, .loop = c.loop, .sample_seed = c.sample_seed });
+            try writeSseChunk(gpa, stream, m, "{}", .{ .reason = reason, .report = c.report() });
             if (include_usage) try writeSseUsage(gpa, stream, m, c);
         },
         inline else => |*m| try m.end(c),
@@ -732,16 +742,22 @@ fn appendChatSsePrefix(gpa: std.mem.Allocator, out: *std.ArrayList(u8), metadata
     try out.print(gpa, "{d}", .{metadata.created});
 }
 
-const ChatFinish = struct { reason: []const u8, loop: ?LoopReport, sample_seed: ?u64 };
+const ChatFinish = struct { reason: []const u8, report: events.Report };
 
-fn appendReport(gpa: std.mem.Allocator, out: *std.ArrayList(u8), loop: ?LoopReport, seed: ?u64) !void {
-    if (loop) |report| {
-        const bytes = try std.json.Stringify.valueAlloc(gpa, report, .{});
+fn appendReport(gpa: std.mem.Allocator, out: *std.ArrayList(u8), report: events.Report) !void {
+    if (report.loop) |loop| {
+        const bytes = try std.json.Stringify.valueAlloc(gpa, loop, .{});
         defer gpa.free(bytes);
         try out.appendSlice(gpa, ",\"peregrine_loop\":");
         try out.appendSlice(gpa, bytes);
     }
-    if (seed) |n| try out.print(gpa, ",\"peregrine_seed\":\"{d}\"", .{n});
+    if (report.tool_loop) |action| {
+        const bytes = try std.json.Stringify.valueAlloc(gpa, action, .{});
+        defer gpa.free(bytes);
+        try out.appendSlice(gpa, ",\"peregrine_tool_loop\":");
+        try out.appendSlice(gpa, bytes);
+    }
+    if (report.seed) |n| try out.print(gpa, ",\"peregrine_seed\":\"{d}\"", .{n});
 }
 
 fn writeSseChunk(
@@ -766,7 +782,7 @@ fn appendSseChunk(
 ) !void {
     try appendChatSsePrefix(gpa, out, metadata);
     try appendModelField(gpa, out);
-    if (finish_reason) |f| try appendReport(gpa, out, f.loop, f.sample_seed);
+    if (finish_reason) |f| try appendReport(gpa, out, f.report);
     try out.appendSlice(gpa, ",\"choices\":[{\"index\":0,\"delta\":");
     try out.appendSlice(gpa, delta_json);
     try out.appendSlice(gpa, ",\"finish_reason\":");

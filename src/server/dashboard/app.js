@@ -306,6 +306,7 @@ function showDetail(r) {
   stamp.dateTime = when.toISOString();
   const summary = [apis[r.api], modes[r.mode]];
   if (r.sampled && r.mode !== "sampled") summary.push("Sampled");
+  if (r.tool_loop_turns) summary.push("Tool loop (" + r.tool_loop_turns + " identical turns)");
   $("request-summary").replaceChildren([...summary, result].join(" · "), stamp);
   const fields = [
     ["Response format", r.stream == null ? dash : r.stream ? "Streaming (SSE)" : "JSON"],

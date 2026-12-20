@@ -27,6 +27,7 @@ pub const ChatParams = struct {
     stream_include_usage: bool,
     thinking_disabled: bool,
     repetition_guard: bool = true,
+    tool_loop_turns: u32 = 0,
     sampling: Sampling = .{},
     tool_mode: ToolMode = .parallel,
     response_format_validation: response_format.Validation,
@@ -52,6 +53,13 @@ pub const ChatParams = struct {
         gpa.free(self.prompt);
         stop_sequences.free(gpa, self.stop);
     }
+
+    pub fn samplerOptions(self: *const ChatParams, base_seed: ?u64) Sampling {
+        // Identical prompts must get independent attempts. An explicit
+        // request seed can still reproduce one particular intervention.
+        if (self.tool_loop_turns != 0) return self.sampling;
+        return self.sampling.withBaseSeed(base_seed, self.prompt);
+    }
 };
 
 pub fn parseChatParams(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32) !ChatParams {
@@ -70,7 +78,10 @@ pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tok
 pub const GenerationDefaults = struct {
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
+    tool_loop_threshold: u32 = 0,
 };
+
+const model_preset: Sampling = .{ .temperature = 1, .top_k = 20, .top_p = 0.95 };
 
 pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, default_new_tokens: u32, max_new_tokens: u32, comptime template: Template, endpoint: Endpoint, defaults: GenerationDefaults) !ChatParams {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
@@ -78,6 +89,13 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
     if (parsed.value != .object) return error.MalformedChatRequest;
     const drop = jsonBoolDefault(&parsed.value.object, "drop_reasoning_history", defaults.drop_reasoning_history) catch return error.InvalidReasoningHistory;
     if (drop and template != .qwen4) return error.ReasoningHistoryRequiresQwen4;
+    const threshold: u32 = switch (parsed.value.object.get("tool_loop_threshold") orelse .null) {
+        .null => defaults.tool_loop_threshold,
+        .integer => |n| std.math.cast(u32, n) orelse return error.InvalidToolLoopThreshold,
+        else => return error.InvalidToolLoopThreshold,
+    };
+    if (threshold == 1) return error.InvalidToolLoopThreshold;
+    if (threshold != 0 and template != .qwen4) return error.ToolLoopRequiresQwen4;
     var root = try agent_input.normalize(parsed.arena.allocator(), endpoint, parsed.value.object, drop);
     try validateRequestModel(&root);
     try validateChatTextOnlyOptions(&root);
@@ -90,11 +108,13 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
 
     var tools: ?[]u8 = null;
     errdefer if (tools) |t| gpa.free(t);
+    var repeated: u32 = 0;
     const rendered: qwen_chat.Prompt = switch (template) {
         .qwen35 => try qwen_chat.renderRequestPrompt(gpa, &root),
         .qwen4 => blk: {
-            const p = try qwen4_chat.render(gpa, &root);
+            const p = try qwen4_chat.renderWithToolGuard(gpa, &root, if (endpoint.countOnly()) 0 else threshold);
             tools = p.tools;
+            repeated = p.tool_loop_turns;
             break :blk .{ .text = p.text, .thinking_disabled = p.effort == .off };
         },
     };
@@ -102,6 +122,12 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
 
     const options = if (endpoint == .responses) try agent_input.ResponseOptions.init(gpa, parsed.value.object) else agent_input.ResponseOptions{};
     errdefer if (options.tools) |t| gpa.free(t);
+    var sampling = try generationOptions(&root, template, defaults.sample_thinking and !rendered.thinking_disabled);
+    if (repeated != 0) {
+        const seed = sampling.seed;
+        sampling = model_preset;
+        sampling.seed = seed;
+    }
     return .{
         .endpoint = endpoint,
         .response_options = options,
@@ -109,7 +135,8 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
         .cache_prefix_prompt = rendered.cache_prefix,
         .max_new_tokens = try requestedChatMaxTokens(&root, default_new_tokens, max_new_tokens),
         .repetition_guard = if (template == .qwen4) try jsonBoolDefault(&root, "repetition_guard", true) else false,
-        .sampling = try generationOptions(&root, template, defaults.sample_thinking and !rendered.thinking_disabled),
+        .tool_loop_turns = repeated,
+        .sampling = sampling,
         .stream = try jsonBool(&root, "stream"),
         .stream_include_usage = try jsonStreamIncludeUsage(&root),
         .thinking_disabled = rendered.thinking_disabled,
@@ -224,14 +251,14 @@ fn generationOptions(root: *const std.json.ObjectMap, comptime template: Templat
     };
     const preset = sample orelse preset_default;
     const k: usize = switch (root.get("top_k") orelse .null) {
-        .null => if (preset) 20 else 0,
+        .null => if (preset) model_preset.top_k else 0,
         .integer => |n| if (n >= 0) @intCast(n) else return error.InvalidTopK,
         else => return error.InvalidTopK,
     };
-    const p = jsonOptionalF64(root, "top_p", if (preset) 0.95 else 1) catch return error.InvalidTopP;
+    const p = jsonOptionalF64(root, "top_p", if (preset) model_preset.top_p else 1) catch return error.InvalidTopP;
     if (!(p > 0 and p <= 1)) return error.InvalidTopP;
     const auto = preset or k > 1 or p < 1;
-    const t = jsonOptionalF64(root, "temperature", if (auto) 1 else 0) catch return error.InvalidTemperature;
+    const t = jsonOptionalF64(root, "temperature", if (auto) model_preset.temperature else 0) catch return error.InvalidTemperature;
     if (!(t >= 0 and t <= 2)) return error.InvalidTemperature;
     const repetition: f32 = @floatCast(jsonOptionalF64(root, "repetition_penalty", 1) catch return error.InvalidRepetitionPenalty);
     if (!(repetition > 0 and std.math.isFinite(repetition))) return error.InvalidRepetitionPenalty;
@@ -793,6 +820,103 @@ test "server thinking sampling can be enabled for mu without changing ordinary c
         defer params.deinit(a);
         try std.testing.expectEqual(case.active, params.sampling.enabled());
         if (case.active) try std.testing.expectEqualDeep(Sampling{ .temperature = 1, .top_k = 20, .top_p = 0.95 }, params.sampling);
+    }
+}
+
+test "Qwen4 tool loop samples only the next reply on each API and leaves the prompt alone" {
+    const a = std.testing.allocator;
+    const chat =
+        \\{"messages":[{"role":"user","content":"find it"},
+        \\{"role":"assistant","tool_calls":[{"id":"c","function":{"name":"read","arguments":"{\"path\":\"x\"}"}}]},
+        \\{"role":"tool","tool_call_id":"c","content":"ok"},
+        \\{"role":"assistant","tool_calls":[{"id":"d","function":{"name":"read","arguments":{"path":"x"}}}]},
+        \\{"role":"tool","tool_call_id":"d","content":"ok"}]
+    ;
+    const responses =
+        \\{"input":[{"role":"user","content":"find it"},
+        \\{"type":"function_call","call_id":"a","name":"read","arguments":"{\"path\":\"x\"}"},
+        \\{"type":"function_call_output","call_id":"a","output":"ok"},
+        \\{"type":"reasoning","summary":[{"type":"summary_text","text":"different thought"}]},
+        \\{"type":"function_call","call_id":"b","name":"read","arguments":{"path":"x"}},
+        \\{"type":"function_call_output","call_id":"b","output":"ok"}]
+    ;
+    const messages =
+        \\{"messages":[{"role":"user","content":"find it"},
+        \\{"role":"assistant","content":[{"type":"tool_use","id":"i","name":"read","input":{"path":"x"}}]},
+        \\{"role":"user","content":[{"type":"tool_result","tool_use_id":"i","content":"ok"}]},
+        \\{"role":"assistant","content":[{"type":"tool_use","id":"j","name":"read","input":{"path":"x"}}]},
+        \\{"role":"user","content":[{"type":"tool_result","tool_use_id":"j","content":"ok"}]}]
+    ;
+    const defaults = GenerationDefaults{ .drop_reasoning_history = true, .tool_loop_threshold = 2 };
+    inline for (.{ chat, responses, messages }, .{ Endpoint.chat, Endpoint.responses, Endpoint.messages }) |body, ep| {
+        const off = try parseGeneration(a, body ++ "}", 32, 4096, .qwen4, ep);
+        defer off.deinit(a);
+        try std.testing.expect(!off.sampling.enabled() and off.tool_loop_turns == 0);
+        const greedy = try parseGenerationWithDefaults(a, body ++ ",\"tool_loop_threshold\":0}", 32, 4096, .qwen4, ep, defaults);
+        defer greedy.deinit(a);
+        try std.testing.expect(!greedy.sampling.enabled() and greedy.tool_loop_turns == 0);
+        const on = try parseGenerationWithDefaults(a, body ++ ",\"temperature\":0,\"do_sample\":false,\"repetition_guard\":false}", 32, 4096, .qwen4, ep, defaults);
+        defer on.deinit(a);
+        try std.testing.expectEqualStrings(greedy.prompt, on.prompt);
+        try std.testing.expect(!on.repetition_guard);
+        try std.testing.expectEqual(2, on.tool_loop_turns);
+        try std.testing.expectEqualDeep(model_preset, on.samplerOptions(42));
+        const seeded = try parseGeneration(a, body ++ ",\"tool_loop_threshold\":2,\"seed\":\"18446744073709551615\"}", 32, 4096, .qwen4, ep);
+        defer seeded.deinit(a);
+        try std.testing.expectEqualStrings(off.prompt, seeded.prompt);
+        try std.testing.expectEqual(2, seeded.tool_loop_turns);
+        try std.testing.expectEqual(std.math.maxInt(u64), seeded.samplerOptions(42).seed.?);
+        const higher = try parseGenerationWithDefaults(a, body ++ ",\"tool_loop_threshold\":3}", 32, 4096, .qwen4, ep, defaults);
+        defer higher.deinit(a);
+        try std.testing.expect(!higher.sampling.enabled() and higher.tool_loop_turns == 0);
+    }
+    const counted = try parseGenerationWithDefaults(a, responses ++ "}", 32, 4096, .qwen4, .response_tokens, defaults);
+    defer counted.deinit(a);
+    try std.testing.expectEqual(0, counted.tool_loop_turns);
+    inline for (.{ "1", "-1", "2.5", "\"3\"", "true", "4294967296" }) |bad| {
+        try std.testing.expectError(error.InvalidToolLoopThreshold, parseGeneration(a, chat ++ ",\"tool_loop_threshold\":" ++ bad ++ "}", 32, 4096, .qwen4, .chat));
+    }
+    try std.testing.expectError(error.ToolLoopRequiresQwen4, parseGeneration(a, chat ++ ",\"tool_loop_threshold\":2}", 32, 4096, .qwen35, .chat));
+}
+
+test "Qwen4 tool loop compares only complete consecutive turns with matching actions and evidence" {
+    const a = std.testing.allocator;
+    const first =
+        \\{"role":"assistant","tool_calls":[{"id":"p","function":{"name":"read","arguments":{"path":"x","offsets":[1,2]}}},{"id":"q","function":{"name":"check","arguments":{}}}]},
+        \\{"role":"tool","tool_call_id":"p","content":"abc"},
+        \\{"role":"tool","tool_call_id":"q","content":"ok"}
+    ;
+    const next =
+        \\{"role":"assistant","content":"check again","tool_calls":[{"id":"r","function":{"name":"read","arguments":{"offsets":[1,2],"path":"x"}}},{"id":"s","function":{"name":"check","arguments":{}}}]},
+        \\{"role":"tool","tool_call_id":"s","content":"ok"},
+        \\{"role":"tool","tool_call_id":"r","content":"abc"}
+    ;
+    const prefix = "{\"tool_loop_threshold\":2,\"messages\":[{\"role\":\"user\",\"content\":\"check\"}," ++ first ++ ",";
+    const cases = [_]struct { suffix: []const u8, n: u32 }{
+        .{ .suffix = next ++ "," ++ first, .n = 3 },
+        .{ .suffix = "{\"role\":\"user\",\"content\":\"retry\"}," ++ next, .n = 0 },
+        .{ .suffix = next ++ ",{\"role\":\"user\",\"content\":\"new\"}", .n = 0 },
+        .{ .suffix = next ++ ",{\"role\":\"assistant\",\"content\":\"done\"}", .n = 0 },
+        .{ .suffix = next ++ ",{\"role\":\"tool\",\"content\":\"extra\"}", .n = 0 },
+    };
+    for (cases) |case| {
+        const body = try std.mem.concat(a, u8, &.{ prefix, case.suffix, "]}" });
+        defer a.free(body);
+        const p = try parseQwen4ChatParams(a, body, 32, 4096);
+        defer p.deinit(a);
+        try std.testing.expectEqual(case.n, p.tool_loop_turns);
+    }
+    for ([_][2][]const u8{
+        .{ "abc", "abc " },                                      .{ "read", "write" }, .{ "[1,2]", "[2,1]" }, .{ "[1,2]", "[1,\"2\"]" },
+        .{ "\"tool_call_id\":\"r\"", "\"tool_call_id\":\"s\"" },
+    }) |edit| {
+        const changed = try std.mem.replaceOwned(u8, a, next, edit[0], edit[1]);
+        defer a.free(changed);
+        const body = try std.mem.concat(a, u8, &.{ prefix, changed, "]}" });
+        defer a.free(body);
+        const p = try parseQwen4ChatParams(a, body, 32, 4096);
+        defer p.deinit(a);
+        try std.testing.expectEqual(0, p.tool_loop_turns);
     }
 }
 

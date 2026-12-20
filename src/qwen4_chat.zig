@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const api_response = @import("api/response.zig");
+const tool_loop = @import("api/tool_loop.zig");
 const qwen_chat = @import("qwen_chat.zig");
 const qwen_escape = @import("qwen_escape.zig");
 
@@ -20,6 +21,7 @@ pub const Prompt = struct {
     /// The request's tools as JSON when the prompt offers them, for typing
     /// the arguments of the calls the model writes.
     tools: ?[]u8 = null,
+    tool_loop_turns: u32 = 0,
 };
 
 /// The rendered prompt for a chat request. Without enable_thinking or
@@ -27,6 +29,10 @@ pub const Prompt = struct {
 /// local agents, where latency counts. tool_choice "none" leaves the tools
 /// out; legacy functions and structured output are refused.
 pub fn render(gpa: std.mem.Allocator, root: *const std.json.ObjectMap) !Prompt {
+    return renderWithToolGuard(gpa, root, 0);
+}
+
+pub fn renderWithToolGuard(gpa: std.mem.Allocator, root: *const std.json.ObjectMap, threshold: u32) !Prompt {
     const effort = try requestEffort(root);
     const preserve = try preserveThinking(root);
     if (root.get("functions")) |v| switch (v) {
@@ -50,6 +56,7 @@ pub fn render(gpa: std.mem.Allocator, root: *const std.json.ObjectMap) !Prompt {
     if (input.len == 0) return error.EmptyMessages;
     const messages = try orderToolResults(gpa, input);
     defer gpa.free(messages);
+    const repeats = try tool_loop.repeatedTurns(gpa, messages, threshold);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -116,7 +123,7 @@ pub fn render(gpa: std.mem.Allocator, root: *const std.json.ObjectMap) !Prompt {
     }
     if (content_len == 0) return error.EmptyChatContent;
     try out.appendSlice(gpa, if (effort == .off) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>");
-    return .{ .text = try out.toOwnedSlice(gpa), .effort = effort, .tools = tools_json };
+    return .{ .text = try out.toOwnedSlice(gpa), .effort = effort, .tools = tools_json, .tool_loop_turns = repeats };
 }
 
 /// The messages with each run of tool results sorted into the order of the

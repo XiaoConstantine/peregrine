@@ -114,6 +114,35 @@ already accepts only text and tool blocks. Counts use the same rendering
 as generation. Set `"drop_reasoning_history": false` to use the usual template
 for a request even when the server flag is on. The default is off.
 
+## Repeated tool turns
+
+For Qwen4 or yev3, use `--tool-loop-threshold 2` to sample the next reply
+when the last two or more tool turns made the same calls and returned the
+same results. The default is 0 (off). Set `tool_loop_threshold` on Chat
+Completions, Responses or Messages to override it for one request. Use 0
+for intentional polling or an integer of at least 2 to enable it.
+
+Peregrine examines only the supplied history. It compares the consecutive
+completed turns at the end, stopping at a new user message, a changed call
+or result, or a turn without tools. Calls must match in order, name and
+JSON arguments. Object key order and call IDs can change. IDs associate
+each result with its call. Assistant commentary and earlier reasoning are
+ignored. No conversation state is retained by the detector.
+
+On a match, the entire reply uses the model preset below, even if the
+request specified greedy decoding or penalties. Each attempt gets a fresh
+seed independent of `--base-seed`. To reproduce one attempt, pass the
+returned `peregrine_seed` as `seed`. This guard is independent of
+`repetition_guard`, which watches for cycles within one reply.
+
+The final response or stream event carries a field such as
+`"peregrine_tool_loop":{"identical_turns":3,"action":"sample"}` alongside
+`peregrine_seed`. The dashboard shows the count in request details.
+`/v1/metrics/history` includes `tool_loop_turns` and `sampled` without
+recording call arguments, results or seeds. A sample can still repeat
+the call. Agents should limit retries and check side effects before
+executing any action again.
+
 ## Sampling
 
 On Qwen4 and yev3, add `"do_sample": true` to any generation request to use

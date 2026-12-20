@@ -151,6 +151,7 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g = serve.add_argument_group("Qwen4 and yev3")
     g.add_argument("--sample-thinking", action="store_true", help="use the model sampling preset for thinking requests (off)")
     g.add_argument("--drop-reasoning-history", action="store_true", help="omit prior reasoning from agent prompts (off)")
+    g.add_argument("--tool-loop-threshold", type=number(0, 2**32-1), metavar="N", help="sample after N identical tool turns (0 off, N >= 2)")
     g.add_argument("--loop-log", type=Path, metavar="FILE", help="save sensitive replies on guard hits to a new file (off)")
     g.add_argument("--base-seed", type=number(0, 2**64-1), metavar="N", help="derive sampling seeds per prompt (default random)")
     g.add_argument("--qwen4-max-batch", type=number(1, 128), metavar="N", help="decode streams (auto up to 8)")
@@ -341,6 +342,8 @@ def status(args):
         print("  Sampling  Model preset for thinking requests")
     if s.get("drop_reasoning_history"):
         print("  History   Omit prior reasoning")
+    if s.get("tool_loop_threshold"):
+        print(f"  Tool loop Sample after {s['tool_loop_threshold']} identical tool turns")
     if s.get("seed_per_prompt"):
         print("  Seeds     Repeatable per prompt when sampling")
     if s.get("keep_warm_seconds") or s.get("warm_on_type"):
@@ -488,7 +491,7 @@ def serve_flags(name, args):
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
     batching = ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
-                "sample_thinking", "drop_reasoning_history", "loop_log", "base_seed")
+                "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
                "prewarm_request_file", "prefix_state_file", "no_prefix_state")
     for key in batching if q35 else prewarm:
@@ -500,6 +503,8 @@ def serve_flags(name, args):
         folder = args.prefix_cache_dir.expanduser()
         if not folder.is_dir() or not os.access(folder, os.W_OK | os.X_OK):
             raise setup.SetupError(f"Choose an existing writable --prefix-cache-dir. Cannot use '{folder}'.")
+    if args.tool_loop_threshold == 1:
+        raise setup.SetupError("--tool-loop-threshold must be 0 (off) or at least 2.")
     if args.loop_log:
         target = args.loop_log.expanduser()
         if target.exists() or target.is_symlink() or not target.parent.is_dir() or not os.access(target.parent, os.W_OK | os.X_OK):

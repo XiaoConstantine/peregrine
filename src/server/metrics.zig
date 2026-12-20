@@ -76,6 +76,8 @@ pub const RequestMetricsRecord = struct {
     mode: DecodeMode,
     /// Selection is independent of the draft used to propose candidates.
     sampled: bool = false,
+    /// Nonzero only on requests sampled for repeated calls and results.
+    tool_loop_turns: u32 = 0,
     endpoint: @import("../api/agent_input.zig").Endpoint = .chat,
     /// Unset if validation failed before the request options were known.
     stream: ?bool = null,
@@ -635,6 +637,7 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
     }
     try out.print(gpa, "\"mode\":\"{s}\",", .{@tagName(r.mode)});
     if (r.sampled) try out.appendSlice(gpa, "\"sampled\":true,");
+    if (r.tool_loop_turns != 0) try out.print(gpa, "\"tool_loop_turns\":{d},", .{r.tool_loop_turns});
     const api = if (r.mode == .systemone) "systemone" else @tagName(r.endpoint);
     try out.print(gpa, "\"api\":\"{s}\",\"stream\":{f},", .{ api, std.json.fmt(r.stream, .{}) });
     try out.print(gpa, "\"prompt_tokens\":{d},\"max_new_tokens\":{d},\"generated_tokens\":{d},", .{ r.prompt_tokens, r.max_new_tokens, r.generated_tokens });
@@ -904,6 +907,7 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
         var req = state.beginRequest(128);
         req.setMode(.dflash);
         req.record.sampled = true;
+        req.record.tool_loop_turns = 7;
         req.finish();
     }
     var buf: [HISTORY_CAPACITY]RequestMetricsRecord = undefined;
@@ -929,6 +933,8 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
     const rows = parsed.value.object.get("records").?.array.items;
     try std.testing.expect(!rows[0].object.contains("sampled"));
     try std.testing.expect(rows[1].object.get("sampled").?.bool);
+    try std.testing.expect(!rows[0].object.contains("tool_loop_turns"));
+    try std.testing.expectEqual(7, rows[1].object.get("tool_loop_turns").?.integer);
     try std.testing.expectEqualStrings("dflash", rows[1].object.get("mode").?.string);
 }
 

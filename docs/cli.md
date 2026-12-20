@@ -60,6 +60,9 @@ requires one. The server has no authentication. Keep the default
 - For agent tool loops on Qwen4 or yev3, `--drop-reasoning-history` omits
   [prior thoughts](agent-apis.md#prior-reasoning) from prompts while keeping
   visible messages, calls and results. This is off by default.
+- `--tool-loop-threshold 2` [samples the next reply](agent-apis.md#repeated-tool-turns)
+  after two identical tool turns with unchanged results. Use 0 to
+  disable it (the default). Choose a higher threshold for polling.
 - For a private diagnostic session only, `--loop-log FILE` saves
   [sensitive replies after guard interventions](agent-apis.md#local-loop-evidence)
   from all Qwen4 or yev3 clients. This is off by default.

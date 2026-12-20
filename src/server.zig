@@ -57,6 +57,7 @@ pub const Options = struct {
     qwen4_max_batch: ?usize = null,
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
+    tool_loop_threshold: u32 = 0,
     loop_log: ?[]const u8 = null,
     base_seed: ?u64 = null,
     keep_warm_seconds: ?u32 = null,
@@ -120,6 +121,7 @@ pub const Options = struct {
         if (self.prefill_chunk_group_size == 0 or self.prefill_chunk_group_size > model_mod.MAX_BATCHED_PREFILL_CHUNK_GROUP_SIZE) return "--prefill-chunk-group must be between 1 and 10";
         if (self.max_active_connections == 0) return "--max-active-connections must be positive";
         if (batch == 0 or batch > qwen4_server.max_batch) return "--qwen4-max-batch must be between 1 and 128";
+        if (self.tool_loop_threshold == 1) return "--tool-loop-threshold must be 0 (off) or at least 2";
         if ((self.keep_warm_seconds orelse 0) > 3600) return "--keep-warm must be between 0 and 3600 seconds";
         if (self.socket_timeout_seconds == 0 or self.socket_timeout_seconds > MAX_SOCKET_TIMEOUT_SECONDS) return "--socket-timeout-s must be between 1 and 3600 seconds";
         return null;
@@ -217,8 +219,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         log.err("--qwen4-max-batch requires Qwen4", .{});
         return error.InvalidServerOptions;
     }
-    if (kind == .qwen35_9b and (options.sample_thinking or options.drop_reasoning_history or options.base_seed != null)) {
-        log.err("--sample-thinking, --drop-reasoning-history and --base-seed require Qwen4 or yev3", .{});
+    if (kind == .qwen35_9b and (options.sample_thinking or options.drop_reasoning_history or options.tool_loop_threshold != 0 or options.base_seed != null)) {
+        log.err("--sample-thinking, --drop-reasoning-history, --tool-loop-threshold and --base-seed require Qwen4 or yev3", .{});
         return error.InvalidServerOptions;
     }
     if (kind == .qwen35_9b and options.loop_log != null) {
@@ -259,6 +261,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .batch_limit = options.qwen4_max_batch,
         .sample_thinking = options.sample_thinking,
         .drop_reasoning_history = options.drop_reasoning_history,
+        .tool_loop_threshold = options.tool_loop_threshold,
         .loop_log = options.loop_log,
         .base_seed = options.base_seed,
         .keep_warm_seconds = options.keep_warm_seconds orelse qwen4_server.default_keep_warm_seconds,

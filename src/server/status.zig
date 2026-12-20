@@ -22,6 +22,7 @@ pub const Settings = struct {
     lookup: []const u8,
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
+    tool_loop_threshold: u32 = 0,
     seed_per_prompt: bool = false,
     keep_warm_seconds: u32 = 0,
     warm_on_type: bool = false,
@@ -98,6 +99,7 @@ pub fn start(server: *net.Server, s: Settings) !Status {
     } else std.debug.print("  Draft     {s}\n", .{s.draft});
     if (s.sample_thinking) std.debug.print("  Sampling  Model preset for thinking requests\n", .{});
     if (s.drop_reasoning_history) std.debug.print("  History   Omit prior reasoning\n", .{});
+    if (s.tool_loop_threshold != 0) std.debug.print("  Tool loop Sample after {d} identical tool turns\n", .{s.tool_loop_threshold});
     if (s.seed_per_prompt) std.debug.print("  Seeds     Repeatable per prompt when sampling\n", .{});
     std.debug.print("  Cache     {d} tokens   SSD {s}\n", .{ s.prefix_cache_tokens, ssd });
     if (s.keep_warm_seconds != 0 or s.warm_on_type) {

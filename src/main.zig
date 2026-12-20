@@ -114,6 +114,8 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             out.options.sample_thinking = true;
         } else if (cli.eq(argv[i], "--drop-reasoning-history")) {
             out.options.drop_reasoning_history = true;
+        } else if (cli.eq(argv[i], "--tool-loop-threshold")) {
+            out.options.tool_loop_threshold = try nextInt(u32, argv, &i, problem);
         } else if (cli.eq(argv[i], "--loop-log")) {
             out.options.loop_log = try nextArg(argv, &i, problem);
         } else if (cli.eq(argv[i], "--base-seed")) {
@@ -279,6 +281,9 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expect(!parsed.options.no_dflash);
     try std.testing.expect(!parsed.options.sample_thinking);
     try std.testing.expect(!parsed.options.drop_reasoning_history);
+    try std.testing.expectEqual(0, parsed.options.tool_loop_threshold);
+    try std.testing.expectEqual(3, (try parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--tool-loop-threshold", "3" })).options.tool_loop_threshold);
+    try std.testing.expectError(error.Usage, parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--tool-loop-threshold", "1" }));
     try std.testing.expectEqual(null, parsed.options.loop_log);
     try std.testing.expectEqualStrings("loops.jsonl", (try parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--loop-log", "loops.jsonl" })).options.loop_log.?);
     try std.testing.expectError(error.Usage, parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--loop-log" }));

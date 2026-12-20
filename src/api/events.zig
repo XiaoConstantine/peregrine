@@ -4,36 +4,46 @@ const std = @import("std");
 const time = @import("../runtime/time.zig");
 const utf8_prefix = @import("../utf8_prefix.zig");
 const LoopReport = @import("../server/repetition.zig").Report;
+const ToolLoop = @import("tool_loop.zig").Report;
 
 var serial = std.atomic.Value(u64).init(0);
+
+pub const Report = struct {
+    loop: ?LoopReport = null,
+    tool_loop: ?ToolLoop = null,
+    seed: ?u64 = null,
+};
 
 /// Preserve the protocol's existing null fields and add the extension only
 /// to an affected reply. Ordinary JSON and event payloads stay unchanged.
 pub fn Final(comptime T: type) type {
     return struct {
         payload: T,
-        loop: ?LoopReport,
-        sample_seed: ?u64,
+        report: Report,
 
         pub fn jsonStringify(self: @This(), j: *std.json.Stringify) !void {
-            if (self.loop == null and self.sample_seed == null) return j.write(self.payload);
+            if (self.report.loop == null and self.report.seed == null and self.report.tool_loop == null) return j.write(self.payload);
             try j.beginObject();
             inline for (std.meta.fields(T)) |field| {
                 try j.objectField(field.name);
                 try j.write(@field(self.payload, field.name));
             }
-            try appendReport(j, self.loop, self.sample_seed);
+            try appendReport(j, self.report);
             try j.endObject();
         }
     };
 }
 
-fn appendReport(j: *std.json.Stringify, loop: ?LoopReport, seed: ?u64) !void {
-    if (loop) |report| {
+fn appendReport(j: *std.json.Stringify, report: Report) !void {
+    if (report.loop) |loop| {
         try j.objectField("peregrine_loop");
-        try j.write(report);
+        try j.write(loop);
     }
-    if (seed) |n| {
+    if (report.tool_loop) |action| {
+        try j.objectField("peregrine_tool_loop");
+        try j.write(action);
+    }
+    if (report.seed) |n| {
         // A JSON number can lose precision in clients using binary64.
         try j.objectField("peregrine_seed");
         var buf: [20]u8 = undefined;
@@ -71,10 +81,10 @@ pub const Identity = struct {
 };
 
 pub fn emit(w: *std.Io.Writer, kind: []const u8, sequence: ?usize, fields: anytype) !void {
-    return emitWithReport(w, kind, sequence, fields, null, null);
+    return emitWithReport(w, kind, sequence, fields, .{});
 }
 
-pub fn emitWithReport(w: *std.Io.Writer, kind: []const u8, sequence: ?usize, fields: anytype, loop: ?LoopReport, seed: ?u64) !void {
+pub fn emitWithReport(w: *std.Io.Writer, kind: []const u8, sequence: ?usize, fields: anytype, report: Report) !void {
     try w.print("event: {s}\ndata: ", .{kind});
     var j: std.json.Stringify = .{ .writer = w, .options = .{} };
     try j.beginObject();
@@ -88,7 +98,7 @@ pub fn emitWithReport(w: *std.Io.Writer, kind: []const u8, sequence: ?usize, fie
         try j.objectField(f.name);
         try j.write(@field(fields, f.name));
     }
-    try appendReport(&j, loop, seed);
+    try appendReport(&j, report);
     try j.endObject();
     try w.writeAll("\n\n");
 }

@@ -89,7 +89,7 @@ pub fn json(gpa: std.mem.Allocator, c: chat.Completion, assistant: chat.Assistan
     result.stop_reason = reason(c, assistant.tool_call != null or assistant.tool_calls.len > 0);
     if (result.stop_reason == .stop_sequence) result.stop_sequence = c.stop_sequence;
     result.usage.output_tokens = c.completion_tokens;
-    return std.json.Stringify.valueAlloc(gpa, events.Final(Message){ .payload = result, .loop = c.loop, .sample_seed = c.sample_seed }, .{});
+    return std.json.Stringify.valueAlloc(gpa, events.Final(Message){ .payload = result, .report = c.report() }, .{});
 }
 
 fn emit(self: *Messages, kind: String, fields: anytype) !void {
@@ -145,7 +145,7 @@ pub fn end(self: *Messages, c: chat.Completion) !void {
     const stop = reason(c, self.has_calls);
     const finish = .{ .stop_reason = stop, .stop_sequence = if (stop == .stop_sequence) c.stop_sequence else null };
     const usage = .{ .output_tokens = c.completion_tokens };
-    try events.emitWithReport(self.writer, "message_delta", null, .{ .delta = finish, .usage = usage }, c.loop, c.sample_seed);
+    try events.emitWithReport(self.writer, "message_delta", null, .{ .delta = finish, .usage = usage }, c.report());
     try self.emit("message_stop", .{});
 }
 

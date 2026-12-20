@@ -62,6 +62,7 @@ pub const Options = struct {
     batch_limit: ?usize = null,
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
+    tool_loop_threshold: u32 = 0,
     loop_log: ?[]const u8 = null,
     base_seed: ?u64 = null,
     keep_warm_seconds: u32 = default_keep_warm_seconds,
@@ -451,6 +452,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .batch_limit = ctx.engine.limit(),
         .sample_thinking = options.sample_thinking,
         .drop_reasoning_history = options.drop_reasoning_history,
+        .tool_loop_threshold = options.tool_loop_threshold,
         .seed_per_prompt = options.base_seed != null,
         .max_active_connections = options.max_active_connections,
         .lookup = if (model.resident != null) "GPU" else "CPU",
@@ -575,6 +577,7 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
     const defaults: api_request.GenerationDefaults = .{
         .sample_thinking = ctx.options.sample_thinking,
         .drop_reasoning_history = ctx.options.drop_reasoning_history,
+        .tool_loop_threshold = ctx.options.tool_loop_threshold,
     };
     if (ep.countOnly()) {
         const params = api_request.parseGenerationWithDefaults(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, .qwen4, ep, defaults) catch |e|
@@ -757,6 +760,7 @@ const Output = struct {
     block_start: usize = 0,
     hit: ?repetition.Hit = null,
     loop: ?repetition.Report = null,
+    tool_loop_turns: u32 = 0,
     evidence: ?struct { file: *LoopLog, request_id: u64, started_unix_ms: i64 } = null,
     sse: ?struct { stream: *http.BodyWriter, metadata: *api_response.Stream } = null,
     pending: std.ArrayList(u8) = .empty,
@@ -990,6 +994,7 @@ const Output = struct {
             .stop_sequence = cut.sequence,
             .hit_max = hit_max,
             .loop = self.loop,
+            .tool_loop_turns = self.tool_loop_turns,
             .tool_calls = self.calls.items.len,
             .stopped_in_reasoning = self.hit != null and self.reader.state == .reasoning,
             .cached_tokens = self.cached,
@@ -1085,6 +1090,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
         .thinking = thinking,
         .prompt = ids,
         .detector = if (params.repetition_guard) .{} else null,
+        .tool_loop_turns = params.tool_loop_turns,
         .evidence = if (ctx.loop_log) |*file| .{
             .file = file,
             .request_id = metric.record.request_id,
@@ -1097,11 +1103,12 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     var job: batch.Request = .{ .engine = &ctx.engine, .socket = socket, .ids = ids, .out = gen, .stop_tokens = stop_tokens };
     var sampler: Sampler = undefined;
     if (params.sampling.enabled()) {
-        const sampling = params.sampling.withBaseSeed(ctx.options.base_seed, params.prompt);
+        const sampling = params.samplerOptions(ctx.options.base_seed);
         sampler = try Sampler.init(gpa, ctx.io, sampling, inventory.vocab, ids);
         job.sampler = &sampler;
         if (sampling.stochastic()) {
             metric.record.sampled = true;
+            metric.record.tool_loop_turns = params.tool_loop_turns;
             metric.setMode(.sampled);
         }
     }
@@ -1620,6 +1627,7 @@ test "Qwen4 unclosed thought reports an empty retry on every wire format" {
             job.sampler = &sampler;
             var out = replayOutput(&tok, &job, ep);
             defer out.deinit();
+            out.tool_loop_turns = 3;
             const replay = try replayWire(&out, &job, streaming);
             const c = replay.result;
             const bytes = replay.bytes;
@@ -1632,6 +1640,7 @@ test "Qwen4 unclosed thought reports an empty retry on every wire format" {
             try std.testing.expectEqual(2, c.loop.?.closed_thinking.?.at_token);
             try std.testing.expectEqual(3, c.loop.?.stopped.?.at_token);
             try std.testing.expectEqual(1, std.mem.count(u8, bytes, "\"peregrine_seed\":\"18446744073709551615\""));
+            try std.testing.expectEqual(1, std.mem.count(u8, bytes, "\"peregrine_tool_loop\":{\"identical_turns\":3,\"action\":\"sample\"}"));
             if (ep == .messages) try std.testing.expect(std.mem.indexOf(u8, bytes, "thinking</function>") == null);
             try std.testing.expect(std.mem.indexOf(u8, bytes, "\"reason\":\"unclosed_thought\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, bytes, "\"reason\":\"no_answer\"") != null);
@@ -1727,6 +1736,7 @@ test "Qwen4 client stop before the first text keeps the requested finish reason"
                 try std.testing.expect(std.mem.indexOf(u8, replay.bytes, want) != null);
                 if (ep == .messages) try std.testing.expect(std.mem.indexOf(u8, replay.bytes, "\"stop_sequence\":\"STOP\"") != null);
                 try std.testing.expect(std.mem.indexOf(u8, replay.bytes, "peregrine_loop") == null);
+                try std.testing.expect(std.mem.indexOf(u8, replay.bytes, "peregrine_tool_loop") == null);
             }
         }
     }
