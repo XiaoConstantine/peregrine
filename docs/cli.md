@@ -56,6 +56,10 @@ requires one. The server has no authentication. Keep the default
   independently of total output. With tools and a 16K output limit, the
   automatic setting already leaves 4K for the closing marker and the reply.
   The flag keeps the 12K thinking limit even if you increase total output.
+- `--thinking-transition "I will act now."` adds an optional
+  [closing paragraph](agent-apis.md#optional-thinking-transition) inside
+  the thinking budget on a forced close for repetition or budget. It is
+  off by default. Override it per request with `thinking_transition`.
 - Qwen4 and yev3 use greedy decoding by default. Add `--sample-thinking` to
   apply the [model sampling preset](agent-apis.md#sampling) to requests with
   thinking enabled. Use `--base-seed N` to [repeat samples](agent-apis.md#reproduce-a-sample)
@@ -190,6 +194,8 @@ ended. Each generated reply in `/v1/metrics/history` has `reasoning_tokens`,
 `stop_reason`. A reply can have both `reasoning_budget` and `length` if it
 runs out of space after the forced close. `generated_tokens` minus
 `reasoning_tokens` includes markers and tool arguments as well as visible text.
+For requests with a thinking transition enabled, `thinking_transition_tokens`
+counts inserted tokens, including the paragraph break. Zero means unused.
 The `ok` flag tracks request handling, so check `stop_reason` for truncation.
 System One scores options without generating a reply and omits these fields.
 

@@ -113,7 +113,7 @@ pub fn renderWithToolGuard(gpa: std.mem.Allocator, root: *const std.json.ObjectM
         };
         const role = try qwen_chat.chatMessageRole(&obj);
         if (std.mem.eql(u8, role, "assistant")) {
-            content_len += try appendAssistant(gpa, dest, &obj, effort, preserve or i >= last_user);
+            content_len += try appendAssistant(gpa, dest, &obj, preserve or i >= last_user);
             continue;
         }
         const tool = std.mem.eql(u8, role, "tool");
@@ -198,10 +198,14 @@ fn optionalString(value: ?std.json.Value) !?[]const u8 {
     };
 }
 
-/// An assistant turn: `<think>`, its trimmed reasoning (dropped unless
-/// `keep_reasoning`, and omitted when the effort is off and there is none),
-/// `</think>`, its trimmed content, its tool calls.
-fn appendAssistant(gpa: std.mem.Allocator, out: *std.ArrayList(u8), obj: *const std.json.ObjectMap, effort: Effort, keep_reasoning: bool) !usize {
+/// Use the same representation inside the thought markers on a forced
+/// continuation as on a later turn replaying the returned reasoning item.
+pub fn appendThought(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    try qwen_escape.appendSafeContent(gpa, out, trim(text));
+}
+
+/// An assistant turn: thought, trimmed content and tool calls.
+fn appendAssistant(gpa: std.mem.Allocator, out: *std.ArrayList(u8), obj: *const std.json.ObjectMap, keep_reasoning: bool) !usize {
     const calls: []const std.json.Value = switch (obj.get("tool_calls") orelse .null) {
         .null => &.{},
         .array => |a| a.items,
@@ -213,9 +217,8 @@ fn appendAssistant(gpa: std.mem.Allocator, out: *std.ArrayList(u8), obj: *const 
     for ([_]?std.json.Value{ reasoning, obj.get("content") }, &parts) |value, *part| {
         if (value) |v| if (v != .null) try joinText(gpa, part, v);
     }
-    const think = if (keep_reasoning) trim(parts[0].items) else "";
     try out.appendSlice(gpa, "<|im_start|>assistant\n<think>");
-    if (effort != .off or think.len > 0) try qwen_escape.appendSafeContent(gpa, out, think);
+    if (keep_reasoning) try appendThought(gpa, out, parts[0].items);
     try out.appendSlice(gpa, "</think>");
     try qwen_escape.appendSafeContent(gpa, out, trim(parts[1].items));
     for (calls) |call| try appendToolCall(gpa, out, call);

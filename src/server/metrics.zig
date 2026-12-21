@@ -57,6 +57,7 @@ pub fn errorKind(err: anyerror) ErrorKind {
 
 const Reply = struct {
     reasoning_tokens: u32,
+    thinking_transition_tokens: ?u32,
     closed_thinking_reason: ?repetition.Reason,
     stop_reason: Stop,
 
@@ -66,6 +67,7 @@ const Reply = struct {
         const loop: repetition.Report = c.loop orelse .{};
         return .{
             .reasoning_tokens = @intCast(c.reasoning_tokens),
+            .thinking_transition_tokens = c.thinking_transition_tokens,
             .closed_thinking_reason = if (loop.closed_thinking) |h| h.reason else null,
             .stop_reason = if (loop.stopped) |h| switch (h.reason) {
                 inline else => |reason| @field(Stop, @tagName(reason)),
@@ -682,6 +684,7 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
     try out.print(gpa, "\"api\":\"{s}\",\"stream\":{f},", .{ api, std.json.fmt(r.stream, .{}) });
     try out.print(gpa, "\"prompt_tokens\":{d},\"max_new_tokens\":{d},\"generated_tokens\":{d},", .{ r.prompt_tokens, r.max_new_tokens, r.generated_tokens });
     if (r.reply) |reply| {
+        if (reply.thinking_transition_tokens) |n| try out.print(gpa, "\"thinking_transition_tokens\":{d},", .{n});
         try out.print(gpa, "\"reasoning_tokens\":{d},\"closed_thinking_reason\":{f},\"stop_reason\":\"{s}\",", .{
             reply.reasoning_tokens, std.json.fmt(reply.closed_thinking_reason, .{}), @tagName(reply.stop_reason),
         });
@@ -1009,10 +1012,12 @@ test "reply metrics keep the forced close and final stop separate without saving
     c.hit_max = false;
     c.tool_calls = 1;
     c.reasoning_tokens = 12288;
+    c.thinking_transition_tokens = 15;
     c.completion_tokens = 14776;
-    c.loop.?.closed_thinking.?.at_token = 12288;
+    c.loop.?.closed_thinking.?.at_token = 12288 - 15;
     record(&state, c);
     c.tool_calls = 0;
+    c.thinking_transition_tokens = 0;
     c.loop = .{
         .closed_thinking = .{ .reason = .unclosed_thought, .at_token = 12288 },
         .stopped = .{ .reason = .repetition, .at_token = 14776 },
@@ -1046,6 +1051,9 @@ test "reply metrics keep the forced close and final stop separate without saving
         try std.testing.expectEqualStrings(stop, r.object.get("stop_reason").?.string);
     }
     try std.testing.expectEqual(14336, rows[0].object.get("reasoning_tokens").?.integer);
+    try std.testing.expect(!rows[0].object.contains("thinking_transition_tokens"));
+    try std.testing.expectEqual(15, rows[1].object.get("thinking_transition_tokens").?.integer);
+    try std.testing.expectEqual(0, rows[2].object.get("thinking_transition_tokens").?.integer);
     try std.testing.expectEqual(16384, rows[0].object.get("generated_tokens").?.integer);
     for (rows[0..2]) |r| try std.testing.expectEqualStrings("reasoning_budget", r.object.get("closed_thinking_reason").?.string);
     try std.testing.expectEqualStrings("unclosed_thought", rows[2].object.get("closed_thinking_reason").?.string);

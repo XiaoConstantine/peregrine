@@ -87,7 +87,7 @@ pub const Sampler = struct {
     }
 
     /// Rewind past any worker lookahead on a reasoning intervention. Each
-    /// visible position gets exactly one draw, including the forced closer.
+    /// emitted position gets one draw, including a transition and forced closer.
     pub fn reset(self: *Sampler, prompt: []const u32, generated: []const u32) void {
         self.rng = .init(self.initial);
         for (generated) |_| _ = self.rng.next();

@@ -255,6 +255,41 @@ leaves 4,095 tokens for a reply after the one-token `</think>` marker.
 Closing waits for a complete character and any pending client stop sequence.
 It can interrupt legitimate long reasoning. It never splits a tool call.
 
+### Optional thinking transition
+
+Set `thinking_transition` to append a short paragraph before `</think>`
+when the server closes reasoning for `reasoning_budget` or `repetition`.
+For example, add these fields to a Qwen4 or yev3 Responses request.
+
+```json
+{
+  "reasoning": {"effort": "xhigh"},
+  "max_thinking_tokens": 4096,
+  "thinking_transition": "I will now take the next concrete action or name the blocker."
+}
+```
+
+The default is off. `--thinking-transition "TEXT"` sets a server default.
+Omit the field or send `null` to inherit it. Send `""` to disable it for
+one request. Use at most 512 UTF-8 bytes. The server trims surrounding
+whitespace and rejects whitespace-only strings, `<` and NUL. It supplies
+the paragraph break and closing marker. A natural close, disabled thinking
+or an `unclosed_thought` retry leaves the text out.
+
+The paragraph, including its two leading newlines, counts **inside** the
+thinking and output limits. With a 4,096-token limit and a 16-token
+paragraph, the model gets up to 4,080 thinking tokens. The answer keeps
+its reserve. A phrase that cannot fit alongside model reasoning, would
+trigger a client stop or would exceed context on replay is omitted in full.
+`closed_thinking.at_token` is the position before the insertion.
+
+Responses streams the paragraph in the reasoning summary and returns it in
+both `summary` and `content`. Replaying that item renders the thought once.
+`drop_reasoning_history` removes it with the rest of the thought. For a
+seeded replay, keep the same transition setting. In `/v1/metrics/history`,
+`thinking_transition_tokens` is positive when applied, zero when enabled but
+unused, and absent when disabled. History stores no transition text.
+
 ## Repeated output
 
 Qwen4 and yev3 watch for exact cycles within one reasoning, text or tool

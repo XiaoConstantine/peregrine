@@ -333,6 +333,7 @@ function showDetail(r) {
       fields.push(["Reasoning tokens", fmtInt(r.reasoning_tokens)],
         ["Other output tokens", fmtInt(r.generated_tokens - r.reasoning_tokens)]);
     }
+    if (r.thinking_transition_tokens != null) fields.push(["Transition tokens", fmtInt(r.thinking_transition_tokens)]);
     if (r.closed_thinking_reason) fields.push(["Thinking closed by", reasons[r.closed_thinking_reason] || r.closed_thinking_reason]);
     if (r.stop_reason) fields.push(["Stop reason", reasons[r.stop_reason] || r.stop_reason]);
     fields.push(["Peak streams", fmtInt(r.batch_size || null)],

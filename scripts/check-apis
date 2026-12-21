@@ -118,6 +118,37 @@ def check_reasoning_history(model, drop_by_default):
     print("PASS prior reasoning controls match Responses counts and generation")
 
 
+def check_thinking_transition(model):
+    path = "/v1/responses/input_tokens"
+    base = dict(model=model, input="What is 3281 times 759? Return only the number.",
+                max_output_tokens=64, reasoning=dict(effort="xhigh"), max_thinking_tokens=6,
+                repetition_guard=False, do_sample=True, seed=53)
+    trial = dict(base, thinking_transition="Act.")
+    off = dict(base, thinking_transition="")
+    assert counted(path, trial) == counted(path, off)
+    for endpoint in (path, "/v1/responses"):
+        for bad in ("</think>", "<|im_start|>", "🦅" * 129, True):
+            error = request(endpoint, dict(trial, thinking_transition=bad), 400)
+            assert "thinking_transition" in error["error"]["message"]
+    # responses() already checks every summary event against both final
+    # reasoning fields and the non-streaming result for this seed.
+    result = responses(trial)
+    assert result["peregrine_seed"] == "53"
+    close = result["peregrine_loop"]["closed_thinking"]
+    assert close["reason"] == "reasoning_budget"
+    thought = result["output"][0]
+    assert thought["type"] == "reasoning" and thought["content"][0]["text"].endswith("\n\nAct.")
+    n = result["usage"]["output_tokens_details"]["reasoning_tokens"]
+    assert close["at_token"] < n <= base["max_thinking_tokens"]
+    for row in request("/v1/metrics/history")["records"][-2:]:
+        assert row["thinking_transition_tokens"] == n - close["at_token"]
+        assert row["reasoning_tokens"] == n and row["closed_thinking_reason"] == close["reason"]
+    original = request("/v1/responses", off)
+    assert original["usage"]["output_tokens_details"]["reasoning_tokens"] <= base["max_thinking_tokens"]
+    assert "thinking_transition_tokens" not in request("/v1/metrics/history")["records"][-1]
+    print("PASS thought transitions stream, replay the seed and preserve the answer reserve")
+
+
 def check_responses(model):
     base = dict(model=model, store=False, max_output_tokens=96)
     before = request("/status")["requests"]["chat"]
@@ -381,5 +412,6 @@ if __name__ == "__main__":
     settings = request("/status")["settings"]
     if "drop_reasoning_history" in settings and "qwen3.5" not in model.lower():
         check_reasoning_history(model, settings["drop_reasoning_history"])
+        check_thinking_transition(model)
     check_responses(model)
     check_messages(model)

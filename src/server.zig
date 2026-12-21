@@ -56,6 +56,7 @@ pub const Options = struct {
     /// Null fits up to eight streams to memory. CPU lookup stays serial.
     qwen4_max_batch: ?usize = null,
     max_thinking_tokens: ?u32 = null,
+    thinking_transition: []const u8 = "",
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
     tool_loop_threshold: u32 = 0,
@@ -125,6 +126,7 @@ pub const Options = struct {
         if (self.max_thinking_tokens) |n| {
             if (n == 0 or n > qwen4_server.max_context_tokens) return "--max-thinking-tokens must be between 1 and 1048576";
         }
+        _ = api_request.thinkingTransition(self.thinking_transition) catch return "--thinking-transition needs up to 512 bytes of text without '<' or NUL";
         if (self.tool_loop_threshold == 1) return "--tool-loop-threshold must be 0 (off) or at least 2";
         if ((self.keep_warm_seconds orelse 0) > 3600) return "--keep-warm must be between 0 and 3600 seconds";
         if (self.socket_timeout_seconds == 0 or self.socket_timeout_seconds > MAX_SOCKET_TIMEOUT_SECONDS) return "--socket-timeout-s must be between 1 and 3600 seconds";
@@ -223,8 +225,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         log.err("--qwen4-max-batch requires Qwen4", .{});
         return error.InvalidServerOptions;
     }
-    if (kind == .qwen35_9b and (options.max_thinking_tokens != null or options.sample_thinking or options.drop_reasoning_history or options.tool_loop_threshold != 0 or options.base_seed != null)) {
-        log.err("--max-thinking-tokens, --sample-thinking, --drop-reasoning-history, --tool-loop-threshold and --base-seed require Qwen4 or yev3", .{});
+    if (kind == .qwen35_9b and (options.max_thinking_tokens != null or options.thinking_transition.len != 0 or options.sample_thinking or options.drop_reasoning_history or options.tool_loop_threshold != 0 or options.base_seed != null)) {
+        log.err("--max-thinking-tokens, --thinking-transition, --sample-thinking, --drop-reasoning-history, --tool-loop-threshold and --base-seed require Qwen4 or yev3", .{});
         return error.InvalidServerOptions;
     }
     if (kind == .qwen35_9b and options.loop_log != null) {
@@ -264,6 +266,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .max_active_connections = options.max_active_connections,
         .batch_limit = options.qwen4_max_batch,
         .max_thinking_tokens = options.max_thinking_tokens,
+        .thinking_transition = options.thinking_transition,
         .sample_thinking = options.sample_thinking,
         .drop_reasoning_history = options.drop_reasoning_history,
         .tool_loop_threshold = options.tool_loop_threshold,

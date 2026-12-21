@@ -69,6 +69,7 @@ class Launcher(unittest.TestCase):
         self.assertIn("--max-total-tokens", help_text)
         self.assertIn("--no-dflash", help_text)
         self.assertIn("--max-thinking-tokens", help_text)
+        self.assertIn("--thinking-transition", help_text)
         self.assertIn("--sample-thinking", help_text)
         self.assertIn("--drop-reasoning-history", help_text)
         self.assertIn("--tool-loop-threshold", help_text)
@@ -227,6 +228,7 @@ class Launcher(unittest.TestCase):
         argv = shlex.split(cmd.split("dry-run command: ")[1])
         self.assertNotIn("--max-thinking-tokens", argv)
         self.assertIn("--max-thinking-tokens 12288", self.cli("serve", str(folder), "--dry-run", "--max-thinking-tokens", "12K"))
+        self.assertNotIn("--thinking-transition", argv)
         self.assertNotIn("--sample-thinking", argv)
         self.assertNotIn("--drop-reasoning-history", argv)
         self.assertNotIn("--tool-loop-threshold", argv)
@@ -259,6 +261,19 @@ class Launcher(unittest.TestCase):
         self.assertIn(str(self.snapshot("yev3")), self.cli("--dry-run", command=ROOT / "scripts/run-yev3"))
         (draft / "model.safetensors").write_bytes(bytes(16))
         self.assertIn("incomplete", self.cli("serve", "--model", "qwen4", *args, fails=True))
+
+    def test_thinking_transition(self):
+        phrase = "I'll act now."
+        for name in ("qwen4", "yev3"):
+            self.snapshot(name)
+            action = self.cli("serve", "--model", name, "--dry-run", "--thinking-transition", phrase)
+            flags = shlex.split(action.split("dry-run command: ")[1])
+            self.assertEqual(flags[flags.index("--thinking-transition") + 1], phrase)
+        err = self.cli("serve", "--model", "qwen35", "--dry-run", "--thinking-transition", phrase, fails=True)
+        self.assertIn("does not apply", err)
+        for text in (" ", "</think>", "<|im_end|>", "🐦" * 129):
+            err = self.cli("serve", "--model", "qwen4", "--dry-run", "--thinking-transition", text, fails=True)
+            self.assertIn("--thinking-transition", err)
 
     def test_base_seed(self):
         for name in ("qwen4", "yev3", "qwen35"):

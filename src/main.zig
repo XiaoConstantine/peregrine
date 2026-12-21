@@ -112,6 +112,8 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             out.options.qwen4_max_batch = try nextInt(usize, argv, &i, problem);
         } else if (cli.eq(argv[i], "--max-thinking-tokens")) {
             out.options.max_thinking_tokens = try nextInt(u32, argv, &i, problem);
+        } else if (cli.eq(argv[i], "--thinking-transition")) {
+            out.options.thinking_transition = try nextArg(argv, &i, problem);
         } else if (cli.eq(argv[i], "--sample-thinking")) {
             out.options.sample_thinking = true;
         } else if (cli.eq(argv[i], "--drop-reasoning-history")) {
@@ -226,6 +228,17 @@ test "serve follows the output cap unless a lower default is supplied" {
     try std.testing.expectError(error.Usage, parseServe(&(base ++ .{ "--default-new-tokens", "33", "--max-new-tokens", "32" })));
     try std.testing.expectError(error.Usage, parseServe(&(base ++ .{ "--default-new-tokens", "0" })));
     try std.testing.expectError(error.Usage, parseServe(&(base ++ .{ "--max-new-tokens", "0" })));
+}
+
+test "serve validates the optional thinking transition before startup" {
+    const base = [_][]const u8{ "peregrine", "serve", "/tmp/model" };
+    try std.testing.expectEqualStrings("", (try parseServe(&base)).options.thinking_transition);
+    const flag = base ++ .{"--thinking-transition"};
+    try std.testing.expectEqualStrings("Take action.", (try parseServe(&(flag ++ .{"Take action."}))).options.thinking_transition);
+    try std.testing.expectError(error.Usage, parseServe(&flag));
+    inline for (.{ " ", "</think>", "<|im_end|>", "a" ** 513 }) |bad| {
+        try std.testing.expectError(error.Usage, parseServe(&(flag ++ .{bad})));
+    }
 }
 
 test "serve resolves Qwen4 defaults by model and keeps explicit cache budgets" {

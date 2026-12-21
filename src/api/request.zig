@@ -29,6 +29,7 @@ pub const ChatParams = struct {
     stream_include_usage: bool,
     thinking_disabled: bool,
     max_thinking_tokens: ?u32 = null,
+    thinking_transition: []const u8 = "",
     repetition_guard: bool = true,
     tool_loop: ?ToolLoop = null,
     collapsed: []u8 = &.{},
@@ -54,6 +55,7 @@ pub const ChatParams = struct {
         if (self.response_options.tools) |t| gpa.free(t);
         if (self.tools) |t| gpa.free(t);
         if (self.cache_prefix_prompt) |prefix| gpa.free(prefix);
+        gpa.free(self.thinking_transition);
         gpa.free(self.collapsed);
         gpa.free(self.prompt);
         stop_sequences.free(gpa, self.stop);
@@ -91,10 +93,22 @@ pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tok
 
 pub const GenerationDefaults = struct {
     max_thinking_tokens: ?u32 = null,
+    thinking_transition: []const u8 = "",
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
     tool_loop_threshold: u32 = 0,
 };
+
+/// Qwen4's special tokens and tool markup all begin with '<'. A fixed
+/// paragraph break separates the transition from any partial model tag.
+pub fn thinkingTransition(text: []const u8) ![]const u8 {
+    if (text.len == 0) return "";
+    if (text.len > 512 or !std.unicode.utf8ValidateSlice(text) or
+        std.mem.indexOfAny(u8, text, "<\x00") != null) return error.InvalidThinkingTransition;
+    const trimmed = qwen4_chat.trim(text);
+    if (trimmed.len == 0) return error.InvalidThinkingTransition;
+    return trimmed;
+}
 
 const model_preset: Sampling = .{ .temperature = 1, .top_k = 20, .top_p = 0.95 };
 
@@ -110,6 +124,12 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
         else => return error.InvalidThinkingLimit,
     };
     if (max_thinking != null and template != .qwen4) return error.ThinkingLimitRequiresQwen4;
+    const transition = try thinkingTransition(switch (parsed.value.object.get("thinking_transition") orelse .null) {
+        .null => defaults.thinking_transition,
+        .string => |s| s,
+        else => return error.InvalidThinkingTransition,
+    });
+    if (transition.len != 0 and template != .qwen4) return error.ThinkingTransitionRequiresQwen4;
     const threshold: u32 = switch (parsed.value.object.get("tool_loop_threshold") orelse .null) {
         .null => defaults.tool_loop_threshold,
         .integer => |n| std.math.cast(u32, n) orelse return error.InvalidToolLoopThreshold,
@@ -170,6 +190,7 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
         .response_format_validation = rendered.response_format_validation,
         .stop = stop,
         .tools = tools,
+        .thinking_transition = try gpa.dupe(u8, transition),
     };
 }
 
@@ -847,6 +868,39 @@ test "server thinking sampling can be enabled for mu without changing ordinary c
         try std.testing.expectEqual(case.active, params.sampling.enabled());
         if (case.active) try std.testing.expectEqualDeep(Sampling{ .temperature = 1, .top_k = 20, .top_p = 0.95 }, params.sampling);
     }
+}
+
+test "Qwen4 thinking transition inherits, overrides and disables without changing the prompt" {
+    const a = std.testing.allocator;
+    const defaults = GenerationDefaults{ .thinking_transition = "Act now." };
+    const chat =
+        \\{"messages":[{"role":"user","content":"hello"}]
+    ;
+    inline for (.{ Endpoint.chat, Endpoint.responses, Endpoint.messages }, .{ chat, "{\"input\":\"hello\"", chat }) |ep, body| {
+        const off = try parseGeneration(a, body ++ "}", 64, 64, .qwen4, ep);
+        defer off.deinit(a);
+        try std.testing.expectEqualStrings("", off.thinking_transition);
+        inline for (.{
+            .{ "}", "Act now." },
+            .{ ",\"thinking_transition\":null}", "Act now." },
+            .{ ",\"thinking_transition\":\"\"}", "" },
+            .{ ",\"thinking_transition\":\"  行动。\\n\"}", "行动。" },
+        }) |example| {
+            const p = try parseGenerationWithDefaults(a, body ++ example[0], 64, 64, .qwen4, ep, defaults);
+            defer p.deinit(a);
+            try std.testing.expectEqualStrings(example[1], p.thinking_transition);
+            try std.testing.expectEqualStrings(off.prompt, p.prompt);
+            try std.testing.expectEqual(off.thinking_disabled, p.thinking_disabled);
+            try std.testing.expectEqual(off.max_thinking_tokens, p.max_thinking_tokens);
+        }
+        inline for (.{ "1", "true", "[]", "{}", "\" \"", "\"\\u0000\"", "\"\\u003c/think>\"", "\"<|im_start|>\"", "\"<tool_call>\"" }) |bad| {
+            try std.testing.expectError(error.InvalidThinkingTransition, parseGeneration(a, body ++ ",\"thinking_transition\":" ++ bad ++ "}", 64, 64, .qwen4, ep));
+        }
+        try std.testing.expectError(error.ThinkingTransitionRequiresQwen4, parseGeneration(a, body ++ ",\"thinking_transition\":\"Act.\"}", 64, 64, .qwen35, ep));
+    }
+    try std.testing.expectEqual(512, (try thinkingTransition("🦅" ** 128)).len);
+    try std.testing.expectError(error.InvalidThinkingTransition, thinkingTransition("🦅" ** 128 ++ "a"));
+    try std.testing.expectError(error.InvalidThinkingTransition, thinkingTransition("\xff"));
 }
 
 test "Qwen4 thinking limit is a per-request override on all generation APIs" {

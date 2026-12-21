@@ -312,6 +312,16 @@ fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
             .code = "unsupported_max_thinking_tokens",
             .message = "Use max_thinking_tokens with Qwen4 or yev3.",
         },
+        error.InvalidThinkingTransition => .{
+            .status = .bad_request,
+            .code = "invalid_thinking_transition",
+            .message = "Use up to 512 bytes of text without '<' or NUL for thinking_transition. Use an empty string to disable it.",
+        },
+        error.ThinkingTransitionRequiresQwen4 => .{
+            .status = .bad_request,
+            .code = "unsupported_thinking_transition",
+            .message = "Use thinking_transition with Qwen4 or yev3.",
+        },
         error.InvalidToolLoopThreshold => .{
             .status = .bad_request,
             .code = "invalid_tool_loop_threshold",

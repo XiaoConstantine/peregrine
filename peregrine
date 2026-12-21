@@ -74,6 +74,12 @@ def address(raw):
         raise argparse.ArgumentTypeError(f"expected an IP address or localhost, got {raw!r}")
 
 
+def thinking_transition(raw):
+    if len(raw.encode("utf-8")) > 512 or "<" in raw or "\0" in raw or (raw and not raw.strip()):
+        raise argparse.ArgumentTypeError("use up to 512 bytes of text without '<' or NUL")
+    return raw
+
+
 def preset(raw):
     for name in PRESETS:
         if raw in (name, setup.REPOS[name]) or (name == "qwen35" and raw == "qwen3.5"):
@@ -150,6 +156,8 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
                    help="RAM cache (Qwen4 auto, 1 disables it, Qwen3.5 24K)")
     g = serve.add_argument_group("Qwen4 and yev3")
     g.add_argument("--max-thinking-tokens", type=tokens, metavar="N", help="close Qwen4 thinking early to leave room for the answer (auto)")
+    g.add_argument("--thinking-transition", type=thinking_transition, metavar="TEXT",
+                   help="end capped or looping Qwen4 thoughts with this text (off)")
     g.add_argument("--sample-thinking", action="store_true", help="use the model sampling preset for thinking requests (off)")
     g.add_argument("--drop-reasoning-history", action="store_true", help="omit prior reasoning from agent prompts (off)")
     g.add_argument("--tool-loop-threshold", type=number(0, 2**32-1), metavar="N", help="keep two copies and sample after N identical tool turns (0 off, N >= 2)")
@@ -494,7 +502,7 @@ def serve_flags(name, args):
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
     batching = ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
-                "max_thinking_tokens", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
+                "max_thinking_tokens", "thinking_transition", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
                "prewarm_request_file", "prefix_state_file", "no_prefix_state")
     for key in batching if q35 else prewarm:

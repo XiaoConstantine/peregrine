@@ -61,6 +61,7 @@ pub const Options = struct {
     webui: bool = true,
     batch_limit: ?usize = null,
     max_thinking_tokens: ?u32 = null,
+    thinking_transition: []const u8 = "",
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
     tool_loop_threshold: u32 = 0,
@@ -578,6 +579,7 @@ fn serveRequest(req: *http.Server.Request, ctx: *Context, socket: std.posix.fd_t
     defer gpa.free(body);
     const defaults: api_request.GenerationDefaults = .{
         .max_thinking_tokens = ctx.options.max_thinking_tokens,
+        .thinking_transition = ctx.options.thinking_transition,
         .sample_thinking = ctx.options.sample_thinking,
         .drop_reasoning_history = ctx.options.drop_reasoning_history,
         .tool_loop_threshold = ctx.options.tool_loop_threshold,
@@ -760,7 +762,10 @@ const Output = struct {
     prompt: []const u32,
     detector: ?repetition.Detector,
     max_thinking_tokens: ?u32 = null,
-    thinking_window: ?struct { limit: usize, last: usize } = null,
+    thinking_transition: []const u8 = "",
+    context_room: usize = 0,
+    transition_tokens: u32 = 0,
+    thinking_window: ?struct { limit: usize, last: usize, reserved: bool } = null,
     block_start: usize = 0,
     hit: ?repetition.Hit = null,
     loop: ?repetition.Report = null,
@@ -799,8 +804,20 @@ const Output = struct {
         // speculative block becomes available at once.
         const id = generated[generated.len - 1];
         if (id >= self.tok.id_to_token.len) return error.InvalidTokenId;
+        const bytes = self.tok.id_to_token[id];
+        // A code point can span four byte tokens. At a reserved boundary,
+        // retire the job before starting one we might have to cut in half.
+        if (self.thinking_window) |window| {
+            if (window.reserved and self.consumed + 3 >= window.limit and
+                self.reader.state == .reasoning and self.calls.items.len == 0 and
+                !std.unicode.utf8ValidateSlice(bytes) and std.unicode.utf8ValidateSlice(self.pending.items))
+            {
+                self.hit = .{ .reason = .reasoning_budget, .at_token = self.consumed };
+                return;
+            }
+        }
         self.consumed += 1;
-        try self.pending.appendSlice(self.gpa, self.tok.id_to_token[id]);
+        try self.pending.appendSlice(self.gpa, bytes);
         const previous = self.reader.state;
         const d = stop_sequences.streamEmitDecision(self.pending.items, self.stop);
         self.stop_seen = d.stop_seen;
@@ -837,7 +854,8 @@ const Output = struct {
         const window = self.thinking_window orelse return;
         // A split character or client stop can straddle the limit. Wait
         // for that boundary without spending the last two slots on a retry.
-        if (self.consumed < window.limit or self.consumed > window.last or self.pending.items.len != 0) return;
+        if (self.consumed < window.limit or self.consumed > window.last) return;
+        if (self.pending.items.len != 0 and (!window.reserved or self.consumed < window.last)) return;
         if (reasoning and self.calls.items.len == 0) {
             self.hit = .{ .reason = .reasoning_budget, .at_token = self.consumed };
         }
@@ -876,22 +894,45 @@ const Output = struct {
 
     const Submit = fn (*batch.Request) anyerror!u32;
 
+    /// Reserve the entire paragraph inside the existing thought budget.
+    /// Leave at least one model token. Client stops take precedence.
+    fn transitionIds(self: *const Output, limit: usize) ![]const u32 {
+        if (self.thinking_transition.len == 0 or limit < 2) return &.{};
+        const text = try std.mem.concat(self.gpa, u8, &.{ "\n\n", self.thinking_transition, "</think>" });
+        defer self.gpa.free(text);
+        if (stop_sequences.apply(text, self.stop).stopped) return &.{};
+        const ids = try self.tok.encode(self.gpa, text[0 .. text.len - "</think>".len]);
+        if (ids.len < limit) return ids;
+        self.gpa.free(ids);
+        return &.{};
+    }
+
     fn consumeWith(self: *Output, job: *batch.Request, comptime submit: Submit) !api_response.Completion {
+        var transition: []const u32 = &.{};
+        defer self.gpa.free(transition);
         if (self.thinking) {
-            if (repetition.thinkingLimit(job.out.len, .{
+            const limit = repetition.thinkingLimit(job.out.len, .{
                 .max_tokens = self.max_thinking_tokens,
                 .tools = self.reader.tools,
                 .guard = self.detector != null,
-            })) |limit| self.thinking_window = .{ .limit = limit, .last = job.out.len - 2 };
+            });
+            if (limit != null or self.detector != null)
+                transition = try self.transitionIds(limit orelse job.out.len -| 2);
+            if (limit) |l| self.thinking_window = .{
+                .limit = l - transition.len,
+                .last = if (transition.len == 0) job.out.len - 2 else l,
+                .reserved = transition.len != 0,
+            };
         }
-        const n = try job.consume(self.sink());
+        _ = try job.consume(self.sink());
+        const n = self.consumed;
         // The worker consumes EOS without publishing it. A short first pass
         // still in reasoning can therefore end without ever hitting a guard.
         // Never override a client stop, or retry after a complete tool call.
         if (self.canCloseThought(job, n)) {
             self.loop = .{};
             const hit = self.hit orelse repetition.Hit{ .reason = .unclosed_thought, .at_token = n };
-            try self.closeThought(job, n, hit, submit);
+            try self.closeThought(job, n, hit, transition, submit);
         }
         if (self.hit) |stop| {
             if (self.loop == null) self.loop = .{};
@@ -942,32 +983,73 @@ const Output = struct {
         return if (tail.len == 0) ids[0..n] else ids;
     }
 
-    fn closeThought(self: *Output, job: *batch.Request, n: usize, hit: repetition.Hit, comptime submit: Submit) !void {
+    /// A generated BPE split need not be the split the template will encode.
+    /// Both thought markers are single special tokens, so only the text
+    /// between them needs re-rendering. Never change a client's stop or
+    /// consume answer space to accommodate a longer encoding.
+    fn transitionThought(self: *const Output, n: usize, transition: []const u32) !?[]u32 {
+        const suffix = try self.tok.decode(self.gpa, transition);
+        defer self.gpa.free(suffix);
+        const text = try std.mem.concat(self.gpa, u8, &.{
+            self.reasoning.items, self.reader.held.items, self.pending.items, suffix, "</think>",
+        });
+        defer self.gpa.free(text);
+        const tail = text[self.reasoning.items.len + self.reader.held.items.len ..];
+        if (stop_sequences.apply(tail, self.stop).stopped) return null;
+        var rendered: std.ArrayList(u8) = .empty;
+        defer rendered.deinit(self.gpa);
+        try qwen4_chat.appendThought(self.gpa, &rendered, text[0 .. text.len - "</think>".len]);
+        const ids = try self.tok.encode(self.gpa, rendered.items);
+        if (ids.len <= n + transition.len + self.context_room) return ids;
+        self.gpa.free(ids);
+        return null;
+    }
+
+    fn closeThought(self: *Output, job: *batch.Request, n: usize, hit: repetition.Hit, transition: []const u32, comptime submit: Submit) !void {
         // The reader may be behind an in-flight decode or a partially
         // consumed speculative round. consume stopped and retired that job.
         // Only consider accepted IDs, never the worker's lookahead.
-        // Only insert an actual special token, never a string of pieces.
-        job.out[n] = for (self.tok.special_tokens) |t| {
+        const last = if (self.thinking_window) |w| w.last else job.out.len - 2;
+        // An unexpected EOS may need an orphaned tool suffix removed.
+        // That repair has no relationship to a thinking limit or cycle.
+        const eligible = hit.reason == .reasoning_budget or hit.reason == .repetition;
+        const rendered = if (eligible and transition.len != 0 and n + transition.len <= last)
+            try self.transitionThought(n, transition)
+        else
+            null;
+        defer if (rendered) |ids| self.gpa.free(ids);
+        const thought = rendered orelse if (hit.reason == .unclosed_thought) self.retryThought(job.out[0..n]) else job.out[0..n];
+        const end = n + if (rendered != null) transition.len else 0;
+        if (rendered != null) @memcpy(job.out[n..end], transition);
+        job.out[end] = for (self.tok.special_tokens) |t| {
             if (std.mem.eql(u8, t.content, "</think>")) break t.id;
         } else return error.InvalidThinkingMarker;
-        const thought = if (hit.reason == .unclosed_thought) self.retryThought(job.out[0..n]) else job.out[0..n];
         self.hit = null;
         self.loop.?.closed_thinking = hit;
         self.thinking_window = null;
-        try emit(self, job.out[0 .. n + 1]);
+        // Feed synthetic IDs through the ordinary stream and accounting
+        // path. They cannot themselves trigger a second repetition.
+        if (rendered != null) {
+            const guarded = self.detector != null;
+            self.detector = null;
+            for (n..end) |i| try emit(self, job.out[0 .. i + 1]);
+            if (guarded) self.detector = .{};
+            self.transition_tokens = @intCast(end - n);
+        }
+        try emit(self, job.out[0 .. end + 1]);
         if (self.stop_seen) return;
         self.block_start = 0;
         if (self.detector) |*guard| guard.* = .{};
-        const ids = try std.mem.concat(self.gpa, u32, &.{ job.ids, thought, job.out[n .. n + 1] });
+        const ids = try std.mem.concat(self.gpa, u32, &.{ job.ids, thought, job.out[end .. end + 1] });
         defer self.gpa.free(ids);
-        if (job.sampler) |sampler| sampler.reset(job.ids, job.out[0 .. n + 1]);
+        if (job.sampler) |sampler| sampler.reset(job.ids, job.out[0 .. end + 1]);
         var rest: batch.Request = .{
             .engine = job.engine,
             .socket = job.socket,
             .ids = ids,
             .original_prompt_len = job.ids.len,
             .sampler = job.sampler,
-            .out = job.out[n + 1 ..],
+            .out = job.out[end + 1 ..],
             .stop_tokens = job.stop_tokens,
         };
         _ = try submit(&rest);
@@ -1019,6 +1101,7 @@ const Output = struct {
             .stopped_in_reasoning = self.hit != null and self.reader.state == .reasoning,
             .cached_tokens = self.cached,
             .cache_write_tokens = self.cache_write_tokens,
+            .thinking_transition_tokens = if (self.thinking_transition.len != 0) self.transition_tokens else null,
             .reasoning_tokens = if (self.thinking) api_response.reasoningTokens(self.tok, generated, if (self.reader.tools) .qwen4_tools else .qwen4) else 0,
         };
     }
@@ -1115,6 +1198,8 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
         .thinking = thinking,
         .prompt = ids,
         .max_thinking_tokens = params.max_thinking_tokens,
+        .thinking_transition = params.thinking_transition,
+        .context_room = ctx.options.max_total_tokens - input_tokens - max_new,
         .detector = if (params.repetition_guard) .{} else null,
         .tool_loop = params.tool_loop,
         .collapsed_tokens = collapsed_tokens,
@@ -1646,6 +1731,245 @@ fn replayWireWith(out: *Output, job: *batch.Request, streaming: bool, comptime s
         .reasoning_content = if (out.thinking) out.reasoning.items else null,
         .tool_calls = out.calls.items,
     }) };
+}
+
+// A byte vocabulary with one merge. Exercises the real tokenizer and
+// reader without a model, including partial UTF-8 and noncanonical IDs.
+fn transitionTokenizer() !Tokenizer {
+    var t: Tokenizer = .{
+        .arena = .init(std.testing.allocator),
+        .byte_ids = undefined,
+        .id_to_token = undefined,
+        .special_tokens = undefined,
+        .special_start = [_]bool{false} ** 256,
+        .vocab = .empty,
+        .merges = .empty,
+        .eos_id = 259,
+        .nfc = false,
+    };
+    errdefer t.deinit();
+    const a = t.arena.allocator();
+    const bytes = try a.alloc(u8, 256);
+    t.id_to_token = try a.alloc([]const u8, 261);
+    for (bytes, 0..) |*b, i| {
+        b.* = @intCast(i);
+        t.byte_ids[i] = b.*;
+        t.id_to_token[i] = bytes[i..][0..1];
+    }
+    t.special_tokens = try a.alloc(@TypeOf(t.special_tokens[0]), 4);
+    t.special_start['<'] = true;
+    for ([_][]const u8{ "</think>", "<think>", "<|im_start|>", "<|im_end|>" }, 256..) |s, id| {
+        t.id_to_token[id] = s;
+        t.special_tokens[id - 256] = .{ .content = s, .id = @intCast(id) };
+    }
+    t.id_to_token[260] = "go";
+    try t.vocab.put(a, "go", 260);
+    return t;
+}
+
+test "Qwen4 thinking transition rewinds sampled lookahead, counts and streams the whole phrase once" {
+    const a = std.testing.allocator;
+    const engine = try a.create(batch.Engine);
+    defer a.destroy(engine);
+    engine.* = batch.Engine.init(std.testing.io, a, undefined, undefined, undefined, 0, 1);
+    var tok = try transitionTokenizer();
+    defer tok.deinit();
+    const Worker = struct {
+        fn answer(rest: *batch.Request) !u32 {
+            try std.testing.expectEqual(2, rest.original_prompt_len.?);
+            // The speculative worker generated g and o separately. The
+            // continuation must read the single merged ID used in history.
+            try std.testing.expectEqualSlices(u32, &.{ 'P', 257, 260, '\n', '\n', 'A', 256 }, rest.ids);
+            try std.testing.expectEqual(10, rest.out.len);
+            const s = rest.sampler.?;
+            var rng = std.Random.SplitMix64.init(53);
+            for (0..6) |_| _ = rng.next();
+            try std.testing.expectEqual(rng, s.rng);
+            try std.testing.expectEqual(0, s.counts['?']);
+            try std.testing.expectEqual(2, s.counts['\n']);
+            try std.testing.expectEqual(1, s.counts['A']);
+            try std.testing.expectEqual(1, s.counts[256]);
+            _ = try immediateEos(rest);
+            var logits = [_]u16{0} ** 261;
+            logits['Y'] = 0x4100;
+            logits['Z'] = 0x4100;
+            rest.out[0] = s.next(&logits);
+            rest.produced = 1;
+            return 0;
+        }
+    };
+    var first_answer: ?u32 = null;
+    for ([_]bool{ false, true }) |stream| {
+        var ids = [_]u32{'?'} ** 16;
+        ids[0..2].* = .{ 'g', 'o' };
+        var job = replayJob(engine, &.{ 'P', 257 }, &ids, if (stream) ids.len else 2);
+        var s = try Sampler.init(a, std.testing.io, .{ .seed = 53, .temperature = 1, .top_k = 2, .frequency_penalty = 0.5 }, tok.id_to_token.len, job.ids);
+        defer s.deinit(a);
+        s.reset(job.ids, ids[0..job.produced]);
+        job.sampler = &s;
+        var out = replayOutput(&tok, &job, .responses);
+        defer out.deinit();
+        out.detector = null;
+        out.thinking_transition = "A";
+        out.max_thinking_tokens = 5;
+        const reply = try replayWireWith(&out, &job, stream, Worker.answer);
+        defer a.free(reply.bytes);
+        const c = reply.result;
+        try std.testing.expectEqual(53, c.sample_seed.?);
+        try std.testing.expectEqual(3, c.thinking_transition_tokens.?);
+        try std.testing.expectEqual(5, c.reasoning_tokens);
+        try std.testing.expectEqual(7, c.completion_tokens);
+        try std.testing.expectEqual(.reasoning_budget, c.loop.?.closed_thinking.?.reason);
+        try std.testing.expectEqual(2, c.loop.?.closed_thinking.?.at_token);
+        try std.testing.expectEqualStrings("go\n\nA", out.reasoning.items);
+        if (first_answer) |id| try std.testing.expectEqual(id, ids[6]);
+        first_answer = ids[6];
+        if (stream) {
+            try std.testing.expectEqual(5, std.mem.count(u8, reply.bytes, "event: response.reasoning_summary_text.delta\n"));
+            try std.testing.expectEqual(1, std.mem.count(u8, reply.bytes, "\"delta\":\"A\""));
+        }
+        for ([_][]const u8{ "summary_text", "reasoning_text" }) |kind| {
+            const want = try std.fmt.allocPrint(a, "\"type\":\"{s}\",\"text\":\"go\\n\\nA\"", .{kind});
+            defer a.free(want);
+            try std.testing.expect(std.mem.indexOf(u8, reply.bytes, want) != null);
+        }
+    }
+}
+
+test "Qwen4 thinking transition covers cycles, preserves the answer reserve and respects stops and EOS" {
+    const a = std.testing.allocator;
+    const engine = try a.create(batch.Engine);
+    defer a.destroy(engine);
+    engine.* = batch.Engine.init(std.testing.io, a, undefined, undefined, undefined, 0, 1);
+    var tok = try transitionTokenizer();
+    defer tok.deinit();
+    const Worker = struct {
+        fn answer(rest: *batch.Request) !u32 {
+            _ = try immediateEos(rest);
+            rest.out[0] = 'y';
+            rest.produced = 1;
+            return 0;
+        }
+    };
+    const Case = struct {
+        first: []const u32 = &.{},
+        n: usize = 512,
+        limit: ?u32 = null,
+        guard: bool = true,
+        stop: []const []const u8 = &.{},
+        reason: ?repetition.Reason,
+        inserted: usize,
+        reasoning: usize,
+    };
+    for ([_]Case{
+        .{ .reason = .repetition, .inserted = 3, .reasoning = 259 },
+        .{ .n = 2, .reason = .unclosed_thought, .inserted = 0, .reasoning = 2 },
+        .{ .first = &.{ 'x', 256, 'y' }, .n = 3, .reason = null, .inserted = 0, .reasoning = 1 },
+        .{ .limit = 3, .reason = .reasoning_budget, .inserted = 0, .reasoning = 3 },
+        .{ .limit = 8, .stop = &.{"go"}, .reason = .reasoning_budget, .inserted = 0, .reasoning = 8 },
+        .{ .limit = 8, .first = &.{ 'x', 'x', 'x', 'x', 0xf0, 0x9f, 0xa6, 0x85 }, .reason = .reasoning_budget, .inserted = 3, .reasoning = 7 },
+        .{ .limit = 8, .first = &.{ 'x', 'x', 'x', 'x', 'x', 'g', 'o' }, .reason = .reasoning_budget, .inserted = 3, .reasoning = 8 },
+        .{ .limit = 8, .first = &.{ 'x', 'S', 'T' }, .stop = &.{"ST"}, .reason = null, .inserted = 0, .reasoning = 3 },
+        .{ .limit = 8, .first = &.{ 'x', 'x', 'x', 'x', 'S', 'T', 'O', 'P' }, .stop = &.{"STOP"}, .reason = null, .inserted = 0, .reasoning = 8 },
+        .{ .limit = 8, .first = &.{ 'x', 'x', 'x', 'x', 'S', 'n' }, .stop = &.{"STOP"}, .reason = .reasoning_budget, .inserted = 0, .reasoning = 6 },
+        .{ .limit = 8, .first = &.{ 'x', 'x', 'x', 'x', 258 }, .reason = .reasoning_budget, .inserted = 0, .reasoning = 5 },
+        .{ .n = 512, .guard = false, .reason = null, .inserted = 0, .reasoning = 512 },
+    }) |t| {
+        var ids = [_]u32{'x'} ** 512;
+        @memcpy(ids[0..t.first.len], t.first);
+        var job = replayJob(engine, &.{257}, &ids, t.n);
+        var out = replayOutput(&tok, &job, .responses);
+        defer out.deinit();
+        out.thinking_transition = "go";
+        out.max_thinking_tokens = t.limit;
+        out.stop = t.stop;
+        if (!t.guard) out.detector = null;
+        const c = try out.consumeWith(&job, Worker.answer);
+        try std.testing.expectEqual(t.reason, if (c.loop) |l| l.closed_thinking.?.reason else null);
+        try std.testing.expectEqual(t.inserted, c.thinking_transition_tokens.?);
+        try std.testing.expectEqual(t.reasoning, c.reasoning_tokens);
+        try std.testing.expectEqual(t.inserted != 0, std.mem.endsWith(u8, out.reasoning.items, "\n\ngo"));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(out.reasoning.items));
+        if (t.reason != null) try std.testing.expectEqualStrings("y", c.text);
+    }
+}
+
+test "Qwen4 thinking transition matches the replayed Responses prompt token for token" {
+    const a = std.testing.allocator;
+    const engine = try a.create(batch.Engine);
+    defer a.destroy(engine);
+    engine.* = batch.Engine.init(std.testing.io, a, undefined, undefined, undefined, 0, 1);
+    var tok = if (std.testing.environ.getPosix("PEREGRINE_QWEN4_DIR")) |dir|
+        try Tokenizer.load(a, std.testing.io, dir)
+    else
+        try transitionTokenizer();
+    defer tok.deinit();
+    const user = .{ .role = "user", .content = " Hello" ** 2100 };
+    const effort = .{ .effort = "xhigh" };
+    const body = try std.json.Stringify.valueAlloc(a, .{ .input = .{user}, .reasoning = effort, .thinking_transition = "Act. 走。" }, .{});
+    defer a.free(body);
+    const params = try api_request.parseGeneration(a, body, 256, 256, .qwen4, .responses);
+    defer params.deinit(a);
+    const prompt = try tok.encode(a, params.prompt);
+    defer a.free(prompt);
+    try std.testing.expect(prompt.len > 2048);
+    // Leading space is trimmed, a quoted marker escaped, and the reader
+    // still holds a partial closing tag at the intervention boundary.
+    const prelude = "  go <|im_start|>🦅 after</thi";
+    const thought = try tok.encode(a, prelude);
+    defer a.free(thought);
+    const suffix = try tok.encode(a, "\n\nAct. 走。");
+    defer a.free(suffix);
+    const Worker = struct {
+        var seen: []u32 = undefined;
+        var reply_id: u32 = undefined;
+        fn answer(rest: *batch.Request) !u32 {
+            _ = try immediateEos(rest);
+            seen = try std.testing.allocator.dupe(u32, rest.ids);
+            rest.out[0] = reply_id;
+            rest.produced = 1;
+            return 0;
+        }
+    };
+    Worker.reply_id = tok.byte_ids['Y'];
+    var ids = [_]u32{0} ** 256;
+    @memcpy(ids[0..thought.len], thought);
+    var job = replayJob(engine, prompt, &ids, thought.len);
+    var out = replayOutput(&tok, &job, .responses);
+    defer out.deinit();
+    out.context_room = 32;
+    out.thinking_transition = params.thinking_transition;
+    out.max_thinking_tokens = @intCast(thought.len + suffix.len);
+    const reply = try replayWireWith(&out, &job, false, Worker.answer);
+    defer a.free(reply.bytes);
+    defer a.free(Worker.seen);
+    try std.testing.expectEqualStrings(prelude ++ "\n\nAct. 走。", out.reasoning.items);
+    try std.testing.expectEqual(suffix.len, reply.result.thinking_transition_tokens.?);
+    try std.testing.expectEqual(thought.len + suffix.len, reply.result.reasoning_tokens);
+    const json = try std.json.parseFromSlice(std.json.Value, a, reply.bytes, .{});
+    defer json.deinit();
+    const items = json.value.object.get("output").?.array.items;
+    try std.testing.expectEqual(2, items.len);
+    for ([_]bool{ false, true }) |drop| {
+        const next = try std.json.Stringify.valueAlloc(a, .{
+            .input = .{ user, items[0], items[1], .{ .role = "user", .content = "Next" } },
+            .reasoning = effort,
+            .drop_reasoning_history = drop,
+        }, .{});
+        defer a.free(next);
+        const follow = try api_request.parseGeneration(a, next, 256, 256, .qwen4, .responses);
+        defer follow.deinit(a);
+        const continued = try tok.encode(a, follow.prompt);
+        defer a.free(continued);
+        try std.testing.expectEqualSlices(u32, prompt, continued[0..prompt.len]);
+        try std.testing.expectEqual(@as(usize, @intFromBool(!drop)), std.mem.count(u8, follow.prompt, "Act. 走。"));
+        if (!drop) {
+            try std.testing.expectEqualSlices(u32, Worker.seen, continued[0..Worker.seen.len]);
+            try std.testing.expect(std.mem.indexOf(u8, follow.prompt, "<think>go <\\|im_start|>") != null);
+        } else {
+            try std.testing.expect(std.mem.startsWith(u8, follow.prompt[params.prompt.len..], "</think>Y"));
+        }
+    }
 }
 
 test "Qwen4 thinking limit gives a long tool argument the remaining output budget" {

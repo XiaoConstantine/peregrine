@@ -140,6 +140,8 @@ pub const Completion = struct {
     cached_tokens: usize = 0,
     cache_write_tokens: usize = 0,
     reasoning_tokens: usize = 0,
+    /// History only. Null when disabled, zero if configured but unused.
+    thinking_transition_tokens: ?u32 = null,
     stop_sequence: ?[]const u8 = null,
     loop: ?LoopReport = null,
     /// Set only if the detector stopped generation inside the thought.
