@@ -31,6 +31,7 @@ const systemone = @import("../systemone.zig");
 const DecisionCache = @import("decision_cache.zig");
 
 const batch = @import("qwen4_batch.zig");
+const CachePlan = @import("qwen4_cache_plan.zig");
 const Status = @import("status.zig");
 const dashboard = @import("dashboard.zig");
 const metrics_mod = @import("metrics.zig");
@@ -138,56 +139,10 @@ const Context = struct {
     }
 };
 
-// The worst case is a cache full of single-step entries: every 2,048
-// tokens incur the fixed recurrent state as well as KV and the ID key.
-// Round up for allocator pages and entry metadata.
 const snapshot_step = qwen4.snapshot_step;
-const step_bytes = batch.cache_fixed + snapshot_step * batch.cache_per_token;
 
 fn ceilMiB(bytes: u64) u64 {
     return std.mem.alignForward(u64, bytes, 1 << 20) >> 20;
-}
-
-fn cacheBudget(available: u64, requested: ?usize, context: usize) !usize {
-    const blocks = available / step_bytes;
-    if (requested) |n| {
-        if (n > blocks * snapshot_step and n >= snapshot_step) return error.PrefixCacheTooLarge;
-        return n;
-    }
-    if (context <= snapshot_step + 1) return 0;
-    if (blocks == 0) return error.PrefixCacheTooLarge;
-    // Give the automatic cache half the spare bytes. Plan for four
-    // private tails plus a shared header and enforce the actual cost on
-    // insertion. Never advertise more than an explicit override can use.
-    const entries = batch.protected_sessions + 1;
-    if (blocks / 2 < entries) return @max(1, blocks / 2) * snapshot_step;
-    const rows = (available / 2 - entries * batch.cache_fixed) / (snapshot_step * batch.cache_per_token);
-    return @min(blocks, rows) * snapshot_step;
-}
-
-const CacheReservation = struct {
-    tokens: usize,
-    bytes: u64,
-
-    fn init(spare: u64, requested: ?usize, context: usize) !CacheReservation {
-        const budget = try cacheBudget(spare, requested, context);
-        const worst = budget / snapshot_step * step_bytes;
-        const bytes = if (requested != null) worst else @min(worst, @max(step_bytes, spare / 2));
-        return .{ .tokens = budget, .bytes = bytes };
-    }
-};
-
-test "reserve the target cache before any speculative allocations" {
-    const context = 131072;
-    const disabled = try CacheReservation.init(0, 1, context);
-    try std.testing.expectEqual(@as(u64, 0), disabled.bytes);
-    const minimum = try CacheReservation.init(step_bytes, null, context);
-    try std.testing.expectEqual(step_bytes, minimum.bytes);
-    const automatic = try CacheReservation.init(40 * step_bytes, null, context);
-    try std.testing.expectEqual(20 * step_bytes, automatic.bytes);
-    const explicit = try CacheReservation.init(40 * step_bytes, 40 * snapshot_step, context);
-    try std.testing.expectEqual(40 * step_bytes, explicit.bytes);
-    try std.testing.expectError(error.PrefixCacheTooLarge, CacheReservation.init(40 * step_bytes - 1, 40 * snapshot_step, context));
 }
 
 // With GPU lookup, shrink only the implicit batch. An explicit width
@@ -200,7 +155,7 @@ fn fitBatch(options: Options, gpu_lookup: bool, working: u64, resident: u64) usi
     while (width > 1) : (width -= 1) {
         const bytes = resident + options.batchBytes(width);
         if (bytes > working) continue;
-        _ = cacheBudget(working - bytes, options.prefix_cache_tokens, options.max_total_tokens) catch continue;
+        _ = CachePlan.init(working - bytes, options.prefix_cache_tokens, options.max_total_tokens) catch continue;
         break;
     }
     return width;
@@ -238,16 +193,48 @@ test "wide Qwen4 batches require short contexts and enough connections" {
     try std.testing.expectEqual(1, fitBatch(opt, false, working, resident));
 }
 
-test "Qwen4 sizes even the shortest cache entries and checks overrides before multiplication" {
-    const room = 8 * step_bytes;
-    try std.testing.expectEqual(4 * snapshot_step, try cacheBudget(room, null, 65536));
-    try std.testing.expectEqual(8 * snapshot_step, try cacheBudget(room, 8 * snapshot_step, 65536));
-    try std.testing.expectEqual(1, try cacheBudget(0, 1, 65536));
-    try std.testing.expectEqual(0, try cacheBudget(0, null, snapshot_step + 1));
-    try std.testing.expectEqual(snapshot_step, try cacheBudget(step_bytes, null, snapshot_step + 2));
-    try std.testing.expectError(error.PrefixCacheTooLarge, cacheBudget(step_bytes - 1, null, 65536));
-    try std.testing.expectError(error.PrefixCacheTooLarge, cacheBudget(room - 1, 8 * snapshot_step, 65536));
-    try std.testing.expectError(error.PrefixCacheTooLarge, cacheBudget(room, std.math.maxInt(usize), 65536));
+test "Qwen4 cache keeps the admitted width and pre-draft floor across working sets" {
+    // Metal working set in GiB, context in units of 1,024 tokens, stream
+    // limit and initial cache size. The 24 GiB case uses CPU lookup.
+    const profiles = [_]struct { u64, usize, usize, usize }{
+        .{ 24, 128, 1, 45_056 },
+        .{ 32, 64, 1, 6_144 },
+        .{ 36, 256, 1, 8_192 },
+        .{ 40, 64, 7, 2_048 },
+        .{ 40, 128, 3, 34_816 },
+        .{ 48, 128, 6, 30_720 },
+        .{ 48, 256, 3, 40_960 },
+        .{ 56, 512, 2, 106_496 },
+        .{ 64, 256, 6, 43_008 },
+        .{ 64, 1024, 1, 272_384 },
+    };
+    for (profiles) |profile| {
+        const gib, const context_k, const streams, const floor = profile;
+        const working = gib << 30;
+        const gpu = gib != 24;
+        const resident: u64 = if (gpu) 31_261_493_364 else 19_455_206_528;
+        const opt: Options = .{
+            .max_total_tokens = context_k * 1024,
+            .default_new_tokens = 4096,
+            .max_new_tokens = 4096,
+            .max_active_connections = 32,
+            .socket_timeout_seconds = 30,
+        };
+        const width = fitBatch(opt, gpu, working, resident);
+        try std.testing.expectEqual(streams, width);
+        const spare = working - resident - opt.batchBytes(width);
+        const base = try CachePlan.init(spare, null, opt.max_total_tokens);
+        try std.testing.expectEqual(floor, base.tokens);
+        // Cover a missing draft as well as a draft using up all slack.
+        for ([_]u64{ 0, base.remaining / 2, base.remaining }) |draft_bytes| {
+            var plan = base;
+            try plan.finish(draft_bytes, gpu, false);
+            try std.testing.expect(plan.tokens >= floor and plan.bytes >= base.bytes);
+            try std.testing.expect(CachePlan.cost(plan.tokens, 1) <= plan.bytes);
+            const answers: u64 = if (plan.answers) DecisionCache.bytes else 0;
+            try std.testing.expectEqual(spare, draft_bytes + answers + plan.state_bytes + plan.bytes + plan.remaining);
+        }
+    }
 }
 
 /// Pay Metal's first-use cost before Ready. Keep this outside the request
@@ -322,15 +309,13 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         return error.ContextTooLarge;
     }
     const spare = working - required;
-    const cache = CacheReservation.init(spare, options.prefix_cache_tokens, options.max_total_tokens) catch |err| {
+    var cache = CachePlan.init(spare, options.prefix_cache_tokens, options.max_total_tokens) catch |err| {
         log.err("Qwen4 has {d} MiB free after reserving weights, batch state and scratch. Set --prefix-cache-tokens to at most {d} (1 disables caching), or reduce --qwen4-max-batch or --max-total-tokens.", .{
-            spare >> 20, @max(1, spare / step_bytes * snapshot_step),
+            spare >> 20, @max(1, spare / CachePlan.step_bytes * snapshot_step),
         });
         return err;
     };
-    const budget = cache.tokens;
-    const byte_limit = cache.bytes;
-    const available = spare - byte_limit;
+    const available = cache.remaining;
     const format = try decisionFormat(gpa, io, model_dir);
     const use_draft = !options.no_dflash and (format == .plain or options.dflash_dir != null);
     const spec = if (use_draft) try draft.load(
@@ -367,16 +352,16 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
             }
         }
     }
+    try cache.finish(model.speculative_bytes, model.segmentLimit(17) != 0, options.usesDisk());
     required += model.speculative_bytes;
-    const remaining = available - model.speculative_bytes;
     log.info("Qwen4 prefix cache: {d} tokens, up to {d} MiB. Reserved {d} of {d} MiB for inference.", .{
-        budget, ceilMiB(byte_limit), ceilMiB(required), working >> 20,
+        cache.tokens, ceilMiB(cache.bytes), ceilMiB(required), working >> 20,
     });
     var ctx: Context = .{
         .io = io,
         .metrics = metrics_mod.MetricsState.init(io),
         .gpa = std.heap.smp_allocator,
-        .engine = batch.Engine.init(io, std.heap.smp_allocator, &device, &queue, &model, budget, batch_limit),
+        .engine = batch.Engine.init(io, std.heap.smp_allocator, &device, &queue, &model, cache.tokens, batch_limit),
         .tok = &tok,
         .specials = specials,
         .label_ids = try labelIds(gpa, &tok),
@@ -389,15 +374,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .yev => |t| log.info("/v1/systemone uses the yev prompt (calibration.json): temperatures choice {d:.4}, noul {d:.4}, score {d:.4}", .{ t.get(.choice), t.get(.noul), t.get(.score) }),
     }
 
-    // A disabled prefix cache also disables cross-request decision reuse.
-    // Charge against unreserved memory only. Never displace a KV snapshot.
-    if (budget >= snapshot_step and remaining >= DecisionCache.bytes) {
-        ctx.decisions = DecisionCache.init(ctx.gpa) catch .{};
-        const reserved = ctx.engine.reserveDecisionStates(remaining - DecisionCache.bytes, if (options.usesDisk()) 0 else options.max_total_tokens);
-        if (reserved != 0) log.info("System One state cache: up to {d} MiB in spare memory", .{ceilMiB(reserved)});
-    }
+    if (cache.answers) ctx.decisions = DecisionCache.init(ctx.gpa) catch .{};
     defer ctx.decisions.deinit(ctx.gpa);
-    ctx.engine.cache.byte_limit = byte_limit;
+    if (cache.state_bytes != 0) log.info("System One state cache: up to {d} MiB in spare memory", .{ceilMiB(cache.state_bytes)});
+    ctx.engine.cache.byte_limit = cache.bytes;
+    ctx.engine.decision_states.limit = cache.decisions.headers;
+    ctx.engine.decision_states.document.limit = cache.decisions.document;
     ctx.engine.spec = spec;
     if (speculative) |*group| ctx.engine.spec_batch = group;
     if (idle) |*set| {
@@ -464,7 +446,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         .draft = if (spec != null) "DFlash2" else "off",
         .dflash_streams = if (speculative != null) batch_limit else @intFromBool(spec != null),
         .systemone = if (calibrated) "yev" else "plain",
-        .prefix_cache_tokens = if (budget >= snapshot_step) budget else 0,
+        .prefix_cache_tokens = ctx.engine.snapshot().cache.max_cache_tokens,
         .prefix_cache_disk_bytes = if (disk != null) options.prefix_cache_disk_bytes else 0,
         .metal_bytes_at_start = device.memory.current,
         .metal_budget_bytes = working,

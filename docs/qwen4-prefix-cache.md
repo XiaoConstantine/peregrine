@@ -35,18 +35,22 @@ costs 41.25 MiB of KV and packed block keys, plus 8 KiB of IDs. Charge
 the recurrent state once per snapshot, rounded up for allocator pages
 and metadata.
 
-The automatic cache uses at most half the spare bytes, with a minimum
-of one block when the context permits reuse. Size the token budget for
-four private tails and one shared header. Use the worst case for very
-small budgets and cap the token count at what could fit as single-block
-entries in all spare memory. Check the actual bytes at each insertion.
-This keeps many small entries within the same memory limit as a few
-long ones. An explicit budget can use all spare memory and must fit
-even if every block is a separate snapshot.
+The server normally sets aside half the spare bytes for the automatic
+cache when choosing the batch width. It then reserves space for
+[DFlash2](qwen4-speculation.md), including the verifier and draft
+scratch, and for the System One caches.
 
-[DFlash2](qwen4-speculation.md) can use only the remaining memory after
-these reservations. Switching it off leaves the context, batch limit and
-prefix cache budget unchanged.
+If the cache cannot cover a full prompt, it can grow into the remaining
+space after leaving one recurrent copy free. Check
+`settings.prefix_cache_tokens` in `/status` for the token budget across
+all snapshots. Several short snapshots can reach the byte limit sooner
+because each needs its own recurrent state. The worker checks both
+limits before copying, including any staged header and retained sessions.
+
+An explicit `--prefix-cache-tokens` must fit even if every 2,048 tokens
+form a separate snapshot. Setting it to the automatic ceiling can
+therefore reduce the automatic batch width or fail with a fixed width.
+Leave it unset for automatic sizing.
 
 See [long-context measurements](qwen4-long-context.md) for the Studio's
 batch and cache budgets. The replay below used the previous 65,536-token
@@ -74,10 +78,10 @@ allocations with one cached prompt.
    beyond the matched header, whichever is larger. If the header and
    a longer snapshot cannot fit together, replace the header on growth.
 3. Replace the previous private snapshot on growth. Protect up to three
-   peers used in the previous three turns and reclaim older entries in
-   least-recently-used order. A reasoning recovery counts as part of
-   the original turn. Repeated hits on one header therefore cannot
-   protect an idle conversation indefinitely.
+   peers used in the previous three turns, counting their tokens and
+   bytes. Reclaim older entries in least-recently-used order. A reasoning
+   recovery counts as part of the original turn. Repeated hits on one
+   header therefore cannot protect an idle conversation indefinitely.
    On a miss, leave at least the oldest entry eligible for eviction so
    a full cache can admit new work.
 4. For long system messages and tool definitions, consider a second

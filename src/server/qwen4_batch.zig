@@ -11,6 +11,7 @@ const inventory = @import("../model/qwen4/inventory.zig");
 const qwen4 = @import("../model/qwen4/model.zig");
 const Sampler = @import("../model/qwen4/sampling.zig").Sampler;
 const Disk = @import("qwen4_disk.zig");
+const CachePlan = @import("qwen4_cache_plan.zig");
 const Spec = @import("../model/qwen4/spec.zig").Spec;
 const multi = @import("../model/qwen4/spec_batch.zig");
 const stop_sequences = @import("../stop_sequences.zig");
@@ -25,12 +26,6 @@ pub const Sink = struct {
     emit: *const fn (context: *anyopaque, generated: []const u32) anyerror!void,
     stopped: *const fn (context: *anyopaque) bool,
 };
-
-/// Charge recurrent state once per snapshot. Allow for allocation
-/// granularity and the key's metadata, including for the smallest entries.
-pub const cache_fixed = std.mem.alignForward(u64, qwen4.State.snapshotBytes(0) + 128, 64 << 10);
-pub const cache_per_token = qwen4.State.snapshot_per_token + @sizeOf(u32);
-pub const protected_sessions = 4;
 
 /// Snapshots of recent prompts at prefill boundaries, keyed by the tokens
 /// before them, least recently used first; up to `budget` snapshot tokens
@@ -92,7 +87,7 @@ const PrefixCache = struct {
     /// into free space and displace stale entries in LRU order.
     fn plan(self: *PrefixCache, ids: []const u32, cached: usize) Plan {
         const step = qwen4.snapshot_step;
-        const sessions = protected_sessions;
+        const sessions = CachePlan.protected_sessions;
         // Count original turns only. A hit refreshes its protection even
         // when the prompt hasn't crossed the next snapshot boundary.
         self.turn += 1;
@@ -105,16 +100,23 @@ const PrefixCache = struct {
         const system = systemBoundary(ids);
         // Replace even a shared header if the budget cannot hold both
         // the header and a snapshot at the very next boundary.
-        const replace = cached != 0 and (cached != system or self.budget - cached < cached + step);
+        const replace = cached != 0 and (cached != system or self.budget - cached < cached + step or
+            CachePlan.cost(2 * cached + step, 2) > self.byte_limit);
         // LRU rank alone never changes on repeated hits to the same
         // header. Only protect peers used in the previous three turns.
         // On a miss always leave the oldest entry available for eviction.
         const end = entries.len - @intFromBool(replace);
         const keep = @min(sessions - 1, entries.len -| 1);
         var room = self.budget;
+        var bytes = self.byte_limit;
         for (entries[end - keep .. end]) |e| {
-            if (self.turn - e.last_used < sessions) room -= e.ids.len;
+            if (self.turn - e.last_used >= sessions) continue;
+            room -= e.ids.len;
+            bytes -= CachePlan.cost(e.ids.len, 1);
         }
+        // A cache sized for one long tail can reach the byte limit first
+        // when several short sessions each need their own recurrent state.
+        room = @min(room, (bytes -| CachePlan.fixed) / CachePlan.per_token);
         // A first private snapshot normally gets a quarter. A matched
         // header already that long needs one more block to make progress.
         const share = @max(cached + step, self.budget / sessions);
@@ -125,7 +127,8 @@ const PrefixCache = struct {
         // fit four private tails of this size. On a hit we have the header
         // or have already passed it.
         const shared = if (cached == 0 and system < tail and system + tail <= room and
-            system + sessions * tail <= self.budget) system else 0;
+            system + sessions * tail <= self.budget and CachePlan.cost(system + tail, 2) <= bytes and
+            CachePlan.cost(system + sessions * tail, sessions + 1) <= self.byte_limit) system else 0;
         return .{ .shared = shared, .tail = tail, .replace = replace };
     }
 
@@ -147,13 +150,13 @@ const PrefixCache = struct {
     fn makeRoom(self: *PrefixCache, gpa: std.mem.Allocator, pos: usize, staged: usize, replace: bool, progress: anytype) !void {
         const incoming = pos + staged;
         const copies = 1 + @as(usize, @intFromBool(staged != 0));
-        std.debug.assert(incoming <= self.budget);
-        std.debug.assert(incoming * cache_per_token + copies * cache_fixed <= self.byte_limit);
+        if (incoming > self.budget or CachePlan.cost(incoming, copies) > self.byte_limit)
+            return error.PrefixCacheTooLarge;
         if (replace) self.remove(gpa, self.entries.items.len - 1);
         // Many short entries can hit the byte bound before the token
         // bound. Include both copies when a shared header is staged.
         while (self.tokens > self.budget - incoming or
-            (self.tokens + incoming) * cache_per_token + (self.entries.items.len + copies) * cache_fixed > self.byte_limit)
+            CachePlan.cost(self.tokens + incoming, self.entries.items.len + copies) > self.byte_limit)
         {
             const victim = &self.entries.items[0];
             if (self.disk) |disk| try disk.evictRam(victim.ids, &victim.snap, progress);
@@ -166,7 +169,7 @@ const PrefixCache = struct {
     /// for a caller that frees it before the next insert. False, evicting
     /// nothing, when it cannot fit.
     fn reserve(self: *PrefixCache, gpa: std.mem.Allocator, tokens: usize, progress: anytype) !bool {
-        if (tokens > self.budget or tokens * cache_per_token + cache_fixed > self.byte_limit) return false;
+        if (tokens > self.budget or CachePlan.cost(tokens, 1) > self.byte_limit) return false;
         try self.makeRoom(gpa, tokens, 0, false, progress);
         return true;
     }
@@ -1223,7 +1226,7 @@ const DecisionDocument = struct {
 /// go to disk. A match requires the complete prefix length as well as the
 /// cached token IDs, since that length controls the reduction schedule.
 const DecisionStates = struct {
-    const capacity = 256;
+    const capacity = CachePlan.header_capacity;
     const Header = struct {
         rows: u32,
         ids: [capacity]u32,
@@ -1231,28 +1234,13 @@ const DecisionStates = struct {
     };
 
     document: DecisionDocument = .{},
-    entries: [4]?Header = @splat(null),
+    entries: [CachePlan.max_headers]?Header = @splat(null),
     limit: usize = 0,
     next: usize = 0,
     previous: [capacity]u32 = undefined,
     previous_len: usize = 0,
     shared_rows: usize = 0,
     streak: usize = 0,
-
-    /// Called once at startup. Allow for page rounding of individual
-    /// allocations, including the key retained alongside a document.
-    fn reserve(self: *DecisionStates, spare: u64, budget: usize, context: usize) u64 {
-        if (budget < qwen4.snapshot_step) return 0;
-        const bytes = std.mem.alignForward(u64, qwen4.State.sizeFor(capacity), 8 << 20);
-        self.limit = @min(self.entries.len, spare / bytes);
-        const reserved = self.limit * bytes;
-        const positions: u32 = @intCast(@min(context, budget, 24 * 1024));
-        if (positions <= qwen4.max_segment) return reserved;
-        const extra = std.mem.alignForward(u64, qwen4.State.sizeFor(positions) + @sizeOf(u32) * positions, 8 << 20);
-        if (extra > spare - reserved) return reserved;
-        self.document.limit = positions;
-        return reserved + extra;
-    }
 
     fn clear(self: *DecisionStates, gpa: std.mem.Allocator) void {
         self.document.clear(gpa);
@@ -1445,12 +1433,6 @@ pub const Engine = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return self.view;
-    }
-
-    /// Only memory left after sizing chat, scratch and the answer cache.
-    pub fn reserveDecisionStates(self: *Engine, spare: u64, document_limit: usize) usize {
-        if (self.model.segmentLimit(17) == 0) return 0;
-        return self.decision_states.reserve(spare, self.cache.budget, document_limit);
     }
 
     pub fn limit(self: *const Engine) usize {
@@ -2046,9 +2028,185 @@ test "failed grouped prefill restores FIFO order even if the queue was empty" {
     try std.testing.expect(engine.tail == late and late.next == null);
 }
 
+fn insertTestSnapshot(c: *PrefixCache, ids: []const u32) !void {
+    c.insert(std.testing.allocator, ids, .{ .pos = @intCast(ids.len), .history = .{ 0, 0 }, .bytes = try std.testing.allocator.alloc(u8, 1) });
+}
+
 fn putTestSnapshot(c: *PrefixCache, ids: []const u32, replace: bool) !void {
     try c.makeRoom(std.testing.allocator, ids.len, 0, replace, {});
-    c.insert(std.testing.allocator, ids, .{ .pos = @intCast(ids.len), .history = .{ 0, 0 }, .bytes = try std.testing.allocator.alloc(u8, 1) });
+    try insertTestSnapshot(c, ids);
+}
+
+// CPU fixture for the Studio. The target includes the idle refresh buffer.
+// The draft measurement is the base load before adding lanes or widening.
+const TestStudio = struct {
+    const working = 83_494_174_720;
+    const target = 31_261_493_364;
+    const context = 256 * 1024;
+    const full_batch = qwen4.Model.batchBytes(context, 8);
+    const draft = 798_747_488 + Spec.scratch_reserve + multi.Batch.bytes(8) + multi.Batch.wider_bytes;
+
+    fn floor() !CachePlan {
+        return CachePlan.init(working - target - full_batch, null, context);
+    }
+
+    fn plan() !CachePlan {
+        var p = try floor();
+        try p.finish(draft, true, false);
+        return p;
+    }
+};
+
+test "Qwen4 cache protects three live peers while writing a fourth full tail" {
+    const step = qwen4.snapshot_step;
+    const a = std.testing.allocator;
+    const p = try TestStudio.plan();
+    try std.testing.expectEqual(151_552, p.tokens);
+    try std.testing.expectEqual(3_287_060_784, p.bytes);
+    try std.testing.expect(p.answers);
+    try std.testing.expectEqual(4, p.decisions.headers);
+    try std.testing.expectEqual(0, p.decisions.document);
+    try std.testing.expectEqual(CachePlan.fixed, p.remaining);
+
+    var c: PrefixCache = .{ .budget = p.tokens, .byte_limit = p.bytes };
+    defer c.deinit(a);
+    const ids = try a.alloc(u32, p.tokens + 1);
+    defer a.free(ids);
+    @memset(ids, 0);
+    for (0..4) |i| {
+        ids[0] = @intCast(i);
+        try putTestSnapshot(&c, ids[0..step], false);
+    }
+
+    // A token-only limit would evict two recent peers on this growth.
+    const grow = c.plan(ids, c.lookup(ids).?.pos);
+    try std.testing.expect(grow.replace);
+    try std.testing.expectEqual(67 * step, grow.tail);
+    try c.makeRoom(a, grow.tail, 0, true, {});
+    try std.testing.expectEqual(3, c.entries.items.len);
+    try std.testing.expectEqual(0, c.evictions);
+
+    // The superseded entry has retired. All other old snapshots, keys
+    // and the staged write coexist, with every inference slot reserved.
+    const used = c.tokens + grow.tail;
+    const charge = CachePlan.cost(used, 4);
+    try std.testing.expect(used + step <= p.tokens);
+    try std.testing.expect(charge <= p.bytes and CachePlan.cost(used + step, 4) > p.bytes);
+    const payload = 3 * qwen4.State.snapshotBytes(step) + qwen4.State.snapshotBytes(@intCast(grow.tail));
+    try std.testing.expect(payload + 4 * @sizeOf(PrefixCache.Entry) + used * @sizeOf(u32) <= charge);
+    const states = 4 * qwen4.State.sizeFor(CachePlan.header_capacity);
+    try std.testing.expect(states <= p.state_bytes);
+    const total = TestStudio.target + TestStudio.full_batch + TestStudio.draft +
+        @import("decision_cache.zig").bytes + p.state_bytes + p.bytes + CachePlan.fixed;
+    try std.testing.expectEqual(TestStudio.working, total);
+    try std.testing.expectError(error.PrefixCacheTooLarge, c.makeRoom(a, p.tokens - step, step, false, {}));
+    try std.testing.expectEqual(3, c.entries.items.len);
+}
+
+test "Qwen4 cache replaces a shared header when bytes cannot hold the next boundary" {
+    const step = qwen4.snapshot_step;
+    const n = 3 * step;
+    var ids = [_]u32{17} ** (7 * step + 1);
+    ids[n] = 248045;
+    const capacity = 7 * step;
+    var c: PrefixCache = .{ .budget = capacity, .byte_limit = CachePlan.cost(capacity, 2) - 1 };
+    defer c.deinit(std.testing.allocator);
+    try putTestSnapshot(&c, ids[0..n], false);
+    const grow = c.plan(&ids, c.lookup(&ids).?.pos);
+    try std.testing.expect(grow.replace);
+    try std.testing.expectEqual(capacity, grow.tail);
+    try putTestSnapshot(&c, ids[0..grow.tail], true);
+    try std.testing.expectEqual(capacity, c.lookup(&ids).?.pos);
+}
+
+test "Qwen4 cache only offers an extra system snapshot if four tails fit in bytes" {
+    const step = qwen4.snapshot_step;
+    var ids = [_]u32{17} ** (3 * step + 1);
+    ids[step] = 248045;
+    const capacity = 13 * step;
+    var c: PrefixCache = .{ .budget = capacity, .byte_limit = CachePlan.cost(capacity, 5) - 1 };
+    try std.testing.expectEqual(0, c.plan(&ids, 0).shared);
+    c.byte_limit += 1;
+    try std.testing.expectEqual(step, c.plan(&ids, 0).shared);
+}
+
+/// Every increasing length extends the previous prompt. A shorter length
+/// starts a new history. Synthetic IDs model only the common prefix length.
+fn replayLengths(p: CachePlan, lengths: []const u32, first_overlap: usize) !usize {
+    const step = qwen4.snapshot_step;
+    const header = 3 * step;
+    const a = std.testing.allocator;
+    const ids = try a.alloc(u32, TestStudio.context);
+    defer a.free(ids);
+    @memset(ids, 17);
+    ids[header + 1] = 248045;
+    var c: PrefixCache = .{ .budget = p.tokens, .byte_limit = p.bytes };
+    defer c.deinit(a);
+    var previous: usize = 0;
+    var overlap = first_overlap;
+    var total: usize = 0;
+    for (lengths) |n| {
+        if (n < previous) {
+            ids[overlap] += 1;
+            overlap = header - 1;
+            previous = 0;
+        }
+        const prompt = ids[0..n];
+        const cached = if (c.lookup(prompt)) |snap| snap.pos else 0;
+        const expected = @min(p.tokens, (previous -| 1) / step * step);
+        try std.testing.expectEqual(expected, cached);
+        total += cached;
+        previous = n;
+        const plan = c.plan(prompt, cached);
+        const marks = [_]usize{ plan.shared, plan.tail };
+        var staged: usize = 0;
+        for (marks) |pos| {
+            if (pos == 0) continue;
+            try std.testing.expect(pos % step == 0 and pos < n);
+            try c.makeRoom(a, pos, staged, plan.replace, {});
+            staged += pos;
+        }
+        for (marks) |pos| if (pos != 0) try insertTestSnapshot(&c, prompt[0..pos]);
+        try std.testing.expect(c.tokens <= c.budget);
+        try std.testing.expect(CachePlan.cost(c.tokens, c.entries.items.len) <= c.byte_limit);
+    }
+    return total;
+}
+
+test "Qwen4 cache replays 205 agent prompt lengths without regressing a turn" {
+    // No original token IDs. Resets share 6,143 tokens, except the first
+    // T5 reset which keeps one more, exactly a full header.
+    const t4 = [140]u32{
+        6483,   8000,   9117,   11593,  15396,  18701,  28799,  30196,  37598,  38319,
+        40236,  41344,  42535,  46253,  52224,  54909,  55423,  68131,  68336,  69609,
+        82788,  95806,  101356, 114144, 127480, 128490, 129002, 129488, 129705, 130025,
+        143030, 144564, 10741,  16711,  18672,  19315,  20283,  31656,  33603,  46611,
+        48947,  62453,  65794,  78544,  79189,  79619,  80028,  81063,  81361,  81584,
+        94430,  109267, 109721, 113135, 114815, 116792, 127289, 130989, 143578, 150009,
+        10274,  12542,  14871,  21914,  22952,  23802,  25403,  39901,  47151,  48636,
+        53274,  57255,  61812,  62296,  69863,  77572,  81307,  95958,  108906, 122308,
+        135697, 141514, 145287, 10751,  12906,  16525,  19197,  32736,  39828,  41976,
+        56037,  70800,  83611,  98262,  111694, 112479, 125207, 132516, 138201, 143007,
+        149739, 10795,  14149,  16477,  28872,  39791,  41249,  57185,  59145,  59558,
+        72400,  85847,  99831,  114642, 128200, 130276, 145131, 151328, 155767, 160280,
+        163672, 10293,  11247,  13205,  16797,  22194,  26738,  40608,  51017,  63824,
+        65019,  73187,  84003,  84403,  92181,  97201,  100664, 109507, 112648, 112907,
+    };
+    const t5 = [65]u32{
+        6509,   7281,   8268,   8926,   9141,   9622,   10889, 14468, 18140, 21033,
+        23351,  24258,  26711,  28382,  29510,  31315,  33945, 35051, 36748, 42164,
+        47044,  48698,  51319,  54629,  63645,  65597,  66828, 81352, 96702, 97333,
+        112670, 127522, 142743, 143935, 144778, 10144,  11000, 11976, 15725, 19696,
+        22751,  35896,  38480,  52698,  53866,  54784,  70364, 70679, 82781, 91786,
+        106992, 122596, 137455, 138572, 141336, 143576, 10364, 14753, 16119, 18132,
+        20954,  24072,  30123,  30914,  32572,
+    };
+    const floor = try TestStudio.floor();
+    const deep = try TestStudio.plan();
+    try std.testing.expectEqual(8_568_832, try replayLengths(floor, &t4, 6143));
+    try std.testing.expectEqual(9_136_128, try replayLengths(deep, &t4, 6143));
+    try std.testing.expectEqual(2_844_672, try replayLengths(floor, &t5, 6144));
+    try std.testing.expectEqual(3_020_800, try replayLengths(deep, &t5, 6144));
 }
 
 test "PrefixCache returns the longest continued prefix and evicts the least recently used" {
@@ -2076,34 +2234,10 @@ test "PrefixCache returns the longest continued prefix and evicts the least rece
     try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
 }
 
-test "System One retains only states that fit after all other reservations" {
-    const plenty = 2 << 30;
-    var off: DecisionStates = .{};
-    try std.testing.expectEqual(0, off.reserve(plenty, 1, 65536));
-    try std.testing.expectEqual(0, off.reserve(1, 65536, 65536));
-    try std.testing.expectEqual(0, off.limit);
-    try std.testing.expectEqual(0, off.document.limit);
-
-    var full: DecisionStates = .{};
-    const total = full.reserve(plenty, 65536, 65536);
-    try std.testing.expectEqual(full.entries.len, full.limit);
-    try std.testing.expectEqual(24 * 1024, full.document.limit);
-    var short: DecisionStates = .{};
-    const headers = short.reserve(total - 1, 65536, 65536);
-    try std.testing.expectEqual(0, short.document.limit);
-    try std.testing.expect(total >= headers + qwen4.State.sizeFor(full.document.limit));
-    var disk: DecisionStates = .{};
-    try std.testing.expectEqual(headers, disk.reserve(plenty, 65536, 0));
-    try std.testing.expectEqual(0, disk.document.limit);
-    var small: DecisionStates = .{};
-    try std.testing.expect(small.reserve(total, 4096, 8192) <= total);
-    try std.testing.expectEqual(4096, small.document.limit);
-}
-
 test "Qwen4 cache charges each recurrent copy and the staged shared header" {
     const step = qwen4.snapshot_step;
     var ids = [_]u32{0} ** (step + 1);
-    var c: PrefixCache = .{ .budget = 16 * step, .byte_limit = 5 * (cache_fixed + step * cache_per_token) };
+    var c: PrefixCache = .{ .budget = 16 * step, .byte_limit = 5 * CachePlan.step_bytes };
     defer c.deinit(std.testing.allocator);
     for (0..6) |i| {
         ids[0] = @intCast(i);

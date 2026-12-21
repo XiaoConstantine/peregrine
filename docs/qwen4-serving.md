@@ -78,9 +78,10 @@ reports the lookup mode and batch limit.
 
 Qwen4 sizes its in-memory prefix cache at startup after reserving space
 for the weights, the full decode batch at the configured context length,
-and scratch buffers. The log shows the chosen budget. Set
-`--prefix-cache-tokens N` to override it (`1` disables caching). If the
-requested configuration exceeds the Metal working set, reduce the cache,
+and scratch buffers. It can extend the automatic budget after accounting
+for DFlash2 and System One. Check `settings.prefix_cache_tokens` in
+`/status`. Set `--prefix-cache-tokens N` to override the budget (`1`
+disables caching). If startup reports insufficient memory, reduce the cache,
 `--qwen4-max-batch`, or `--max-total-tokens` as indicated in the startup error.
 The cache reuses exact prompt prefixes in 2,048-token steps. Check
 `usage.prompt_tokens_details.cached_tokens` on each response.

@@ -24,21 +24,22 @@ mkdir -p "$HOME/.cache/peregrine/prefixes"
 
 The Studio has a 96 GiB M5 Ultra. Metal reports a recommended working
 set of 77.76 GiB. The native GPU lookup path uses 29.11 GiB for weights.
-The following limits apply to ordinary GPU decode with automatic RAM
+The planner gives these limits for ordinary GPU decode with automatic RAM
 caching, no draft model, no SSD and the default connection cap.
 
 | Total tokens | Auto streams | Inference at auto width | Auto RAM cache | Largest verified batch | Peak at largest batch |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 131,072 | 8 | 52,854 MiB | 532,480 tokens | 17 | 76.02 GiB |
-| 262,144 | 8 | 73,974 MiB | 110,592 tokens | 9 | 77.41 GiB |
-| 524,288 | 4 | 73,398 MiB | 122,880 tokens | 4 | 71.57 GiB |
-| 1,048,576 | 2 | 73,110 MiB | 129,024 tokens | 2 | 71.29 GiB |
+| 262,144 | 8 | 73,974 MiB | 229,376 tokens | 9 | 77.41 GiB |
+| 524,288 | 4 | 73,398 MiB | 258,048 tokens | 4 | 71.57 GiB |
+| 1,048,576 | 2 | 73,110 MiB | 272,384 tokens | 2 | 71.29 GiB |
 
 The **128k default** fits eight streams and leaves enough space to
 cache four independent near-full prompts and a typical shared tools
-header. At 256k, eight streams leave too little cache for even one
-near-full prompt. For longer sessions, reduce `--qwen4-max-batch` to
-leave more RAM for the cache, or opt in to SSD spill.
+header. At 256k with eight streams, the planner projects 151,552 cache
+tokens with DFlash2 and the 128-row verifier. Check `/status` for the
+actual ceiling. For longer sessions, reduce `--qwen4-max-batch` to
+leave more RAM for the cache or opt in to SSD spill.
 
 The automatic GPU batch limit is the largest width up to eight that
 fits with the chosen context and cache. A fixed GPU limit can go up to

@@ -46,9 +46,11 @@ An explicitly requested, incompatible checkpoint fails validation.
 
 ## Memory and stream limits
 
-The server reserves the target weights, context, batch and prefix cache
-before the draft, verifier and 512 MiB of speculative scratch. If the
-draft cannot fit, the server warns and uses ordinary decoding. CPU
+The server reserves the target weights, context, batch and initial prefix
+cache before the draft, verifier and 512 MiB of speculative scratch.
+After reserving System One, it can use leftover memory to
+[extend the automatic cache](qwen4-prefix-cache.md#memory-budget).
+If the draft cannot fit, the server warns and uses ordinary decoding. CPU
 lookup and GPUs without native M5 Ultra kernels use ordinary decoding.
 
 On a 96 GiB M5 Ultra, **Ready** reported 30.41 GiB of Metal buffers

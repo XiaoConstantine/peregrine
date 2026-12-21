@@ -86,6 +86,8 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_defaul
     assert initial["history"]["capacity"] == 256
     assert get("/v1/metrics")["requests_total"] == initial["requests_total"]
     q4 = s["systemone"] != "off"
+    if q4:
+        assert initial["prefix_cache"]["max_cache_tokens"] == s["prefix_cache_tokens"], s
     if expect_dflash_streams is not None:
         assert s["dflash_streams"] == expect_dflash_streams, s
     thinking_limit = s["max_thinking_tokens"]
