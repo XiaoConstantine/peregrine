@@ -98,6 +98,20 @@ Both counters use the generation template. They never start a generation
 or populate the prefix cache. The dashboard and `/status` include all three
 generation protocols in the chat totals.
 
+## Live reasoning in Responses
+
+When the model thinks, read `response.reasoning_summary_text.delta` for
+live progress. Each thought opens with `response.reasoning_summary_part.added`
+and ends with `response.reasoning_summary_text.done` and
+`response.reasoning_summary_part.done`. Clients that listened for
+`response.reasoning_text.delta` should switch to the summary event.
+Peregrine streams each chunk once, even when `reasoning.summary` is omitted.
+
+In JSON and completed stream items, `summary[0].text` mirrors the full local
+reasoning in `content[0].text`. There is no extra summarization pass. Treat
+both fields as sensitive. Send the item back unchanged. Peregrine reads
+`content` once, falling back to `summary` when `content` is absent.
+
 ## Prior reasoning
 
 In a tool loop, Qwen4 normally sees earlier reasoning since the latest user

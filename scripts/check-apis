@@ -73,7 +73,18 @@ def responses(payload):
             assert isinstance(json.loads(a["arguments"]), dict)
         else:
             assert a["content"] == b["content"]
-            assert "".join(p["text"] for p in b["content"]) == deltas[b["id"]]
+            text = deltas[b["id"]]
+            assert "".join(p["text"] for p in b["content"]) == text
+            if b["type"] == "reasoning":
+                assert a["summary"] == b["summary"] == [dict(type="summary_text", text=text)]
+                parts = [e for e in events if e.get("item_id") == b["id"]]
+                assert len(parts) >= 4 and all(e["summary_index"] == 0 for e in parts)
+                assert parts[0]["type"] == "response.reasoning_summary_part.added"
+                assert parts[0]["part"] == dict(type="summary_text", text="")
+                assert all(e["type"] == "response.reasoning_summary_text.delta" for e in parts[1:-2])
+                assert parts[-2]["type"] == "response.reasoning_summary_text.done" and parts[-2]["text"] == text
+                assert parts[-1]["type"] == "response.reasoning_summary_part.done"
+                assert parts[-1]["part"] == b["summary"][0]
     for r in [reply, result]:
         u = r["usage"]
         assert n == u["input_tokens"] == u["total_tokens"] - u["output_tokens"]
@@ -94,6 +105,9 @@ def check_reasoning_history(model, drop_by_default):
     kept = counted(path, dict(base, drop_reasoning_history=False))
     short = counted(path, dict(base, input=history[:1] + history[2:]))
     assert kept > short
+    # Replay the same reasoning in both fields, as returned to Responses clients.
+    history[1]["summary"] = [dict(type="summary_text", text=history[1]["content"][0]["text"])]
+    assert counted(path, dict(base, drop_reasoning_history=False)) == kept
     assert counted(path, base) == (short if drop_by_default else kept)
     assert counted(path, dict(base, drop_reasoning_history=True)) == short
     assert responses(dict(base, drop_reasoning_history=True))["usage"]["input_tokens"] == short
@@ -115,7 +129,7 @@ def check_responses(model):
     assert request("/status")["requests"]["chat"] == before + 3
     short = responses(dict(base, input=GREETING, max_output_tokens=1))
     assert short["incomplete_details"] == {"reason": "max_output_tokens"}
-    responses(dict(base, input="What is 12+7? Answer with a number.", reasoning={"effort": "low"}))
+    responses(dict(base, input="What is 12+7? Answer with a number.", reasoning={"effort": "low"}, do_sample=False))
     tools = [dict(TOOL, type="function", parameters=SCHEMA)]
     user = dict(role="user", content=[dict(type="input_text", text=USE_TOOL)])
     result = responses(dict(base, input=[user], tools=tools))

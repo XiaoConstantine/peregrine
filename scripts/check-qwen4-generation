@@ -48,7 +48,7 @@ def request(path, prompt, limit, stream=False, status=200, return_seed=False, to
                 reply = events[-1]["response"]
                 assert events[-1]["type"] == "response." + reply["status"]
                 text = "".join(e["delta"] for e in events
-                               if e["type"] in ("response.output_text.delta", "response.reasoning_text.delta"))
+                               if e["type"] in ("response.output_text.delta", "response.reasoning_summary_text.delta"))
                 count = reply["usage"]["output_tokens"]
                 input_count = reply["usage"]["input_tokens"]
         else:

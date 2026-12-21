@@ -1766,6 +1766,53 @@ test "Qwen4 thinking limit preserves stop, tool and usage semantics across APIs"
     }
 }
 
+test "Qwen4 recovered thoughts finish their Responses summary before the answer" {
+    const a = std.testing.allocator;
+    const engine = try a.create(batch.Engine);
+    defer a.destroy(engine);
+    engine.* = batch.Engine.init(std.testing.io, a, undefined, undefined, undefined, 0, 1);
+    var tok: Tokenizer = undefined;
+    var pieces = [_][]const u8{ "x", "</think>", "answer" };
+    var specials = [_]@TypeOf(tok.special_tokens[0]){.{ .content = "</think>", .id = 1 }};
+    tok.id_to_token = &pieces;
+    tok.special_tokens = &specials;
+    const Worker = struct {
+        fn answer(rest: *batch.Request) !u32 {
+            try std.testing.expectEqual(1, rest.ids[rest.ids.len - 1]);
+            _ = try immediateEos(rest);
+            rest.out[0] = 2;
+            rest.produced = 1;
+            return 0;
+        }
+    };
+    for ([_]repetition.Reason{ .reasoning_budget, .repetition, .unclosed_thought }) |reason| {
+        var ids = [_]u32{0} ** 512;
+        var job = replayJob(engine, &.{2}, &ids, if (reason == .unclosed_thought) 3 else ids.len);
+        var out = replayOutput(&tok, &job, .responses);
+        defer out.deinit();
+        if (reason == .reasoning_budget) out.max_thinking_tokens = 2;
+        const replay = try replayWireWith(&out, &job, true, Worker.answer);
+        defer a.free(replay.bytes);
+        try std.testing.expectEqual(reason, replay.result.loop.?.closed_thinking.?.reason);
+        try std.testing.expectEqualStrings("answer", replay.result.text);
+        try std.testing.expectEqual(replay.result.reasoning_tokens, std.mem.count(u8, replay.bytes, "event: response.reasoning_summary_text.delta\n"));
+        var rest = replay.bytes;
+        // Match frame headers, including the boundary between thought and answer.
+        for ([_][]const u8{
+            "event: response.reasoning_summary_part.added\n",
+            "event: response.reasoning_summary_text.delta\n",
+            "event: response.reasoning_summary_text.done\n",
+            "event: response.reasoning_summary_part.done\n",
+            "event: response.output_item.done\n",
+            "event: response.output_text.delta\n",
+            "event: response.completed\n",
+        }) |header| {
+            const pos = std.mem.indexOf(u8, rest, header) orelse return error.MissingResponseEvent;
+            rest = rest[pos + header.len ..];
+        }
+    }
+}
+
 test "Qwen4 thinking limit preserves split characters and multi-token client stops" {
     const a = std.testing.allocator;
     const engine = try a.create(batch.Engine);

@@ -622,7 +622,7 @@ test "Responses replay renders the same prompt and tools as chat on both templat
         \\{"instructions":"local","store":false,"stream":true,"max_output_tokens":32,"tools":[
         \\{"type":"function","name":"read","description":"Open","parameters":{"type":"object"},"strict":true}],
         \\"input":[{"role":"user","content":[{"type":"input_text","text":"read 🐦"}]},
-        \\{"id":"rs_1","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"plan"}]},
+        \\{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"abbreviated"}],"content":[{"type":"reasoning_text","text":"plan"}]},
         \\{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"output_text","text":"Ok","annotations":[]}]},
         \\{"type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":\"1\"}"},
         \\{"type":"function_call","call_id":"c2","name":"read","arguments":"{\"path\":\"2\"}"},
@@ -1087,7 +1087,7 @@ test "Qwen4 prior reasoning can be omitted without changing current thinking, to
     const input =
         \\{"instructions":"Be helpful.","reasoning":{"effort":"xhigh"},"input":[
         \\{"role":"user","content":"find it"},
-        \\{"type":"reasoning","content":[{"type":"reasoning_text","text":"prior thought"}]},
+        \\{"type":"reasoning","summary":[{"type":"summary_text","text":"prior thought"}],"content":[{"type":"reasoning_text","text":"prior thought"}]},
         \\{"type":"function_call","call_id":"a","name":"read","arguments":"{\"path\":\"code.zig\"}"},
         \\{"type":"function_call_output","call_id":"a","output":"line 123"},
         \\{"type":"reasoning","summary":[{"type":"summary_text","text":"prior summary"}]},
@@ -1108,7 +1108,7 @@ test "Qwen4 prior reasoning can be omitted without changing current thinking, to
     defer normal.deinit(a);
     const stripped = try parseGeneration(a, without, 32, 4096, .qwen4, .responses);
     defer stripped.deinit(a);
-    try std.testing.expect(std.mem.indexOf(u8, normal.prompt, "prior thought") != null);
+    try std.testing.expectEqual(1, std.mem.count(u8, normal.prompt, "prior thought"));
     try std.testing.expect(std.mem.indexOf(u8, normal.prompt, "prior summary") != null);
     for ([_]Endpoint{ .responses, .response_tokens }) |ep| {
         const server = try parseGenerationWithDefaults(a, input ++ "}", 32, 4096, .qwen4, ep, .{ .sample_thinking = true, .drop_reasoning_history = true });

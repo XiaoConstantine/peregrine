@@ -22,6 +22,7 @@ const Status = enum { in_progress, completed, incomplete };
 const Kind = enum { reasoning, message, function_call };
 const Text = struct { type: String = "output_text", text: String, annotations: []const struct {} = &.{} };
 const Reasoning = struct { type: String = "reasoning_text", text: String };
+const Summary = struct { type: String = "summary_text", text: String };
 
 const Item = struct {
     id: String,
@@ -45,7 +46,9 @@ const Item = struct {
                 .type = "reasoning",
                 .id = self.id,
                 .status = self.status,
-                .summary = &[_]Reasoning{},
+                // Local models have one thought. Summary readers and clients
+                // replaying the original content share the same text.
+                .summary = if (opening) &[_]Summary{} else &[_]Summary{.{ .text = self.text }},
                 .content = if (opening) &[_]Reasoning{} else &[_]Reasoning{.{ .text = self.text }},
             }),
             .function_call => try j.write(.{
@@ -137,6 +140,7 @@ fn done(self: *Responses, item: Item) !void {
 
 /// Text is sent incrementally, with one part per contiguous output item.
 pub fn delta(self: *Responses, bytes: String, reasoning: bool) !void {
+    if (bytes.len == 0) return;
     const a = self.arena.allocator();
     const kind: Kind = if (reasoning) .reasoning else .message;
     if (self.active) |item| if (item.kind != kind) try self.close(.completed);
@@ -145,15 +149,20 @@ pub fn delta(self: *Responses, bytes: String, reasoning: bool) !void {
         const item: Item = .{ .kind = kind, .id = try self.identity.id(a, if (reasoning) "rs" else "msg", index) };
         self.active = item;
         try self.added(item);
-        if (!reasoning) try self.emit("response.content_part.added", .{ .item_id = item.id, .output_index = index, .content_index = 0, .part = Text{ .text = "" } });
+        if (reasoning) {
+            try self.emit("response.reasoning_summary_part.added", .{ .item_id = item.id, .output_index = index, .summary_index = 0, .part = Summary{ .text = "" } });
+        } else {
+            try self.emit("response.content_part.added", .{ .item_id = item.id, .output_index = index, .content_index = 0, .part = Text{ .text = "" } });
+        }
     }
     const s = try events.utf8(a, bytes);
     try self.buffer.appendSlice(a, s);
     const id = self.active.?.id;
-    if (reasoning) return self.emit("response.reasoning_text.delta", .{
+    // Emit each chunk once. llm-go uses the summary channel for live progress.
+    if (reasoning) return self.emit("response.reasoning_summary_text.delta", .{
         .item_id = id,
         .output_index = index,
-        .content_index = 0,
+        .summary_index = 0,
         .delta = s,
     });
     try self.emit("response.output_text.delta", .{
@@ -173,7 +182,13 @@ fn close(self: *Responses, status: Status) !void {
     self.buffer = .empty;
     self.active = null;
     if (item.kind == .reasoning) {
-        try self.emit("response.reasoning_text.done", .{ .item_id = item.id, .output_index = i, .content_index = 0, .text = item.text });
+        try self.emit("response.reasoning_summary_text.done", .{ .item_id = item.id, .output_index = i, .summary_index = 0, .text = item.text });
+        const part = Summary{ .text = item.text };
+        if (status == .incomplete) {
+            try self.emit("response.reasoning_summary_part.done", .{ .item_id = item.id, .output_index = i, .summary_index = 0, .part = part, .status = "incomplete" });
+        } else {
+            try self.emit("response.reasoning_summary_part.done", .{ .item_id = item.id, .output_index = i, .summary_index = 0, .part = part });
+        }
     } else {
         try self.emit("response.output_text.done", .{ .item_id = item.id, .output_index = i, .content_index = 0, .text = item.text, .logprobs = &[_]struct {}{} });
         try self.emit("response.content_part.done", .{ .item_id = item.id, .output_index = i, .content_index = 0, .part = Text{ .text = item.text } });
@@ -235,6 +250,85 @@ pub fn json(gpa: std.mem.Allocator, options: Options, c: chat.Completion, assist
     return std.json.Stringify.valueAlloc(gpa, try self.finish(c), .{});
 }
 
+fn expectThought(item: std.json.ObjectMap, thought: String) !void {
+    try std.testing.expectEqualStrings("reasoning", item.get("type").?.string);
+    inline for (.{ "summary", "content" }, .{ "summary_text", "reasoning_text" }) |key, kind| {
+        const parts = item.get(key).?.array.items;
+        try std.testing.expectEqual(1, parts.len);
+        try std.testing.expectEqualStrings(kind, parts[0].object.get("type").?.string);
+        try std.testing.expectEqualStrings(thought, parts[0].object.get("text").?.string);
+    }
+}
+
+test "Responses streams one live summary per thought and marks an interrupted part" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |cut| {
+        var out: Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var r = try init(gpa, .{});
+        defer r.deinit();
+        try r.start(&out.writer);
+        try r.delta("", true);
+        try std.testing.expectEqual(2, r.sequence);
+        try r.delta("first\n", true);
+        // A summary-only client can display progress before the next token.
+        try std.testing.expectEqual(5, r.sequence);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"delta\":\"first\\n\"") != null);
+        try r.delta("🐦", true);
+        const thought = "first\n🐦";
+        if (!cut) try r.delta("answer", false);
+        try r.end(.{ .text = "", .prompt_tokens = 1, .completion_tokens = if (cut) 2 else 3, .reasoning_tokens = 2, .hit_max = cut });
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "response.reasoning_text.") == null);
+        var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+        const expected = [_]struct { String, String }{
+            .{ "response.created", "" },
+            .{ "response.in_progress", "" },
+            .{ "response.output_item.added", "" },
+            .{ "response.reasoning_summary_part.added", "" },
+            .{ "response.reasoning_summary_text.delta", "first\n" },
+            .{ "response.reasoning_summary_text.delta", "🐦" },
+            .{ "response.reasoning_summary_text.done", thought },
+            .{ "response.reasoning_summary_part.done", thought },
+            .{ "response.output_item.done", thought },
+        };
+        for (expected, 0..) |frame, i| {
+            const kind, const text = frame;
+            const event = lines.next().?;
+            try std.testing.expectEqualStrings(kind, event["event: ".len..]);
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, lines.next().?["data: ".len..], .{});
+            defer parsed.deinit();
+            const e = parsed.value.object;
+            try std.testing.expectEqualStrings(kind, e.get("type").?.string);
+            try std.testing.expectEqual(i, @as(usize, @intCast(e.get("sequence_number").?.integer)));
+            if (e.contains("response")) continue;
+            try std.testing.expectEqual(0, e.get("output_index").?.integer);
+            const opening = std.mem.endsWith(u8, kind, ".added");
+            if (e.get("item")) |item| {
+                try std.testing.expectEqualStrings(r.items.items[0].id, item.object.get("id").?.string);
+                if (opening) {
+                    try std.testing.expectEqual(0, item.object.get("summary").?.array.items.len);
+                } else {
+                    try expectThought(item.object, text);
+                    try std.testing.expectEqualStrings(if (cut) "incomplete" else "completed", item.object.get("status").?.string);
+                }
+                continue;
+            }
+            try std.testing.expectEqualStrings(r.items.items[0].id, e.get("item_id").?.string);
+            try std.testing.expectEqual(0, e.get("summary_index").?.integer);
+            try std.testing.expect(!e.contains("content_index"));
+            if (e.get("part")) |part| {
+                try std.testing.expectEqualStrings("summary_text", part.object.get("type").?.string);
+                try std.testing.expectEqualStrings(text, part.object.get("text").?.string);
+                if (cut and !opening) {
+                    try std.testing.expectEqualStrings("incomplete", e.get("status").?.string);
+                } else try std.testing.expect(!e.contains("status"));
+            } else if (std.mem.endsWith(u8, kind, ".delta")) {
+                try std.testing.expectEqualStrings(text, e.get("delta").?.string);
+            } else try std.testing.expectEqualStrings(text, e.get("text").?.string);
+        }
+    }
+}
+
 test "Responses event stream completes the same item IDs, text and arguments it announced" {
     const gpa = std.testing.allocator;
     var out: Writer.Allocating = .init(gpa);
@@ -278,6 +372,7 @@ test "Responses event stream completes the same item IDs, text and arguments it 
             try std.testing.expectEqualStrings(r.id, res.get("id").?.string);
             const output = res.get("output").?.array.items;
             try std.testing.expectEqual(4, output.len);
+            try expectThought(output[0].object, "plan");
             for (output, r.items.items) |v, item| {
                 try std.testing.expectEqualStrings(item.id, v.object.get("id").?.string);
                 try std.testing.expectEqualStrings("completed", v.object.get("status").?.string);
@@ -314,6 +409,7 @@ test "Responses distinguishes a recovered thought, an interrupted answer and a n
         defer parsed.deinit();
         const response = parsed.value.object;
         try std.testing.expectEqualStrings(if (phase == 2) "incomplete" else "completed", response.get("status").?.string);
+        try expectThought(response.get("output").?.array.items[0].object, "plan");
         try std.testing.expectEqual(phase != 0, response.contains("peregrine_loop"));
         if (phase == 0) continue;
         const report = response.get("peregrine_loop").?.object;
