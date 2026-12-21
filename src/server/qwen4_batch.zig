@@ -1069,6 +1069,19 @@ const Rounds = struct {
         self.pending = null;
     }
 
+    // An earlier row can cancel while a later one is being sampled. Check
+    // the whole candidate set again before committing or reporting an error.
+    fn completeAndPrune(self: *Rounds, slots: []const *Slot) bool {
+        self.complete();
+        var changed = false;
+        for (slots) |s| {
+            if (!s.closed and !Request.stopped(s.job)) continue;
+            s.closed = true;
+            changed = true;
+        }
+        return changed;
+    }
+
     fn drain(self: *Rounds) void {
         self.complete();
         // Let finished connections return even in the middle of a long prompt.
@@ -1086,7 +1099,11 @@ const Rounds = struct {
         if (self.engine.spec_batch) |batch| {
             if (self.verify(batch)) return self.drain();
         }
-        const next = self.engine.submitRound(self);
+        self.stepOrdinary(self.engine.model);
+    }
+
+    fn stepOrdinary(self: *Rounds, model: anytype) void {
+        const next = self.engine.submitRound(self, model);
         self.drain();
         self.pending = next;
     }
@@ -1900,7 +1917,7 @@ pub const Engine = struct {
         }
     }
 
-    fn submitRound(self: *Engine, rounds: *Rounds) ?Flight {
+    fn submitRound(self: *Engine, rounds: *Rounds, model: anytype) ?Flight {
         var streams: [qwen4.max_batch]*qwen4.DecodeStream = undefined;
         var flight: Flight = .{ .cmd = undefined, .slots = undefined, .count = 0 };
         var needs_sample = false;
@@ -1919,22 +1936,25 @@ pub const Engine = struct {
             flight.count += 1;
         }
         if (flight.count == 0) return null;
-        var batch = self.model.prepareBatch(self.device, self.queue, &self.pools[self.turn], streams[0..flight.count]) catch |err| {
-            rounds.complete();
-            for (flight.slots[0..flight.count]) |s| if (!s.closed) s.fail(err);
+        const slots = flight.slots[0..flight.count];
+        var batch = model.prepareBatch(self.device, self.queue, &self.pools[self.turn], streams[0..flight.count]) catch |err| {
+            // A smaller batch may fit after releasing the retired slots.
+            // Only the first attempt can have a predecessor.
+            const can_retry = err == error.BufferCreateFailed and rounds.pending != null;
+            const changed = rounds.completeAndPrune(slots);
+            if (can_retry and changed) {
+                rounds.drain();
+                return self.submitRound(rounds, model);
+            }
+            for (slots) |s| if (!s.closed) s.fail(err);
             return null;
         };
         // Greedy rows and new arrivals can queue immediately. Otherwise
         // publish the sampled IDs into the already bound lookup buffers.
-        if (needs_sample) {
-            rounds.complete();
-            for (flight.slots[0..flight.count]) |s| {
-                if (!s.closed) continue;
-                // A stop or failure changed the row map. Repack once,
-                // with no prior command and the same unused pool.
-                batch.ws.abort();
-                return self.submitRound(rounds);
-            }
+        if (needs_sample and rounds.completeAndPrune(slots)) {
+            batch.ws.abort();
+            rounds.drain();
+            return self.submitRound(rounds, model);
         }
         flight.cmd = batch.commit();
         self.turn ^= 1;
@@ -2264,6 +2284,171 @@ test "Qwen4 cache admits a long newcomer without evicting every other entry" {
     try std.testing.expectEqual(step, cache.lookup(&ids).?.pos);
     ids[0] = 1;
     try std.testing.expectEqual(11 * step, cache.lookup(&ids).?.pos);
+}
+
+// Stand in for the weight-dependent kernels only. Empty commands still use
+// the real workspace, stream commit/accept, sampling and slot retirement.
+const TestDecode = struct {
+    const Preparation = enum { normal, one_row, fail_pair, fail_retry };
+
+    preparation: Preparation,
+    first: Request = undefined,
+    second: Request = undefined,
+    attempts: usize = 0,
+    ahead: bool = false,
+    repacked: bool = false,
+
+    fn prepareBatch(self: *TestDecode, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, streams: []const *qwen4.DecodeStream) @TypeOf(self.first.engine.model.prepareBatch(device, queue, pool, streams)) {
+        self.attempts += 1;
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(device, queue, pool);
+        errdefer ws.abort();
+        const successor = pool == &self.first.engine.pools[1];
+        if (self.attempts == 2) {
+            self.ahead = successor and streams.len == 2 and self.first.produced == 0 and self.second.produced == 0;
+            if (self.preparation == .fail_pair) return error.DispatchFailed;
+        } else if (self.attempts == 3) {
+            self.repacked = successor and self.first.done and streams.len == 1 and
+                streams[0].pending == 0 and streams[0].state.next.slice(u32)[0] == 9;
+            if (self.preparation == .fail_retry) return error.DispatchFailed;
+        }
+        // Make only one row fit in the second pool, including on retry.
+        if (successor and (self.preparation == .one_row or self.preparation == .fail_retry)) ws.limitScratch(@sizeOf(u32));
+        _ = try ws.scratch(streams.len * @sizeOf(u32));
+        return .{ .ws = ws, .streams = streams };
+    }
+
+    fn publishAndCancel(context: *anyopaque, ids: []const u32) !void {
+        const second: *Request = @ptrCast(@alignCast(context));
+        const self: *TestDecode = @fieldParentPtr("second", second);
+        try Request.publish(second, ids);
+        // The first row's worker stop check already returned false. Model
+        // the connection setting cancelled in close() while B publishes.
+        if (ids.len == 1) self.first.cancelled = true;
+    }
+};
+
+fn checkSampledSuccessor(first: enum { stop, cancel, keep }, preparation: TestDecode.Preparation) !void {
+    const gpa = std.testing.allocator;
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    const model: qwen4.Model = .{
+        .weights = &.{ .owned = .empty, .lm_head = undefined, .final_mixer = undefined, .layers = undefined },
+        .embed = undefined,
+        .tables = undefined,
+        .pipelines = undefined,
+    };
+    const engine = try gpa.create(Engine);
+    defer gpa.destroy(engine);
+    engine.* = Engine.init(std.testing.io, gpa, &device, &queue, &model, 0, 8);
+    defer for (&engine.pools) |*pool| pool.deinit();
+    var decode: TestDecode = .{ .preparation = preparation };
+    const a = &decode.first;
+    const b = &decode.second;
+    var early = try Sampler.init(gpa, std.testing.io, .{ .seed = 17, .temperature = 1, .top_k = 2, .frequency_penalty = 0.5 }, inventory.vocab, &.{});
+    defer early.deinit(gpa);
+    var late = try Sampler.init(gpa, std.testing.io, early.options, inventory.vocab, &.{});
+    defer late.deinit(gpa);
+    var replies: [2][2]u32 = undefined;
+    var slots: [2]?Slot = @splat(null);
+    var rounds: Rounds = .{ .engine = engine, .active = &slots };
+    defer {
+        rounds.drain();
+        for (&slots) |*entry| if (entry.*) |*s| s.release();
+    }
+    for ([_]*Request{ a, b }, [_]*Sampler{ &early, &late }, &slots, &replies, [_]u32{ 7, 9 }) |job, sampler, *entry, *out, id| {
+        job.* = .{ .engine = engine, .socket = -1, .ids = &.{1}, .out = out, .stop_tokens = &.{}, .sampler = sampler };
+        entry.* = .{
+            .job = job,
+            .seq = .{ .state = try model.initState(&device, 3), .last = 1 },
+            .gen = .{ .out = out, .stop_tokens = &.{}, .sink = job.sinkForWorker() },
+        };
+        const s = &entry.*.?;
+        s.stream = try qwen4.DecodeStream.initTerminal(&device, &s.seq.state, 1, engine.batch_limit);
+        // One dominant BF16 logit per alternating buffer, distinct from
+        // the zero greedy word. Continue a wide stream's deferred cycle.
+        s.stream.?.other.logits.slice(u16)[id] = 0x42c8;
+        s.seq.state.logits.slice(u16)[11] = 0x42c8;
+        s.stream.?.updates.?.phase = 1;
+        job.admit(0);
+    }
+    switch (first) {
+        .stop => slots[0].?.gen.stop_tokens = &.{&.{7}},
+        .cancel => slots[1].?.gen.sink.emit = TestDecode.publishAndCancel,
+        .keep => {},
+    }
+
+    var rng = early.rng;
+    rounds.stepOrdinary(&decode);
+    try std.testing.expect(rounds.pending != null and rounds.pending.?.count == 2);
+    rounds.stepOrdinary(&decode);
+    try std.testing.expect(decode.ahead);
+    _ = rng.next();
+    try std.testing.expectEqual(rng, early.rng);
+    try std.testing.expectEqual(rng, late.rng);
+    try std.testing.expectEqualSlices(u32, &.{7}, a.out[0..a.produced]);
+    try std.testing.expectEqualSlices(u32, &.{9}, b.out[0..b.produced]);
+    try std.testing.expectEqual(1, late.counts[9]);
+    try std.testing.expect(a.done and slots[0] == null);
+    if (first == .keep) {
+        try std.testing.expectEqual(2, decode.attempts);
+        try std.testing.expectEqual(@as(?anyerror, error.BufferCreateFailed), a.failure);
+        try std.testing.expectEqual(@as(?anyerror, error.BufferCreateFailed), b.failure);
+        try std.testing.expect(b.done and rounds.pending == null and engine.turn == 1);
+        return;
+    }
+    try std.testing.expectEqual(null, a.failure);
+    if (preparation == .fail_pair or preparation == .fail_retry) {
+        try std.testing.expectEqual(@as(?anyerror, error.DispatchFailed), b.failure);
+        try std.testing.expectEqual(@as(usize, if (preparation == .fail_pair) 2 else 3), decode.attempts);
+        try std.testing.expect(b.done and rounds.pending == null and engine.turn == 1);
+        return;
+    }
+    try std.testing.expectEqual(null, b.failure);
+    try std.testing.expectEqual(3, decode.attempts);
+    try std.testing.expect(decode.repacked);
+    try std.testing.expect(rounds.pending != null and rounds.pending.?.count == 1);
+    try std.testing.expect(rounds.pending.?.slots[0].job == b and engine.turn == 0);
+    const stream = &slots[1].?.stream.?;
+    try std.testing.expect(stream.pending == 1 and stream.other.pos == 2 and stream.updates.?.phase == 3);
+    rounds.drain();
+    _ = rng.next();
+    try std.testing.expectEqual(rng, late.rng);
+    try std.testing.expectEqual(1, late.counts[11]);
+    try std.testing.expectEqualSlices(u32, &.{ 9, 11 }, b.out[0..b.produced]);
+    try std.testing.expect(b.done and b.failure == null and !rounds.hasStreams());
+}
+
+test "sampled successor retries a smaller batch after a stop under allocation pressure" {
+    try checkSampledSuccessor(.stop, .one_row);
+}
+
+test "sampled successor drops a cancellation during publication of a later row" {
+    try checkSampledSuccessor(.cancel, .normal);
+}
+
+test "sampled successor rechecks cancellation even after a failed preparation" {
+    try checkSampledSuccessor(.cancel, .one_row);
+}
+
+test "sampled successor propagates a preparation error without retrying an unchanged batch" {
+    try checkSampledSuccessor(.keep, .one_row);
+}
+
+test "sampled successor reports the reduced batch's own error" {
+    try checkSampledSuccessor(.stop, .fail_retry);
+}
+
+test "sampled successor never retries a dispatch failure after a stop" {
+    try checkSampledSuccessor(.stop, .fail_pair);
+}
+
+test "sampled successor reports a dispatch failure only to rows that did not cancel" {
+    try checkSampledSuccessor(.cancel, .fail_pair);
 }
 
 // Use the native model already loaded for the follow-up test. A burst over
