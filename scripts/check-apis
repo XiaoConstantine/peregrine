@@ -167,6 +167,21 @@ def check_draft_reuse(model):
     assert a["output"][-1]["content"] == b["output"][-1]["content"]
     print("PASS seeded sampling across a draft pause and re-entry")
 
+    # Three sessions rotate through at most two parked states. A smaller
+    # batch must still admit them, using only one slot while isolated.
+    width = request("/status")["settings"]["batch_limit"]
+    limit = 2 if width >= 3 else 1
+    answers = {}
+    for name in ("oak", "ash", "oak", "ash", "elm", "ash", "elm", "oak"):
+        body = dict(model=model, input=name + " tree" * 3000 + " Name the first tree.",
+                    max_output_tokens=48, temperature=0)
+        result = request(path, body)
+        content = [o.get("content") for o in result["output"]]
+        assert answers.setdefault(name, content) == content
+        parked = request("/v1/metrics")["prefix_cache"]["parked_entries"]
+        assert parked == min(limit, len(answers)), (name, width, parked)
+    print(f"PASS three sessions sharing {limit} idle slot(s) at batch limit {width}")
+
 
 def check_thinking_transition(model):
     path = "/v1/responses/input_tokens"

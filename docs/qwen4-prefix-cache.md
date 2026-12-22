@@ -107,13 +107,16 @@ new prompt can still evict the previous one.
 ### Consecutive turns on a DFlash2 server
 
 With automatic RAM sizing and no SSD tier, an idle server can keep the
-last stream's KV buffers at a complete 2,048-token boundary. It checks
-every token in the key and the capacity required for the new reply before
-reuse. An incompatible request releases the buffers before allocation.
-The ordinary RAM budget and stream limit stay in force. The key costs at
-most four bytes per context token. A temporary recurrent copy uses the
-unused rolling state of the isolated verifier or an idle stream's reserve.
-The worker gives that reserve back before admitting another client.
+most recent stream's KV buffers at a complete 2,048-token boundary.
+With three or more slots available it can retain a second session. It
+chooses the longest exact token prefix with room for the new reply.
+Growing a session past its allocation releases its own slot first. A
+third session displaces the least recently used slot.
+
+These buffers use the existing batch reservation. Each key costs at
+most four bytes per context token. The second key fits in the peer's
+unused rolling allocation. The worker reclaims parked slots before
+overlapping admissions, short prompts and System One requests.
 
 A forced continuation re-prefills the accepted thought. If RAM covers
 the original prompt, that prefill can extend the idle checkpoint into

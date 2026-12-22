@@ -270,7 +270,13 @@ pub const Sequence = struct {
         if (capacity < need) return error.ContextTooLarge;
         const idle = if (@TypeOf(progress) == void) 1 else progress.idleSlots();
         const restored = if (cache.disk) |disk| try disk.acquire(model, device, prompt, capacity, ram_pos, idle, progress) else null;
-        const parked = cache.standby.take(gpa, prompt, need, ram_pos);
+        // With three idle slots even ordinary decode can keep one peer:
+        // current state, peer and a spare for the rolling copy. The peer's
+        // key fits in its unused second rolling state. Busy admissions
+        // reclaim the peer before allocating anything.
+        const parked = cache.standby.take(gpa, prompt, need, ram_pos, park != 0 and idle >= 3);
+        if (parked == null and cache.standby.count() != 0 and !model.canCoexist(device, capacity))
+            cache.standby.clear(gpa);
         var state = if (restored) |r| r.state else parked orelse try model.initState(device, capacity);
         var original = if (restored) |r| r.original else null;
         errdefer |err| {
@@ -1516,7 +1522,7 @@ pub const Engine = struct {
     fn publishCache(self: *Engine) void {
         self.view.cache = self.cache.snapshot();
         self.view.stats.evictions = self.cache.evictions;
-        self.view.parked_entries = @intFromBool(self.cache.standby.parked != null);
+        self.view.parked_entries = self.cache.standby.count();
         if (self.cache.disk) |d| {
             self.view.disk_bytes = d.used;
             self.view.parked_entries = d.parked.items.len;
@@ -1546,7 +1552,7 @@ pub const Engine = struct {
                 job.finishLocked(err);
                 continue;
             };
-            return self.canAdmit(@intCast(job.capacity()));
+            return self.canAdmit(@intCast(job.capacity()), true);
         }
         return false;
     }
@@ -1565,10 +1571,14 @@ pub const Engine = struct {
         for (&self.pools) |*pool| pool.deinit();
     }
 
-    fn canAdmit(self: *const Engine, capacity: u32) bool {
-        // A parked slot is available for reuse or displacement.
-        if (self.cache.standby.parked != null) return true;
+    fn canAdmit(self: *Engine, capacity: u32, busy: bool) bool {
         if (self.cache.disk) |disk| if (disk.parked.items.len != 0) return true;
+        if (self.cache.standby.count() != 0) {
+            // Only an isolated admission can take a parked state. A
+            // queued peer may need much more than the reclaimed slot.
+            if (!busy) return true;
+            self.cache.standby.clear(self.gpa);
+        }
         return self.model.canCoexist(self.device, capacity);
     }
 
@@ -1616,12 +1626,12 @@ pub const Engine = struct {
         if (!busy and self.head == null) self.waitForJob();
         const job = self.head orelse return null;
         const capacity: u32 = @intCast(job.capacity());
-        if (self.model.resident != null and !self.canAdmit(capacity)) {
+        if (self.model.resident != null and !self.canAdmit(capacity, busy)) {
             // Cached scratch must never delay a request or reduce the
             // capacity of an otherwise idle server.
             scratch.deinit();
             self.decision_states.clear(self.gpa);
-            if (busy and capacity <= self.model.maxCapacity(self.device) and !self.canAdmit(capacity)) return null;
+            if (busy and capacity <= self.model.maxCapacity(self.device) and !self.canAdmit(capacity, busy)) return null;
         }
         self.head = job.next;
         if (self.head == null) self.tail = null;
@@ -1948,6 +1958,7 @@ pub const Engine = struct {
                         }
                     }
                     // Short and System One admissions can bypass lookup.
+                    // A running job may have retired into standby during drain.
                     if (busy or job.decision != null or job.ids.len <= qwen4.snapshot_step)
                         self.cache.standby.clear(self.gpa);
                     if (job.decision) |d| {
@@ -2183,6 +2194,13 @@ test "automatic standby uses the idle stream and charges its key without reducin
     const tokens = p.tokens;
     const context = p.reserveStandby();
     try std.testing.expectEqual(TestStudio.context, context);
+    // Even at 1M the second idle key fits in the peer's spare rolling
+    // allocation. The other two slots cover ordinary decode + a hold.
+    const cap = inventory.max_context_tokens;
+    const rolling = qwen4.State.snapshotBytes(0);
+    const used = 2 * qwen4.State.sizeFor(cap) + rolling * 2 + cap * @sizeOf(u32);
+    try std.testing.expect(cap * @sizeOf(u32) <= rolling);
+    try std.testing.expect(used <= 3 * (qwen4.State.sizeFor(cap) + rolling));
     try std.testing.expectEqual(tokens, p.tokens);
     try std.testing.expect(p.bytes >= CachePlan.cost(tokens, 1));
     try std.testing.expect(p.remaining >= CachePlan.fixed);
