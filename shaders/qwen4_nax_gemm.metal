@@ -87,10 +87,11 @@ kernel void qwen4_pv_nax(
     d.store_rows(out + row * 4096 + h * 256 + col, 4096, rm);
 }
 
-// Four queries, each of four heads, by 32 complete four-token blocks.
-// Keys are packed in block order. Preserve the FP32 head
-// reduction order used to break ties in MLX's top-512 selection.
-kernel void qwen4_index_scores_nax(
+// Each query has four heads. Prefill shares a 32-block key tile over
+// 16 queries. Keep the smaller tile for short inputs. Both reductions
+// add heads in the same FP32 order before MLX's top-512 selection.
+template <uint Queries>
+kernel void qwen4_index_tile(
     const device bfloat *q [[buffer(0)]],
     const device bfloat *keys [[buffer(1)]],
     device float *scores [[buffer(2)]],
@@ -98,12 +99,12 @@ kernel void qwen4_index_scores_nax(
     constant uint &rows [[buffer(4)]],
     uint2 tile [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = tile.y * 4, block = tile.x * 32;
-    const short rm = short(min(rows - row, 4u)), rn = short(min(n - block, 32u));
-    auto d = gemm_loop<bfloat, 16, 32, 32, 128, false, true, false, false, true>(
+    const uint row = tile.y * Queries, block = tile.x * 32;
+    const short rm = short(min(rows - row, Queries)), rn = short(min(n - block, 32u));
+    auto d = gemm_loop<bfloat, Queries * 4, 32, 32, 128, false, true, false, false, true>(
         q + row * 512, keys + block * 128, 128, 128, 128, 1, rm * 4, rn);
-    threadgroup float dots[16 * 32];
-    d.store<float, 32, 1>(dots);
+    threadgroup float dots[Queries * 4 * 32];
+    d.template store<float, 32, 1>(dots);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (lane >= rn) return;
     for (short i = 0; i < rm; ++i) {
@@ -112,4 +113,7 @@ kernel void qwen4_index_scores_nax(
         scores[(row + i) * n + block + lane] = sum / 11.313708498984761f;
     }
 }
+
+template [[host_name("qwen4_index_scores_nax")]] kernel decltype(qwen4_index_tile<4>) qwen4_index_tile<4>;
+template [[host_name("qwen4_index_scores_prefill_nax")]] kernel decltype(qwen4_index_tile<16>) qwen4_index_tile<16>;
 #endif

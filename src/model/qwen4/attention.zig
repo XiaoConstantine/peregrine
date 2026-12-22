@@ -76,6 +76,7 @@ const Native = struct {
     wide: metal.Pipeline,
     pv: metal.Pipeline,
     scores: metal.Pipeline,
+    prefill_scores: metal.Pipeline,
     rank: metal.Pipeline,
     /// Indexed by query and key alignment to 64 and 32, respectively.
     fused: [4]metal.Pipeline,
@@ -91,6 +92,8 @@ const Native = struct {
         errdefer pv.destroy();
         var scores = try device.createPipeline(library, "qwen4_index_scores_nax");
         errdefer scores.destroy();
+        var prefill_scores = try device.createPipeline(library, "qwen4_index_scores_prefill_nax");
+        errdefer prefill_scores.destroy();
         var rank = try device.createPipeline(library, "qwen4_index_rank");
         errdefer rank.destroy();
         var fused: [4]metal.Pipeline = undefined;
@@ -102,7 +105,7 @@ const Native = struct {
                 .{ .index = 302, .value = false },      .{ .index = 303, .value = false },
             }, &.{.{ .index = 304, .value = 0 }});
         }
-        return .{ .pairs = pairs, .qk = qk, .wide = wide, .pv = pv, .scores = scores, .rank = rank, .fused = fused };
+        return .{ .pairs = pairs, .qk = qk, .wide = wide, .pv = pv, .scores = scores, .prefill_scores = prefill_scores, .rank = rank, .fused = fused };
     }
 
     fn deinit(self: *Native) void {
@@ -112,6 +115,7 @@ const Native = struct {
         self.wide.destroy();
         self.pv.destroy();
         self.scores.destroy();
+        self.prefill_scores.destroy();
         for (&self.fused) |*f| f.destroy();
     }
 };
@@ -238,7 +242,7 @@ pub const Pipelines = struct {
             .class = family.class,
             .limits = .{ .single = sdpa.maxThreads(), .first = sdpa_blocks.maxThreads(), .merge = sdpa_merge.maxThreads() },
             .sparse_limits = .{ .single = sdpa_sparse.maxThreads(), .first = sdpa_blocks_sparse.maxThreads(), .merge = sdpa_merge.maxThreads() },
-            .index_ok = select.maxThreads() >= 1024 and if (native) |n| n.scores.maxThreads() >= 32 else scores.maxThreads() >= 128,
+            .index_ok = select.maxThreads() >= 1024 and if (native) |n| n.scores.maxThreads() >= 32 and n.prefill_scores.maxThreads() >= 32 else scores.maxThreads() >= 128,
             .native = native,
             .rms = rms,
             .rope = rope,
@@ -635,7 +639,10 @@ fn scoreBlocks(ws: *metal.Workspace, p: Pipelines, iq: metal.Buffer, keys: metal
     };
     if (p.native) |native| {
         const bindings = score_args ++ [_]metal.IndexedBuffer{.{ .index = 4, .buffer = try ws.u32buf(count) }};
-        try ws.cmd.dispatchThreadgroups3D(native.scores, &bindings, .{ .x = tiles, .y = (count + 3) / 4 }, .{ .x = 32 });
+        const wide = count >= 16;
+        const queries: u32 = if (wide) 16 else 4;
+        const kernel = if (wide) native.prefill_scores else native.scores;
+        try ws.cmd.dispatchThreadgroups3D(kernel, &bindings, .{ .x = tiles, .y = (count + queries - 1) / queries }, .{ .x = 32 });
     } else {
         try ws.cmd.dispatchThreadgroups3D(p.scores, &score_args, .{ .x = count * tiles }, .{ .x = 128 });
     }
@@ -1091,6 +1098,49 @@ test "the indexer picks blocks as MLX sums and orders their scores" {
         const own = (last + 1) / 4 * 4;
         for (expected[index_budget..], 0..) |*id, j| id.* = if (own + j <= last) @intCast(own + j) else ~@as(u32, 0);
         try std.testing.expectEqualSlices(u32, &expected, rows.slice(u32)[r * sparse_stride ..][0..sparse_keys]);
+    }
+}
+
+test "prefill index scores match the four-query tile on partial rows and columns" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    if (!gpu.Family.of(&device).m5Ultra()) return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var p = try Pipelines.init(&device, library);
+    defer p.deinit();
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+    var bufs: inputs.Buffers = .{ .device = &device };
+    defer bufs.deinit();
+    var rng: inputs.Stream = .{ .s = 92 };
+    const first = 3;
+    const q = try bufs.bf16(&rng, (first + 33) * index_heads * index_dim, 125, 4, null);
+    const keys = try bufs.bf16(&rng, 16385 * index_dim, 125, 4, null);
+    // Identical keys straddling two tiles must still tie exactly.
+    @memcpy(keys.slice(u16)[32 * index_dim ..][0..index_dim], keys.slice(u16)[31 * index_dim ..][0..index_dim]);
+    const ref = try bufs.alloc(33 * 16385 * 4);
+    const actual = try bufs.alloc(33 * 16385 * 4);
+    for ([_][2]u32{ .{ 16, 512 }, .{ 17, 513 }, .{ 31, 1023 }, .{ 32, 2048 }, .{ 33, 16385 } }) |shape| {
+        const rows, const blocks = shape;
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try scoreBlocks(&ws, p, q, keys, actual, blocks, first, rows);
+        try ws.cmd.dispatchThreadgroups3D(p.native.?.scores, &.{
+            .{ .index = 0, .buffer = q, .offset = first * index_heads * index_dim * 2 },
+            .{ .index = 1, .buffer = keys },
+            .{ .index = 2, .buffer = ref },
+            .{ .index = 3, .buffer = try ws.u32buf(blocks) },
+            .{ .index = 4, .buffer = try ws.u32buf(rows) },
+        }, .{ .x = (blocks + 31) / 32, .y = (rows + 3) / 4 }, .{ .x = 32 });
+        try ws.commitAndWait();
+        const scores = actual.slice(u32)[0 .. rows * blocks];
+        try std.testing.expectEqualSlices(u32, ref.slice(u32)[0 .. rows * blocks], scores);
+        for (0..rows) |i| try std.testing.expectEqual(scores[i * blocks + 31], scores[i * blocks + 32]);
     }
 }
 
