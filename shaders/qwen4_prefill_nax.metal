@@ -59,69 +59,21 @@ struct ExpertSwiGLU {
 };
 
 constant bool gather_tokens [[function_constant(203)]];
-kernel void qwen4_experts_nax(
-    const device bfloat *x [[buffer(0)]],
-    const device uint *w [[buffer(1)]],
-    const device bfloat *scales [[buffer(2)]],
-    const device bfloat *biases [[buffer(3)]],
-    const device uint4 *tiles [[buffer(4)]],
-    device bfloat *y [[buffer(5)]],
-    constant int &n [[buffer(7)]],
-    constant int &k [[buffer(8)]],
-    const device uint *tokens [[buffer(10), function_constant(gather_tokens)]],
-    const device uint *up_w [[buffer(11), function_constant(gather_tokens)]],
-    const device bfloat *up_s [[buffer(12), function_constant(gather_tokens)]],
-    const device bfloat *up_b [[buffer(13), function_constant(gather_tokens)]],
-    uint2 tile [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    if (tile.y >= tiles[0].x) return;
-    const uint4 desc = tiles[tile.y + 1];
-    const uint expert = desc.x, row = desc.y, count = desc.z;
-    threadgroup bfloat weights[2 * 64 * (64 + 8)];
-    const size_t base = size_t(expert) * k * n;
-    if (gather_tokens) {
-        qmm_t_nax_staged_impl<bfloat, 64, 4, bfloat, 64, 64, 64, 16, ExpertSwiGLU>(
-            (sg >= 2 ? up_w : w) + base / 8,
-            (sg >= 2 ? up_s : scales) + base / 64,
-            (sg >= 2 ? up_b : biases) + base / 64,
-            x, y + row * n, weights, k, n, count, k,
-            uint3(tile.x, 0, 0), sg, lane, tokens + row);
-    } else {
-        qmm_t_nax_staged_impl<bfloat, 64, 4>(
-            w + base / 8, scales + base / 64, biases + base / 64,
-            x + row * k, y + row * n, weights, k, n, count, k,
-            uint3(tile.x, 0, 0), sg, lane);
-    }
-}
 
 // With only a few rows per expert, let each SIMD group own the whole
 // 16x32 matrix product. Keeping the Q4 tile in registers avoids staging
 // it for three other SIMD groups that often have no rows. The two halves
 // of a gathered product give 16 gate and 16 up columns for the same rows.
-kernel void qwen4_experts_small_nax(
-    const device bfloat *x [[buffer(0)]],
-    const device uint *w [[buffer(1)]],
-    const device bfloat *scales [[buffer(2)]],
-    const device bfloat *biases [[buffer(3)]],
-    const device uint4 *tiles [[buffer(4)]],
-    device bfloat *y [[buffer(5)]],
-    constant int &n [[buffer(7)]],
-    constant int &k [[buffer(8)]],
-    const device uint *tokens [[buffer(10), function_constant(gather_tokens)]],
-    const device uint *up_w [[buffer(11), function_constant(gather_tokens)]],
-    const device bfloat *up_s [[buffer(12), function_constant(gather_tokens)]],
-    const device bfloat *up_b [[buffer(13), function_constant(gather_tokens)]],
-    uint2 tile [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint simds [[simdgroups_per_threadgroup]]) {
-    if (tile.y >= tiles[0].x) return;
-    const uint4 desc = tiles[tile.y + 1];
-    const uint expert = desc.x, row = desc.y, count = desc.z;
+METAL_FUNC void qwen4_expert_fragment(
+    const device bfloat *x, const device uint *w,
+    const device bfloat *scales, const device bfloat *biases, device bfloat *y,
+    int n, int k, const device uint *tokens, const device uint *up_w,
+    const device bfloat *up_s, const device bfloat *up_b,
+    uint expert, uint row, uint count, uint col_group) {
     using F = mlx::steel::BaseNAXFrag;
     using Frag = F::dtype_frag_t<bfloat>;
     const short2 coord = F::get_coord();
-    const uint col = (tile.x * simds + sg) * (gather_tokens ? 16 : 32);
+    const uint col = col_group * (gather_tokens ? 16 : 32);
     const uint r0 = row + min(uint(coord.y), count - 1);
     const uint r1 = row + min(uint(coord.y) + 8, count - 1);
     device const bfloat *x0 = x + (gather_tokens ? tokens[r0] : r0) * k + coord.x;
@@ -178,5 +130,74 @@ kernel void qwen4_experts_small_nax(
         }
         act.store_rows(y, n, count);
     } else acc.store_rows(y, n, count);
+}
+
+kernel void qwen4_experts_nax(
+    const device bfloat *x [[buffer(0)]],
+    const device uint *w [[buffer(1)]],
+    const device bfloat *scales [[buffer(2)]],
+    const device bfloat *biases [[buffer(3)]],
+    const device uint4 *tiles [[buffer(4)]],
+    device bfloat *y [[buffer(5)]],
+    constant int &n [[buffer(7)]],
+    constant int &k [[buffer(8)]],
+    const device uint *tokens [[buffer(10), function_constant(gather_tokens)]],
+    const device uint *up_w [[buffer(11), function_constant(gather_tokens)]],
+    const device bfloat *up_s [[buffer(12), function_constant(gather_tokens)]],
+    const device bfloat *up_b [[buffer(13), function_constant(gather_tokens)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    if (tile.y >= tiles[0].x) return;
+    const uint4 desc = tiles[tile.y + 1];
+    const uint expert = desc.x, row = desc.y, count = desc.z;
+    // A short expert tail needs no shared weight tile. Each of the
+    // four SIMD groups owns 16 paired or 32 unpaired columns, so an
+    // even threadgroup covers its neighbor too. The 64-column aligned
+    // gate/up width and 2048-column down width both give whole pairs.
+    if (count <= 16) {
+        if ((tile.x & 1u) == 0)
+            qwen4_expert_fragment(x, w, scales, biases, y, n, k, tokens, up_w, up_s, up_b,
+                                  expert, row, count, tile.x * 2 + sg);
+        return;
+    }
+    threadgroup bfloat weights[2 * 64 * (64 + 8)];
+    const size_t base = size_t(expert) * k * n;
+    if (gather_tokens) {
+        qmm_t_nax_staged_impl<bfloat, 64, 4, bfloat, 64, 64, 64, 16, ExpertSwiGLU>(
+            (sg >= 2 ? up_w : w) + base / 8,
+            (sg >= 2 ? up_s : scales) + base / 64,
+            (sg >= 2 ? up_b : biases) + base / 64,
+            x, y + row * n, weights, k, n, count, k,
+            uint3(tile.x, 0, 0), sg, lane, tokens + row);
+    } else {
+        qmm_t_nax_staged_impl<bfloat, 64, 4>(
+            w + base / 8, scales + base / 64, biases + base / 64,
+            x + row * k, y + row * n, weights, k, n, count, k,
+            uint3(tile.x, 0, 0), sg, lane);
+    }
+}
+
+kernel void qwen4_experts_small_nax(
+    const device bfloat *x [[buffer(0)]],
+    const device uint *w [[buffer(1)]],
+    const device bfloat *scales [[buffer(2)]],
+    const device bfloat *biases [[buffer(3)]],
+    const device uint4 *tiles [[buffer(4)]],
+    device bfloat *y [[buffer(5)]],
+    constant int &n [[buffer(7)]],
+    constant int &k [[buffer(8)]],
+    const device uint *tokens [[buffer(10), function_constant(gather_tokens)]],
+    const device uint *up_w [[buffer(11), function_constant(gather_tokens)]],
+    const device bfloat *up_s [[buffer(12), function_constant(gather_tokens)]],
+    const device bfloat *up_b [[buffer(13), function_constant(gather_tokens)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint simds [[simdgroups_per_threadgroup]]) {
+    if (tile.y >= tiles[0].x) return;
+    const uint4 desc = tiles[tile.y + 1];
+    const uint expert = desc.x, row = desc.y, count = desc.z;
+    qwen4_expert_fragment(x, w, scales, biases, y, n, k, tokens, up_w, up_s, up_b,
+                          expert, row, count, tile.x * simds + sg);
 }
 #endif

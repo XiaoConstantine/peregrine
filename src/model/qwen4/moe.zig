@@ -41,6 +41,9 @@ const Native = struct {
         errdefer small_experts.destroy();
         var small_gather = try device.createPipelineWithBoolConstants(library, "qwen4_experts_small_nax", &.{.{ .index = 203, .value = true }});
         errdefer small_gather.destroy();
+        if (experts.maxThreads() < 128 or gather.maxThreads() < 128 or
+            small_experts.maxThreads() < 64 or small_gather.maxThreads() < 128)
+            return error.ExpertRouteNotPorted;
         var grouped_qmv = try device.createPipeline(library, "qwen4_grouped_qmv");
         errdefer grouped_qmv.destroy();
         var route_gate = try device.createPipeline(library, "qwen4_moe_route_gate");
@@ -1070,6 +1073,53 @@ test "multi-row router matches mlx-lm bit for bit" {
             std.debug.print("router rows {d} differs from mlx-lm\n", .{c[0]});
             return err;
         };
+    }
+}
+
+test "native expert fragments match the full tile and stop at the last routed row" {
+    var device = metal.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    if (!gpu.Family.of(&device).m5Ultra()) return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var library = try device.loadDefaultLibrary();
+    defer library.destroy();
+    var p = try Pipelines.init(&device, library);
+    defer p.deinit();
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+    var bufs: inputs.Buffers = .{ .device = &device };
+    defer bufs.deinit();
+    var rng: inputs.Stream = .{ .s = 0x54494c45 };
+    const inter = 512;
+    const gate = try bufs.q4(&rng, 1, inter, hidden);
+    const up = try bufs.q4(&rng, 1, inter, hidden);
+    const down = try bufs.q4(&rng, 1, hidden, inter);
+    const x = try bufs.bf16(&rng, 64 * hidden, 125, 4, null);
+    const order = try bufs.alloc(128 * 4);
+    for (order.slice(u32), 0..) |*row, i| row.* = @intCast(i * 17 % 64);
+    const groups = try bufs.alloc(3 * 16);
+    const act = try bufs.alloc(128 * inter * 2);
+    const out = try bufs.alloc(128 * hidden * 2);
+    // Route the same inputs through a full tile and a short final tile.
+    for ([_]u32{ 1, 7, 15, 16, 17, 31, 32, 33 }) |n| {
+        const slots = 64 + n;
+        groups.slice(u32)[0..12].* = .{ 2, 0, 0, 0, 0, 0, 64, 0, 0, 64, n, 0 };
+        @memset(act.slice(u16), 0xffff);
+        @memset(out.slice(u16), 0xffff);
+        var ws = try metal.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try encodeExpertsSorted(&ws, p, true, gate, groups, slots, x, act, .{ .order = order, .up = up });
+        ws.barrier();
+        try encodeExpertsSorted(&ws, p, true, down, groups, slots, act, out, null);
+        try ws.commitAndWait();
+        for ([_]metal.Buffer{ act, out }, [_]u32{ inter, hidden }) |buffer, stride| {
+            const rows = buffer.slice(u16);
+            try std.testing.expectEqualSlices(u16, rows[0 .. n * stride], rows[64 * stride .. slots * stride]);
+            try std.testing.expect(std.mem.allEqual(u16, rows[slots * stride ..], 0xffff));
+        }
     }
 }
 
