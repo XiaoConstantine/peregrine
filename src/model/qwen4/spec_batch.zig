@@ -83,7 +83,7 @@ pub const Lane = struct {
 pub const Job = struct {
     lane: *Lane,
     state: *q.State,
-    sampler: ?*@import("sampling.zig").Sampler = null,
+    selection: @import("sampling.zig").Selection = .{},
     remaining: usize,
     // A new client needs one target step before it can propose.
     seed: ?u32 = null,
@@ -124,7 +124,7 @@ const Ahead = struct {
             const lane = job.lane;
             defer row += lane.count;
             // Only the greedy next anchor is known on the GPU.
-            if (job.sampler != null or job.seed != null or lane.source != .dflash or job.remaining <= lane.count) continue;
+            if (job.selection.needsHost() or job.seed != null or lane.source != .dflash or job.remaining <= lane.count) continue;
             requests[n] = .{ .context = &lane.context, .pos = job.state.pos, .seed = .{ .verified = .{ .next = next, .row = row, .proposals = lane.ids[1..lane.count] } } };
             lane.ready = true;
             n += 1;
@@ -195,7 +195,7 @@ pub const Batch = struct {
             const lane = job.lane;
             lane.count = lengths[i];
             job.state.capture = lane.capture(self.engine, lane.origin);
-            parts[i] = .{ .state = job.state, .cursor = &lane.cursor, .ids = lane.ids[0..lane.count], .limit = job.remaining, .sampler = job.sampler };
+            parts[i] = .{ .state = job.state, .cursor = &lane.cursor, .ids = lane.ids[0..lane.count], .limit = job.remaining, .selection = job.selection };
         }
         _ = try c.verifyBatchThen(parts[0..jobs.len], Ahead{ .jobs = jobs, .engine = self.engine });
         for (jobs) |job| {

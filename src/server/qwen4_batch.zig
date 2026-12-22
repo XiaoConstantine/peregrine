@@ -9,15 +9,15 @@ const metrics = @import("metrics.zig");
 const metal = @import("../runtime/metal.zig");
 const inventory = @import("../model/qwen4/inventory.zig");
 const qwen4 = @import("../model/qwen4/model.zig");
-const Sampler = @import("../model/qwen4/sampling.zig").Sampler;
+const sampling = @import("../model/qwen4/sampling.zig");
+const Sampler = sampling.Sampler;
 const Disk = @import("qwen4_disk.zig");
 const CachePlan = @import("qwen4_cache_plan.zig");
 const Spec = @import("../model/qwen4/spec.zig").Spec;
 const multi = @import("../model/qwen4/spec_batch.zig");
 const stop_sequences = @import("../stop_sequences.zig");
 
-/// generation_config.json's eos_token_id: <|im_end|>, <|endoftext|>.
-const eos = [_]u32{ 248046, 248044 };
+const eos = sampling.eos;
 
 /// Receives the ids generated so far after each step, and says when their
 /// text has reached a stop sequence.
@@ -561,7 +561,7 @@ pub const Request = struct {
     ids: []const u32,
     /// Set only for an internal continuation of a request already counted.
     original_prompt_len: ?usize = null,
-    sampler: ?*Sampler = null,
+    selection: sampling.Selection = .{},
     out: []u32,
     stop_tokens: []const []const u32,
     /// Answers a decision instead of generating into `out`, which is empty.
@@ -745,6 +745,12 @@ const Slot = struct {
     closed: bool = false,
     failure: ?anyerror = null,
 
+    // Prefill (including a cache hit) leaves the final prompt token
+    // for decode. Only published outputs advance this stream's position.
+    fn selection(self: *const Slot) sampling.Selection {
+        return self.job.selection.at(self.gen.n);
+    }
+
     fn activate(self: *Slot, rounds: *Rounds, candidate: ?*multi.Lane, joint: bool) !void {
         const e = rounds.engine;
         // An idle worker can answer a one-token request in place. There
@@ -757,7 +763,7 @@ const Slot = struct {
             const single = self.seq.state.capture.?.buffer.handle == e.spec.?.draft.taps.handle;
             if (single and !joint and !rounds.hasStreams() and (!e.queued() or e.limit() == 1)) {
                 self.job.admit(self.seq.cached);
-                const stats = try e.spec.?.generateWithSampler(&e.pools, &self.seq.state, self.job.ids, self.gen.out.len, self.job.sampler, &self.gen);
+                const stats = try e.spec.?.generateWithSelection(&e.pools, &self.seq.state, self.job.ids, self.gen.out.len, self.selection(), &self.gen);
                 self.job.rounds = @intCast(stats.rounds);
                 self.job.emitted = @intCast(stats.emitted);
                 std.log.scoped(.peregrine_serve).info("Qwen4 DFlash2 rounds={d} verified_rows={d} emitted_after_seed={d} prompt_rounds={d} prompt_emitted={d} resume={any} repeat_rounds={d} repeat_emitted={d}", .{ stats.rounds, stats.rows, stats.emitted, stats.prompt_rounds, stats.prompt_emitted, stats.next_anchor != null, stats.repeat_rounds, stats.repeat_emitted });
@@ -814,13 +820,13 @@ const Slot = struct {
 
     fn seed(self: *Slot, e: *Engine) !void {
         const greedy = try e.model.step(e.device, e.queue, &e.pools[0], &self.seq.state, self.seq.last);
-        const id = self.seq.state.choose(self.job.sampler, greedy);
+        const id = self.seq.state.choose(self.selection(), greedy);
         if (try self.gen.token(id)) self.lane.?.append(id) else self.closed = true;
     }
 
     fn runAlone(self: *Slot, e: *Engine) !void {
         if (self.gen.n == 0) self.job.admit(self.seq.cached);
-        try e.model.decodeWithSampler(e.device, e.queue, &e.pools, &self.seq.state, self.seq.last, self.gen.out.len - self.gen.n, self.job.sampler, &self.gen);
+        try e.model.decodeWithSelection(e.device, e.queue, &e.pools, &self.seq.state, self.seq.last, self.gen.out.len - self.gen.n, self.selection(), &self.gen);
         self.closed = true;
     }
 
@@ -871,7 +877,7 @@ const Flight = struct {
                 continue;
             }
             const greedy = stream.accept();
-            const id = stream.state.choose(s.job.sampler, greedy);
+            const id = stream.state.choose(s.selection(), greedy);
             const more = s.gen.token(id) catch |err| {
                 s.fail(err);
                 continue;
@@ -993,7 +999,7 @@ const Rounds = struct {
             jobs[count] = .{
                 .lane = lane,
                 .state = &s.seq.state,
-                .sampler = s.job.sampler,
+                .selection = s.selection(),
                 .remaining = s.gen.out.len - s.gen.n,
                 .seed = if (s.gen.n == 0) s.seq.last else null,
             };
@@ -1902,7 +1908,7 @@ pub const Engine = struct {
     fn submitRound(self: *Engine, rounds: *Rounds, model: anytype) ?Flight {
         var streams: [qwen4.max_batch]*qwen4.DecodeStream = undefined;
         var flight: Flight = .{ .cmd = undefined, .slots = undefined, .count = 0 };
-        var needs_sample = false;
+        var needs_host = false;
         for (rounds.active) |*entry| {
             const s = if (entry.*) |*slot| slot else continue;
             if (s.closed or s.stream == null) continue;
@@ -1912,7 +1918,7 @@ pub const Engine = struct {
             }
             const stream = &s.stream.?;
             if (s.gen.n + stream.pending >= s.gen.out.len) continue;
-            if (stream.pending != 0 and s.job.sampler != null) needs_sample = true;
+            if (stream.pending != 0 and s.selection().needsHost()) needs_host = true;
             streams[flight.count] = stream;
             flight.slots[flight.count] = s;
             flight.count += 1;
@@ -1931,9 +1937,9 @@ pub const Engine = struct {
             for (slots) |s| if (!s.closed) s.fail(err);
             return null;
         };
-        // Greedy rows and new arrivals can queue immediately. Otherwise
-        // publish the sampled IDs into the already bound lookup buffers.
-        if (needs_sample and rounds.completeAndPrune(slots)) {
+        // A sampled row or the first row after a forced close can
+        // override the GPU winner. Publish it before its successor runs.
+        if (needs_host and rounds.completeAndPrune(slots)) {
             batch.ws.abort();
             rounds.drain();
             return self.submitRound(rounds, model);
@@ -2495,7 +2501,7 @@ fn checkSampledSuccessor(first: enum { stop, cancel, keep }, preparation: TestDe
         for (&slots) |*entry| if (entry.*) |*s| s.release();
     }
     for ([_]*Request{ a, b }, [_]*Sampler{ &early, &late }, &slots, &replies, [_]u32{ 7, 9 }) |job, sampler, *entry, *out, id| {
-        job.* = .{ .engine = engine, .socket = -1, .ids = &.{1}, .out = out, .stop_tokens = &.{}, .sampler = sampler };
+        job.* = .{ .engine = engine, .socket = -1, .ids = &.{1}, .out = out, .stop_tokens = &.{}, .selection = .{ .sampler = sampler } };
         entry.* = .{
             .job = job,
             .seq = .{ .state = try model.initState(&device, 3), .last = 1 },
@@ -2622,8 +2628,8 @@ fn checkShortAdmission(model: *const qwen4.Model, device: *metal.Device, queue: 
     }
     // Stop the penalized shortlist after two tokens. The unlimited nucleus
     // must survive the repack, then discard its last row on cancellation.
-    requests[4].sampler = &early;
-    requests[5].sampler = &late;
+    requests[4].selection.sampler = &early;
+    requests[5].selection.sampler = &late;
     var reference: @TypeOf(replies) = undefined;
     var expected: [requests.len][]const u32 = undefined;
     for (&requests, &reference, &expected) |*job, *tokens, *want| {
@@ -2631,11 +2637,11 @@ fn checkShortAdmission(model: *const qwen4.Model, device: *metal.Device, queue: 
         defer state.deinit();
         try model.prefill(device, queue, &state, job.ids);
         var token = job.ids[job.ids.len - 1];
-        const limit = job.out.len - @intFromBool(job.sampler != null);
+        const limit = job.out.len - @intFromBool(job.selection.sampler != null);
         var n: usize = 0;
         while (n < limit) : (n += 1) {
             token = try model.step(device, queue, &engine.pools[0], &state, token);
-            if (job.sampler) |s| token = s.next(state.logits.slice(u16));
+            if (job.selection.sampler) |s| token = s.next(state.logits.slice(u16));
             if (std.mem.indexOfScalar(u32, &eos, token) != null) break;
             tokens[n] = token;
         }

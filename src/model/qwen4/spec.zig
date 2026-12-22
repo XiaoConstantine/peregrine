@@ -4,7 +4,7 @@ const metal = @import("../../runtime/metal.zig");
 const safetensors = @import("../safetensors.zig");
 const q = @import("model.zig");
 const inv = @import("inventory.zig");
-const Sampler = @import("sampling.zig").Sampler;
+const Selection = @import("sampling.zig").Selection;
 const Repeater = @import("repeat.zig").Repeater;
 const Lookup = @import("prompt.zig").Lookup;
 const df = @import("dflash.zig");
@@ -158,10 +158,10 @@ pub const Spec = struct {
     }
 
     pub fn generate(self: *Spec, pools: *[2]metal.ScratchPool, s: *q.State, prompt: []const u32, limit: usize, context: anytype) !Stats {
-        return self.generateWithSampler(pools, s, prompt, limit, null, context);
+        return self.generateWithSelection(pools, s, prompt, limit, .{}, context);
     }
 
-    pub fn generateWithSampler(self: *Spec, pools: *[2]metal.ScratchPool, s: *q.State, prompt: []const u32, limit: usize, sampler: ?*Sampler, context: anytype) !Stats {
+    pub fn generateWithSelection(self: *Spec, pools: *[2]metal.ScratchPool, s: *q.State, prompt: []const u32, limit: usize, selection: Selection, context: anytype) !Stats {
         const c = &self.chain;
         var stats: Stats = .{};
         defer s.capture = null;
@@ -176,10 +176,11 @@ pub const Spec = struct {
         var vocab: Vocabulary = .{};
         self.draft.columns = df.short_vocab;
         for (prompt) |id| vocab.include(&self.draft, id);
-        const first = s.choose(sampler, try c.model.step(c.device, c.queue, &pools[0], s, prompt[prompt.len - 1]));
+        const first = s.choose(selection, try c.model.step(c.device, c.queue, &pools[0], s, prompt[prompt.len - 1]));
         if (comptime std.meta.hasMethod(@TypeOf(context), "observe")) context.observe(s.logits.slice(u8)[0 .. inv.vocab * 2], self.draft.taps.slice(u8)[0 .. (s.pos - s.capture.?.origin) * df.features * 2]);
         if (!try context.token(first) or limit == 1) return stats;
         var anchor = first;
+        const sampler = selection.sampler;
         const use_repeat = self.local_proposals and Repeater.supported(self.pieces);
         var lookup = Lookup.init(prompt, if (self.local_proposals) oracle.width else 0);
         lookup.pieces = self.pieces;
@@ -198,7 +199,7 @@ pub const Spec = struct {
         // In the server, let the target check for EOS before paying for
         // draft setup. Only extend the seed while its capture still fits.
         while (handoff and limit - remaining < 3 and s.pos - origin < df.window and !context.yieldToBatch()) {
-            anchor = s.choose(sampler, try c.model.step(c.device, c.queue, &pools[0], s, anchor));
+            anchor = s.choose(.{ .sampler = sampler }, try c.model.step(c.device, c.queue, &pools[0], s, anchor));
             if (comptime std.meta.hasMethod(@TypeOf(context), "observe")) {
                 const row = (s.pos - origin - 1) * df.features * 2;
                 context.observe(s.logits.slice(u8)[0 .. inv.vocab * 2], self.draft.taps.slice(u8)[row..][0 .. df.features * 2]);
@@ -302,7 +303,7 @@ pub const Spec = struct {
                 }
             };
             var rest: Rest = .{ .ctx = context, .state = s };
-            try c.model.decodeWithSampler(c.device, c.queue, pools, s, anchor, remaining, sampler, &rest);
+            try c.model.decodeWithSelection(c.device, c.queue, pools, s, anchor, remaining, .{ .sampler = sampler }, &rest);
         }
         return stats;
     }

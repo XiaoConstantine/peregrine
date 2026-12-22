@@ -13,6 +13,7 @@ const metal = @import("../../runtime/metal.zig");
 const safetensors = @import("../safetensors.zig");
 const inv = @import("inventory.zig");
 const Sampler = @import("sampling.zig").Sampler;
+const Selection = @import("sampling.zig").Selection;
 const weights = @import("weights.zig");
 const linear = @import("linear.zig");
 const hyper = @import("hyper.zig");
@@ -170,11 +171,11 @@ pub const State = struct {
     pos: u32 = 0,
     capacity: u32,
 
-    /// The next GPU lookup consumes this word directly. A sampled step
-    /// must publish its chosen ID before the successor can be submitted.
-    pub fn choose(self: *State, sampler: ?*Sampler, greedy: u32) u32 {
-        const s = sampler orelse return greedy;
-        const token = s.next(self.logits.slice(u16)[0..inv.vocab]);
+    /// The next GPU lookup reads this word directly. Publish a host
+    /// choice before the successor can be submitted.
+    pub fn choose(self: *State, selection: Selection, greedy: u32) u32 {
+        if (!selection.needsHost()) return greedy;
+        const token = selection.pick(self.logits.slice(u16)[0..inv.vocab], greedy);
         self.next.slice(u32)[0] = token;
         return token;
     }
@@ -893,24 +894,24 @@ pub const Model = struct {
     /// As decode, with a known token cap so the final callback needs no
     /// extra GPU submission. Stopping earlier is always supported.
     pub fn decodeBounded(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, context: anytype) !void {
-        return self.decodeWithSampler(device, queue, pools, s, first, limit, null, context);
+        return self.decodeWithSelection(device, queue, pools, s, first, limit, .{}, context);
     }
 
-    /// Sampled suffixes can encode ahead, but only the CPU knows which
-    /// token to bind at submission, even with resident lookup tables.
-    pub fn decodeWithSampler(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, sampler: ?*Sampler, context: anytype) !void {
+    /// Host-selected steps can encode ahead, but only the CPU knows
+    /// which token to bind at submission, even with resident tables.
+    pub fn decodeWithSelection(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, selection: Selection, context: anytype) !void {
         if (limit == 0) return;
         if (s.pos >= s.capacity) return error.ContextFull;
         if (first >= inv.vocab) return error.InvalidToken;
-        if (sampler == null and self.resident != null and limit > 1) {
+        if (!selection.needsHost() and self.resident != null and limit > 1) {
             var stream = DecodeStream.init(device, s, first) catch |err| switch (err) {
-                error.BufferCreateFailed => return self.decodeStaged(device, queue, pools, s, first, limit, null, context),
+                error.BufferCreateFailed => return self.decodeStaged(device, queue, pools, s, first, limit, .{}, context),
                 else => return err,
             };
             defer stream.deinit();
             return self.decodeQueued(device, queue, pools, &stream, limit, context);
         }
-        return self.decodeStaged(device, queue, pools, s, first, limit, sampler, context);
+        return self.decodeStaged(device, queue, pools, s, first, limit, selection, context);
     }
 
     // Benchmark consumers can observe Metal times for accepted commands.
@@ -1138,7 +1139,7 @@ pub const Model = struct {
         }
     }
 
-    fn decodeStaged(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, sampler: ?*Sampler, context: anytype) !void {
+    fn decodeStaged(self: *const Model, device: *metal.Device, queue: *metal.Queue, pools: *[2]metal.ScratchPool, s: *State, first: u32, limit: usize, selection: Selection, context: anytype) !void {
         var e = try self.encodeStep(device, queue, &pools[0], s);
         var pending = try self.submit(&e, s, first);
         var i: usize = 1;
@@ -1151,7 +1152,7 @@ pub const Model = struct {
                 if (ahead) |*a| a.ws.abort() else |_| {}
             };
             try waitDecode(&pending, context);
-            const id = s.choose(sampler, s.next.slice(u32)[0]);
+            const id = s.choose(selection.at(i - 1), s.next.slice(u32)[0]);
             more = try context.token(id) and i < limit;
             if (!more) return;
             if (ahead) |*a| {
@@ -1526,7 +1527,7 @@ fn checkDecodeStops(gpa: std.mem.Allocator, model: *const Model, device: *metal.
             t.* = id;
         }
         var sink: Sink = .{ .expected = expected[0..count], .fail = i == 2 };
-        const result = model.decodeWithSampler(device, queue, pools, &queued, first, count + 1, sampler, &sink);
+        const result = model.decodeWithSelection(device, queue, pools, &queued, first, count + 1, .{ .sampler = sampler }, &sink);
         if (sink.fail) try std.testing.expectError(error.ConsumerClosed, result) else try result;
         try std.testing.expectEqual(count, sink.n);
         try std.testing.expectEqual(id, queued.next.slice(u32)[0]);

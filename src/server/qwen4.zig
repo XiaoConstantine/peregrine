@@ -921,7 +921,7 @@ const Output = struct {
             self.loop.?.stopped = stop;
         }
         var result = try self.finish(job.out[0..self.consumed], job.ids.len + self.collapsed_tokens, @intCast(job.out.len), job.stop_tokens);
-        if (job.sampler) |sampler| {
+        if (job.selection.sampler) |sampler| {
             if (sampler.options.stochastic()) result.sample_seed = sampler.initial;
         }
         return result;
@@ -1024,13 +1024,15 @@ const Output = struct {
         if (self.detector) |*guard| guard.* = .{};
         const ids = try std.mem.concat(self.gpa, u32, &.{ job.ids, thought, job.out[end .. end + 1] });
         defer self.gpa.free(ids);
-        if (job.sampler) |sampler| sampler.reset(job.ids, job.out[0 .. end + 1]);
+        if (job.selection.sampler) |sampler| sampler.reset(job.ids, job.out[0 .. end + 1]);
         var rest: batch.Request = .{
             .engine = job.engine,
             .socket = job.socket,
             .ids = ids,
             .original_prompt_len = job.ids.len,
-            .sampler = job.sampler,
+            // Only the first prediction after an inserted </think> must
+            // continue. A natural closer stays in the original request.
+            .selection = .{ .sampler = job.selection.sampler, .suppress_eos = true },
             .out = job.out[end + 1 ..],
             .stop_tokens = job.stop_tokens,
         };
@@ -1199,7 +1201,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
     if (params.sampling.enabled()) {
         const sampling = params.samplerOptions(ctx.options.base_seed);
         sampler = try Sampler.init(gpa, ctx.io, sampling, inventory.vocab, ids);
-        job.sampler = &sampler;
+        job.selection.sampler = &sampler;
         if (sampling.stochastic()) {
             metric.record.sampled = true;
             if (params.tool_loop) |loop| {
@@ -1210,7 +1212,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
             metric.setMode(.sampled);
         }
     }
-    defer if (job.sampler != null) sampler.deinit(gpa);
+    defer if (job.selection.sampler != null) sampler.deinit(gpa);
     defer recordJob(metric, &job, out.consumed);
     out.cached = try job.submit();
     out.cache_write_tokens = job.cache_write_tokens;
@@ -1634,6 +1636,7 @@ test "Qwen4 token pieces preserve split characters and literal special tokens" {
 // submission is replaced, so the real reader sees both end-of-pass events.
 fn immediateEos(rest: *batch.Request) !u32 {
     try std.testing.expect(rest.original_prompt_len != null);
+    try std.testing.expect(rest.selection.suppress_eos);
     try std.testing.expect(rest.out.len > 0);
     rest.produced = 0;
     rest.done = true;
@@ -1763,7 +1766,7 @@ test "Qwen4 thinking transition rewinds sampled lookahead, counts and streams th
             // continuation must read the single merged ID used in history.
             try std.testing.expectEqualSlices(u32, &.{ 'P', 257, 260, '\n', '\n', 'A', 256 }, rest.ids);
             try std.testing.expectEqual(10, rest.out.len);
-            const s = rest.sampler.?;
+            const s = rest.selection.sampler.?;
             var rng = std.Random.SplitMix64.init(53);
             for (0..6) |_| _ = rng.next();
             try std.testing.expectEqual(rng, s.rng);
@@ -1788,7 +1791,7 @@ test "Qwen4 thinking transition rewinds sampled lookahead, counts and streams th
         var s = try Sampler.init(a, std.testing.io, .{ .seed = 53, .temperature = 1, .top_k = 2, .frequency_penalty = 0.5 }, tok.id_to_token.len, job.ids);
         defer s.deinit(a);
         s.reset(job.ids, ids[0..job.produced]);
-        job.sampler = &s;
+        job.selection.sampler = &s;
         var out = replayOutput(&tok, &job, .responses);
         defer out.deinit();
         out.detector = null;
@@ -2165,6 +2168,108 @@ test "Qwen4 thinking limit preserves split characters and multi-token client sto
     try std.testing.expectEqual(2, c.completion_tokens);
 }
 
+// Replay a target row with both turn endings ranked above the answer.
+// The retry goes through the same reader and accounting as a live request.
+fn endRankedFirst(comptime alternative: u32) Output.Submit {
+    return struct {
+        fn answer(rest: *batch.Request) !u32 {
+            _ = try immediateEos(rest);
+            const a = std.testing.allocator;
+            const logits = try a.alloc(u16, inventory.vocab);
+            defer a.free(logits);
+            @memset(logits, 0);
+            logits[248046] = 0x42c8; // 100
+            logits[248044] = 0x42c6; // 99
+            logits[alternative] = 0x4248; // 50
+            while (rest.produced < rest.out.len) {
+                const id = rest.selection.at(rest.produced).pick(logits, 248046);
+                if (id == 248046 or id == 248044) break;
+                rest.out[rest.produced] = id;
+                rest.produced += 1;
+                if (stop_sequences.generatedEndsWith(rest.out[0..rest.produced], rest.stop_tokens)) break;
+            }
+            return 0;
+        }
+    }.answer;
+}
+
+fn checkForcedClose(sampled: bool) !void {
+    const a = std.testing.allocator;
+    const engine = try a.create(batch.Engine);
+    defer a.destroy(engine);
+    engine.* = batch.Engine.init(std.testing.io, a, undefined, undefined, undefined, 0, 1);
+    var tok = try transitionTokenizer();
+    defer tok.deinit();
+    for ([_]repetition.Reason{ .reasoning_budget, .repetition, .unclosed_thought }) |reason| {
+        var ids = [_]u32{'x'} ** 512;
+        var job = replayJob(engine, &.{257}, &ids, if (reason == .unclosed_thought) 2 else ids.len);
+        var sampler = try Sampler.init(a, std.testing.io, .{ .temperature = 1, .top_k = 2, .seed = 17 }, inventory.vocab, job.ids);
+        defer sampler.deinit(a);
+        if (sampled) job.selection.sampler = &sampler;
+        var out = replayOutput(&tok, &job, .responses);
+        defer out.deinit();
+        if (reason == .reasoning_budget) out.max_thinking_tokens = 2;
+        const reply = try replayWireWith(&out, &job, sampled, endRankedFirst('Y'));
+        defer a.free(reply.bytes);
+        const c = reply.result;
+        try std.testing.expect(!job.selection.suppress_eos);
+        try std.testing.expect(std.mem.indexOf(u8, reply.bytes, "\"status\":\"completed\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reply.bytes, "\"status\":\"incomplete\"") == null);
+        try std.testing.expectEqual(reason, c.loop.?.closed_thinking.?.reason);
+        try std.testing.expectEqualStrings("Y", c.text);
+        try std.testing.expect(c.loop.?.stopped == null and !c.hit_max);
+    }
+}
+
+test "Qwen4 forced close prevents immediate greedy EOS for exactly one token" {
+    try checkForcedClose(false);
+}
+
+test "Qwen4 forced close excludes both end tokens before sampling" {
+    try checkForcedClose(true);
+}
+
+test "Qwen4 forced close spends the last position once and honors a client stop" {
+    const a = std.testing.allocator;
+    const engine = try a.create(batch.Engine);
+    defer a.destroy(engine);
+    engine.* = batch.Engine.init(std.testing.io, a, undefined, undefined, undefined, 0, 1);
+    var tok = try transitionTokenizer();
+    defer tok.deinit();
+    for ([_]bool{ false, true }) |stop| {
+        var ids = [_]u32{ 'x', 'x', 'x' };
+        var job = replayJob(engine, &.{257}, &ids, ids.len);
+        var out = replayOutput(&tok, &job, .responses);
+        defer out.deinit();
+        out.max_thinking_tokens = 1;
+        if (stop) {
+            job.stop_tokens = &.{&.{'Y'}};
+            out.stop = &.{"Y"};
+        }
+        const reply = try replayWireWith(&out, &job, false, endRankedFirst('Y'));
+        defer a.free(reply.bytes);
+        const c = reply.result;
+        const finish = if (stop) "\"status\":\"completed\"" else "\"reason\":\"max_output_tokens\"";
+        try std.testing.expect(std.mem.indexOf(u8, reply.bytes, finish) != null);
+        try std.testing.expectEqual(3, c.completion_tokens);
+        try std.testing.expectEqual(!stop, c.hit_max);
+        try std.testing.expect(c.loop.?.stopped == null);
+        try std.testing.expectEqualStrings(if (stop) "" else "Y", c.text);
+        if (stop) try std.testing.expectEqualStrings("Y", c.stop_sequence.?);
+    }
+
+    // A space uses the protected position. An EOS immediately after it
+    // still ends the retry and the reader must report an empty result.
+    var ids = [_]u32{'x'} ** 4;
+    var job = replayJob(engine, &.{257}, &ids, ids.len);
+    var out = replayOutput(&tok, &job, .responses);
+    defer out.deinit();
+    out.max_thinking_tokens = 1;
+    const c = try out.consumeWith(&job, endRankedFirst(' '));
+    try std.testing.expectEqual(3, c.completion_tokens);
+    try std.testing.expect(c.noAnswer() and !c.hit_max);
+}
+
 test "Qwen4 unclosed thought reports an empty retry on every wire format" {
     const a = std.testing.allocator;
     const engine = try a.create(batch.Engine);
@@ -2182,7 +2287,7 @@ test "Qwen4 unclosed thought reports an empty retry on every wire format" {
             var job = replayJob(engine, &.{0}, &ids, 2);
             var sampler = try Sampler.init(a, std.testing.io, .{ .temperature = 1, .seed = std.math.maxInt(u64) }, pieces.len, job.ids);
             defer sampler.deinit(a);
-            job.sampler = &sampler;
+            job.selection.sampler = &sampler;
             var out = replayOutput(&tok, &job, ep);
             defer out.deinit();
             out.tool_loop = .{ .identical_turns = 3, .collapsed_turns = 1 };
@@ -2387,6 +2492,8 @@ test "Qwen4 unclosed thought respects stops, the output cap, guard opt-out and c
         .{ .ids = &.{0}, .cap = 1, .want = .length },
         .{ .ids = &.{0}, .guard = false },
         .{ .ids = &.{ 0, 6 }, .want = .stopped },
+        // A natural </think> may still be followed by immediate EOS.
+        .{ .ids = &.{ 0, 1 } },
         .{ .ids = &.{ 0, 1, 2 } },
         .{ .ids = &.{ 0, 1, 4 } },
         .{ .ids = &.{ 0, 4, 5 }, .want = .tool },

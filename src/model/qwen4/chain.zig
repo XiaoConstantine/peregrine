@@ -5,6 +5,7 @@ const metal = @import("../../runtime/metal.zig");
 const q = @import("model.zig");
 const inv = @import("inventory.zig");
 const Sampler = @import("sampling.zig").Sampler;
+const Selection = @import("sampling.zig").Selection;
 const weights = @import("weights.zig");
 const linear = @import("linear.zig");
 const Inputs = @import("prepared.zig").Inputs;
@@ -124,7 +125,7 @@ pub const Cursor = struct {
 pub const Part = struct {
     state: *q.State,
     cursor: *Cursor,
-    sampler: ?*Sampler = null,
+    selection: Selection = .{},
     // A new stream can submit just its last prompt token.
     ids: []const u32,
     limit: usize,
@@ -643,14 +644,23 @@ pub const Chain = struct {
         return self.verifyThen(state, anchor, proposals, limit, null, null);
     }
 
+    fn choose(self: *Chain, row: usize, input: []const u32, predictions: []u32, limit: usize, selection: Selection) u32 {
+        const logits: []u16 = if (selection.needsHost()) self.logits.slice(u16) else &.{};
+        return chooseRows(logits, row, input, predictions, limit, selection);
+    }
+
     /// A proposal is just a guess. Draw from each target distribution in
     /// order until the first mismatch, including that correction. Unreachable
     /// rows must never change the RNG or penalties of a later position.
-    fn choose(self: *Chain, row: usize, input: []const u32, predictions: []u32, limit: usize, sampler: ?*Sampler) u32 {
+    fn chooseRows(logits: []u16, row: usize, input: []const u32, predictions: []u32, limit: usize, selection: Selection) u32 {
         const count = @min(input.len, limit);
         var n: u32 = 0;
         while (n < count) {
-            if (sampler) |s| predictions[n] = s.next(self.logits.slice(u16)[(row + n) * inv.vocab ..][0..inv.vocab]);
+            const choice = selection.at(n);
+            if (choice.needsHost()) {
+                const scores = logits[(row + n) * inv.vocab ..][0..inv.vocab];
+                predictions[n] = choice.pick(scores, predictions[n]);
+            }
             n += 1;
             if (n < count and predictions[n - 1] != input[n]) break;
         }
@@ -693,7 +703,7 @@ pub const Chain = struct {
         @memcpy(result.next[0..count], self.next.slice(u32)[0..count]);
         // Commit the input rows generating the visible outputs. The final
         // output is the corrected or bonus token (next round's anchor).
-        result.accepted = self.choose(0, input[0..count], result.next[0..count], limit, sampler);
+        result.accepted = self.choose(0, input[0..count], result.next[0..count], limit, .{ .sampler = sampler });
         self.keep(state, input[0..count], result.accepted);
         result.stats.done = prg_chain_clock();
         return result;
@@ -736,7 +746,7 @@ pub const Chain = struct {
         for (parts, 0..) |part, i| {
             const region = layout.regions[i];
             const predictions = next[region.row..][0..part.ids.len];
-            const n = self.choose(region.row, part.ids, predictions, part.limit, part.sampler);
+            const n = self.choose(region.row, part.ids, predictions, part.limit, part.selection);
             part.cursor.* = .{ .region = region, .accepted = n, .epoch = self.epoch };
             const state = part.state;
             state.ple.history = .{ if (n == 1) state.ple.history[1] else part.ids[n - 2], part.ids[n - 1] };
@@ -806,3 +816,28 @@ pub const Chain = struct {
         return stats;
     }
 };
+
+test "Qwen4 forced close protects only the retry's seed in a packed verifier" {
+    const a = std.testing.allocator;
+    const logits = try a.alloc(u16, 3 * inv.vocab);
+    defer a.free(logits);
+    @memset(logits, 0);
+    const eos = @import("sampling.zig").eos;
+    // A packed retry can start at a nonzero row. Give its two peers
+    // different runners-up so selecting from the wrong row is visible.
+    for (0..3) |row| {
+        logits[row * inv.vocab + eos[0]] = 0x42c8;
+        logits[row * inv.vocab + eos[1]] = 0x42c6;
+        logits[row * inv.vocab + 10 + row] = 0x4248;
+    }
+    var sampled = try Sampler.init(a, std.testing.io, .{ .temperature = 1, .top_k = 2, .seed = 17 }, inv.vocab, &.{});
+    defer sampled.deinit(a);
+    for ([_]?*Sampler{ null, &sampled }) |sampler| {
+        var ids = [_]u32{eos[0]} ** 3;
+        for (0..3) |row| {
+            const selection: Selection = .{ .sampler = if (row == 1) sampler else null, .suppress_eos = row == 1 };
+            try std.testing.expectEqual(1, Chain.chooseRows(logits, row, &.{1}, ids[row..][0..1], 1, selection));
+        }
+        try std.testing.expectEqualSlices(u32, &.{ eos[0], 11, eos[0] }, &ids);
+    }
+}

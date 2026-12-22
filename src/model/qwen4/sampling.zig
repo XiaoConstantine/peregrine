@@ -3,6 +3,54 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// generation_config.json's eos_token_id: <|im_end|>, <|endoftext|>.
+pub const eos = [_]u32{ 248046, 248044 };
+
+/// Selection belongs to one stream. Count positions from its accepted
+/// output, never from a prompt offset, a batch row or a speculative guess.
+pub const Selection = struct {
+    sampler: ?*Sampler = null,
+    suppress_eos: bool = false,
+
+    pub fn at(self: Selection, offset: usize) Selection {
+        return .{ .sampler = self.sampler, .suppress_eos = self.suppress_eos and offset == 0 };
+    }
+
+    /// A successor must wait until the host publishes the selected ID.
+    pub fn needsHost(self: Selection) bool {
+        return self.sampler != null or self.suppress_eos;
+    }
+
+    /// Only called on a completed target row. Hide both ends before
+    /// penalties, ranking and normalization. Preserve the GPU's BF16
+    /// log-softmax tie breaking whenever its greedy pick is allowed.
+    pub fn pick(self: Selection, logits: []u16, greedy: u32) u32 {
+        if (!self.suppress_eos) return if (self.sampler) |s| s.next(logits) else greedy;
+        if (self.sampler == null and std.mem.indexOfScalar(u32, &eos, greedy) == null) return greedy;
+
+        var saved: [eos.len]u16 = undefined;
+        for (eos, &saved) |id, *word| {
+            word.* = logits[id];
+            logits[id] = bits(-std.math.inf(f32));
+        }
+        defer for (eos, saved) |id, word| {
+            logits[id] = word;
+        };
+        if (self.sampler) |s| return s.next(logits);
+
+        var best: u32 = 0;
+        var peak = -std.math.inf(f32);
+        for (logits, 0..) |word, id| {
+            const value: f32 = @bitCast(@as(u32, word) << 16);
+            if (value > peak) {
+                peak = value;
+                best = @intCast(id);
+            }
+        }
+        return best;
+    }
+};
+
 pub const Options = struct {
     temperature: f64 = 0,
     top_k: usize = 0,
@@ -282,6 +330,68 @@ fn draw(items: []const Item, temperature: f64, top_p: f64, uniform: f64) u32 {
 
 fn bits(v: f32) u16 {
     return @truncate(@as(u32, @bitCast(v)) >> 16);
+}
+
+test "a forced close affects one greedy position and leaves another stream's choice intact" {
+    const a = std.testing.allocator;
+    const logits = try a.alloc(u16, @import("inventory.zig").vocab);
+    defer a.free(logits);
+    @memset(logits, bits(-30));
+    const retry: Selection = .{ .suppress_eos = true };
+    const peer: Selection = .{};
+    try std.testing.expect(retry.at(0).needsHost());
+    try std.testing.expect(!retry.at(1).needsHost() and !peer.needsHost());
+    logits[23] = bits(-2);
+    logits[51] = bits(-2);
+    for (eos) |end| {
+        logits[end] = bits(40);
+        try std.testing.expectEqual(23, retry.at(0).pick(logits, end));
+        try std.testing.expectEqual(bits(40), logits[end]);
+        try std.testing.expectEqual(end, peer.at(0).pick(logits, end));
+        try std.testing.expectEqual(end, retry.at(1).pick(logits, end));
+        logits[end] = bits(-30);
+    }
+    // The GPU can round distinct logits to the same BF16 log probability.
+    // Keep its lower-ID winner rather than recomputing a raw argmax.
+    @memset(logits, bits(0));
+    logits[15] = 0x3f80;
+    logits[logits.len - 1] = 0x3f81;
+    try std.testing.expectEqual(15, retry.pick(logits, 15));
+}
+
+test "a forced close draws once from the remaining distribution and restores the row" {
+    const a = std.testing.allocator;
+    const logits = try a.alloc(u16, @import("inventory.zig").vocab);
+    defer a.free(logits);
+    @memset(logits, bits(-std.math.inf(f32)));
+    const allowed = [_]u16{ bits(3), bits(2.75), bits(2.5) };
+    @memcpy(logits[0..allowed.len], &allowed);
+    for (eos) |end| logits[end] = bits(100);
+    // Compare each sampler implementation with a vocabulary containing
+    // only the legal candidates. A rejected draw would advance the seed.
+    for ([_]Options{
+        .{ .temperature = 1, .top_k = 2, .top_p = 0.95, .seed = 11 },
+        .{ .temperature = 1, .top_k = 257, .top_p = 0.75, .frequency_penalty = 0.5, .seed = 29 },
+        .{ .temperature = 1, .top_p = 0.95, .seed = 53 },
+        .{ .repetition_penalty = 2, .seed = 37 },
+    }) |options| {
+        var actual = try Sampler.init(a, std.testing.io, options, logits.len, &.{0});
+        defer actual.deinit(a);
+        var reference = try Sampler.init(a, std.testing.io, options, allowed.len, &.{0});
+        defer reference.deinit(a);
+        const retry: Selection = .{ .sampler = &actual, .suppress_eos = true };
+        for (0..2) |_| {
+            actual.reset(&.{0}, &.{ 1, 2 });
+            reference.reset(&.{0}, &.{ 1, 2 });
+            const expected = reference.next(&allowed);
+            try std.testing.expectEqual(expected, retry.at(0).pick(logits, eos[0]));
+            try std.testing.expectEqual(reference.rng, actual.rng);
+            try std.testing.expectEqualSlices(u32, reference.counts, actual.counts[0..reference.counts.len]);
+            for (eos) |end| try std.testing.expectEqual(bits(100), logits[end]);
+            const second = retry.at(1).pick(logits, eos[0]);
+            try std.testing.expect(std.mem.indexOfScalar(u32, &eos, second) != null);
+        }
+    }
 }
 
 test "temperature and nucleus use post-top-k mass including the crossing token" {
