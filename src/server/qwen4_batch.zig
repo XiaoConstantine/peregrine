@@ -278,7 +278,8 @@ pub const Sequence = struct {
         defer if (saved) |*part| part.deinit(gpa);
         // With a spare slot, a growing session can move directly to
         // larger KV buffers even when the RAM checkpoint lags far behind.
-        const can_grow = park != 0 and idle >= 4 and cache.standby.count() != 0 and model.canCoexist(device, capacity);
+        const can_grow = park != 0 and idle >= 4 and cache.standby.count() != 0 and
+            model.pipelines.batch != null and model.canCoexist(device, capacity);
         var parked = cache.standby.take(gpa, prompt, if (can_grow) 0 else need, ram_pos, park != 0 and idle >= 3, &saved);
         if (parked) |*prev| if (prev.capacity < need) {
             const end = if (saved) |*part| part.saved.end else prev.pos;
