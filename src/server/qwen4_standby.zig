@@ -1,8 +1,9 @@
 //! Retain up to two idle Qwen4 slots across consecutive requests. KV and
-//! completed index blocks are append-only. Only the recurrent state needs
-//! a copy, and it fits in the slot's unused second decode state.
+//! completed index blocks are append-only. A hold saves the rolling state
+//! at a complete chunk, plus an optional final segment for that slot.
 const std = @import("std");
 const q = @import("../model/qwen4/model.zig");
+const metal = @import("../runtime/metal.zig");
 const Allocator = std.mem.Allocator;
 const Standby = @This();
 
@@ -13,6 +14,7 @@ slots: [2]?Entry = @splat(null),
 const Entry = struct {
     ids: []u32,
     state: q.State,
+    tail: ?Tail,
 
     fn key(self: *const Entry) Key {
         return .{ .ids = self.ids, .capacity = self.state.capacity };
@@ -23,9 +25,12 @@ pub fn count(self: *const Standby) usize {
     return if (self.slots[1] != null) 2 else @intFromBool(self.slots[0] != null);
 }
 
-fn remove(self: *Standby, gpa: Allocator, i: usize) q.State {
-    const old = self.slots[i].?;
+fn remove(self: *Standby, gpa: Allocator, i: usize, take_tail: ?*?Tail) q.State {
+    var old = self.slots[i].?;
     gpa.free(old.ids);
+    if (take_tail) |out| {
+        out.* = old.tail;
+    } else if (old.tail) |*t| t.deinit(gpa);
     if (i == 0) self.slots[0] = self.slots[1];
     self.slots[1] = null;
     return old.state;
@@ -33,7 +38,7 @@ fn remove(self: *Standby, gpa: Allocator, i: usize) q.State {
 
 fn trim(self: *Standby, gpa: Allocator, limit: usize) void {
     while (self.count() > limit) {
-        var old = self.remove(gpa, self.count() - 1);
+        var old = self.remove(gpa, self.count() - 1, null);
         old.deinit();
     }
 }
@@ -62,11 +67,11 @@ fn choose(keys: [2]?Key, ids: []const u32, need: u32, ram: usize) ?Choice {
 
 /// Prefer the longest exact hit. If a session outgrew its slot, retire
 /// that slot first so an unrelated session keeps its place.
-pub fn take(self: *Standby, gpa: Allocator, ids: []const u32, need: u32, ram: usize, keep_peer: bool) ?q.State {
+pub fn take(self: *Standby, gpa: Allocator, ids: []const u32, need: u32, ram: usize, keep_peer: bool, saved: *?Tail) ?q.State {
     if (self.count() == 0) return null;
     defer self.trim(gpa, @intFromBool(keep_peer));
     const hit = choose(.{ self.slots[0].?.key(), if (self.slots[1]) |*s| s.key() else null }, ids, need, ram) orelse return null;
-    var state = self.remove(gpa, hit.index);
+    var state = self.remove(gpa, hit.index, if (hit.reuse) saved else null);
     if (hit.reuse) return state;
     state.deinit();
     return null;
@@ -82,13 +87,48 @@ pub fn boundary(prompt: usize, total: usize, ram: usize, replay: bool) usize {
     return (total - 1) / step * step;
 }
 
+/// The key covers only the last part of the prompt, including the final
+/// input ID. take() has already checked every earlier token.
+pub const Tail = struct {
+    ids: []u32,
+    saved: q.PrefillTail,
+
+    pub fn deinit(self: *Tail, gpa: Allocator) void {
+        gpa.free(self.ids);
+        self.saved.deinit(gpa);
+    }
+
+    pub fn save(gpa: Allocator, state: *const q.State, ids: []const u32) !Tail {
+        std.debug.assert(ids.len == state.pos % q.snapshot_step + 1);
+        const key = try gpa.dupe(u32, ids);
+        errdefer gpa.free(key);
+        return .{ .ids = key, .saved = try .save(gpa, state) };
+    }
+
+    /// Finish just this chunk before returning to normal aligned prefill.
+    /// Exact repeats have no new rows and need no projection at all.
+    pub fn resumeChunk(self: *const Tail, state: *q.State, model: *const q.Model, device: *metal.Device, queue: *metal.Queue, scratch: *metal.ScratchPool, ids: []const u32, progress: anytype) !u32 {
+        const base = state.pos;
+        if (!std.mem.startsWith(u32, ids[base..], self.ids)) return base;
+        const prefix = self.saved.end - base;
+        const full: u32 = @intCast(@min(q.snapshot_step, ids.len - 1 - base));
+        if (prefix != full and !model.canFinishChunk(prefix, full)) return base;
+        if (!self.saved.restore(state)) return base;
+        if (prefix != full)
+            try model.finishChunk(device, queue, scratch, state, ids[state.pos .. base + full + 1], progress);
+        return self.saved.end;
+    }
+};
+
 pub const Hold = struct {
     owner: *Standby,
     gpa: Allocator,
     ids: []u32,
     rolling: q.Snapshot,
+    tail: ?Tail = null,
 
     pub fn cancel(self: *Hold) void {
+        if (self.tail) |*t| t.deinit(self.gpa);
         self.rolling.deinit(self.gpa);
         self.gpa.free(self.ids);
     }
@@ -98,7 +138,7 @@ pub const Hold = struct {
         state.rewind(@intCast(self.ids.len), &self.rolling);
         self.rolling.deinit(self.gpa);
         self.owner.slots[1] = self.owner.slots[0];
-        self.owner.slots[0] = .{ .ids = self.ids, .state = state.* };
+        self.owner.slots[0] = .{ .ids = self.ids, .state = state.*, .tail = self.tail };
     }
 };
 

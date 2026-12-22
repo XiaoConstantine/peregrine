@@ -7,7 +7,8 @@ using namespace mlx::steel;
 
 // BF16 inputs widen exactly. Keep both partial sums on the same SIMD group
 // when MLX splits the router's reduction into two 1024-column products.
-kernel void qwen4_router_nax(
+template <bool Full>
+kernel void qwen4_router(
     const device bfloat *x [[buffer(0)]],
     const device bfloat *w [[buffer(1)]],
     device float *logits [[buffer(2)]],
@@ -17,7 +18,8 @@ kernel void qwen4_router_nax(
     const short rm = short(min(rows - row, 32u));
     x += row * 2048;
     w += col * 2048;
-    const int k = rows < 1024 ? 1024 : 2048;
+    // A resumed tile has fewer physical rows but the same K reduction.
+    const int k = Full || rows >= 1024 ? 2048 : 1024;
     auto d = gemm_loop<bfloat, 32, 32, 32, 256, false, true, false, true, true>(
         x, w, 2048, 2048, k, k / 256, rm, 32);
     if (k == 1024) {
@@ -27,6 +29,9 @@ kernel void qwen4_router_nax(
     }
     d.store_rows(logits + row * 256 + col, 256, rm);
 }
+
+template [[host_name("qwen4_router_nax")]] kernel decltype(qwen4_router<false>) qwen4_router<false>;
+template [[host_name("qwen4_router_full_nax")]] kernel decltype(qwen4_router<true>) qwen4_router<true>;
 
 // Grouped-query attention. Q and output are [row,head,256], scores are
 // [head,row,key], and eight query heads share a KV cache head.

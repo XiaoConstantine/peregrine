@@ -197,7 +197,11 @@ def main():
         dropped.result()
     for i, result in enumerate(results):
         assert result[:2] == reference[i], f"request {i} differs from isolated generation"
-    assert max(r[2] for r in results[-2:]) == 4096, "expected a 4096-token cache hit"
+    # Serialized work can find a matching final segment as well as the
+    # shared 4K checkpoint. Neither may include the last prompt token.
+    for result in results[-2:]:
+        assert result[2] in (0, 4096, result[1]["prompt_tokens"] - 1), result[2]
+    assert max(r[2] for r in results[-2:]) >= 4096, "expected a 4096-token cache hit"
     assert request(args.port, cases[8])[:2] == reference[8], "post-disconnect mismatch"
     print("All JSON, SSE chunks and usage matched. Prefix reuse and disconnect recovery passed.")
 
@@ -210,7 +214,8 @@ def main():
     retry = request(args.port, interrupted)
     assert retry[2] == 0, "reset request populated the prefix cache"
     warm = request(args.port, interrupted)
-    assert warm[2] == 4096 and retry[:2] == warm[:2], "retry after reset differs"
+    assert warm[2] in (4096, warm[1]["prompt_tokens"] - 1), warm[2]
+    assert retry[:2] == warm[:2], "retry after reset differs"
     print("Half-closed clients received JSON and SSE. Reset left no cached prefix.")
 
     if not args.serial:

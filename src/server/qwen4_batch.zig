@@ -274,7 +274,9 @@ pub const Sequence = struct {
         // current state, peer and a spare for the rolling copy. The peer's
         // key fits in its unused second rolling state. Busy admissions
         // reclaim the peer before allocating anything.
-        const parked = cache.standby.take(gpa, prompt, need, ram_pos, park != 0 and idle >= 3);
+        var saved: ?Standby.Tail = null;
+        defer if (saved) |*part| part.deinit(gpa);
+        const parked = cache.standby.take(gpa, prompt, need, ram_pos, park != 0 and idle >= 3, &saved);
         if (parked == null and cache.standby.count() != 0 and !model.canCoexist(device, capacity))
             cache.standby.clear(gpa);
         var state = if (restored) |r| r.state else parked orelse try model.initState(device, capacity);
@@ -301,6 +303,12 @@ pub const Sequence = struct {
         }
         // Check the entire prompt before computing or caching part of it.
         try model.checkPrefill(&state, ids[state.pos..]);
+        var reused = cached;
+        // If another full boundary is coming, complete the open chunk
+        // using its original dimensions before staging any new snapshot.
+        if (saved) |*part| if (park > cached) {
+            reused = try part.resumeChunk(&state, model, device, queue, scratch, ids, progress);
+        };
         // Stage both copies until the entire prefill succeeds. A reset or
         // a failed later chunk must not publish a partial request.
         var staged: [2]?qwen4.Snapshot = .{ null, null };
@@ -312,7 +320,7 @@ pub const Sequence = struct {
         for ([_]usize{ plan.shared, tail }, &staged) |pos, *item| {
             // A disk hit exactly at a planned boundary can return to
             // the host LRU. Never roll back to save a shorter prefix.
-            if (pos == 0 or pos < cached) continue;
+            if (pos == 0 or pos < state.pos) continue;
             try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos .. pos + 1], progress);
             item.* = try stageSnapshot(gpa, &state, cache, reserved, plan.replace, progress);
             if (item.* != null) reserved += pos;
@@ -331,8 +339,25 @@ pub const Sequence = struct {
             if (park > state.pos)
                 try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos .. park + 1], progress);
             recent = cache.standby.hold(gpa, ids[0..park], &state);
+            // This turn may end inside the same chunk. Save the aligned
+            // rollback point before resuming the terminal segment.
+            if (saved) |*part| if (park == cached) {
+                reused = try part.resumeChunk(&state, model, device, queue, scratch, ids, progress);
+            };
         }
         try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos..], progress);
+        if (recent) |*h| {
+            // Reuse an identical terminal segment across repeats and a
+            // force-close retry. Never record generated or repaired text.
+            if (saved != null and park == cached and reused + 1 == prompt.len and reused == saved.?.saved.end) {
+                h.tail = saved;
+                saved = null;
+            } else if (idle >= 4 and prompt.len == ids.len and state.pos >= park + 128) {
+                if (saved) |*part| part.deinit(gpa);
+                saved = null;
+                h.tail = Standby.Tail.save(gpa, &state, ids[park..]) catch null;
+            }
+        }
         var stored = cached;
         for (staged) |item| if (item) |snap| {
             const before = cache.tokens;
@@ -344,7 +369,7 @@ pub const Sequence = struct {
         if (original) |*h| {
             if (reuse) hold = h.* else h.cancel();
         }
-        return .{ .state = state, .last = ids[ids.len - 1], .cached = cached, .cache_write_tokens = stored - cached, .hold = hold, .recent = recent };
+        return .{ .state = state, .last = ids[ids.len - 1], .cached = reused, .cache_write_tokens = stored -| reused, .hold = hold, .recent = recent };
     }
 
     fn stageSnapshot(gpa: std.mem.Allocator, state: *const qwen4.State, cache: *PrefixCache, reserved: usize, replace: bool, progress: anytype) !?qwen4.Snapshot {
@@ -2201,6 +2226,11 @@ test "automatic standby uses the idle stream and charges its key without reducin
     const used = 2 * qwen4.State.sizeFor(cap) + rolling * 2 + cap * @sizeOf(u32);
     try std.testing.expect(cap * @sizeOf(u32) <= rolling);
     try std.testing.expect(used <= 3 * (qwen4.State.sizeFor(cap) + rolling));
+    // At least four slots for terminal segments. Bound both tails even
+    // against the minimum context that could hold an aligned checkpoint.
+    const small = qwen4.State.sizeFor(qwen4.snapshot_step) + rolling;
+    const tip = qwen4.PrefillTail.maxBytes() + qwen4.snapshot_step * @sizeOf(u32);
+    try std.testing.expect(2 * small + 2 * tip + cap * @sizeOf(u32) <= 4 * small);
     try std.testing.expectEqual(tokens, p.tokens);
     try std.testing.expect(p.bytes >= CachePlan.cost(tokens, 1));
     try std.testing.expect(p.remaining >= CachePlan.fixed);
@@ -2880,6 +2910,72 @@ fn checkShortAdmission(model: *const qwen4.Model, device: *metal.Device, queue: 
     std.debug.print("Qwen4 packed admission: FIFO rollback, overlapping groups and six isolated replies verified\n", .{});
 }
 
+/// Compare the actual saved state, draft features and next logits, not
+/// just argmax. Reuse one model load with the long-session test below.
+fn checkResumedChunk(model: *const qwen4.Model, device: *metal.Device, queue: *metal.Queue, library: metal.Library, ids: []const u32) !void {
+    const gpa = std.testing.allocator;
+    const step = qwen4.snapshot_step;
+    var pool: metal.ScratchPool = .{};
+    defer pool.deinit();
+    var state = try model.initState(device, 12288);
+    defer state.deinit();
+    var pipeline = try device.createPipeline(library, "df_tap");
+    defer pipeline.destroy();
+    var taps = try device.createSharedBuffer(step * inventory.hidden * 5 * 2);
+    defer taps.destroy();
+    const capture: qwen4.Capture = .{ .pipeline = pipeline, .buffer = taps, .origin = step };
+    try model.prefill(device, queue, &state, ids[0 .. step + 1]);
+    var anchor = try state.snapshotRolling(gpa);
+    defer anchor.deinit(gpa);
+    state.capture = capture;
+    try model.prefill(device, queue, &state, ids[step .. 2 * step + 1]);
+    const draft = try gpa.dupe(u8, taps.slice(u8));
+    defer gpa.free(draft);
+    var cold = try state.snapshot(gpa);
+    defer cold.deinit(gpa);
+    state.capture = null;
+    _ = try model.step(device, queue, &pool, &state, ids[2 * step]);
+    const logits = try gpa.dupe(u8, state.logits.slice(u8));
+    defer gpa.free(logits);
+
+    try std.testing.expect(!model.canFinishChunk(1024, step));
+    try std.testing.expect(!model.canFinishChunk(2047, step));
+    // Exercise the expert tile switch, unpooled index keys and the
+    // minimum suffix. Rewind after a full wrap of the 4096-key ring.
+    for ([_]u32{ 1025, 1535, 1536, 1537, 2031, 2040, 2046 }) |cut| {
+        state.rewind(step, &anchor);
+        state.capture = capture;
+        try model.prefill(device, queue, &state, ids[step .. step + cut + 1]);
+        var tail = try Standby.Tail.save(gpa, &state, ids[step .. step + cut + 1]);
+        defer tail.deinit(gpa);
+        state.capture = null;
+        if (cut == 1535) try model.prefill(device, queue, &state, ids[state.pos .. state.pos + 6145]);
+        state.rewind(step, &anchor);
+        @memset(taps.slice(u8), 0xab);
+        state.capture = capture;
+        if (cut == 1025) {
+            // Two continuations, the first ending within the chunk.
+            try std.testing.expectEqual(step + cut, try tail.resumeChunk(&state, model, device, queue, &pool, ids[0 .. step + 1423 + 1], {}));
+            var middle = try Standby.Tail.save(gpa, &state, ids[step .. step + 1423 + 1]);
+            defer middle.deinit(gpa);
+            state.rewind(step, &anchor);
+            @memset(taps.slice(u8), 0xab);
+            state.capture = capture;
+            try std.testing.expectEqual(step + 1423, try middle.resumeChunk(&state, model, device, queue, &pool, ids[0 .. 2 * step + 1], {}));
+        } else try std.testing.expectEqual(step + cut, try tail.resumeChunk(&state, model, device, queue, &pool, ids[0 .. 2 * step + 1], {}));
+        try std.testing.expectEqual(2 * step, state.pos);
+        try std.testing.expectEqualSlices(u8, draft, taps.slice(u8));
+        state.capture = null;
+        var actual = try state.snapshot(gpa);
+        defer actual.deinit(gpa);
+        try std.testing.expectEqual(cold.history, actual.history);
+        try std.testing.expectEqualSlices(u8, cold.bytes, actual.bytes);
+        _ = try model.step(device, queue, &pool, &state, ids[2 * step]);
+        try std.testing.expectEqualSlices(u8, logits, state.logits.slice(u8));
+    }
+    std.debug.print("Qwen4 resumed prefill: state, draft taps and all logits match cold at seven cuts\n", .{});
+}
+
 test "Qwen4 packed admission and follow-up past 26,625 tokens match isolated execution" {
     const dir = std.mem.span(std.c.getenv("PEREGRINE_QWEN4_DIR") orelse return error.SkipZigTest);
     const gpa = std.testing.allocator;
@@ -2903,6 +2999,7 @@ test "Qwen4 packed admission and follow-up past 26,625 tokens match isolated exe
     var input: @import("../model/qwen4/test_inputs.zig").Stream = .{ .s = 42 };
     for (ids) |*id| id.* = @intCast(input.next() % 32000);
     try checkShortAdmission(&model, &device, &queue, ids);
+    if (model.resident != null) try checkResumedChunk(&model, &device, &queue, library, ids);
     const steps = 16;
     var cache: PrefixCache = .{ .budget = 24 * 1024 };
     defer cache.deinit(gpa);

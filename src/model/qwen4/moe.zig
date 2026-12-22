@@ -16,6 +16,7 @@ const hidden = 2048;
 
 const Native = struct {
     router: metal.Pipeline,
+    full_router: metal.Pipeline,
     experts: metal.Pipeline,
     gather: metal.Pipeline,
     small_experts: metal.Pipeline,
@@ -30,6 +31,8 @@ const Native = struct {
     fn init(device: *metal.Device, library: metal.Library) !Native {
         var router = try device.createPipeline(library, "qwen4_router_nax");
         errdefer router.destroy();
+        var full_router = try device.createPipeline(library, "qwen4_router_full_nax");
+        errdefer full_router.destroy();
         var experts = try device.createPipelineWithBoolConstants(library, "qwen4_experts_nax", &.{.{ .index = 203, .value = false }});
         errdefer experts.destroy();
         var gather = try device.createPipelineWithBoolConstants(library, "qwen4_experts_nax", &.{.{ .index = 203, .value = true }});
@@ -50,6 +53,7 @@ const Native = struct {
         errdefer down_2.destroy();
         return .{
             .router = router,
+            .full_router = full_router,
             .experts = experts,
             .gather = gather,
             .small_gather = small_gather,
@@ -65,6 +69,7 @@ const Native = struct {
 
     fn deinit(self: *Native) void {
         self.router.destroy();
+        self.full_router.destroy();
         self.experts.destroy();
         self.gather.destroy();
         self.small_gather.destroy();
@@ -251,7 +256,7 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Mo
     const first = if (lengths.len == 0) rows else lengths[0].original;
     const rhs = first * top_k / experts >= 4;
     if (lengths.len != 0 and (kernels == null or rows >= 1024 or (!rhs and slots > 4096))) return error.InvalidBatch;
-    for (lengths) |part| if (part.rows < 17 or (part.original * top_k / experts >= 4) != rhs) return error.InvalidBatch;
+    for (lengths) |part| if (!part.validRows() or (part.original * top_k / experts >= 4) != rhs) return error.InvalidBatch;
     if (rhs) try checkExpertShape(p, inter);
     if (x.length < rows * hidden * 2) return error.InputBufferTooSmall;
     if (y.length < rows * hidden * 2) return error.OutputBufferTooSmall;
@@ -278,7 +283,9 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Mo
     if (rows == 1) {
         try ws.cmd.dispatch1DWithThreadgroup(p.router, &.{ moe.router, x, logits }, experts * 32, 64);
     } else {
-        try encodeRouterRows(ws, p, moe, x, rows, logits);
+        // A single resumed segment follows the full prompt's reduction.
+        // Packed short prompts all use the same split as before.
+        try encodeRouter(ws, p, moe, x, rows, if (lengths.len == 1) first else rows, logits);
     }
     try linear.encodeSegments(ws, p.linear, moe.shared_gate_proj, x, rows, sh_gate, lengths);
     try linear.encodeSegments(ws, p.linear, moe.shared_up_proj, x, rows, sh_up, lengths);
@@ -655,6 +662,10 @@ fn routerRoute(f: gpu.Family, rows: u32, experts: u32) RouterRoute {
 /// logits[rows, experts] = f32(x[rows, 2048]) · f32(router)ᵀ, as mlx-lm's
 /// `gate(x.astype(float32))` computes it for `rows` rows at once.
 pub fn encodeRouterRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, rows: u32, logits: metal.Buffer) !void {
+    return encodeRouter(ws, p, moe, x, rows, rows, logits);
+}
+
+fn encodeRouter(ws: *metal.Workspace, p: Pipelines, moe: *const weights.Moe, x: metal.Buffer, rows: u32, original: u32, logits: metal.Buffer) !void {
     const experts = moe.gate_proj.experts;
     // MLX's tiles divide 256 experts evenly; other counts are not ported.
     if (rows < 2 or experts != 256) return error.InvalidMoe;
@@ -669,7 +680,8 @@ pub fn encodeRouterRows(ws: *metal.Workspace, p: Pipelines, moe: *const weights.
             .{ .index = 2, .buffer = logits },
             .{ .index = 3, .buffer = try ws.u32buf(rows) },
         };
-        return ws.cmd.dispatchThreadgroups3D(p.native.?.router, &bindings, .{ .x = experts / 32, .y = (rows + 31) / 32, .z = 1 }, .{ .x = 32, .y = 1, .z = 1 });
+        const kernel = if (original >= 1024 and rows < 1024) p.native.?.full_router else p.native.?.router;
+        return ws.cmd.dispatchThreadgroups3D(kernel, &bindings, .{ .x = experts / 32, .y = (rows + 31) / 32, .z = 1 }, .{ .x = 32, .y = 1, .z = 1 });
     }
 
     const xf = try ws.scratch(@as(usize, rows) * hidden * 4);

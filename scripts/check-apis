@@ -121,6 +121,9 @@ def check_reasoning_history(model, drop_by_default):
 def check_draft_reuse(model):
     """Run first on a fresh automatic-cache server with at least 8K context."""
     path = "/v1/responses"
+    width = request("/status")["settings"]["batch_limit"]
+    # Four idle slots can also keep the final partial prefill chunk.
+    original = 4071 if width >= 4 else 2048
     for drop in (False, True):
         def question(pad):
             prefix = ("Silver" if drop else "Bronze") + " stone" * pad
@@ -137,12 +140,15 @@ def check_draft_reuse(model):
         assert first["peregrine_loop"]["closed_thinking"]["reason"] == "reasoning_budget"
         rec = request("/v1/metrics/history")["records"][-1]
         assert rec["verify_rounds"] > 0 and rec["continuation_prefill_ms"] > 0
-        assert 2048 < rec["continuation_computed_tokens"] < 2304
+        # The retry prefilled the 64-token thought (including the
+        # transition), its closing marker and the uncached prompt suffix.
+        extra = rec["continuation_computed_tokens"] - (4072 - original)
+        assert 56 <= extra <= 72, (original, extra)
         history = body["input"] + first["output"] + [dict(role="user", content="Last digit only.")]
         follow = dict(body, input=history, drop_reasoning_history=False, max_output_tokens=12)
         second = request(path, follow)
         cached = second["usage"]["input_tokens_details"]["cached_tokens"]
-        assert cached == (2048 if drop else 4096), (drop, cached)
+        assert cached == (original if drop else 4096), (drop, cached)
         # A new prefix that disagrees inside the thought cannot use that checkpoint.
         changed = dict(next(x for x in first["output"] if x["type"] == "reasoning"))
         changed["content"] = [dict(type="reasoning_text", text="Check each digit again. " * 40)]
@@ -155,6 +161,37 @@ def check_draft_reuse(model):
         retry = request(path, follow)
         assert second["output"][-1]["content"] == retry["output"][-1]["content"]
     print("PASS exact idle-slot reuse, replayed thought, dropped and edited histories")
+
+    # Both a repeat and an extension must restore the draft features
+    # before verification. Compare the latter with a run from the
+    # aligned checkpoint, after an undrafted input replaced the taps.
+    def content(response):
+        return [o.get("content") for o in response["output"]]
+
+    text = "Pine" + " tree" * 3630 + " Name the tree."
+    original_body = dict(model=model, input=[dict(role="user", content=text)],
+                         max_output_tokens=96, preserve_thinking=True, do_sample=True, seed=71)
+    cold = request(path, original_body)
+    repeated = request(path, original_body)
+    n = cold["usage"]["input_tokens"]
+    assert 3074 < n < 4096, n
+    hit = n - 1 if width >= 4 else 2048
+    assert repeated["usage"]["input_tokens_details"]["cached_tokens"] == hit
+    assert content(cold) == content(repeated)
+
+    history = original_body["input"] + cold["output"] + [dict(role="user", content="Tell me about the tree.")]
+    extended = dict(original_body, input=history)
+    drafted = request(path, extended)
+    assert n + 2 <= drafted["usage"]["input_tokens"] <= 4096
+    assert drafted["usage"]["input_tokens_details"]["cached_tokens"] == hit
+    assert request("/v1/metrics/history")["records"][-1]["verify_rounds"] > 0
+    changed = request(path, dict(original_body, input=text + " Be brief."))
+    assert changed["usage"]["input_tokens_details"]["cached_tokens"] == 2048
+    request(path, dict(original_body, max_output_tokens=8))
+    again = request(path, extended)
+    assert again["usage"]["input_tokens_details"]["cached_tokens"] == 2048
+    assert content(drafted) == content(again)
+    print("PASS draft taps, seeded repeats, extensions, edits and undrafted fallback")
 
     probe = dict(model=model, input="Invent 500 distinct names for imaginary islands, each paired "
                  "with an unusual fact. No conclusion.", max_output_tokens=750, top_k=200,
@@ -169,7 +206,6 @@ def check_draft_reuse(model):
 
     # Three sessions rotate through at most two parked states. A smaller
     # batch must still admit them, using only one slot while isolated.
-    width = request("/status")["settings"]["batch_limit"]
     limit = 2 if width >= 3 else 1
     answers = {}
     for name in ("oak", "ash", "oak", "ash", "elm", "ash", "elm", "oak"):

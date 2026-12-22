@@ -357,6 +357,12 @@ pub const Segment = struct {
     rows: u32,
     original: u32,
 
+    // A resumed large projection stays a matrix product down to two
+    // physical rows. One row uses a different decode path.
+    pub fn validRows(self: Segment) bool {
+        return self.rows >= 17 or (self.original > 1024 and self.rows >= 2);
+    }
+
     pub fn whole(rows: u32) Segment {
         return .{ .rows = rows, .original = rows };
     }
@@ -373,7 +379,7 @@ pub fn encodeSegments(ws: *metal.Workspace, p: Pipelines, q: Q4, x: metal.Buffer
     if (y.length < @as(usize, rows) * n * 2) return error.OutputBufferTooSmall;
     var remaining = rows;
     for (lengths) |part| {
-        if (part.rows < 17 or part.rows > remaining or part.original < part.rows) return error.InvalidBatch;
+        if (!part.validRows() or part.rows > remaining or part.original < part.rows) return error.InvalidBatch;
         remaining -= part.rows;
     }
     if (remaining != 0) return error.InvalidBatch;
@@ -483,6 +489,20 @@ test "projection routes follow MLX's dispatch on each GPU family" {
         .{ .m = 2048, .n = 8192, .k = 256, .want = .{ .qmm_nax = 1 } },
     };
     for (native_cases) |c| try std.testing.expectEqual(c.want, route(ultra, c.m, c.n, c.k));
+}
+
+test "the second half of a native prefill chunk has one reduction per Qwen4 projection" {
+    const ultra = gpu.Family.parse("applegpu_g17d");
+    // (output, input) for HC, GDN, sparse attention, PLE and shared MoE.
+    for ([_][2]u32{
+        .{ 260, 8192 },  .{ 8192, 256 },  .{ 8192, 2048 }, .{ 4096, 2048 },
+        .{ 32, 2048 },   .{ 2048, 4096 }, .{ 512, 2048 },  .{ 640, 2048 },
+        .{ 2048, 2048 }, .{ 2048, 512 },  .{ 1, 2048 },
+    }) |nk| {
+        const full = route(ultra, 2048, nk[0], nk[1]);
+        for (1025..2048) |m| try std.testing.expectEqual(full, route(ultra, @intCast(m), nk[0], nk[1]));
+    }
+    try std.testing.expect(!std.meta.eql(route(ultra, 1024, 32, 2048), route(ultra, 2048, 32, 2048)));
 }
 
 test "multi-row projections match mlx-lm bit for bit at every route boundary" {

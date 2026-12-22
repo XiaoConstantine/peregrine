@@ -2,10 +2,10 @@
 //! /v1/models and /v1/models/{id}; text generation as JSON or SSE.
 //! Greedy decode on mlx-lm's generate_step schedule, optional sampling
 //! from target logits, and tool calls in the format of Qwen4's
-//! template. With GPU lookup, active requests decode in batches. Prompts
-//! resume from snapshots taken at 2048-token prefill boundaries of earlier
-//! prompts, where a cold prefill starts a call too, so a cached request
-//! matches a cold one bit for bit. Requests can share DFlash2 verification.
+//! template. With GPU lookup, active requests decode in batches. RAM
+//! and SSD snapshots use complete 2048-token prefill chunks. An idle
+//! slot may also resume a partial chunk with the same cold reductions.
+//! Requests can share DFlash2 verification.
 
 const std = @import("std");
 const Io = std.Io;

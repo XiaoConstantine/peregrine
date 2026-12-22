@@ -118,6 +118,16 @@ most four bytes per context token. The second key fits in the peer's
 unused rolling allocation. The worker reclaims parked slots before
 overlapping admissions, short prompts and System One requests.
 
+With at least four slots free, the server can also retain the final
+partial chunk of a prompt. A repeat can reuse all but the last input
+token. For an extension, the M5 Ultra can resume after 1,025 to 2,046
+rows of that chunk if at least two rows remain to compute. The smaller
+projection dimensions must preserve every reduction used by cold
+prefill. A mismatch falls back to a complete chunk. These temporary
+copies cost up to 102 MiB per session for recurrent state, index keys,
+token IDs and draft features, within the idle batch reservation. They
+never enter the shared RAM cache or the SSD tier.
+
 A forced continuation re-prefills the accepted thought. If RAM covers
 the original prompt, that prefill can extend the idle checkpoint into
 the thought. Dropped reasoning, a collapsed tool history and retries of

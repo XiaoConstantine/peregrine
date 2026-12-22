@@ -83,7 +83,8 @@ for DFlash2 and System One. Check `settings.prefix_cache_tokens` in
 `/status`. Set `--prefix-cache-tokens N` to override the budget (`1`
 disables caching). If startup reports insufficient memory, reduce the cache,
 `--qwen4-max-batch`, or `--max-total-tokens` as indicated in the startup error.
-The cache reuses exact prompt prefixes in 2,048-token steps. Check
+The shared cache reuses exact prompt prefixes in 2,048-token steps.
+An idle DFlash2 slot can also reuse part of the final chunk. Check
 `usage.prompt_tokens_details.cached_tokens` on each response.
 To spill evicted snapshots to SSD, pass `--prefix-cache-dir DIR` with
 an existing writable directory. Set `--prefix-cache-disk-gib N` to

@@ -37,6 +37,12 @@ pub const Capture = struct {
     buffer: metal.Buffer,
     origin: u32,
 
+    const row_bytes = inv.hidden * 5 * 2;
+
+    fn features(self: Capture, from: u32, to: u32) []u8 {
+        return self.buffer.slice(u8)[@as(usize, from -| self.origin) * row_bytes .. @as(usize, to -| self.origin) * row_bytes];
+    }
+
     pub fn collect(self: Capture, ws: *metal.Workspace, i: usize, x: metal.Buffer, start: u32, count: u32) !void {
         return self.collectAt(ws, i, x, start, count, 0);
     }
@@ -457,6 +463,61 @@ pub const State = struct {
     }
 };
 
+/// An optional continuation of the final prefill chunk, tied to one
+/// idle State. Its KV rows and complete blocks never move. Decode can
+/// overwrite the rolling state, up to three unpooled keys and draft taps.
+/// Never put this in the shared RAM cache or on disk.
+pub const PrefillTail = struct {
+    rolling: Snapshot,
+    end: u32,
+    extra: []u8,
+
+    fn partial(end: u32) usize {
+        return end % 4 * attention.index_row * State.sparse_layers;
+    }
+
+    pub fn maxBytes() usize {
+        return State.snapshotBytes(0) + partial(3) + prefill_step * Capture.row_bytes;
+    }
+
+    pub fn save(gpa: std.mem.Allocator, state: *const State) !PrefillTail {
+        const end = state.pos;
+        const base = end - end % prefill_step;
+        std.debug.assert(base != 0 and end > base);
+        const taps = if (state.capture) |tap| tap.features(base, end) else &.{};
+        const raw = partial(end);
+        const extra = try gpa.alloc(u8, raw + taps.len);
+        errdefer gpa.free(extra);
+        // An empty KV interval copies just the incomplete block's keys.
+        if (raw != 0) try state.copyPersistent(extra[0..raw], .save, {}, end);
+        @memcpy(extra[raw..], taps);
+        return .{ .end = end, .rolling = try state.snapshotRolling(gpa), .extra = extra };
+    }
+
+    pub fn deinit(self: *PrefillTail, gpa: std.mem.Allocator) void {
+        self.rolling.deinit(gpa);
+        gpa.free(self.extra);
+    }
+
+    pub fn restore(self: *const PrefillTail, state: *State) bool {
+        const base = self.end - self.end % prefill_step;
+        std.debug.assert(base == state.pos and self.end <= state.capacity);
+        const raw = partial(self.end);
+        if (state.capture) |tap| {
+            const dest = tap.features(base, self.end);
+            // A short, undrafted request cannot seed a later draft unless
+            // its rows have already fallen outside the new draft window.
+            if (self.extra.len - raw < dest.len) return false;
+            @memcpy(dest, self.extra[self.extra.len - dest.len ..]);
+        }
+        state.pos = 0;
+        state.restore(&self.rolling) catch unreachable;
+        state.pos = self.end;
+        if (raw != 0) state.copyPersistent(self.extra[0..raw], .load, {}, self.end) catch unreachable;
+        return true;
+    }
+};
+
 /// A state's position and the host copy State.snapshot took.
 pub const Snapshot = struct {
     pos: u32,
@@ -724,6 +785,25 @@ pub const Model = struct {
             if (@TypeOf(progress) != void) try progress.afterPrefillChunk();
             rest = rest[n..];
         }
+    }
+
+    /// After the first 2K chunk, attention is sparse. For 1025..2048
+    /// rows every target projection has the same MLX reduction, including
+    /// the two GDN gates. 1024 still uses a different split-K. Leave
+    /// single-row remainders to normal prefill (decode reductions differ).
+    pub fn canFinishChunk(self: *const Model, prefix: u32, full: u32) bool {
+        return self.resident != null and self.pipelines.batch != null and prefix > 1024 and
+            full <= prefill_step and full >= prefix + 2;
+    }
+
+    /// Only after checking the entire cold chunk from its aligned start.
+    /// Consume its remaining rows with the original projection dimensions.
+    pub fn finishChunk(self: *const Model, device: *metal.Device, queue: *metal.Queue, pool: *metal.ScratchPool, state: *State, ids: []const u32, progress: anytype) !void {
+        const prefix = state.pos % prefill_step;
+        const full = prefix + @as(u32, @intCast(ids.len - 1));
+        std.debug.assert(state.pos > prefill_step and self.canFinishChunk(prefix, full));
+        try self.prefillChunk(device, queue, pool, &.{.{ .state = state, .ids = ids, .prefix_rows = full }}, progress);
+        if (@TypeOf(progress) != void) try progress.afterPrefillChunk();
     }
 
     /// Checks every chunk `prefill(s, ids)` would run, its capacity, ids and
