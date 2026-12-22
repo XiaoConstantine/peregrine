@@ -180,11 +180,20 @@ def check_draft_reuse(model):
     assert content(cold) == content(repeated)
 
     history = original_body["input"] + cold["output"] + [dict(role="user", content="Tell me about the tree.")]
-    extended = dict(original_body, input=history)
+    # A peer with an independent tail must survive the first stream
+    # growing from a 4K slot to an 8K slot.
+    if width >= 4:
+        peer = dict(original_body, input="Elm" + " leaf" * 3200 + " Name the tree.", max_output_tokens=8)
+        parked = request(path, peer)
+    extended = dict(original_body, input=history, max_output_tokens=512)
     drafted = request(path, extended)
     assert n + 2 <= drafted["usage"]["input_tokens"] <= 4096
     assert drafted["usage"]["input_tokens_details"]["cached_tokens"] == hit
     assert request("/v1/metrics/history")["records"][-1]["verify_rounds"] > 0
+    if width >= 4:
+        returned = request(path, peer)
+        assert returned["usage"]["input_tokens_details"]["cached_tokens"] == parked["usage"]["input_tokens"] - 1
+        assert content(returned) == content(parked)
     changed = request(path, dict(original_body, input=text + " Be brief."))
     assert changed["usage"]["input_tokens_details"]["cached_tokens"] == 2048
     request(path, dict(original_body, max_output_tokens=8))
@@ -192,6 +201,18 @@ def check_draft_reuse(model):
     assert again["usage"]["input_tokens_details"]["cached_tokens"] == 2048
     assert content(drafted) == content(again)
     print("PASS draft taps, seeded repeats, extensions, edits and undrafted fallback")
+
+    if width >= 4:
+        # No partial chunk is saved for a suffix shorter than 128 rows.
+        small = dict(original_body, input="Oak" + " tree" * 2050, max_output_tokens=8)
+        short = request(path, small)
+        assert 2048 < short["usage"]["input_tokens"] < 2176
+        larger = dict(small, input=small["input"] + " forest" * 2100)
+        grown = request(path, larger)
+        assert grown["usage"]["input_tokens"] > 4096
+        assert grown["usage"]["input_tokens_details"]["cached_tokens"] == 2048
+        assert content(grown) == content(request(path, larger))
+        print("PASS outgrown slots with a parked peer and without a saved tail")
 
     probe = dict(model=model, input="Invent 500 distinct names for imaginary islands, each paired "
                  "with an unusual fact. No conclusion.", max_output_tokens=750, top_k=200,

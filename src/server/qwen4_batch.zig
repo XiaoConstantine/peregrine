@@ -276,7 +276,21 @@ pub const Sequence = struct {
         // reclaim the peer before allocating anything.
         var saved: ?Standby.Tail = null;
         defer if (saved) |*part| part.deinit(gpa);
-        const parked = cache.standby.take(gpa, prompt, need, ram_pos, park != 0 and idle >= 3, &saved);
+        // With a spare slot, a growing session can move directly to
+        // larger KV buffers even when the RAM checkpoint lags far behind.
+        const can_grow = park != 0 and idle >= 4 and cache.standby.count() != 0 and model.canCoexist(device, capacity);
+        var parked = cache.standby.take(gpa, prompt, if (can_grow) 0 else need, ram_pos, park != 0 and idle >= 3, &saved);
+        if (parked) |*prev| if (prev.capacity < need) {
+            const end = if (saved) |*part| part.saved.end else prev.pos;
+            model.growIdle(device, queue, prev, capacity, end) catch |err| {
+                prev.deinit();
+                if (err != error.BufferCreateFailed) return err;
+                // Release the outgrown slot before a normal allocation.
+                if (saved) |*part| part.deinit(gpa);
+                saved = null;
+                parked = null;
+            };
+        };
         if (parked == null and cache.standby.count() != 0 and !model.canCoexist(device, capacity))
             cache.standby.clear(gpa);
         var state = if (restored) |r| r.state else parked orelse try model.initState(device, capacity);
@@ -2230,7 +2244,8 @@ test "automatic standby uses the idle stream and charges its key without reducin
     // against the minimum context that could hold an aligned checkpoint.
     const small = qwen4.State.sizeFor(qwen4.snapshot_step) + rolling;
     const tip = qwen4.PrefillTail.maxBytes() + qwen4.snapshot_step * @sizeOf(u32);
-    try std.testing.expect(2 * small + 2 * tip + cap * @sizeOf(u32) <= 4 * small);
+    // Even while growing an idle slot, one more state still fits.
+    try std.testing.expect(2 * small + 2 * tip + cap * @sizeOf(u32) + qwen4.State.sizeFor(qwen4.snapshot_step) <= 4 * small);
     try std.testing.expectEqual(tokens, p.tokens);
     try std.testing.expect(p.bytes >= CachePlan.cost(tokens, 1));
     try std.testing.expect(p.remaining >= CachePlan.fixed);
@@ -2951,6 +2966,7 @@ fn checkResumedChunk(model: *const qwen4.Model, device: *metal.Device, queue: *m
         state.capture = null;
         if (cut == 1535) try model.prefill(device, queue, &state, ids[state.pos .. state.pos + 6145]);
         state.rewind(step, &anchor);
+        if (cut == 1535) try model.growIdle(device, queue, &state, 16384, tail.saved.end);
         @memset(taps.slice(u8), 0xab);
         state.capture = capture;
         if (cut == 1025) {

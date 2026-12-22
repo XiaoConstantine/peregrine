@@ -65,12 +65,12 @@ fn choose(keys: [2]?Key, ids: []const u32, need: u32, ram: usize) ?Choice {
     return best;
 }
 
-/// Prefer the longest exact hit. If a session outgrew its slot, retire
-/// that slot first so an unrelated session keeps its place.
-pub fn take(self: *Standby, gpa: Allocator, ids: []const u32, need: u32, ram: usize, keep_peer: bool, saved: *?Tail) ?q.State {
+/// Prefer the longest exact hit. A caller with room for a larger slot
+/// can accept any capacity. Otherwise retire an outgrown slot first.
+pub fn take(self: *Standby, gpa: Allocator, ids: []const u32, min_capacity: u32, ram: usize, keep_peer: bool, saved: *?Tail) ?q.State {
     if (self.count() == 0) return null;
     defer self.trim(gpa, @intFromBool(keep_peer));
-    const hit = choose(.{ self.slots[0].?.key(), if (self.slots[1]) |*s| s.key() else null }, ids, need, ram) orelse return null;
+    const hit = choose(.{ self.slots[0].?.key(), if (self.slots[1]) |*s| s.key() else null }, ids, min_capacity, ram) orelse return null;
     var state = self.remove(gpa, hit.index, if (hit.reuse) saved else null);
     if (hit.reuse) return state;
     state.deinit();
@@ -160,6 +160,7 @@ test "prefer the longest standby prefix, displace only the outgrown session" {
     try std.testing.expectEqual(Choice{ .index = 1, .reuse = true }, choose(.{ short, deep }, &ids, 9, 0).?);
     try std.testing.expectEqual(Choice{ .index = 0, .reuse = true }, choose(.{ deep, short }, &ids, 9, 4).?);
     try std.testing.expectEqual(Choice{ .index = 0, .reuse = true }, choose(.{ short, deep }, &ids, 11, 2).?);
+    try std.testing.expectEqual(Choice{ .index = 1, .reuse = true }, choose(.{ short, deep }, &ids, 0, 2).?);
     try std.testing.expectEqual(Choice{ .index = 0, .reuse = false }, choose(.{ deep, other }, &ids, 11, 4).?);
     try std.testing.expectEqual(Choice{ .index = 1, .reuse = false }, choose(.{ other, deep }, &ids, 9, 5).?);
     try std.testing.expectEqual(null, choose(.{ deep, other }, deep.ids, 9, 0));

@@ -110,8 +110,10 @@ With automatic RAM sizing and no SSD tier, an idle server can keep the
 most recent stream's KV buffers at a complete 2,048-token boundary.
 With three or more slots available it can retain a second session. It
 chooses the longest exact token prefix with room for the new reply.
-Growing a session past its allocation releases its own slot first. A
-third session displaces the least recently used slot.
+When a session outgrows its allocation and there is room for a larger
+slot, the GPU copies the matching rows directly. Otherwise the worker
+releases that slot first. A third session displaces the least recently
+used slot.
 
 These buffers use the existing batch reservation. Each key costs at
 most four bytes per context token. The second key fits in the peer's

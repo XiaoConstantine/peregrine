@@ -741,6 +741,42 @@ pub const Model = struct {
         return @max(decode_reserve / 2, 2 * streams * ((1280 << 10) + attention_bytes + score_bytes));
     }
 
+    /// Grow an isolated checkpoint across a capacity boundary. Retain
+    /// its recurrent state and copy each KV head to the new stride.
+    /// Completed blocks are immutable. The optional last 1..3 unpooled
+    /// keys are in PrefillTail, not in the potentially wrapped ring.
+    pub fn growIdle(self: *const Model, device: *metal.Device, queue: *metal.Queue, state: *State, capacity: u32, end: u32) !void {
+        std.debug.assert(state.capture == null and state.pos > 0 and state.pos % prefill_step == 0);
+        std.debug.assert(state.pos <= end and end <= state.capacity and capacity > state.capacity);
+        const kernel = (self.pipelines.batch orelse return error.UnsupportedDevice).fork;
+        var next = try self.initState(device, capacity);
+        defer next.deinit();
+        var cmd = try queue.beginConcurrentCommandBuffer();
+        {
+            errdefer cmd.abort();
+            const row = inv.head_dim * 2;
+            for (&state.layers, &next.layers) |*old, *fresh| {
+                if (old.* != .sparse) continue;
+                const a = old.sparse;
+                const b = fresh.sparse;
+                for ([_]metal.Buffer{ a.keys, a.values }, [_]metal.Buffer{ b.keys, b.values }) |src, dst| {
+                    for (0..inv.num_kv_heads) |h| {
+                        try cmd.dispatch1DWithBindings(kernel, &.{
+                            .{ .buffer = src, .offset = h * a.capacity * row },
+                            .{ .buffer = dst, .offset = h * b.capacity * row },
+                        }, @as(usize, end) * row / 16);
+                    }
+                }
+                try cmd.dispatch1D(kernel, &.{ a.blocks, b.blocks }, end / 4 * attention.index_row / 16);
+            }
+        }
+        try cmd.commitAndWait();
+        for (&state.layers, &next.layers) |*old, *fresh| {
+            if (old.* == .sparse) std.mem.swap(@TypeOf(old.*), old, fresh);
+        }
+        std.mem.swap(u32, &state.capacity, &next.capacity);
+    }
+
     /// The largest capacity initState admits on `device`.
     pub fn maxCapacity(self: *const Model, device: *const metal.Device) u64 {
         var resident: u64 = self.speculative_bytes;
