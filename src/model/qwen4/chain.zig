@@ -695,8 +695,16 @@ pub const Chain = struct {
         result.stats.ready = pending.ready;
         result.stats.sent = pending.sent;
         result.stats.committed = prg_chain_clock();
+        var staged: ?@import("dflash.zig").Lookahead.Prepared = null;
+        errdefer if (staged) |*work| work.abort();
         if (comptime @TypeOf(after) != @TypeOf(null)) {
-            if (sampler == null and limit > count) try after.submit(self.device, self.queue, self.next, state.pos, proposals);
+            if (limit > count) {
+                if (sampler == null) {
+                    try after.submit(self.device, self.queue, self.next, state.pos, proposals);
+                } else {
+                    staged = try after.prepare(self.device, self.queue);
+                }
+            }
         }
         try pending.wait(&result.stats);
         result.stats.returned = prg_chain_clock();
@@ -705,6 +713,9 @@ pub const Chain = struct {
         // output is the corrected or bonus token (next round's anchor).
         result.accepted = self.choose(0, input[0..count], result.next[0..count], limit, .{ .sampler = sampler });
         self.keep(state, input[0..count], result.accepted);
+        if (comptime @TypeOf(after) != @TypeOf(null)) {
+            if (staged) |*work| work.submit(after, result.next[result.accepted - 1], state.pos, result.accepted);
+        }
         result.stats.done = prg_chain_clock();
         return result;
     }

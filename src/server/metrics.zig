@@ -149,6 +149,13 @@ pub const RequestMetricsRecord = struct {
     emit_tok_s: f64,
 
     decode_steps: u32,
+    /// Qwen4 phase counters. Continuation prefill is part of decode_ms.
+    verify_rounds: u32 = 0,
+    draft_probes: u32 = 0,
+    draft_paused_tokens: u32 = 0,
+    draft_retired_tokens: u32 = 0,
+    continuation_prefill_ms: f64 = 0,
+    continuation_computed_tokens: u32 = 0,
     tokens_per_step: f64,
     accepted: u32,
     attempted: u32,
@@ -684,6 +691,10 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
     try out.print(gpa, "\"api\":\"{s}\",\"stream\":{f},", .{ api, std.json.fmt(r.stream, .{}) });
     try out.print(gpa, "\"prompt_tokens\":{d},\"max_new_tokens\":{d},\"generated_tokens\":{d},", .{ r.prompt_tokens, r.max_new_tokens, r.generated_tokens });
     if (r.reply) |reply| {
+        try out.print(gpa, "\"draft_paused_tokens\":{d},\"draft_retired_tokens\":{d},", .{ r.draft_paused_tokens, r.draft_retired_tokens });
+        try out.print(gpa, "\"verify_rounds\":{d},\"draft_probes\":{d},\"continuation_prefill_ms\":{d:.3},\"continuation_computed_tokens\":{d},", .{
+            r.verify_rounds, r.draft_probes, r.continuation_prefill_ms, r.continuation_computed_tokens,
+        });
         if (reply.thinking_transition_tokens) |n| try out.print(gpa, "\"thinking_transition_tokens\":{d},", .{n});
         try out.print(gpa, "\"reasoning_tokens\":{d},\"closed_thinking_reason\":{f},\"stop_reason\":\"{s}\",", .{
             reply.reasoning_tokens, std.json.fmt(reply.closed_thinking_reason, .{}), @tagName(reply.stop_reason),

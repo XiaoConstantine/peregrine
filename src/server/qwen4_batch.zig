@@ -13,6 +13,7 @@ const sampling = @import("../model/qwen4/sampling.zig");
 const Sampler = sampling.Sampler;
 const Disk = @import("qwen4_disk.zig");
 const CachePlan = @import("qwen4_cache_plan.zig");
+const Standby = @import("qwen4_standby.zig");
 const Spec = @import("../model/qwen4/spec.zig").Spec;
 const multi = @import("../model/qwen4/spec_batch.zig");
 const stop_sequences = @import("../stop_sequences.zig");
@@ -34,6 +35,7 @@ const PrefixCache = struct {
     budget: usize,
     byte_limit: u64 = std.math.maxInt(u64),
     disk: ?*Disk = null,
+    standby: Standby = .{},
     entries: std.ArrayList(Entry) = .empty,
     tokens: usize = 0,
     evictions: u64 = 0,
@@ -55,6 +57,7 @@ const PrefixCache = struct {
     const Entry = struct { ids: []u32, snap: qwen4.Snapshot, last_used: u64 };
 
     pub fn deinit(self: *PrefixCache, gpa: std.mem.Allocator) void {
+        self.standby.clear(gpa);
         for (self.entries.items) |*e| free(gpa, e);
         self.entries.deinit(gpa);
     }
@@ -82,6 +85,18 @@ const PrefixCache = struct {
         tail: usize = 0,
         replace: bool = false,
     };
+
+    // Prefill runs on the admission worker. Until it publishes its
+    // snapshots, a disconnect must not age out unrelated sessions.
+    fn rollbackTurn(self: *PrefixCache, turn: u64, last_used: u64) void {
+        if (self.turn == turn) return;
+        if (self.entries.items.len != 0) {
+            const last = &self.entries.items[self.entries.items.len - 1];
+            // makeRoom may already have removed the matched entry.
+            if (last.last_used == self.turn) last.last_used = last_used;
+        }
+        self.turn = turn;
+    }
 
     /// A lone prompt gets the whole budget. Returning sessions can grow
     /// into free space and displace stale entries in LRU order.
@@ -130,6 +145,15 @@ const PrefixCache = struct {
             system + sessions * tail <= self.budget and CachePlan.cost(system + tail, 2) <= bytes and
             CachePlan.cost(system + sessions * tail, sessions + 1) <= self.byte_limit) system else 0;
         return .{ .shared = shared, .tail = tail, .replace = replace };
+    }
+
+    /// A second copy of a deep standby hit need not displace a peer.
+    /// A miss (including a returning session after another client) still
+    /// follows the regular LRU policy so stale entries cannot strand it.
+    fn redundantGrowth(self: *const PrefixCache, plan0: Plan, ram: usize, restored: usize) bool {
+        if (!plan0.replace or restored <= ram) return false;
+        const total = self.tokens - ram + plan0.tail;
+        return total > self.budget or CachePlan.cost(total, self.entries.items.len) > self.byte_limit;
     }
 
     /// The checkpoint encodes each system or developer turn as
@@ -197,6 +221,7 @@ pub const Sequence = struct {
     state: qwen4.State,
     last: u32,
     hold: ?Disk.Hold = null,
+    recent: ?Standby.Hold = null,
     /// Prompt tokens restored from the cache.
     cached: u32 = 0,
     /// Newly computed tokens covered by the published RAM snapshots.
@@ -217,23 +242,36 @@ pub const Sequence = struct {
         if (ids.len == 0) return error.EmptyInput;
         if (ids[ids.len - 1] >= inventory.vocab) return error.InvalidToken;
         const need = std.math.cast(u32, ids.len + max_new) orelse return error.SequenceTooLong;
-        // Replaying a closed thought may restore the original prompt, but
-        // must never save the model's private reasoning as a prompt prefix.
+        // The shared LRU and disk only index client prompts. A replayable
+        // thought can extend the last idle slot using actual prefill state.
         const prompt = if (@TypeOf(progress) == Admission) ids[0 .. progress.job.original_prompt_len orelse ids.len] else ids;
         const ram = cache.lookup(prompt);
         const ram_pos = if (ram) |snap| snap.pos else 0;
         if (need > inventory.max_context_tokens) return error.ContextTooLarge;
         // A new session may get only a share of the RAM cache. Cover
         // the gap between its actual tail and the last reusable chunk.
+        const previous_turn = cache.turn;
+        const previous_use = if (ram != null) cache.entries.items[cache.entries.items.len - 1].last_used else 0;
         const plan = if (prompt.len == ids.len) cache.plan(prompt, ram_pos) else PrefixCache.Plan{};
+        errdefer cache.rollbackTurn(previous_turn, previous_use);
         const boundary = if (cache.disk) |disk| disk.boundary(prompt.len, @max(ram_pos, plan.tail)) else 0;
-        // Leave room for growth without allocating the full 1M KV at the first
-        // turn that crosses a small host budget on a 1M server.
-        const capacity = if (boundary == 0) need else @min(cache.disk.?.context, std.math.ceilPowerOfTwoAssert(u32, need));
+        // The isolated verifier leaves its slot's second recurrent state
+        // unused. Ordinary decode needs both states, so it can keep the
+        // checkpoint only while an additional slot is idle.
+        const park = if (@TypeOf(progress) == Admission and cache.standby.context != 0 and
+            progress.job.decision == null and !progress.rounds.hasStreams() and
+            (capture != null or progress.idleSlots() >= 2))
+            Standby.boundary(prompt.len, ids.len, ram_pos, progress.job.replay_thought)
+        else
+            0;
+        // Allow growth without allocating a full 1M KV on the first turn.
+        const reserve = if (boundary != 0) cache.disk.?.context else if (park != 0) cache.standby.context else 0;
+        const capacity = if (reserve == 0) need else @min(reserve, std.math.ceilPowerOfTwoAssert(u32, need));
         if (capacity < need) return error.ContextTooLarge;
         const idle = if (@TypeOf(progress) == void) 1 else progress.idleSlots();
         const restored = if (cache.disk) |disk| try disk.acquire(model, device, prompt, capacity, ram_pos, idle, progress) else null;
-        var state = if (restored) |r| r.state else try model.initState(device, capacity);
+        const parked = cache.standby.take(gpa, prompt, need, ram_pos);
+        var state = if (restored) |r| r.state else parked orelse try model.initState(device, capacity);
         var original = if (restored) |r| r.original else null;
         errdefer |err| {
             // Prefill drains submitted work before returning. Only the
@@ -246,7 +284,7 @@ pub const Sequence = struct {
                 state.deinit();
             }
         }
-        if (restored == null and ram != null) try state.restoreInterleaved(ram.?, progress);
+        if (restored == null and parked == null and ram != null) try state.restoreInterleaved(ram.?, progress);
         const cached = state.pos;
         // Snapshots contain the exact target state. A drafter can start
         // with only the suffix we prefill now. Keep the absolute RoPE
@@ -264,7 +302,8 @@ pub const Sequence = struct {
             if (item.*) |*snap| snap.deinit(gpa);
         };
         var reserved: usize = 0;
-        for ([_]usize{ plan.shared, plan.tail }, &staged) |pos, *item| {
+        const tail = if (parked != null and cache.redundantGrowth(plan, ram_pos, cached)) 0 else plan.tail;
+        for ([_]usize{ plan.shared, tail }, &staged) |pos, *item| {
             // A disk hit exactly at a planned boundary can return to
             // the host LRU. Never roll back to save a shorter prefix.
             if (pos == 0 or pos < cached) continue;
@@ -280,6 +319,14 @@ pub const Sequence = struct {
             try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos .. boundary + 1], progress);
             hold = cache.disk.?.hold(ids[0..boundary], &state);
         }
+        var recent: ?Standby.Hold = null;
+        errdefer if (recent) |*h| h.cancel();
+        if (park != 0) {
+            std.debug.assert(park >= state.pos);
+            if (park > state.pos)
+                try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos .. park + 1], progress);
+            recent = cache.standby.hold(gpa, ids[0..park], &state);
+        }
         try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos..], progress);
         var stored = cached;
         for (staged) |item| if (item) |snap| {
@@ -292,7 +339,7 @@ pub const Sequence = struct {
         if (original) |*h| {
             if (reuse) hold = h.* else h.cancel();
         }
-        return .{ .state = state, .last = ids[ids.len - 1], .cached = cached, .cache_write_tokens = stored - cached, .hold = hold };
+        return .{ .state = state, .last = ids[ids.len - 1], .cached = cached, .cache_write_tokens = stored - cached, .hold = hold, .recent = recent };
     }
 
     fn stageSnapshot(gpa: std.mem.Allocator, state: *const qwen4.State, progress: anytype) !?qwen4.Snapshot {
@@ -304,11 +351,18 @@ pub const Sequence = struct {
     }
 
     pub fn deinit(self: *Sequence) void {
+        if (self.recent) |*h| return h.finish(&self.state);
         if (self.hold) |*h| h.finish(&self.state) else self.state.deinit();
     }
 
-    /// Drops a disk checkpoint a failed sequence was about to publish.
+    fn discardRecent(self: *Sequence) void {
+        if (self.recent) |*h| h.cancel();
+        self.recent = null;
+    }
+
+    /// A failed sequence cannot publish a checkpoint.
     fn cancelHold(self: *Sequence) void {
+        self.discardRecent();
         if (self.hold) |*h| h.cancel();
         self.hold = null;
     }
@@ -561,6 +615,7 @@ pub const Request = struct {
     ids: []const u32,
     /// Set only for an internal continuation of a request already counted.
     original_prompt_len: ?usize = null,
+    replay_thought: bool = false,
     selection: sampling.Selection = .{},
     out: []u32,
     stop_tokens: []const []const u32,
@@ -585,6 +640,11 @@ pub const Request = struct {
     finished_ns: u64 = 0,
     peak_batch: u32 = 0,
     rounds: u32 = 0,
+    probes: u32 = 0,
+    paused_tokens: u32 = 0,
+    retired_tokens: u32 = 0,
+    continuation_prefill_ns: u64 = 0,
+    continuation_computed_tokens: u32 = 0,
     emitted: u32 = 0,
     accepted: u32 = 0,
     attempted: u32 = 0,
@@ -688,6 +748,11 @@ pub const Request = struct {
         self.finished_ns = later.finished_ns;
         self.peak_batch = @max(self.peak_batch, later.peak_batch);
         self.rounds += later.rounds;
+        self.probes += later.probes;
+        self.paused_tokens += later.paused_tokens;
+        self.retired_tokens += later.retired_tokens;
+        self.continuation_prefill_ns = later.admitted_ns -| later.started_ns;
+        if (later.cached) |cached| self.continuation_computed_tokens = @intCast(later.ids.len - cached);
         self.emitted += later.emitted;
         self.accepted += later.accepted;
         self.attempted += later.attempted;
@@ -742,6 +807,7 @@ const Slot = struct {
     gen: Generation,
     stream: ?qwen4.DecodeStream = null,
     lane: ?*multi.Lane = null,
+    retired_at: ?usize = null,
     closed: bool = false,
     failure: ?anyerror = null,
 
@@ -765,13 +831,18 @@ const Slot = struct {
                 self.job.admit(self.seq.cached);
                 const stats = try e.spec.?.generateWithSelection(&e.pools, &self.seq.state, self.job.ids, self.gen.out.len, self.selection(), &self.gen);
                 self.job.rounds = @intCast(stats.rounds);
+                self.job.probes = @intCast(stats.probes);
+                self.job.paused_tokens = @intCast(stats.ordinary);
+                if (stats.retired) self.retired_at = self.gen.n;
                 self.job.emitted = @intCast(stats.emitted);
-                std.log.scoped(.peregrine_serve).info("Qwen4 DFlash2 rounds={d} verified_rows={d} emitted_after_seed={d} prompt_rounds={d} prompt_emitted={d} resume={any} repeat_rounds={d} repeat_emitted={d}", .{ stats.rounds, stats.rows, stats.emitted, stats.prompt_rounds, stats.prompt_emitted, stats.next_anchor != null, stats.repeat_rounds, stats.repeat_emitted });
+                std.log.scoped(.peregrine_serve).info("Qwen4 DFlash2 rounds={d} verified_rows={d} emitted_after_seed={d} prompt_rounds={d} prompt_emitted={d} resume={any} repeat_rounds={d} repeat_emitted={d} probes={d} ordinary={d}", .{ stats.rounds, stats.rows, stats.emitted, stats.prompt_rounds, stats.prompt_emitted, stats.next_anchor != null, stats.repeat_rounds, stats.repeat_emitted, stats.probes, stats.ordinary });
                 self.seq.last = stats.next_anchor orelse {
                     self.closed = true;
                     return;
                 };
             }
+            if (e.limit() == 1 or e.queued() or rounds.hasStreams())
+                self.seq.discardRecent();
             if (candidate) |lane| {
                 if (self.gen.n == 0 or e.queued()) return self.join(e, lane, joint);
             }
@@ -797,7 +868,7 @@ const Slot = struct {
     fn openStream(self: *Slot, e: *Engine, last: u32) !qwen4.DecodeStream {
         // A parked prefix can be reused after a stop. Keep its complete
         // rolling state, as well as the normal path at smaller widths.
-        return if (self.seq.hold == null)
+        return if (self.seq.hold == null and self.seq.recent == null)
             qwen4.DecodeStream.initTerminal(e.device, &self.seq.state, last, e.limit())
         else
             qwen4.DecodeStream.init(e.device, &self.seq.state, last);
@@ -836,6 +907,7 @@ const Slot = struct {
     }
 
     fn release(self: *Slot) void {
+        if (self.retired_at) |at| self.job.retired_tokens = @intCast(self.gen.n - at);
         self.job.accepted = self.gen.accepted;
         self.job.attempted = self.gen.attempted;
         if (self.stream) |*stream| {
@@ -843,8 +915,7 @@ const Slot = struct {
             stream.deinit();
         }
         if (self.lane) |lane| {
-            // A closing request either discards its state or rewinds a
-            // disk hold to its original complete boundary.
+            // Release references to the previous client's proposal history.
             std.log.scoped(.peregrine_serve).info("Qwen4 batch verification rounds={d} emitted={d} peak={d} scratch={d}", .{ self.job.rounds, self.job.emitted, self.job.peak_batch, self.job.engine.spec.?.scratchBytes() });
             lane.lookup = undefined;
         }
@@ -1429,6 +1500,7 @@ pub const Engine = struct {
     fn publishCache(self: *Engine) void {
         self.view.cache = self.cache.snapshot();
         self.view.stats.evictions = self.cache.evictions;
+        self.view.parked_entries = @intFromBool(self.cache.standby.parked != null);
         if (self.cache.disk) |d| {
             self.view.disk_bytes = d.used;
             self.view.parked_entries = d.parked.items.len;
@@ -1479,6 +1551,7 @@ pub const Engine = struct {
 
     fn canAdmit(self: *const Engine, capacity: u32) bool {
         // A parked slot is available for reuse or displacement.
+        if (self.cache.standby.parked != null) return true;
         if (self.cache.disk) |disk| if (disk.parked.items.len != 0) return true;
         return self.model.canCoexist(self.device, capacity);
     }
@@ -1851,8 +1924,16 @@ pub const Engine = struct {
                         // A decision generates nothing, so it never joins a group.
                         .group_short = job.decision == null and rounds.groupShortPrompt(job.ids.len),
                     };
-                    // A decision holds no slot: it answers between rounds,
-                    // which keep running through its prefills.
+                    // Reclaim a checkpoint borrowed from a second slot
+                    // before another request can allocate its own state.
+                    if (busy and self.cache.standby.context != 0) {
+                        for (active) |*other| {
+                            if (other.*) |*slot| slot.seq.discardRecent();
+                        }
+                    }
+                    // Short and System One admissions can bypass lookup.
+                    if (busy or job.decision != null or job.ids.len <= qwen4.snapshot_step)
+                        self.cache.standby.clear(self.gpa);
                     if (job.decision) |d| {
                         if (self.admitDecisions(admission, &scratch, &steps, job)) {
                             rounds.step();
@@ -2062,6 +2143,41 @@ const TestStudio = struct {
         return p;
     }
 };
+
+test "a repeat of a large standby hit keeps the other sessions in RAM" {
+    const a = std.testing.allocator;
+    const ids = try a.alloc(u32, 102400);
+    defer a.free(ids);
+    @memset(ids, 1);
+    var cache = PrefixCache{ .budget = 151552 };
+    defer cache.deinit(a);
+    for ([_]usize{ 6144, 30720, 63488, 36864 }) |n| try insertTestSnapshot(&cache, ids[0..n]);
+    const growth: PrefixCache.Plan = .{ .replace = true, .tail = 88064 };
+    try std.testing.expect(cache.redundantGrowth(growth, 36864, 88064));
+    try std.testing.expect(!cache.redundantGrowth(growth, 36864, 36864));
+    cache.budget = 200704;
+    try std.testing.expect(!cache.redundantGrowth(growth, 36864, 88064));
+    cache.byte_limit = CachePlan.cost(188416, 3);
+    try std.testing.expect(cache.redundantGrowth(growth, 36864, 88064));
+}
+
+test "automatic standby uses the idle stream and charges its key without reducing admission" {
+    var p = try TestStudio.plan();
+    const bytes = p.bytes + p.remaining;
+    const tokens = p.tokens;
+    const context = p.reserveStandby();
+    try std.testing.expectEqual(TestStudio.context, context);
+    try std.testing.expectEqual(tokens, p.tokens);
+    try std.testing.expect(p.bytes >= CachePlan.cost(tokens, 1));
+    try std.testing.expect(p.remaining >= CachePlan.fixed);
+    try std.testing.expect(p.bytes + p.remaining + context * @sizeOf(u32) <= bytes);
+    p.automatic = false;
+    try std.testing.expectEqual(0, p.reserveStandby());
+    p.automatic = true;
+    p.bytes = CachePlan.cost(tokens, 1);
+    p.remaining = CachePlan.fixed;
+    try std.testing.expectEqual(0, p.reserveStandby());
+}
 
 test "Qwen4 cache protects three live peers while writing a fourth full tail" {
     const step = qwen4.snapshot_step;
@@ -2288,6 +2404,26 @@ test "Qwen4 cache keeps a shared system and tools prefix only with room for priv
     try std.testing.expect(!next.replace);
     try std.testing.expectEqual(0, next.shared);
     try std.testing.expectEqual(8192, next.tail);
+}
+
+test "Qwen4 interrupted admissions do not age peers out of the cache" {
+    const step = qwen4.snapshot_step;
+    var cache: PrefixCache = .{ .budget = 4 * step };
+    defer cache.deinit(std.testing.allocator);
+    var ids = [_]u32{17} ** (3 * step + 1);
+    for (1..4) |turn| {
+        ids[0] = @intCast(turn);
+        cache.turn = turn;
+        try insertTestSnapshot(&cache, ids[0..step]);
+    }
+    const before = cache.turn;
+    _ = cache.plan(&.{1}, 0);
+    cache.rollbackTurn(before, 0);
+    const growth = cache.plan(&ids, cache.lookup(&ids).?.pos);
+    try std.testing.expectEqual(2 * step, growth.tail);
+    cache.rollbackTurn(before, 3);
+    try std.testing.expectEqual(before, cache.turn);
+    try std.testing.expectEqual(before, cache.entries.items[2].last_used);
 }
 
 test "Qwen4 cache can grow past a header as large as a new session's share" {

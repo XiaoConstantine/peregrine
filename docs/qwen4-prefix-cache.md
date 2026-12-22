@@ -99,6 +99,29 @@ The three-peer rule protects recent entries in a shared cache. It gives
 no per-client reservation. If the budget can hold only one snapshot, a
 new prompt can still evict the previous one.
 
+### Consecutive turns on a DFlash2 server
+
+With automatic RAM sizing and no SSD tier, an idle server can keep the
+last stream's KV buffers at a complete 2,048-token boundary. It checks
+every token in the key and the capacity required for the new reply before
+reuse. An incompatible request releases the buffers before allocation.
+The ordinary RAM budget and stream limit stay in force. The key costs at
+most four bytes per context token. A temporary recurrent copy uses the
+unused rolling state of the isolated verifier or an idle stream's reserve.
+The worker gives that reserve back before admitting another client.
+
+A forced continuation re-prefills the accepted thought. If RAM covers
+the original prompt, that prefill can extend the idle checkpoint into
+the thought. Dropped reasoning, a collapsed tool history and retries of
+unclosed thoughts cannot extend it. Ordinary decode never produces a
+prefix checkpoint. Reusing a deeper idle state can skip copying it into
+RAM when the copy would evict another session. The saved work appears
+in `reuse_tokens` on the next request.
+
+Run `scripts/check-apis --port PORT --draft-reuse` against a fresh
+Qwen4 DFlash2 server with automatic RAM sizing, no SSD tier, at least
+8K context and a 750-token or larger output limit.
+
 ## Optional SSD tier
 
 ```sh

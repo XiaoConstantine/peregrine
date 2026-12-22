@@ -9,8 +9,9 @@ With [sampling](agent-apis.md#sampling), each request draws from the
 target logits in order. The first mismatch supplies the next token and
 ends that draft round. Unused rows never consume random draws or change
 penalties. A fixed seed gives the same result with and without the draft.
-Sampling can accept fewer proposals. The GPU also has to wait for the CPU
-to choose a sampled token before starting the next draft for that request.
+Sampling can accept fewer proposals. For a single sampled request the CPU
+prepares the next draft while the GPU verifies the current one. It submits
+that draft only after the target draw determines the next token and position.
 
 ## Run it
 
@@ -90,7 +91,10 @@ the server follows these steps.
 3. Choose between two and eight input rows using draft confidence and
    measured verifier costs. During close copying, a request-local
    eight-token match in the prompt can suggest up to 63 subsequent
-   tokens. Short replacements, insertions and deletions are learned only
+   tokens. A single stream starts with at most seven guesses and doubles
+   the verifier width on complete matches, up to 64 rows. A mismatch or
+   a switch to another source resets that width.
+   Short replacements, insertions and deletions are learned only
    after realignment with verified output. The lookup can distinguish
    names that share a suffix by checking the preceding token.
    Separately, four or more repeated records in verified output can
@@ -105,12 +109,23 @@ the server follows these steps.
    proposal runs on the same Metal queue while the CPU emits verified
    tokens. The GPU can also start the first target layer before the CPU
    selects the final width.
-5. A lone request checks progress over 32 rounds. With the full draft
-   vocabulary it checks the same running total every four rounds.
-   Poor acceptance can retire the drafter for the rest of that request.
-   A queued client can
-   join at the next verified boundary. Text stops, output limits and
-   disconnects apply to each request independently.
+5. A lone request checks verified progress over 32 rounds. Greedy
+   decoding checks the full draft head every four rounds and can switch
+   to ordinary decode for the rest of the request. Sampling has a lower
+   break-even point because ordinary sampled steps wait for each draw.
+   A weak window can pause drafting for 64 to 512 ordinary tokens and
+   try again if there is room. Sixteen straight corrections trigger
+   an early pause. Only committed tokens update the sampler and draft
+   context. A queued client can join at a verified boundary.
+
+In `/v1/metrics/history`, `verify_rounds` counts verifier passes and
+`draft_probes` counts returns to drafting after a pause.
+`draft_paused_tokens` counts ordinary steps in those pauses, and
+`draft_retired_tokens` counts output after the draft retired for weak
+progress. `decode_ms`
+includes the time to prefill a forced continuation. Use
+`continuation_prefill_ms` and `continuation_computed_tokens` to separate
+that work from generation. These counters contain no prompt or reply text.
 
 ## Concurrent requests
 

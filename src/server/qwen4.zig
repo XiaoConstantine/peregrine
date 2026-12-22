@@ -353,6 +353,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
         }
     }
     try cache.finish(model.speculative_bytes, model.segmentLimit(17) != 0, options.usesDisk());
+    const standby = if (spec != null and !options.usesDisk()) cache.reserveStandby() else 0;
     required += model.speculative_bytes;
     log.info("Qwen4 prefix cache: {d} tokens, up to {d} MiB. Reserved {d} of {d} MiB for inference.", .{
         cache.tokens, ceilMiB(cache.bytes), ceilMiB(required), working >> 20,
@@ -377,6 +378,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, repo: *const s
     if (cache.answers) ctx.decisions = DecisionCache.init(ctx.gpa) catch .{};
     defer ctx.decisions.deinit(ctx.gpa);
     if (cache.state_bytes != 0) log.info("System One state cache: up to {d} MiB in spare memory", .{ceilMiB(cache.state_bytes)});
+    ctx.engine.cache.standby.context = standby;
     ctx.engine.cache.byte_limit = cache.bytes;
     ctx.engine.decision_states.limit = cache.decisions.headers;
     ctx.engine.decision_states.document.limit = cache.decisions.document;
@@ -746,6 +748,7 @@ const Output = struct {
     max_thinking_tokens: ?u32 = null,
     thinking_transition: []const u8 = "",
     context_room: usize = 0,
+    replay_thought: bool = false,
     transition_tokens: u32 = 0,
     thinking_window: ?struct { limit: usize, last: usize, reserved: bool } = null,
     block_start: usize = 0,
@@ -1030,6 +1033,7 @@ const Output = struct {
             .socket = job.socket,
             .ids = ids,
             .original_prompt_len = job.ids.len,
+            .replay_thought = self.replay_thought and hit.reason != .unclosed_thought,
             // Only the first prediction after an inserted </think> must
             // continue. A natural closer stays in the original request.
             .selection = .{ .sampler = job.selection.sampler, .suppress_eos = true },
@@ -1136,6 +1140,12 @@ fn recordJob(metric: *metrics_mod.Request, job: *const batch.Request, consumed: 
     r.batch_size = job.peak_batch;
     if (n != 0) r.ttft_ms = ms(job.first_ns -| r.started_mono_ns);
     r.decode_ms = ms(job.finished_ns -| job.admitted_ns);
+    r.verify_rounds = job.rounds;
+    r.draft_probes = job.probes;
+    r.draft_paused_tokens = job.paused_tokens;
+    r.draft_retired_tokens = job.retired_tokens;
+    r.continuation_prefill_ms = ms(job.continuation_prefill_ns);
+    r.continuation_computed_tokens = job.continuation_computed_tokens;
     if (r.decode_ms > 0) r.tok_s = @as(f64, @floatFromInt(n)) * 1000 / r.decode_ms;
     if (n > 1 and job.first_ns != 0 and job.finished_ns > job.first_ns) {
         r.itl_ms = ms(job.finished_ns - job.first_ns) / @as(f64, @floatFromInt(n - 1));
@@ -1184,6 +1194,7 @@ fn chat(req: *http.Server.Request, ctx: *Context, params: *const api_request.Cha
         .max_thinking_tokens = params.max_thinking_tokens,
         .thinking_transition = params.thinking_transition,
         .context_room = ctx.options.max_total_tokens - input_tokens - max_new,
+        .replay_thought = !params.drop_reasoning_history and params.tool_loop == null,
         .detector = if (params.repetition_guard) .{} else null,
         .tool_loop = params.tool_loop,
         .collapsed_tokens = collapsed_tokens,
@@ -1433,6 +1444,26 @@ test "chat metrics account for an interrupted prefill, speculative EOS and hando
     try std.testing.expectEqual(7, metric.record.decode_steps);
     try std.testing.expectEqual(33, metric.record.prompt_tokens);
     try std.testing.expectEqual(2, metric.record.reuse_tokens);
+    try std.testing.expectEqual(1, metric.record.computed_tokens);
+
+    var continuation = job;
+    continuation.ids = &.{ 1, 2, 3, 4, 5, 6 };
+    continuation.cached = 4;
+    continuation.started_ns = start + 20 * std.time.ns_per_ms;
+    continuation.admitted_ns = start + 25 * std.time.ns_per_ms;
+    continuation.finished_ns = start + 30 * std.time.ns_per_ms;
+    continuation.probes = 1;
+    continuation.paused_tokens = 3;
+    continuation.retired_tokens = 2;
+    job.includeContinuation(&continuation);
+    recordJob(&metric, &job, 15);
+    try std.testing.expectEqual(1, metric.record.draft_probes);
+    try std.testing.expectEqual(3, metric.record.draft_paused_tokens);
+    try std.testing.expectEqual(2, metric.record.draft_retired_tokens);
+    try std.testing.expectEqual(4, metric.record.verify_rounds);
+    try std.testing.expectEqual(2, metric.record.continuation_computed_tokens);
+    try std.testing.expectEqual(5, metric.record.continuation_prefill_ms);
+    try std.testing.expectEqual(23, metric.record.decode_ms);
     try std.testing.expectEqual(1, metric.record.computed_tokens);
 }
 

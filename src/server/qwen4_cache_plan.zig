@@ -92,6 +92,20 @@ pub fn finish(self: *Plan, draft_bytes: u64, segments: bool, disk: bool) !void {
     self.bytes = bytes;
 }
 
+/// An idle slot lends its spare decode state to a rolling checkpoint.
+/// Charge the ID copy separately without reducing the host token limit,
+/// the recurrent headroom or the selected batch size.
+pub fn reserveStandby(self: *Plan) u32 {
+    if (!self.automatic or self.tokens < snapshot_step or self.remaining < fixed) return 0;
+    const key = std.mem.alignForward(u64, self.context * @sizeOf(u32), 64 << 10);
+    const spare = @min(key, self.remaining - fixed);
+    const charge = key - spare;
+    if (self.bytes < cost(self.tokens, 1) + charge) return 0;
+    self.remaining -= spare;
+    self.bytes -= charge;
+    return @intCast(self.context);
+}
+
 const Decisions = struct {
     headers: usize = 0,
     document: u32 = 0,

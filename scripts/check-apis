@@ -118,6 +118,56 @@ def check_reasoning_history(model, drop_by_default):
     print("PASS prior reasoning controls match Responses counts and generation")
 
 
+def check_draft_reuse(model):
+    """Run first on a fresh automatic-cache server with at least 8K context."""
+    path = "/v1/responses"
+    for drop in (False, True):
+        def question(pad):
+            prefix = ("Silver" if drop else "Bronze") + " stone" * pad
+            return [dict(role="user", content=prefix + "\nIgnore the heading. Compute 634293 times 17639 by hand.")]
+
+        body = dict(model=model, input=question(1), reasoning=dict(effort="xhigh"),
+                    max_thinking_tokens=64, max_output_tokens=384, preserve_thinking=True,
+                    thinking_transition="Answer now.", drop_reasoning_history=drop,
+                    do_sample=True, seed=53)
+        # Put the next chunk boundary inside a thought, independent of template overhead.
+        body["input"] = question(1 + 4072 - counted(path + "/input_tokens", body))
+        first = request(path, body)
+        assert first["usage"]["input_tokens"] == 4072
+        assert first["peregrine_loop"]["closed_thinking"]["reason"] == "reasoning_budget"
+        rec = request("/v1/metrics/history")["records"][-1]
+        assert rec["verify_rounds"] > 0 and rec["continuation_prefill_ms"] > 0
+        assert 2048 < rec["continuation_computed_tokens"] < 2304
+        history = body["input"] + first["output"] + [dict(role="user", content="Last digit only.")]
+        follow = dict(body, input=history, drop_reasoning_history=False, max_output_tokens=12)
+        second = request(path, follow)
+        cached = second["usage"]["input_tokens_details"]["cached_tokens"]
+        assert cached == (2048 if drop else 4096), (drop, cached)
+        # A new prefix that disagrees inside the thought cannot use that checkpoint.
+        changed = dict(next(x for x in first["output"] if x["type"] == "reasoning"))
+        changed["content"] = [dict(type="reasoning_text", text="Check each digit again. " * 40)]
+        changed["summary"] = []
+        edit = body["input"] + [changed] + first["output"][1:] + history[-1:]
+        different = request(path, dict(follow, input=edit))
+        # The shorter RAM entry may have been replaced by the full turn.
+        edited = different["usage"]["input_tokens_details"]["cached_tokens"]
+        assert edited in (0, 2048), edited
+        retry = request(path, follow)
+        assert second["output"][-1]["content"] == retry["output"][-1]["content"]
+    print("PASS exact idle-slot reuse, replayed thought, dropped and edited histories")
+
+    probe = dict(model=model, input="Invent 500 distinct names for imaginary islands, each paired "
+                 "with an unusual fact. No conclusion.", max_output_tokens=750, top_k=200,
+                 temperature=2, top_p=1, seed=7111, repetition_guard=False)
+    a = request(path, probe)
+    rec = request("/v1/metrics/history")["records"][-1]
+    assert rec["draft_probes"] > 0 and rec["verify_rounds"] > 32
+    assert 64 <= rec["draft_paused_tokens"] < rec["generated_tokens"]
+    b = request(path, probe)
+    assert a["output"][-1]["content"] == b["output"][-1]["content"]
+    print("PASS seeded sampling across a draft pause and re-entry")
+
+
 def check_thinking_transition(model):
     path = "/v1/responses/input_tokens"
     base = dict(model=model, input="What is 3281 times 759? Return only the number.",
@@ -404,8 +454,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--engine", action="store_true", help="also check a fresh server's cache, batching and disconnects")
+    parser.add_argument("--draft-reuse", action="store_true", help="also check a fresh 8K+ automatic Qwen4 DFlash2 server")
     args = parser.parse_args()
     PORT = args.port
+    if args.draft_reuse:
+        check_draft_reuse(request("/v1/models")["data"][0]["id"])
     if args.engine:
         check_engine(request("/status")["settings"])
     model = request("/v1/models")["data"][0]["id"]

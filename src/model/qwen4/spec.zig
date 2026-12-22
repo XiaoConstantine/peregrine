@@ -22,6 +22,9 @@ pub const Stats = struct {
     verify_ns: u64 = 0,
     verify_gpu_ns: u64 = 0,
     fallback: usize = 0,
+    probes: usize = 0,
+    ordinary: usize = 0,
+    retired: bool = false,
     prompt_rounds: usize = 0,
     prompt_emitted: usize = 0,
     repeat_rounds: usize = 0,
@@ -60,6 +63,8 @@ pub const Policy = struct {
     // so preemption, tracing, and first-use costs cannot change the path.
     us: u64 = 0,
     tokens: u64 = 0,
+    sampled: bool = false,
+    probing: bool = false,
     fn slow(self: *Policy, rounds: usize, rows: usize, kept: usize, drafted: bool, full: bool) bool {
         self.us += if (rows <= 8) latency[rows - 2] else if (rows < 16)
             latency[6] + 640 * (rows - 8)
@@ -71,11 +76,18 @@ pub const Policy = struct {
         // prior progress after a good check. A brief difficult span in an
         // otherwise predictable answer shouldn't retire the draft.
         const end = rounds % 32 == 0;
-        if (!end and (!full or rounds % 4 != 0)) return false;
-        // With the costs above, 258 tokens/s estimates the break-even
-        // point against pipelined single-stream decode on M5 Ultra.
-        const fallback = self.tokens * 1_000_000 < 258 * self.us;
-        if (end) self.* = .{};
+        // Sixteen straight corrections are stronger evidence than a
+        // modest acceptance rate. Skip an expensive second half-window.
+        const dry = self.sampled and rounds == 16 and self.tokens == rounds;
+        const early = if (self.sampled) dry or (self.probing and rounds == 8) else full and rounds % 4 == 0;
+        if (!end and !early) return false;
+        // The time model predates CPU draws. On the Ultra, short sampled
+        // rounds take about 6.1 ms versus 5.4 ms here. A nominal 229 in
+        // these units corresponds to about 203 actual tokens/s. Pipelined
+        // greedy decode has a higher break-even point.
+        const rate: u64 = if (self.sampled) 229 else 258;
+        const fallback = self.tokens * 1_000_000 < rate * self.us;
+        if (end) self.* = .{ .sampled = self.sampled };
         return fallback;
     }
 };
@@ -91,6 +103,49 @@ test "the full draft head retires early only on weak verified progress" {
     }
     for (5..9) |n| try std.testing.expect(!good.slow(n, 2, 1, true, true));
     for (5..33) |n| try std.testing.expectEqual(n == 32, small.slow(n, 2, 1, true, false));
+}
+
+/// A match against an older tool call often lasts only a few tokens.
+/// Pay for a wide verifier only after the current copy keeps matching.
+const CopyWidth = struct {
+    rows: usize = 8,
+
+    fn feedback(self: *CopyWidth, source: Proposal, width: usize, kept: usize) void {
+        self.rows = if (source == .prompt and kept == width)
+            @min(oracle.width, width * 2)
+        else
+            8;
+    }
+};
+
+test "prompt guesses grow on complete matches and reset after a miss or a switch" {
+    var copying: CopyWidth = .{};
+    for ([_]usize{ 8, 16, 32, 64, 64 }) |width| {
+        try std.testing.expectEqual(width, copying.rows);
+        copying.feedback(.prompt, width, width);
+    }
+    copying.feedback(.prompt, 64, 5);
+    try std.testing.expectEqual(8, copying.rows);
+    copying.feedback(.prompt, 8, 8);
+    copying.feedback(.dflash, 5, 5);
+    try std.testing.expectEqual(8, copying.rows);
+}
+
+test "sampled retirement uses its own cost and checks failed re-entry early" {
+    var greedy: Policy = .{};
+    var sampled: Policy = .{ .sampled = true };
+    var probe: Policy = .{ .sampled = true, .probing = true };
+    for (1..33) |n| {
+        // 42 tokens in 172.8 estimated milliseconds, between the two rates.
+        const kept: usize = if (n % 3 == 0) 2 else 1;
+        try std.testing.expectEqual(n == 32, greedy.slow(n, 2, kept, true, false));
+        try std.testing.expect(!sampled.slow(n, 2, kept, true, false));
+        if (n <= 8) try std.testing.expectEqual(n == 8, probe.slow(n, 2, 1, true, false));
+    }
+    var dry: Policy = .{ .sampled = true };
+    for (1..17) |n| try std.testing.expectEqual(n == 16, dry.slow(n, 2, 1, true, false));
+    try std.testing.expect(sampled.sampled);
+    for (33..65) |n| try std.testing.expectEqual(n == 64, sampled.slow(n, 2, 1, true, true));
 }
 
 // Skip the high end of the draft vocabulary for streams that rarely
@@ -115,7 +170,11 @@ pub const Spec = struct {
     local_proposals: bool = true,
     pools: []metal.ScratchPool,
     gpa: std.mem.Allocator,
+    // A single stream pays the fixed draft cost on every neural round.
+    // The packed verifier shares it across requests and favors narrower
+    // guesses. Both rates are fixed so timing noise cannot change the path.
     pub const target_per_ms: f32 = 0.43;
+    const isolated_per_ms: f32 = 0.33;
     // The draft and both verifier pools retain their largest buffers.
     // Budget for a 64-row copy as well as the full draft context.
     pub const scratch_reserve = 512 << 20;
@@ -190,7 +249,10 @@ pub const Spec = struct {
         if (use_repeat) repeat.append(first);
         var origin = s.capture.?.origin;
         var remaining: usize = limit - 1;
-        var policy: Policy = .{};
+        var policy: Policy = .{ .sampled = sampler != null };
+        var rounds: usize = 0;
+        var cooldown: usize = 64;
+        var copying: CopyWidth = .{};
         var ahead: df.Lookahead = .{ .draft = &self.draft };
         defer ahead.drain();
         defer c.cancelEarly();
@@ -214,7 +276,8 @@ pub const Spec = struct {
             // A single free input row can still produce the last output.
             if (s.capacity - s.pos == 1) break;
             const t = prg_chain_clock();
-            const copied = lookup.next();
+            const matches = lookup.next();
+            const copied = matches[0..@min(matches.len, copying.rows - 1)];
             const span = if (use_repeat and copied.len == 0) repeat.next() else copied;
             const source: Proposal = if (copied.len != 0) .prompt else if (span.len != 0) .repeat else .dflash;
             // During non-neural proposals accumulate only verified target features.
@@ -233,7 +296,7 @@ pub const Spec = struct {
             if (invalid and c.waiting == null) break;
             var path: [7]u32 = undefined;
             const proposals: []const u32 = if (span.len != 0) span else blk: {
-                const k = if (invalid) @as(u32, 2) else Policy.width(draft.?, target_per_ms);
+                const k = if (invalid) @as(u32, 2) else Policy.width(draft.?, isolated_per_ms);
                 if (k < 2 or k > 8) return error.InvalidDraftParameters;
                 for (draft.?.path, 0..) |choice, i| path[i] = choice.token;
                 break :blk path[0 .. k - 1];
@@ -253,6 +316,7 @@ pub const Spec = struct {
             stats.draft_ns += ready - t;
             stats.verify_ns += end - ready;
             if (draft) |d| stats.draft_gpu_ns += d.gpu_ns;
+            copying.feedback(source, width, result.accepted);
             repeat.feedback(width, if (source == .repeat) result.accepted else 0);
             if (source == .repeat) stats.repeat_rounds += 1;
             if (source == .prompt) stats.prompt_rounds += 1;
@@ -285,7 +349,55 @@ pub const Spec = struct {
             if (comptime std.meta.hasMethod(@TypeOf(context), "forceFallback")) {
                 if (context.forceFallback(stats.rounds)) break;
             }
-            if (policy.slow(stats.rounds, width, count, draft != null, self.draft.columns == inv.vocab)) break;
+            rounds += 1;
+            if (!policy.slow(rounds, width, count, draft != null, self.draft.columns == inv.vocab)) continue;
+            if (rounds < 32 and policy.tokens == rounds) cooldown = @max(cooldown, 256);
+            if (!handoff or sampler == null or remaining <= cooldown + 128 or s.pos - origin + cooldown > df.window) {
+                stats.retired = true;
+                break;
+            }
+
+            // Flush the verified state before taking ordinary sampled steps.
+            // Capture their targets in the same contiguous tap buffer. The next
+            // draft projects the whole verified range, including these rows.
+            if (comptime handoff) {
+                ahead.drain();
+                _ = try c.finish(s);
+                const Pause = struct {
+                    ctx: @TypeOf(context),
+                    table: *Lookup,
+                    vocab: *Vocabulary,
+                    draft: *df.Draft,
+                    repeat: ?*Repeater,
+                    last: u32,
+                    emitted: usize = 0,
+                    stopped: bool = false,
+
+                    pub fn token(p: *@This(), id: u32) !bool {
+                        p.emitted += 1;
+                        p.last = id;
+                        if (!try p.ctx.token(id)) {
+                            p.stopped = true;
+                            return false;
+                        }
+                        p.table.append(id);
+                        p.vocab.include(p.draft, id);
+                        if (p.repeat) |rep| rep.append(id);
+                        return !p.ctx.yieldToBatch();
+                    }
+                };
+                var pause: Pause = .{ .ctx = context, .table = &lookup, .vocab = &vocab, .draft = &self.draft, .repeat = if (use_repeat) &repeat else null, .last = anchor };
+                try c.model.decodeWithSelection(c.device, c.queue, pools, s, anchor, cooldown, .{ .sampler = sampler }, &pause);
+                stats.ordinary += pause.emitted;
+                if (pause.stopped) return stats;
+                anchor = pause.last;
+                remaining -= pause.emitted;
+                if (pause.emitted != cooldown or context.yieldToBatch()) break;
+                stats.probes += 1;
+                cooldown = if (rounds > 32) 64 else @min(512, cooldown * 2);
+                rounds = 0;
+                policy = .{ .sampled = true, .probing = true };
+            }
         }
         ahead.drain();
         s.capture = null;

@@ -29,6 +29,7 @@ test {
     _ = @import("model/qwen4/moe.zig");
     _ = @import("model/qwen4/ple.zig");
     _ = @import("model/qwen4/sampling.zig");
+    _ = @import("model/qwen4/spec.zig");
     _ = @import("model/qwen4/weights.zig");
     _ = @import("model/safetensors.zig");
     _ = @import("model/state.zig");
@@ -40,6 +41,7 @@ test {
     _ = @import("server/decode_loop.zig");
     _ = @import("server/qwen4.zig");
     _ = @import("server/qwen4_batch.zig");
+    _ = @import("server/qwen4_standby.zig");
     _ = @import("server/decision_cache.zig");
     _ = @import("qwen4_chat.zig");
     _ = @import("systemone.zig");

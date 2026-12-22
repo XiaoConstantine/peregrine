@@ -585,6 +585,34 @@ pub const Lookahead = struct {
     draft: *const Draft,
     pending: ?metal.PendingCommandBuffer = null,
 
+    /// The verifier still owns the target draw. Encode against a private
+    /// parameter buffer during its last layers, then fill it before commit.
+    /// As in the greedy path, only the accepted rows of this tile enter KV.
+    pub const Prepared = struct {
+        ws: Workspace,
+        params: Buffer,
+
+        pub fn abort(self: *Prepared) void {
+            self.ws.abort();
+        }
+
+        pub fn submit(self: *Prepared, next: *Lookahead, anchor: u32, pos: u32, consumed: u32) void {
+            std.debug.assert(next.pending == null and consumed > 0 and consumed <= 8);
+            self.params.slice([3]u32)[0] = .{ anchor, pos, pos - consumed };
+            next.pending = self.ws.commitPooled();
+        }
+    };
+
+    pub fn prepare(self: *Lookahead, device: *metal.Device, queue: *metal.Queue) !Prepared {
+        std.debug.assert(self.pending == null);
+        var ws = try Workspace.beginConcurrentWithScratchPool(device, queue, self.draft.pool);
+        errdefer ws.abort();
+        ws.reuse_scalars = true;
+        const now = try ws.valueBuf([3]u32, @splat(0));
+        try self.draft.encode(&ws, &self.draft.context(), now, 8);
+        return .{ .ws = ws, .params = now };
+    }
+
     pub fn submit(self: *Lookahead, device: *metal.Device, queue: *metal.Queue, next: Buffer, pos: u32, proposals: []const u32) !void {
         std.debug.assert(self.pending == null and proposals.len < 8);
         var ws = try Workspace.beginConcurrentWithScratchPool(device, queue, self.draft.pool);
