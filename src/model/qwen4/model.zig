@@ -301,8 +301,28 @@ pub const State = struct {
     pub fn snapshotInterleaved(self: *const State, gpa: std.mem.Allocator, progress: anytype) !Snapshot {
         const bytes = try gpa.alloc(u8, snapshotBytes(self.pos));
         errdefer gpa.free(bytes);
-        try self.copyPersistent(bytes, .save, progress);
+        try self.copyPersistent(bytes, .save, progress, null);
         return .{ .pos = self.pos, .history = self.ple.history, .bytes = bytes };
+    }
+
+    /// Consume the previous in-memory checkpoint of this same token prefix.
+    /// Only the mutable state and the newly appended KV range need copying.
+    pub fn extendSnapshot(self: *const State, gpa: std.mem.Allocator, previous: ?Snapshot, progress: anytype) !Snapshot {
+        var snap = previous orelse Snapshot{ .pos = 0, .history = undefined, .bytes = try gpa.alloc(u8, snapshotBytes(0)) };
+        errdefer snap.deinit(gpa);
+        std.debug.assert(self.pos > snap.pos and self.pos % snapshot_step == 0);
+        std.debug.assert(snap.bytes.len == snapshotBytes(0) and snap.pos % snapshot_step == 0);
+        var rolling = self.*;
+        rolling.pos = 0;
+        try rolling.copyPersistent(snap.bytes, .save, progress, null);
+        try snap.kv.ensureUnusedCapacity(gpa, 1);
+        const added = try gpa.alloc(u8, @as(usize, self.pos - snap.pos) * snapshot_per_token);
+        errdefer gpa.free(added);
+        try self.copyPersistent(added, .save, progress, snap.pos);
+        snap.kv.appendAssumeCapacity(added);
+        snap.pos = self.pos;
+        snap.history = self.ple.history;
+        return snap;
     }
 
     /// Puts `snap` into this fresh state, which must not have run.
@@ -314,10 +334,15 @@ pub const State = struct {
     pub fn restoreInterleaved(self: *State, snap: *const Snapshot, progress: anytype) !void {
         if (self.pos != 0) return error.StateNotFresh;
         if (snap.pos > self.capacity) return error.ContextFull;
-        if (snap.bytes.len != snapshotBytes(snap.pos)) return error.InvalidSnapshot;
-        self.pos = snap.pos;
+        if (!snap.validSize()) return error.InvalidSnapshot;
+        self.pos = if (snap.kv.items.len == 0) snap.pos else 0;
         self.ple.history = snap.history;
-        try self.copyPersistent(snap.bytes, .load, progress);
+        try self.copyPersistent(snap.bytes, .load, progress, null);
+        for (snap.kv.items) |block| {
+            const start = self.pos;
+            self.pos += @intCast(block.len / snapshot_per_token);
+            try self.copyPersistent(block, .load, progress, start);
+        }
     }
 
     /// Keep the mutable part of a checkpoint while this sequence appends
@@ -344,7 +369,7 @@ pub const State = struct {
         self.pos = pos;
     }
 
-    fn copyPersistent(self: *const State, bytes: []u8, dir: enum { save, load }, progress: anytype) !void {
+    fn copyPersistent(self: *const State, bytes: []u8, dir: enum { save, load }, progress: anytype, kv_start: ?u32) !void {
         var copy = struct {
             host: []u8,
             direction: @TypeOf(dir),
@@ -365,18 +390,26 @@ pub const State = struct {
                 }
             }
         }{ .host = bytes, .direction = dir, .hook = progress };
-        try self.transferSnapshot(self.pos, &copy);
+        try self.transferRange(self.pos, kv_start, &copy);
         std.debug.assert(copy.at == bytes.len);
     }
 
     /// Walk the persistent bytes in one order for both host copies and
     /// file I/O. No backing buffer needs to be as large as the snapshot.
     pub fn transferSnapshot(self: *const State, pos: u32, stream: anytype) !void {
-        std.debug.assert(pos <= self.capacity);
-        try stream.transfer(self.ple.conv.slice(u8)[0..ple.conv_state_bytes]);
+        return self.transferRange(pos, null, stream);
+    }
+
+    // A null start preserves the contiguous snapshot and SSD format. An
+    // explicit offset selects only complete, append-only KV rows.
+    fn transferRange(self: *const State, pos: u32, kv_start: ?u32, stream: anytype) !void {
+        const start = kv_start orelse 0;
+        std.debug.assert(start <= pos and pos <= self.capacity);
+        if (kv_start == null) try stream.transfer(self.ple.conv.slice(u8)[0..ple.conv_state_bytes]);
         const row = inv.head_dim * 2;
         for (&self.layers) |*layer| switch (layer.*) {
             .linear => |s| {
+                if (kv_start != null) continue;
                 try stream.transfer(s.conv.slice(u8)[0..gdn.conv_state_bytes]);
                 try stream.transfer(s.recurrent.slice(u8)[0..gdn.recurrent_state_bytes]);
             },
@@ -384,11 +417,11 @@ pub const State = struct {
             .sparse => |c| {
                 if (pos == 0) continue;
                 for ([_]metal.Buffer{ c.keys, c.values }) |b| for (0..inv.num_kv_heads) |h| {
-                    try stream.transfer(b.slice(u8)[h * c.capacity * row ..][0 .. pos * row]);
+                    try stream.transfer(b.slice(u8)[h * c.capacity * row ..][start * row .. pos * row]);
                 };
                 // Completed blocks never need their raw projections again.
                 // At most three unpooled rows can carry into a later step.
-                if (pos >= 4) try stream.transfer(c.blocks.slice(u8)[0 .. pos / 4 * attention.index_row]);
+                if (pos >= 4) try stream.transfer(c.blocks.slice(u8)[start / 4 * attention.index_row .. pos / 4 * attention.index_row]);
                 if (pos % 4 != 0) {
                     const first = (pos - pos % 4) % attention.index_window;
                     try stream.transfer(c.index_keys.slice(u8)[first * attention.index_row ..][0 .. pos % 4 * attention.index_row]);
@@ -429,8 +462,26 @@ pub const Snapshot = struct {
     pos: u32,
     history: [2]u32,
     bytes: []u8,
+    // Empty for standalone and disk snapshots. Growing RAM checkpoints
+    // keep one rolling copy in bytes and one KV allocation per extension.
+    kv: std.ArrayList([]u8) = .empty,
+
+    fn validSize(self: *const Snapshot) bool {
+        if (self.kv.items.len == 0) return self.bytes.len == State.snapshotBytes(self.pos);
+        if (self.bytes.len != State.snapshotBytes(0)) return false;
+        var left: usize = self.pos;
+        for (self.kv.items) |block| {
+            if (block.len == 0 or block.len % (snapshot_step * State.snapshot_per_token) != 0) return false;
+            const rows = block.len / State.snapshot_per_token;
+            if (rows > left) return false;
+            left -= rows;
+        }
+        return left == 0;
+    }
 
     pub fn deinit(self: *Snapshot, gpa: std.mem.Allocator) void {
+        for (self.kv.items) |block| gpa.free(block);
+        self.kv.deinit(gpa);
         gpa.free(self.bytes);
     }
 };

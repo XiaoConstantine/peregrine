@@ -90,6 +90,11 @@ allocations with one cached prompt.
    budget can hold that header plus four such private snapshots. Role
    markers guide placement only. Every lookup compares the actual IDs.
 
+With RAM caching alone, extending a private checkpoint keeps its existing
+KV rows in place. Only the new complete chunks and the updated recurrent
+state are copied. A restore reads the ranges in order. SSD-backed caches
+keep the contiguous snapshot format used by the on-disk files.
+
 The worker publishes snapshots only after prefill finishes. A disconnect
 during prefill cannot publish a partial prompt. While copying, the worker
 can advance other streams between KV heads roughly every 32 MiB.

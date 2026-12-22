@@ -126,6 +126,13 @@ const Decisions = struct {
     }
 };
 
+test "KV extent metadata fits the same fixed checkpoint allowance at 1M" {
+    var blocks: std.ArrayList([]u8) = .empty;
+    defer blocks.deinit(std.testing.allocator);
+    for (0..@divExact(1 << 20, snapshot_step)) |_| try blocks.append(std.testing.allocator, &.{});
+    try std.testing.expect(blocks.capacity * @sizeOf([]u8) + @sizeOf(qwen4.Snapshot) + qwen4.State.snapshotBytes(0) <= fixed);
+}
+
 test "reserve the target cache before any speculative allocations" {
     const context = 131072;
     const disabled = try Plan.init(0, 1, context);

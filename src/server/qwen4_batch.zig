@@ -308,8 +308,7 @@ pub const Sequence = struct {
             // the host LRU. Never roll back to save a shorter prefix.
             if (pos == 0 or pos < cached) continue;
             try model.prefillInterleaved(device, queue, scratch, &state, ids[state.pos .. pos + 1], progress);
-            try cache.makeRoom(gpa, pos, reserved, plan.replace, progress);
-            item.* = try stageSnapshot(gpa, &state, progress);
+            item.* = try stageSnapshot(gpa, &state, cache, reserved, plan.replace, progress);
             if (item.* != null) reserved += pos;
         }
         var hold: ?Disk.Hold = null;
@@ -342,9 +341,26 @@ pub const Sequence = struct {
         return .{ .state = state, .last = ids[ids.len - 1], .cached = cached, .cache_write_tokens = stored - cached, .hold = hold, .recent = recent };
     }
 
-    fn stageSnapshot(gpa: std.mem.Allocator, state: *const qwen4.State, progress: anytype) !?qwen4.Snapshot {
+    fn stageSnapshot(gpa: std.mem.Allocator, state: *const qwen4.State, cache: *PrefixCache, reserved: usize, replace: bool, progress: anytype) !?qwen4.Snapshot {
+        // A matched private entry is last in the LRU. Transfer ownership
+        // before growing it, so a cancelled prefill cannot publish it.
+        var previous: ?qwen4.Snapshot = null;
+        if (replace and cache.disk == null) {
+            const old = cache.entries.pop().?;
+            cache.tokens -= old.ids.len;
+            gpa.free(old.ids);
+            previous = old.snap;
+        }
+        cache.makeRoom(gpa, state.pos, reserved, replace and previous == null, progress) catch |err| {
+            if (previous) |*s| s.deinit(gpa);
+            return err;
+        };
         // A cache allocation is optional. A disconnect still cancels admission.
-        return state.snapshotInterleaved(gpa, progress) catch |err| {
+        const staged = if (cache.disk == null)
+            state.extendSnapshot(gpa, previous, progress)
+        else
+            state.snapshotInterleaved(gpa, progress);
+        return staged catch |err| {
             if (err == error.OutOfMemory) return null;
             return err;
         };
@@ -2877,9 +2893,20 @@ test "Qwen4 packed admission and follow-up past 26,625 tokens match isolated exe
         defer first.deinit();
         try std.testing.expectEqual(0, first.cached);
     }
+    const original = cache.lookup(ids).?.kv.items[0].ptr;
+    // Let this turn extend the 24K checkpoint. It should adopt the
+    // existing KV allocation, then restore both extents into a new slot.
+    cache.budget = 32 * 1024;
     var warm = try Sequence.start(gpa, &model, &device, &queue, &cache, ids, steps);
     defer warm.deinit();
     try std.testing.expectEqual(24 * 1024, warm.cached);
+    const extended = cache.lookup(ids).?;
+    try std.testing.expectEqual(2, extended.kv.items.len);
+    try std.testing.expectEqual(original, extended.kv.items[0].ptr);
+    try std.testing.expectEqual(4096 * qwen4.State.snapshot_per_token, extended.kv.items[1].len);
+    var resumed = try Sequence.start(gpa, &model, &device, &queue, &cache, ids, steps);
+    defer resumed.deinit();
+    try std.testing.expectEqual(28 * 1024, resumed.cached);
     var cold = try model.initState(&device, @intCast(ids.len + steps));
     defer cold.deinit();
     try model.prefill(&device, &queue, &cold, ids);
@@ -2888,11 +2915,13 @@ test "Qwen4 packed admission and follow-up past 26,625 tokens match isolated exe
     var token = warm.last;
     for (0..steps) |_| {
         const expected = try model.step(&device, &queue, &pool, &cold, token);
+        try std.testing.expectEqual(expected, try model.step(&device, &queue, &pool, &resumed.state, token));
+        try std.testing.expectEqualSlices(u8, cold.logits.slice(u8), resumed.state.logits.slice(u8));
         token = try model.step(&device, &queue, &pool, &warm.state, token);
         try std.testing.expectEqual(expected, token);
         try std.testing.expectEqualSlices(u8, cold.logits.slice(u8), warm.state.logits.slice(u8));
     }
-    std.debug.print("Qwen4 long follow-up: {d} cached, {d} tokens and all logits match cold\n", .{ warm.cached, steps });
+    std.debug.print("Qwen4 long follow-up: {d} cached, extended to 28672, {d} tokens and all logits match cold\n", .{ warm.cached, steps });
 }
 
 test "Qwen4 SSD uses an evicted checkpoint beyond the RAM budget and restores every logit" {
