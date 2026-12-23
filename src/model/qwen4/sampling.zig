@@ -166,19 +166,29 @@ pub const Sampler = struct {
     fn shortlist(self: *Sampler, logits: []const u16) []const Item {
         var used: usize = 0;
         var threshold = -std.math.inf(f32);
-        // BF16 words for positive logits sort like signed integers.
-        // Once the cutoff is positive and penalties can only lower scores,
-        // skip whole vectors without converting them or reading counts.
+        // When penalties can only lower scores, reject whole vectors
+        // before converting the BF16 values or reading the counts.
         const prune = self.options.presence_penalty >= 0 and self.options.frequency_penalty >= 0 and self.options.repetition_penalty >= 1;
         const width = 32;
         var start: usize = 0;
         while (start < logits.len) : (start += width) {
             const len = @min(width, logits.len - start);
             const block = logits[start..][0..len];
-            if (prune and threshold > 0 and len == width) {
-                const scores: @Vector(width, i16) = @bitCast(block[0..width].*);
-                const cutoff: i16 = @bitCast(@as(u16, @truncate(@as(u32, @bitCast(threshold)) >> 16)));
-                if (@reduce(.Max, scores) <= cutoff) continue;
+            if (prune and len == width) {
+                const cutoff: u16 = @truncate(@as(u32, @bitCast(threshold)) >> 16);
+                if (threshold >= 0) {
+                    // Positive BF16 words sort like signed integers. Both
+                    // zeros are ties and lower IDs already have priority.
+                    const scores: @Vector(width, i16) = @bitCast(block[0..width].*);
+                    if (@reduce(.Max, scores) <= @as(i16, @bitCast(cutoff & 0x7fff))) continue;
+                } else {
+                    // For negative cutoffs a better logit has a smaller
+                    // unsigned word, including every nonnegative value.
+                    // Keep equality since a penalized FP32 threshold may
+                    // have been truncated towards zero.
+                    const scores: @Vector(width, u16) = block[0..width].*;
+                    if (@reduce(.Min, scores) > cutoff) continue;
+                }
             }
             for (block, start..) |word, id| {
                 const value = self.score(word, id);
@@ -456,6 +466,32 @@ test "penalties distinguish prompt, generated frequency and negative logits" {
     s.reset(&.{0}, &.{ 1, 1 });
     try std.testing.expectEqual(0.5, s.score(bits(3), 1));
     try std.testing.expectEqual(-4, s.score(bits(-4), 3));
+}
+
+test "negative top-k thresholds keep later winners, truncated penalties and signed zero" {
+    const a = std.testing.allocator;
+    var logits: [32 * 6 + 1]u16 = @splat(bits(-12));
+    logits[0] = bits(-2);
+    logits[1] = bits(-2);
+    // Both early scores are just below -2 in FP32. A later block with
+    // raw minimum exactly BF16(-2) must get through the vector test.
+    logits[70] = bits(-2);
+    var s = try Sampler.init(a, std.testing.io, .{ .seed = 7, .temperature = 1, .top_k = 2, .frequency_penalty = 0.001 }, logits.len, &.{});
+    defer s.deinit(a);
+    s.counts[0] = 1;
+    s.counts[1] = 2;
+    const early = s.shortlist(&logits);
+    try std.testing.expectEqual(@as(u32, 70), early[0].id);
+    try std.testing.expectEqual(@as(u32, 0), early[1].id);
+
+    logits[96] = 0x8000;
+    logits[97] = 0;
+    logits[130] = bits(1);
+    logits[131] = 0x7fc1;
+    logits[163] = bits(1);
+    const ranked = s.shortlist(&logits);
+    try std.testing.expectEqual(@as(u32, 130), ranked[0].id);
+    try std.testing.expectEqual(@as(u32, 163), ranked[1].id);
 }
 
 test "ranking keeps full penalty precision and stable ties at both widths" {
