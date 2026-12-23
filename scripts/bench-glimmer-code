@@ -72,7 +72,7 @@ def build_cases(prompts, args):
     return cases
 
 
-def check_native(checkpoint, cases, traces):
+def check_native(checkpoint, cases, traces, decode):
     """Run only after the benchmark process releases the GPU weights."""
     import runpy
     import mlx.core as mx
@@ -85,15 +85,16 @@ def check_native(checkpoint, cases, traces):
     for case in cases:
         name = case["name"]
         ids, expected_next, expected_hash = traces[name]
-        greedy, next_id, digest = reference(model, case["prompt_ids"], len(ids), "nax", teacher=ids)
+        greedy, next_id, digest = reference(model, case["prompt_ids"], len(ids), decode, teacher=ids)
         if digest != expected_hash:
-            raise SystemExit(f"Native matrix logit mismatch at {name}: {digest} != {expected_hash}")
+            raise SystemExit(f"Native {decode} logit mismatch at {name}: {digest} != {expected_hash}")
         if not case.get("sampling") and (greedy != ids or next_id != expected_next):
             raise SystemExit(f"Native greedy token mismatch at {name}")
         rows += len(ids) + 1
         print(f"MLX {name}: {len(ids) + 1} logit rows match", file=sys.stderr)
         mx.clear_cache()
-    print(f"Matched {rows:,} full BF16 rows with the native MLX matrix reference.", file=sys.stderr)
+    reference_name = "MLX matrix" if decode == "nax" else "stock MLX-LM"
+    print(f"Matched {rows:,} full BF16 rows with the {reference_name} reference.", file=sys.stderr)
 
 
 def main():
@@ -109,10 +110,12 @@ def main():
     parser.add_argument("--code-tokens", type=int, default=512, help="decode steps per short code request")
     parser.add_argument("--until-end", action="store_true", help="end decoding at the first terminal prediction")
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--glimmer-decode", choices=("nax", "mlx"), default="nax",
+                        help="use M5 matrix reductions (default) or match stock MLX-LM single-row decoding")
     parser.add_argument("--width", type=int, choices=range(17), default=0, help="0 auto, 1 scalar")
     parser.add_argument("--check", action="store_true", help="replay all cases without drafting and require the same IDs and logit hashes")
     parser.add_argument("--check-native", action="store_true",
-                        help="also replay generated prefixes with the MLX matrix reference (requires mlx-lm)")
+                        help="check each logit row using MLX with the chosen reductions (requires mlx-lm)")
     parser.add_argument("--emit", type=Path, help="save inputs and exit without loading a model")
     args = parser.parse_args()
     if args.check_native and not args.emit:
@@ -143,7 +146,7 @@ def main():
         if args.check:
             cases.extend(dict(c, name=c["name"] + ".scalar", reset=False, draft_width=1)
                          for c in base if c["steps"])
-        data = json.dumps(dict(bits=8, decode="nax", capacity=capacity, cache_tokens=capacity,
+        data = json.dumps(dict(bits=8, decode=args.glimmer_decode, capacity=capacity, cache_tokens=capacity,
                                cases=cases), separators=(",", ":")).encode()
         path = args.emit or directory / "bench.json"
         path.write_bytes(data)
@@ -164,7 +167,7 @@ def main():
                 stopped = c.get("until_end") and r["next"] in (200001, 200008)
                 valid_length = (r["steps"] == c["steps"] or (stopped and r["steps"] < c["steps"]))
                 width = c["draft_width"] if args.draft else 1
-                if (r["name"] != c["name"] or r["decode"] != "nax" or r["bits"] != 8 or
+                if (r["name"] != c["name"] or r["decode"] != args.glimmer_decode or r["bits"] != 8 or
                         r["seed"] != c.get("sampling", {}).get("seed") or r["draft_width"] != width or
                         (width != 1 and r["steps"] >= 32 and not r["draft_rounds"]) or
                         r["prompt"] != len(c["prompt_ids"]) or len(r["ids"]) != r["steps"] or not valid_length or
@@ -193,7 +196,7 @@ def main():
             group = f"Completed code ({len(rates)} runs)" if args.until_end else "Direct code"
             print(f"{group} median {statistics.median(rates):.1f} tok/s", file=sys.stderr)
         if args.check_native:
-            check_native(args.model, base, expected)
+            check_native(args.model, base, expected, args.glimmer_decode)
 
 
 if __name__ == "__main__":
