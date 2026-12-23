@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Gate Glimmer against compact MLX-LM references and serial target draws."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "src/model/glimmer/testdata"
+synthetic = runpy.run_path(str(DATA / "golden.py"))["synthetic"]
+
+
+def cases_for(ref, draft):
+    cases = []
+    for item in ref["cases"]:
+        n = item["rows"]
+        prompt = synthetic(n)
+        expected = dict(prompt_ids=prompt, steps=item["steps"], greedy=item["greedy"],
+                        logits_sha256=item["logits_sha256"])
+        cases.append(dict(name=f"cold-{n}", draft_width=1, **expected))
+        if n >= 2048:
+            cases.append(dict(name=f"restore-{n}", draft_width=1, reset=False, **expected))
+        if draft:
+            cases.append(dict(name=f"draft-{n}", reset=False, **expected))
+        # Force all rows through the verifier even if the real draft seldom
+        # guesses them. Exercise both a fully accepted and a discarded suffix.
+        if n in (0, 17, 2048, 2051, 8192) or n == ref["cases"][-1]["rows"]:
+            for width in (4, 8, 16):
+                for reject in (False, True):
+                    name = "rollback" if reject else "accept"
+                    cases.append(dict(name=f"{name}-{width}-{n}", reset=False, verify=width,
+                                      reject=reject, **expected))
+    if draft:
+        # Cross a rotating-cache wrap during generation. A different prefix
+        # of the same length must evict the old checkpoint.
+        for i, n in enumerate((31, 2033, 4105)):
+            ids = synthetic(n)
+            if n == 4105:
+                cases.append(dict(name="prime", prompt_ids=ids, steps=0))
+                ids = ids.copy()
+                ids[1000] += 1
+            sample = dict(temperature=0.85, top_k=64, top_p=0.95, seed=2**64 - 1 - i,
+                          presence_penalty=0.1, repetition_penalty=1.03)
+            for width in (1, 0, 4, 8, 16):
+                cases.append(dict(name=f"seed-{n}-{width}", prompt_ids=ids, steps=35,
+                                  draft_width=width, sampling=sample, reset=False))
+    return cases
+
+
+def run(args):
+    ref = json.loads(args.reference.read_text())
+    if not ref["cases"] or "rows" not in ref["cases"][0]:
+        raise SystemExit("Generate the reference with golden.py --compact.")
+    if hashlib.sha256((args.model / "config.json").read_bytes()).hexdigest() != ref["config_sha256"]:
+        raise SystemExit("The supplied checkpoint does not match this reference.")
+    cases = cases_for(ref, args.draft)
+    capacity = max(len(c["prompt_ids"]) + c["steps"] for c in cases)
+    suite = dict(bits=ref["bits"], capacity=capacity, cache_tokens=capacity, cases=cases)
+    with tempfile.TemporaryDirectory() as tmp:
+        fixture = Path(tmp) / "check.json"
+        fixture.write_text(json.dumps(suite, separators=(",", ":")))
+        cmd = [args.bench, args.model, fixture] + ([args.draft] if args.draft else [])
+        # One model at a time. Keep each raw measurement on stdout.
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as p:
+            reports = []
+            for line in p.stdout:
+                print(line, end="", flush=True)
+                reports.append(json.loads(line))
+            if p.wait() != 0:
+                raise SystemExit("Model or parity failure. Check the cases above.")
+    if len(reports) != len(cases):
+        raise SystemExit("Unexpected number of Glimmer reports.")
+    baseline = {}
+    for c, r in zip(cases, reports):
+        name = c["name"]
+        if r["name"] != name:
+            raise SystemExit(f"Missing result for {name}")
+        if "greedy" in c and (r["ids_ok"] is not True or r["logits_ok"] is not True):
+            raise SystemExit(f"Target mismatch at {name}")
+        if name.startswith(("restore-", "draft-", "seed-")):
+            expected = (r["prompt"] - 1) // 2048 * 2048
+            if name.startswith("seed-") and c["draft_width"] == 1:
+                expected = 0
+            if r["reused"] != expected:
+                raise SystemExit(f"Wrong reuse at {name}, got {r['reused']}, expected {expected}")
+        if name.startswith("seed-"):
+            observation = r["ids"], r["next"], r["logits_sha256"]
+            if observation != baseline.setdefault(r["prompt"], observation):
+                raise SystemExit(f"Seed replay changed at {name}")
+            if c["draft_width"] != 1 and not r["draft_rounds"]:
+                raise SystemExit(f"Draft never ran at {name}")
+        if name.startswith("rollback-") and c["steps"] >= 3 and not r["rejected"]:
+            raise SystemExit(f"No rejected rows at {name}")
+    return 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("draft", nargs="?", type=Path)
+    parser.add_argument("--bench", type=Path, default=ROOT / "zig-out/bin/glimmer-bench")
+    raise SystemExit(run(parser.parse_args()))

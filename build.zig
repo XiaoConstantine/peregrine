@@ -188,7 +188,7 @@ pub fn build(b: *std.Build) void {
     const launcher = b.addSystemCommand(&.{ "python3", "-IB" });
     launcher.addFileArg(b.path("scripts/check-launcher"));
     script_check_step.dependOn(&launcher.step);
-    for ([_][]const u8{ "scripts/check-glimmer-inputs", "scripts/check-qwen4-spec", "scripts/check-qwen4-batching", "scripts/check-qwen4-generation", "scripts/check-qwen4-wide", "scripts/check-systemone", "scripts/check-server", "scripts/yev3_to_mlx4.py" }) |path| {
+    for ([_][]const u8{ "scripts/check-glimmer", "scripts/check-glimmer-inputs", "src/model/glimmer/testdata/golden.py", "scripts/check-qwen4-spec", "scripts/check-qwen4-batching", "scripts/check-qwen4-generation", "scripts/check-qwen4-wide", "scripts/check-systemone", "scripts/check-server", "scripts/yev3_to_mlx4.py" }) |path| {
         const check = b.addSystemCommand(&.{ "python3", "-IB", "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())" });
         check.addFileArg(b.path(path));
         script_check_step.dependOn(&check.step);

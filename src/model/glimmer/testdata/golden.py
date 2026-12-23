@@ -52,10 +52,14 @@ def main():
     parser.add_argument("--rows", type=int, nargs="+", default=[0, 1, 2, 3, 5, 8, 9, 17, 223, 2048, 2049, 2050, 2051, 2053, 2056, 2115, 4096, 8192])
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--verify", type=int, action="append", default=[])
+    parser.add_argument("--compact", action="store_true",
+                        help="store row lengths and expected results only for scripts/check-glimmer")
     parser.add_argument("--no-reference", action="store_true", help="write benchmark inputs on CPU")
     args = parser.parse_args()
     if not args.rows or min(args.rows) < 0 or args.steps < 0 or max(args.rows) + args.steps + 1 > 1048576:
         parser.error("invalid dimensions")
+    if args.compact and (args.no_reference or args.verify):
+        parser.error("compact results require native MLX. Set verification widths in scripts/check-glimmer")
     if args.verify and args.no_reference:
         parser.error("verification needs the MLX IDs")
     if any(w < 2 or w > 16 for w in args.verify):
@@ -75,9 +79,10 @@ def main():
     for rows in args.rows:
         ids = synthetic(rows)
         fields = {} if args.no_reference else generate(model, ids, args.steps)
-        base = dict(prompt_ids=ids, steps=args.steps, **fields)
+        shape = dict(rows=rows) if args.compact else dict(prompt_ids=ids)
+        base = dict(**shape, steps=args.steps, **fields)
         suite["cases"].append(dict(name=f"cold-{rows}", **base))
-        if rows >= 2048:
+        if rows >= 2048 and not args.compact:
             suite["cases"].append(dict(name=f"cached-{rows}", reset=False, **base))
         for width in args.verify:
             for reject in (False, True):
