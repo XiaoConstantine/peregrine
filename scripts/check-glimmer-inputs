@@ -36,6 +36,12 @@ def fixtures():
     yield dict(messages=[user])
     yield dict(messages=[system, user], tools=tools)
     yield dict(messages=history, tools=tools)
+    # A client returns validation errors alongside the original calls.
+    rejected = [dict(type="function", id="a", function=dict(name="run", arguments={"args": "wrong type", "extra": 1})),
+                dict(type="function", id="b", function=dict(name="lookup", arguments={"q": "  test "}))]
+    yield dict(messages=[user, msg("assistant", "", tool_calls=rejected),
+                         msg("tool", "Missing s. Use a list for args.", tool_call_id="a"),
+                         msg("tool", "Unknown tool lookup.", tool_call_id="b")], tools=tools)
     yield dict(messages=[user, msg("assistant", "text"), user], reasoning_effort="medium")
     yield dict(messages=[msg("developer", "follow these"),
                          msg("user", [dict(type="text", text="ABCcamelCase1 2\r1234567 中文1 😃ße İß <\0>/\n ")])],

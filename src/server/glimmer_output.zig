@@ -1,5 +1,5 @@
 //! Keep contiguous Glimmer recipient spans in generation order. An ATEM
-//! call becomes visible only when a complete message parses against a tool.
+//! call becomes visible only after its complete envelope has parsed.
 const std = @import("std");
 const fmt = @import("../model/glimmer/format.zig");
 const api = @import("../api/response.zig");
@@ -186,7 +186,7 @@ fn fixture(endpoint: request.Endpoint, streaming: bool, max_thinking: ?u32) requ
     };
 }
 
-test "Glimmer sends reasoning, split UTF-8, commentary and a typed call over all APIs" {
+test "Glimmer sends reasoning, split UTF-8, commentary and tool calls over all APIs" {
     const gpa = std.testing.allocator;
     const call =
         \\<atem:function_calls>
@@ -195,11 +195,23 @@ test "Glimmer sends reasoning, split UTF-8, commentary and a typed call over all
         \\</atem:invoke>
         \\</atem:function_calls>
     ;
+    // An invalid argument in the second call must not discard the first call
+    // or the text already sent to a streaming client.
+    const invalid =
+        \\<atem:function_calls>
+        \\<atem:invoke name="read">
+        \\<atem:parameter name="line">last ten</atem:parameter>
+        \\<atem:parameter name="extra">retry-key</atem:parameter>
+        \\</atem:invoke>
+        \\</atem:function_calls>
+    ;
     const parts = [_]Part{
         .{ 1, " to=self" },          .{ fmt.message, "" },              .{ 2, "inspect" },    .{ fmt.eom, "" },
         .{ fmt.start, "" },          .{ 3, "assistant to=commentary" }, .{ fmt.message, "" }, .{ 4, "Opening \xe6" },
         .{ 5, "\x96" },              .{ 6, "\x87" },                    .{ fmt.eom, "" },     .{ fmt.start, "" },
-        .{ 7, "assistant to=read" }, .{ fmt.message, "" },              .{ 8, call },         .{ fmt.eot, "" },
+        .{ 7, "assistant to=read" }, .{ fmt.message, "" },              .{ 8, call },         .{ fmt.eom, "" },
+        .{ fmt.start, "" },          .{ 9, "assistant to=tool" },       .{ fmt.message, "" }, .{ 10, invalid },
+        .{ fmt.eot, "" },
     };
     for ([_]request.Endpoint{ .chat, .responses, .messages }) |ep| for ([_]bool{ false, true }) |streaming| {
         var storage = std.heap.ArenaAllocator.init(gpa);
@@ -232,9 +244,11 @@ test "Glimmer sends reasoning, split UTF-8, commentary and a typed call over all
         var c = api.Completion{ .text = "", .prompt_tokens = 25, .completion_tokens = ids.len, .hit_max = false };
         try out.finish(&c);
         try std.testing.expectEqual(1, c.reasoning_tokens);
-        try std.testing.expectEqual(1, c.tool_calls);
+        try std.testing.expectEqual(2, c.tool_calls);
         try std.testing.expectEqualStrings("Opening 文", c.text);
         try std.testing.expectEqualStrings("{\"line\":17}", out.calls.items[0].arguments_json);
+        try std.testing.expectEqualStrings("{\"line\":\"last ten\",\"extra\":\"retry-key\"}", out.calls.items[1].arguments_json);
+        try std.testing.expect(!std.mem.eql(u8, out.calls.items[0].id, out.calls.items[1].id));
         try std.testing.expect(c.loop == null and !c.hit_max);
         const payload = if (streaming) blk: {
             try api.writeSseFinish(gpa, &stream, &enc, api.finishReason(c), c, true);
@@ -246,6 +260,8 @@ test "Glimmer sends reasoning, split UTF-8, commentary and a typed call over all
         try std.testing.expect(std.unicode.utf8ValidateSlice(payload));
         try std.testing.expect(std.mem.indexOf(u8, payload, "atem:") == null);
         try std.testing.expect(std.mem.indexOf(u8, payload, "read") != null);
+        try std.testing.expect(std.mem.indexOf(u8, payload, "last ten") != null);
+        try std.testing.expect(std.mem.indexOf(u8, payload, "retry-key") != null);
         try std.testing.expect(std.mem.indexOf(u8, payload, "文") != null);
         try std.testing.expect((std.mem.indexOf(u8, payload, "inspect") != null) == (ep != .messages));
         if (streaming) {
@@ -258,8 +274,8 @@ test "Glimmer sends reasoning, split UTF-8, commentary and a typed call over all
             const body = try std.json.parseFromSliceLeaky(std.json.Value, a, payload, .{});
             if (ep == .responses) {
                 const items = body.object.get("output").?.array.items;
-                try std.testing.expectEqual(3, items.len);
-                for (items, [_]S{ "reasoning", "message", "function_call" }) |item, kind|
+                try std.testing.expectEqual(4, items.len);
+                for (items, [_]S{ "reasoning", "message", "function_call", "function_call" }) |item, kind|
                     try std.testing.expectEqualStrings(kind, item.object.get("type").?.string);
             }
         }

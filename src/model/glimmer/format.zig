@@ -1,5 +1,5 @@
-//! Muse Glimmer messages end at token boundaries. Only a named tool
-//! recipient can produce a function call, never ATEM quoted in prose.
+//! Muse Glimmer messages end at token boundaries. Only a tool recipient
+//! can produce a function call, never ATEM quoted in prose.
 const std = @import("std");
 const chat = @import("../../glimmer_chat.zig");
 const response = @import("../../api/response.zig");
@@ -147,6 +147,8 @@ fn isType(ty: V, name: S) bool {
 }
 
 fn argument(a: A, v: S, schema: V) !V {
+    // Use the schema as a decoding hint. The client validates the call
+    // and can return a tool error to the model, including the original value.
     // String arguments are deliberately unquoted in ATEM. In particular,
     // whitespace, escapes, "true" and "001" can be literal file contents.
     const ty = if (schema == .object) schema.object.get("type") orelse V.null else V.null;
@@ -154,7 +156,7 @@ fn argument(a: A, v: S, schema: V) !V {
     if (isType(ty, "string") and !(isType(ty, "null") and eq(v, "null"))) return raw;
     const value = std.json.parseFromSliceLeaky(V, a, v, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return if (ty == .null) raw else error.InvalidToolCall,
+        else => return raw,
     };
     if (ty != .null and !switch (value) {
         .integer, .number_string => isType(ty, "integer") or isType(ty, "number"),
@@ -164,7 +166,7 @@ fn argument(a: A, v: S, schema: V) !V {
         .null => isType(ty, "null"),
         .object => isType(ty, "object"),
         .array => isType(ty, "array"),
-    }) return error.InvalidToolCall;
+    }) return raw;
     return value;
 }
 
@@ -173,16 +175,16 @@ fn parseCall(a: A, body: S, recipient: S, tools: V, identity: Identity, index: u
     try c.require("<atem:function_calls>");
     try c.require("<atem:invoke ");
     const name = try c.name(a);
-    if (!eq(name, recipient) and !eq(recipient, "tool")) return error.InvalidToolCall;
-    if (tools != .array) return error.InvalidToolCall;
-    const function = for (tools.array.items) |tool| {
+    // "tool" is the template's generic recipient. Two conflicting named
+    // destinations are ambiguous even when both tools are declared.
+    if (!chat.validToolName(name) or (!eq(recipient, "tool") and !eq(name, recipient))) return error.InvalidToolCall;
+    if (tools != .array or tools.array.items.len == 0) return error.InvalidToolCall;
+    const params = for (tools.array.items) |tool| {
         const f = try chat.toolFunction(tool);
-        if (eq(f.get("name").?.string, name)) break f;
-    } else return error.InvalidToolCall;
-    const params = function.get("parameters") orelse V.null;
+        if (eq(f.get("name").?.string, name)) break f.get("parameters") orelse V.null;
+    } else V.null;
     const props = if (params == .object) params.object.get("properties") orelse V.null else V.null;
     const additional = if (params == .object) params.object.get("additionalProperties") orelse V.null else V.null;
-    const allow_extra = additional == .object or (additional == .bool and additional.bool);
     var args: std.json.ObjectMap = .empty;
     while (true) {
         c.rest = std.mem.trimStart(u8, c.rest, " \t\n\r");
@@ -192,16 +194,10 @@ fn parseCall(a: A, body: S, recipient: S, tools: V, identity: Identity, index: u
         const val = try c.through("</atem:parameter>");
         if (args.contains(key)) return error.InvalidToolCall;
         const schema = if (props == .object) props.object.get(key) else null;
-        if (schema == null and !allow_extra) return error.InvalidToolCall;
         try args.put(a, key, try argument(a, val, schema orelse additional));
     }
     try c.require("</atem:function_calls>");
     if (trim(c.rest).len != 0) return error.InvalidToolCall;
-    if (params == .object) if (params.object.get("required")) |required| {
-        if (required == .array) for (required.array.items) |key| {
-            if (key == .string and !args.contains(key.string)) return error.InvalidToolCall;
-        };
-    };
     return .{
         .name = try a.dupe(u8, name),
         .id = @constCast(try identity.id(a, "call", index)),
@@ -243,4 +239,46 @@ test "Glimmer recognizes tool calls only at named recipient boundaries" {
     try std.testing.expectError(error.InvalidToolCall, parseCall(a, call, "write", tools, r.identity, 0));
     try std.testing.expectError(error.InvalidToolCall, parseCall(a, call[0 .. call.len - 1], "read", tools, r.identity, 0));
     try std.testing.expectError(error.InvalidToolCall, parseCall(a, call, "read", .null, r.identity, 0));
+}
+
+test "Glimmer returns complete ATEM calls for client-side schema validation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools = try std.json.parseFromSliceLeaky(V, a,
+        \\[{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer"}},
+        \\"required":["path"],"additionalProperties":false}},
+        \\{"name":"write","parameters":{"additionalProperties":{"type":"string"}}}]
+    , .{});
+    const id = Identity.init();
+    const open = "<atem:function_calls><atem:invoke name=\"read\">";
+    const path = "<atem:parameter name=\"path\">001</atem:parameter>";
+    const close = "</atem:invoke></atem:function_calls>";
+
+    // Extra fields reach the client, even for a closed schema.
+    const extra = try parseCall(a, open ++ path ++ "<atem:parameter name=\"other\">[1,2]</atem:parameter>" ++ close, "read", tools, id, 0);
+    try std.testing.expectEqualStrings("{\"path\":\"001\",\"other\":[1,2]}", extra.arguments_json);
+    // Preserve both malformed JSON and valid JSON of the wrong type verbatim.
+    for ([_]S{ " 1x\n", "false", "2.5", "[1, 2]", "\"42\"", "" }) |v| {
+        const body = try std.mem.concat(a, u8, &.{ open ++ path ++ "<atem:parameter name=\"line\">", v, "</atem:parameter>" ++ close });
+        const call = try parseCall(a, body, "read", tools, id, 0);
+        const args = try std.json.parseFromSliceLeaky(V, a, call.arguments_json, .{});
+        try std.testing.expectEqualStrings(v, args.object.get("line").?.string);
+    }
+    const missing = try parseCall(a, open ++ close, "read", tools, id, 0);
+    try std.testing.expectEqualStrings("{}", missing.arguments_json);
+    const unknown = "<atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">  foo </atem:parameter>" ++ close;
+    for ([_]S{ "lookup", "tool" }) |recipient| {
+        const call = try parseCall(a, unknown, recipient, tools, id, 1);
+        try std.testing.expectEqualStrings("lookup", call.name);
+        try std.testing.expectEqualStrings("{\"q\":\"  foo \"}", call.arguments_json);
+    }
+    const typed = try parseCall(a, "<atem:function_calls><atem:invoke name=\"write\"><atem:parameter name=\"body\">true</atem:parameter>" ++ close, "tool", tools, id, 0);
+    try std.testing.expectEqualStrings("{\"body\":\"true\"}", typed.arguments_json);
+    // Two different named destinations are ambiguous even when both exist.
+    try std.testing.expectError(error.InvalidToolCall, parseCall(a, open ++ path ++ close, "write", tools, id, 0));
+    try std.testing.expectError(error.InvalidToolCall, parseCall(a, open ++ path ++ path ++ close, "read", tools, id, 0));
+    try std.testing.expectError(error.InvalidToolCall, parseCall(a, open ++ "<atem:parameter name=\"line\">4" ++ close, "read", tools, id, 0));
+    try std.testing.expectError(error.InvalidToolCall, parseCall(a, open ++ close ++ "junk", "read", tools, id, 0));
+    try std.testing.expectError(error.InvalidToolCall, parseCall(a, "<atem:function_calls><atem:invoke name=\"self\">" ++ close, "tool", tools, id, 0));
 }

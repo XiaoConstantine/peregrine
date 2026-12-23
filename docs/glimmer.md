@@ -29,14 +29,15 @@ curl -N http://127.0.0.1:8080/v1/responses \
 - Glimmer samples at temperature 1, top-k 64 and top-p 0.95 by default. Supply `seed` for repeatable draws or `temperature: 0` for greedy decoding.
 - Omitted effort selects `xhigh`. Use `low`, `medium` or `high` to reduce thinking. For Chat Completions use `reasoning_effort`. For a direct reply use `"enable_thinking": false` on Chat Completions or `"thinking":{"type":"disabled"}` on Messages. Leave thinking enabled for tools.
 - For [Mu](agent-apis.md), use the Responses endpoint and the model ID above. The 4-bit ID is `muse-glimmer-1.5-30b-4bit`. `./peregrine pi` starts Pi with low effort unless you specify another level.
-- Use `--max-thinking-tokens` or the request field `max_thinking_tokens` to leave room for an answer or tool call. For long code reviews, start with `./peregrine serve --model glimmer --max-thinking-tokens 2K --max-new-tokens 16K` and set the client’s output cap to 16,384 too. Qwen4’s thinking transition and tool-loop controls are unavailable on Glimmer.
+- Use `--max-thinking-tokens` or the request field `max_thinking_tokens` to leave room for an answer or tool call. For long code reviews, start with `./peregrine serve --model glimmer --glimmer-max-batch 2 --max-thinking-tokens 2K --max-new-tokens 16K` and set the client’s output cap to 16,384 too. Qwen4’s thinking transition and tool-loop controls are unavailable on Glimmer.
 - Only text input is supported. Function calls use Glimmer's native ATEM format internally and normal API tool events on the wire.
+- With tools enabled, Peregrine returns calls even if the tool is unknown or arguments are extra or missing. Values that fail type conversion stay as raw strings. Validate calls before execution and send errors back as tool results so the model can retry. Peregrine rejects malformed ATEM and conflicting recipient and function names.
 
 ## Context and memory
 
 By default, one stream has a 128K context including up to 4,096 output tokens. For longer tool calls or code, try `--max-new-tokens 16K` and match the client limit. The 8-bit server used 32.96 GiB of Metal memory at startup on a 96 GiB M5 Ultra, or 29.50 GiB with `--no-dflash`. The checkpoint declares support for 1,048,576 tokens. Native reference tests cover inputs through 110,592 tokens. Use `--max-context` and `--max-new-tokens` to change the limits. Available memory must cover all configured streams.
 
-- `--glimmer-max-batch` defaults to 1. Set it to 2 through 8 to share target verification between concurrent requests. Each slot owns its KV state, sampler, draft history and prompt checkpoint.
+- **For agents, start with `--glimmer-max-batch 2`.** The default of 1 keeps a single prompt checkpoint. Switching conversations can evict it and cost about 36 seconds to reread 60K tokens on the 96 GiB M5 Ultra. Use up to 8 slots as memory allows. Each slot owns its KV state, sampler, draft history and checkpoint. Concurrent requests share target verification.
 - The 13 global layers use 13 KiB of KV per context token per stream. The other 39 layers keep a 2,048-token sliding window. One 128K stream uses 1.625 GiB of global KV.
 - Each slot can restore one matching prompt prefix at a complete 2,048-token boundary before the final input token. `--prefix-cache-tokens` limits the checkpoint length per slot. The global prefix stays in place. Glimmer keeps a separate copy of the sliding window and any required assistant features. Generated tokens are verified again when replayed as input. The Qwen4 disk cache does not apply.
 

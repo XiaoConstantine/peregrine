@@ -104,6 +104,12 @@ fn role(v: V) !S {
     return chat.chatMessageRole(&obj);
 }
 
+/// A generated call must be representable as a tool recipient on replay.
+pub fn validToolName(name: S) bool {
+    return name.len != 0 and std.mem.indexOfAny(u8, name, "\r\n<>|") == null and
+        !eq(name, "self") and !eq(name, "user") and !eq(name, "commentary");
+}
+
 pub fn toolFunction(value: V) !Obj {
     if (value != .object) return error.UnsupportedAgentTool;
     const spec = value.object;
@@ -112,8 +118,7 @@ pub fn toolFunction(value: V) !Obj {
     const func = spec.get("function") orelse value;
     if (func != .object) return error.UnsupportedAgentTool;
     const name = try optional(func.object, "name");
-    if (name.len == 0 or std.mem.indexOfAny(u8, name, "\r\n<>|") != null or
-        eq(name, "self") or eq(name, "user") or eq(name, "commentary")) return error.UnsupportedAgentTool;
+    if (!validToolName(name)) return error.UnsupportedAgentTool;
     if (func.object.get("defer_loading")) |d| if (d != .bool or d.bool) return error.UnsupportedAgentTool;
     return func.object;
 }

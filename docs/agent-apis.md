@@ -14,7 +14,7 @@ Start Peregrine and wait for **Ready**.
 ```
 
 For [8-bit Glimmer](glimmer.md), use
-`./peregrine serve --model glimmer --max-thinking-tokens 2K`.
+`./peregrine serve --model glimmer --glimmer-max-batch 2 --max-thinking-tokens 2K`.
 With the default 4,096-token output cap, this leaves about half the turn
 for [an answer or tool call](glimmer.md#live-responses-api).
 Set the model `id` below to `muse-glimmer-1.5-30b-8bit` and `name` to `Glimmer`.
