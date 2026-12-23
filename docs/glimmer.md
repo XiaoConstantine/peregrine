@@ -35,10 +35,12 @@ curl -N http://127.0.0.1:8080/v1/responses \
 
 ## Context and memory
 
-By default, one stream has a 128K context including up to 4,096 output tokens. For longer tool calls or code, try `--max-new-tokens 16K` and match the client limit. The 8-bit server used 32.96 GiB of Metal memory at startup on a 96 GiB M5 Ultra, or 29.50 GiB with `--no-dflash`. The checkpoint declares support for 1,048,576 tokens. Native reference tests cover inputs through 110,592 tokens. Use `--max-context` and `--max-new-tokens` to change the limits. Available memory must cover all configured streams.
+Both Glimmer checkpoints default to **272K (278,528 tokens)** per stream, including up to 4,096 output tokens. For longer tool calls or code, try `--max-new-tokens 16K` and match the client limit. The checkpoint supports up to 1,048,576 tokens. Native reference tests cover inputs through 110,592 tokens.
+
+At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or 32.11 GiB with `--no-dflash`, including scratch space. Before uploading weights, Peregrine compares the total for all streams with Metal’s recommended working set. If the automatic assistant won’t fit, Peregrine retries without it. If the target still won’t fit, reduce `--max-context` (try `128K`), lower `--glimmer-max-batch` or choose `glimmer-4bit`.
 
 - **For agents, start with `--glimmer-max-batch 2`.** The default of 1 keeps a single prompt checkpoint. Switching conversations can evict it and cost about 36 seconds to reread 60K tokens on the 96 GiB M5 Ultra. Use up to 8 slots as memory allows. Each slot owns its KV state, sampler, draft history and checkpoint. Concurrent requests share target verification.
-- The 13 global layers use 13 KiB of KV per context token per stream. The other 39 layers keep a 2,048-token sliding window. One 128K stream uses 1.625 GiB of global KV.
+- The 13 global layers use 13 KiB of KV per context token per stream. The other 39 layers keep a 2,048-token sliding window. One 272K stream uses 3.45 GiB of global KV, up from 1.625 GiB at 128K.
 - Each slot can restore one matching prompt prefix at a complete 2,048-token boundary before the final input token. `--prefix-cache-tokens` limits the checkpoint length per slot. The global prefix stays in place. Glimmer keeps a separate copy of the sliding window and any required assistant features. Generated tokens are verified again when replayed as input. The Qwen4 disk cache does not apply.
 
 ## Exactness

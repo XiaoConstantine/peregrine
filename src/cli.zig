@@ -37,7 +37,7 @@ pub const serve =
     \\  --socket-timeout-s N          Timeout, e.g. 30s or 2m (30s, max 1h)
     \\
     \\Generation
-    \\  --max-total-tokens N          Prompt plus output (Glimmer/Qwen4 128K, Qwen3.5 8K)
+    \\  --max-total-tokens N          Prompt plus output (Glimmer 272K, Qwen4 128K, Qwen3.5 8K)
     \\  --max-new-tokens N            Output cap, subject to remaining context (4096)
     \\  --default-new-tokens N        Limit if omitted (defaults to --max-new-tokens)
     \\  --prefix-cache-tokens N       Reuse prompt prefixes (Glimmer/Qwen4 auto, Qwen3.5 8K)

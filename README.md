@@ -31,9 +31,9 @@ terminal to stop.
 
 Qwen4 starts at about 30.4 GiB with DFlash2 on a 96 GiB M5 Ultra,
 29.1 GiB without it, or 18.1 GiB with CPU lookup.
-[8-bit Glimmer](docs/glimmer.md#performance-on-m5-ultra) starts at about 33 GiB
-with DFlash2 and one 128K stream. Allow additional memory for longer contexts
-and scratch buffers.
+[8-bit Glimmer](docs/glimmer.md#context-and-memory) defaults to one 272K
+stream. With DFlash2, allow about 36.1 GiB including scratch space. Use
+`--max-context 128K` to reduce memory use.
 
 In another terminal, run `./peregrine status`, connect an installed Pi client
 with `./peregrine pi`, or send a request directly.

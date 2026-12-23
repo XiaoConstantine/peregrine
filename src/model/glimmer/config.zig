@@ -13,6 +13,7 @@ pub const kv = h * nk;
 pub const attn = 2 * (q + kv);
 pub const window = 2048;
 pub const context = 1 << 20;
+pub const default_context_tokens = 272 * 1024;
 pub const vocab = @import("format.zig").vocab;
 pub const chunk = 2048;
 pub const taps = [_]u32{ 1, 13, 25, 37, 49 };

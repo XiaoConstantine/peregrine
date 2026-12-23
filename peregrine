@@ -151,7 +151,7 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g = serve.add_argument_group("generation and caching")
     tokens = number(1, 1048576, {"k": 1024, "m": 1048576})
     g.add_argument("--max-total-tokens", "--max-context", type=tokens, metavar="N",
-                   help="input + output (Glimmer and Qwen4 128K up to 1M, Qwen3.5 64K)")
+                   help="input + output (Glimmer 272K and Qwen4 128K, both up to 1M, Qwen3.5 64K)")
     g.add_argument("--max-new-tokens", type=tokens, metavar="N", help="output cap, subject to remaining context (4096)")
     g.add_argument("--default-new-tokens", type=tokens, metavar="N", help="limit if omitted (defaults to --max-new-tokens)")
     g.add_argument("--prefix-cache-tokens", type=number(1, 2**63-1, {"k": 1024, "m": 1048576}), metavar="N",
@@ -563,7 +563,13 @@ def serve_flags(name, args):
         path = getattr(args, key)
         if path and not path.expanduser().is_file():
             raise setup.SetupError(f"{flag(key)} file '{path}' not found.")
-    total = args.max_total_tokens or (131072 if not q35 else 65536 if agent else 8192)
+    if name in setup.GLIMMER_TARGETS:
+        default_total = 272 * 1024
+    elif q35:
+        default_total = 65536 if agent else 8192
+    else:
+        default_total = 128 * 1024
+    total = args.max_total_tokens or default_total
     if q35 and total > 65536:
         raise setup.SetupError("Qwen3.5 supports --max-total-tokens up to 64K.")
     if not args.max_new_tokens:

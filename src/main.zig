@@ -246,6 +246,22 @@ test "serve validates the optional thinking transition before startup" {
     }
 }
 
+test "serve gives both Glimmer targets 272K unless context is explicit" {
+    const args = [_][]const u8{ "peregrine", "serve", "/tmp/model" };
+    const plain = (try parseServe(&args)).options;
+    const agent = (try parseServe(&(args ++ .{"--agent-optimized"}))).options;
+    const small = (try parseServe(&(args ++ .{ "--max-context", "128K" }))).options;
+    const large = (try parseServe(&(args ++ .{ "--max-new-tokens", "192K" }))).options;
+    for ([_]peregrine.config.ModelKind{ .glimmer_q4, .glimmer_q8 }) |kind| {
+        try std.testing.expectEqual(278_528, plain.contextTokens(kind));
+        try std.testing.expectEqual(278_528, agent.contextTokens(kind));
+        try std.testing.expectEqual(4096, plain.tokenCaps(kind).max_new_cap);
+        try std.testing.expectEqual(131_072, small.contextTokens(kind));
+        try std.testing.expectEqual(192 * 1024, large.tokenCaps(kind).max_new_cap);
+    }
+    try std.testing.expectError(error.Usage, parseServe(&(args ++ .{ "--max-new-tokens", "278529" })));
+}
+
 test "serve resolves Qwen4 defaults by model and keeps explicit cache budgets" {
     const args = [_][]const u8{ "peregrine", "serve", "/tmp/model" };
     const plain = (try parseServe(&args)).options;

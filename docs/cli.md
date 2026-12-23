@@ -50,6 +50,8 @@ requires one. The server has no authentication. Keep the default
   text and output tokens per second including prompt time.
   The page keeps the conversation in the tab until New chat or reload.
   Clearing the page leaves server-side prefix caches intact.
+- Both [Glimmer models](glimmer.md#context-and-memory) default to a 272K
+  context including output. Set `--max-context 128K` for a smaller memory footprint.
 - Chat Completions, Responses and Messages use `--max-new-tokens` (4,096)
   when a request omits its output limit. Set `--default-new-tokens` to give
   those requests a lower limit. Explicit limits can go up to the server cap.

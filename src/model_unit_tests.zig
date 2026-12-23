@@ -13,6 +13,7 @@ test {
     _ = @import("api/messages.zig");
     _ = @import("glimmer_chat.zig");
     _ = @import("model/glimmer/config.zig");
+    _ = @import("model/glimmer/model.zig");
     _ = @import("model/glimmer/format.zig");
     _ = @import("model/glimmer/kernels.zig");
     _ = @import("model/glimmer/draft.zig");

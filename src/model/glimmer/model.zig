@@ -39,6 +39,11 @@ pub const Limits = struct {
     pub fn total(self: Limits) usize {
         return self.weights + self.states + self.scratch;
     }
+
+    fn fits(self: Limits, recommended_bytes: u64) bool {
+        // Metal reports zero when no working-set recommendation is available.
+        return recommended_bytes == 0 or self.total() <= recommended_bytes;
+    }
 };
 
 pub fn memory(target: usize, draft: usize, cfg: Config) Limits {
@@ -88,9 +93,9 @@ pub const Model = struct {
         self.device = try m.Device.create();
         errdefer self.device.destroy();
         const room = self.device.recommendedWorkingSet();
-        if (room > 0 and self.limits.total() > room) {
-            std.log.err("Glimmer needs {d:.2} GiB for weights, KV and scratch. Metal recommends {d:.2} GiB. Reduce --max-context or --glimmer-max-batch, use --no-dflash or choose the 4-bit model.", .{
-                @as(f64, @floatFromInt(self.limits.total())) / (1 << 30), @as(f64, @floatFromInt(room)) / (1 << 30),
+        if (!self.limits.fits(room)) {
+            std.log.err("Glimmer needs {d:.2} GiB for weights, KV and scratch with --max-context {d} and --glimmer-max-batch {d}. Metal recommends {d:.2} GiB. Reduce --max-context or --glimmer-max-batch, use --no-dflash or choose the 4-bit model.", .{
+                @as(f64, @floatFromInt(self.limits.total())) / (1 << 30), cfg.capacity, cfg.streams, @as(f64, @floatFromInt(room)) / (1 << 30),
             });
             return error.InsufficientMemory;
         }
@@ -390,7 +395,7 @@ pub const Model = struct {
 };
 
 test "Glimmer reserves each independent stream's full KV, frozen window and assistant state" {
-    for ([_]usize{ 2048, 65536, 131072, c.context }) |capacity| {
+    for ([_]usize{ 2048, 65536, 131072, c.default_context_tokens, c.context }) |capacity| {
         for ([_]usize{ 0, 3042728448 }) |draft| {
             const cfg = Config{ .capacity = capacity, .cache_tokens = capacity };
             const base = memory(29597008896, draft, cfg);
@@ -404,4 +409,25 @@ test "Glimmer reserves each independent stream's full KV, frozen window and assi
             }
         }
     }
+}
+
+test "Glimmer checks the 272K reservation before loading weights" {
+    const target = 29_597_008_896;
+    const draft = 3_042_728_448;
+    const cfg = Config{ .capacity = c.default_context_tokens, .cache_tokens = c.default_context_tokens };
+    const old = Config{ .capacity = 128 * 1024, .cache_tokens = 128 * 1024 };
+    const full = memory(target, draft, cfg);
+    const plain = memory(target, 0, cfg);
+    const previous = memory(target, draft, old);
+    try std.testing.expectEqual(13 * 1024 * (278_528 - 131_072), full.total() - previous.total());
+    try std.testing.expect(full.fits(full.total()));
+    try std.testing.expect(!full.fits(full.total() - 1));
+    // A 35 GiB working set can fall back to target only. At 32 GiB
+    // even the target needs a shorter context or a smaller checkpoint.
+    try std.testing.expect(previous.fits(35 << 30));
+    try std.testing.expect(!full.fits(35 << 30));
+    try std.testing.expect(plain.fits(35 << 30));
+    try std.testing.expect(!plain.fits(32 << 30));
+    try std.testing.expect(memory(target, 0, old).fits(32 << 30));
+    try std.testing.expect(memory(15_670_313_984, draft, cfg).fits(24 << 30));
 }

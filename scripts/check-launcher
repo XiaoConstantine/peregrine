@@ -78,6 +78,7 @@ class Launcher(unittest.TestCase):
         self.assertIn("Peregrine", self.cli("--version"))
         help_text = self.cli("serve", "--help")
         self.assertIn("--max-total-tokens", help_text)
+        self.assertIn("Glimmer 272K", " ".join(help_text.split()))
         self.assertIn("--no-dflash", help_text)
         self.assertIn("--max-thinking-tokens", help_text)
         self.assertIn("--thinking-transition", help_text)
@@ -126,6 +127,15 @@ class Launcher(unittest.TestCase):
         self.assertIn("config.json", self.cli(*args, "--model", "glimmer", "--dflash-dir", wrong, fails=True))
         (q4 / "chat_template.jinja").unlink()
         self.assertIn("chat_template.jinja", self.cli(*args, "--model", "glimmer-4bit", fails=True))
+
+    def test_context_defaults_follow_the_model(self):
+        for name, limit in (("glimmer", 278528), ("glimmer-4bit", 278528), ("qwen4", 131072)):
+            self.snapshot(name)
+            args = ("serve", "--dry-run", "--offline", "--model", name, "--no-dflash")
+            self.assertIn("--max-new-tokens 4096", self.cli(*args))
+            self.assertIn(f"--max-new-tokens {limit}", self.cli(*args, "--max-new-tokens", str(limit)))
+            self.assertIn("cannot exceed", self.cli(*args, "--max-new-tokens", str(limit + 1), fails=True))
+            self.assertIn("--max-total-tokens 65536", self.cli(*args, "--max-context", "64K"))
 
     def test_glimmer_bench(self):
         path = self.snapshot("glimmer")

@@ -14,6 +14,7 @@ const config = @import("model/config.zig");
 const safetensors = @import("model/safetensors.zig");
 const Status = @import("server/status.zig");
 const qwen4_server = @import("server/qwen4.zig");
+const glimmer_config = @import("model/glimmer/config.zig");
 const model_mod = @import("model/model.zig");
 const mtp_mod = @import("model/mtp.zig");
 const prefill_mod = @import("model/prefill.zig");
@@ -85,7 +86,7 @@ pub const Options = struct {
         return self.max_total_tokens orelse switch (kind) {
             .qwen35_9b => self.qwen35_default_total_tokens,
             .qwen4_35b_a3b => qwen4_server.default_context_tokens,
-            .glimmer_q4, .glimmer_q8 => 128 * 1024,
+            .glimmer_q4, .glimmer_q8 => glimmer_config.default_context_tokens,
         };
     }
 
@@ -115,10 +116,11 @@ pub const Options = struct {
     /// The CLI reports the particular option without duplicating the bounds.
     pub fn problem(self: Options) ?[]const u8 {
         if (self.no_dflash and self.dflash_dir != null) return "choose either --no-dflash or --dflash-dir";
-        // Use the larger default context until run() detects the checkpoint.
-        if (tokenProblem(self.tokenCaps(.qwen4_35b_a3b))) |msg| return msg;
+        // Validate against the largest default until run() checks the
+        // actual checkpoint. An explicit context always takes precedence.
+        if (tokenProblem(self.tokenCaps(.glimmer_q8))) |msg| return msg;
         const batch = self.qwen4_max_batch orelse qwen4_server.default_batch;
-        if (self.glimmer_max_batch) |n| if (n == 0 or n > @import("model/glimmer/config.zig").max_streams) return "--glimmer-max-batch must be between 1 and 8";
+        if (self.glimmer_max_batch) |n| if (n == 0 or n > glimmer_config.max_streams) return "--glimmer-max-batch must be between 1 and 8";
         if (self.qwen35PrefixTokens() == 0) return "--prefix-cache-tokens must be positive (use 1 to disable Qwen4 caching)";
         if (self.prefix_cache_disk_gib == 0) return "--prefix-cache-disk-gib must be positive";
         if (self.prefix_cache_disk_gib != null and self.prefix_cache_dir == null) return "--prefix-cache-disk-gib requires --prefix-cache-dir DIR";
