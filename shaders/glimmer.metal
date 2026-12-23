@@ -84,7 +84,10 @@ kernel void glimmer_residual(
         uint j = k + (i / 4) * 4096 + (i % 4);
         if (j < D) {
             bfloat h = bfloat(v[i] * inv);
-            v[i] = x[j] + (bfloat(1) + post[j]) * h;
+            // MLX materializes the BF16 RMSNorm result before the add.
+            // Metal may contract a single BF16 expression even without fast math.
+            bfloat scaled = (bfloat(1) + post[j]) * h;
+            v[i] = x[j] + scaled;
             x[j] = v[i];
         }
     }
