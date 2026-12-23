@@ -54,6 +54,22 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_cmd.step);
 
     // Time uncached prefill and greedy decode separately, without HTTP.
+    const gl_bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/glimmer_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addMetalRuntime(b, gl_bench_mod, options);
+    const gl_bench = b.addExecutable(.{ .name = "glimmer-bench", .root_module = gl_bench_mod });
+    const gl_run_bench = b.addRunArtifact(gl_bench);
+    const gl_install_bench = b.addInstallArtifact(gl_bench, .{});
+    gl_install_bench.step.dependOn(&install_metallib.step);
+    b.step("install-bench-glimmer", "Install the Glimmer benchmark").dependOn(&gl_install_bench.step);
+    gl_run_bench.step.dependOn(&install_metallib.step);
+    if (b.args) |args| gl_run_bench.addArgs(args);
+    b.step("bench-glimmer", "Benchmark uncached Glimmer prefill and greedy decode").dependOn(&gl_run_bench.step);
+
     const bench_mod = b.createModule(.{
         .root_source_file = b.path("src/qwen4_bench.zig"),
         .target = target,
@@ -115,6 +131,7 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Compile-check without installing");
     check_step.dependOn(&exe.step);
     check_step.dependOn(&bench.step);
+    check_step.dependOn(&gl_bench.step);
     check_step.dependOn(&chain_bench.step);
     check_step.dependOn(&draft_bench.step);
     check_step.dependOn(&spec_bench.step);
@@ -171,7 +188,7 @@ pub fn build(b: *std.Build) void {
     const launcher = b.addSystemCommand(&.{ "python3", "-IB" });
     launcher.addFileArg(b.path("scripts/check-launcher"));
     script_check_step.dependOn(&launcher.step);
-    for ([_][]const u8{ "scripts/check-qwen4-spec", "scripts/check-qwen4-batching", "scripts/check-qwen4-generation", "scripts/check-qwen4-wide", "scripts/check-systemone", "scripts/check-server", "scripts/yev3_to_mlx4.py" }) |path| {
+    for ([_][]const u8{ "scripts/check-glimmer-inputs", "scripts/check-qwen4-spec", "scripts/check-qwen4-batching", "scripts/check-qwen4-generation", "scripts/check-qwen4-wide", "scripts/check-systemone", "scripts/check-server", "scripts/yev3_to_mlx4.py" }) |path| {
         const check = b.addSystemCommand(&.{ "python3", "-IB", "-c", "import ast,sys; ast.parse(open(sys.argv[1]).read())" });
         check.addFileArg(b.path(path));
         script_check_step.dependOn(&check.step);
@@ -215,6 +232,12 @@ fn addMetallib(b: *std.Build) *std.Build.Step.InstallFile {
         "layout",
         "argmax",
         "mlx_gemm",
+        "glimmer",
+        "glimmer_linear",
+        "glimmer_nax",
+        "glimmer_prefill",
+        "glimmer_prefill_nax",
+        "glimmer_attention",
         "qwen4_linear",
         "qwen4_hyper",
         "qwen4_moe",
@@ -255,9 +278,9 @@ fn addMetallib(b: *std.Build) *std.Build.Step.InstallFile {
         // every included header, so editing one rebuilds the shader.
         compile.addArgs(&.{ "-MMD", "-MF" });
         _ = compile.addDepFileOutputArg(b.fmt("{s}.d", .{name}));
-        if (std.mem.startsWith(u8, name, "qwen4")) {
+        if (std.mem.startsWith(u8, name, "qwen4") or std.mem.startsWith(u8, name, "glimmer")) {
             // Metal defaults to fast math; MLX builds its kernels without it,
-            // so Qwen4's ports keep its rounding and summation order.
+            // so our ports keep its rounding and summation order.
             compile.addArg("-fno-fast-math");
         }
         const air = compile.addPrefixedOutputFileArg("-o", b.fmt("{s}.air", .{name}));

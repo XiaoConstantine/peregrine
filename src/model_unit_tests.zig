@@ -10,7 +10,11 @@ test {
     _ = @import("api/responses.zig");
     _ = @import("api/messages.zig");
     _ = @import("glimmer_chat.zig");
+    _ = @import("model/glimmer/config.zig");
     _ = @import("model/glimmer/format.zig");
+    _ = @import("model/glimmer/kernels.zig");
+    _ = @import("model/glimmer/state.zig");
+    _ = @import("model/glimmer/weights.zig");
     _ = @import("model/argmax.zig");
     _ = @import("model/block_attn.zig");
     _ = @import("model/block_linear.zig");

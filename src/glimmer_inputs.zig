@@ -1,0 +1,56 @@
+//! CPU oracle client for scripts/check-glimmer-inputs. Use a fixed template date.
+const std = @import("std");
+const glimmer = @import("glimmer_chat.zig");
+const Tokenizer = @import("model/tokenizer.zig").Tokenizer;
+
+const config = @import("model/glimmer/config.zig");
+const weights = @import("model/glimmer/weights.zig");
+const Repository = @import("model/safetensors.zig").Repository;
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(a);
+    if (args.len < 3) return error.Usage;
+    if (std.mem.eql(u8, args[1], "inspect")) {
+        const bits = try config.detect(a, io, args[2]);
+        var repo = try Repository.open(a, io, args[2]);
+        defer repo.deinit();
+        std.debug.print("target {s} {any}\n", .{ @tagName(bits), try weights.inspect(&repo, bits, weights.Target) });
+        if (args.len == 4) {
+            try config.verifyDraft(a, io, args[3]);
+            var draft = try Repository.openSingle(a, io, args[3]);
+            defer draft.deinit();
+            std.debug.print("draft {any}\n", .{try weights.inspect(&draft, .q8, weights.Draft)});
+        }
+        return;
+    }
+    var template = try glimmer.Template.load(a, io, args[1]);
+    defer template.deinit();
+    var tok = try Tokenizer.loadGlimmer(a, io, args[1]);
+    defer tok.deinit();
+    var storage: [65536]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &storage);
+    const w = &stdout.interface;
+    for (args[2..]) |file| {
+        const json = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(32 << 20));
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+        if (root != .object) return error.InvalidRequestJson;
+        const prompt = try glimmer.render(a, &root.object, &template, "2026-12-22");
+        const ids = try tok.encode(a, prompt.text);
+        try std.json.Stringify.value(.{ .text = prompt.text, .ids = ids }, .{}, w);
+        try w.writeByte('\n');
+    }
+    try w.flush();
+}
+
+test {
+    _ = @import("model/glimmer/state.zig");
+    _ = @import("model/glimmer/kernels.zig");
+    _ = weights;
+    _ = config;
+    _ = @import("model/glimmer/format.zig");
+    _ = @import("api/request.zig");
+    _ = @import("api/responses.zig");
+    _ = @import("api/messages.zig");
+    _ = @import("model/tokenizer.zig");
+}

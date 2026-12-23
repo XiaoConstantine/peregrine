@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Compare native prompts and IDs with the pinned Jinja and HF tokenizer on CPU."""
+
+import argparse
+import json
+from pathlib import Path
+import random
+import subprocess
+import tempfile
+
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+from tokenizers import Tokenizer
+
+
+def msg(role, content, **kwargs):
+    return dict(role=role, content=content, **kwargs)
+
+
+def fixtures():
+    user = msg("user", "Naïve 実験 😅. 新年 🌞 <|eom|> <image> <video> 2026-12-23.\r\n"
+               "Path /a/URLs Q42R2718\n\t We’ll I've abcD💡5")
+    system = msg("system", "Reasoning effort: 32. Use <|start|> & speak 中文.")
+    function = dict(name="run", description="shell ' &&   😊 <|start|> <image>",
+                    parameters=dict(type="object", properties=dict(s=dict(type="string"),
+                                                                  args=dict(type="array")),
+                                    required=["s"]))
+    tools = [dict(type="function", function=function),
+             dict(type="function", function=dict(name="load"))]
+    calls = [dict(type="function", id=f"r{i}", function=dict(name=n, arguments=arg))
+             for i, (n, arg) in enumerate([
+                 ("run", dict(s="   true  ", args=[[1, False, None], "abc ", -0.7, {"α": "<|"}])),
+                 ("load", {}),
+             ])]
+    history = [system, user, msg("assistant", "calling", reasoning_content="check", tool_calls=calls),
+               msg("tool", "Hello", tool_call_id="r0"), msg("tool", "Good", tool_call_id="r1")]
+    yield dict(messages=[user])
+    yield dict(messages=[system, user], tools=tools)
+    yield dict(messages=history, tools=tools)
+    yield dict(messages=[user, msg("assistant", "text"), user], reasoning_effort="medium")
+    yield dict(messages=[msg("developer", "follow these"),
+                         msg("user", [dict(type="text", text="ABCcamelCase1 2\r1234567 中文1 😃ße İß <\0>/\n ")])],
+               reasoning_effort="low")
+    yield dict(messages=[user, msg("assistant", "a"), msg("assistant", "b"), user])
+    yield dict(messages=[user, msg("assistant", "checking", recipient="commentary"),
+                         msg("assistant", "thought", recipient="self"),
+                         msg("assistant", "done"), user])
+    yield dict(messages=[msg("user", "Hi", render_timestamp=True, timestamp="date\n2026")],
+               reasoning_effort="high",
+               response_format=dict(type="json_schema", json_schema=dict(name="x", schema=function["parameters"])))
+    # Contractions, NFC/NFD, punctuation next to line ends, emoji joiners,
+    # marker-shaped user strings and a real BPE merge crossing each split.
+    rng = random.Random(633)
+    alphabet = list("AaaABCDEFGHIJxyz123456789 -.\r\n\t_[]'’<>~") + [
+        "é", "e\u0301", "你好", "ඇ", "👨‍👩‍👧", "<|eot|>", "\u200b", "🐥", "’ll", "Я", "Ⅳ", "٢",
+    ]
+    for _ in range(12):
+        yield dict(messages=[msg("user", "".join(rng.choices(alphabet, k=1024)))])
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("model", type=Path)
+    p.add_argument("draft", nargs="?", type=Path)
+    args = p.parse_args()
+    model = args.model.resolve()
+    repo = Path(__file__).resolve().parents[1]
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+    env.filters["tojson"] = lambda x: json.dumps(x, ensure_ascii=False)
+    source = (model / "chat_template.jinja").read_text()
+    for tag in ("{%- generation %}", "{% endgeneration %}", "{%- endgeneration %}"):
+        source = source.replace(tag, "")
+    template = env.from_string(source)
+    tok = Tokenizer.from_file(str(model / "tokenizer.json"))
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "inputs"
+        subprocess.run(["zig", "build-exe", "src/glimmer_inputs.zig", "src/model/tokenizer.m",
+                        "-lc", "-framework", "Foundation", f"-femit-bin={binary}"], cwd=repo, check=True)
+        subprocess.run([binary, "inspect", model] + ([args.draft.resolve()] if args.draft else []), check=True)
+        expected, files = [], []
+        for i, case in enumerate(fixtures()):
+            path = Path(tmp) / f"{i}.json"
+            path.write_text(json.dumps(case))
+            files.append(path)
+            text = template.render(**case, current_date="2026-12-22", bos_token="<|begin_of_text|>",
+                                   add_generation_prompt=True)
+            expected.append(dict(text=text, ids=tok.encode(text, add_special_tokens=False).ids))
+        rows = subprocess.check_output([binary, model, *files]).splitlines()
+        if len(rows) != len(expected):
+            raise SystemExit("unexpected prompt count")
+        for i, (actual, ref) in enumerate(zip(map(json.loads, rows), expected)):
+            for field in ("text", "ids"):
+                if actual[field] != ref[field]:
+                    x, y = actual[field], ref[field]
+                    j = next((k for k, (a, b) in enumerate(zip(x, y)) if a != b), min(len(x), len(y)))
+                    raise SystemExit(f"case {i} {field} at {j}, got {x[j:j+5]!r}, want {y[j:j+5]!r}")
+        print(f"{len(rows)} prompts and {sum(len(e['ids']) for e in expected):,} token IDs match")
+
+
+if __name__ == "__main__":
+    main()

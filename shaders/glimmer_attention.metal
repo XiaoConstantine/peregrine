@@ -1,0 +1,179 @@
+// Specializations of MLX v0.32.5 sdpa_vector.h (MIT, see LICENSE-MLX).
+// Every verifier row visits keys in exactly the order a one-token decode
+// would, even across a local-cache wrap. Different queries don't share
+// softmax reductions. The last old window stays intact until acceptance.
+#include <metal_stdlib>
+#include <metal_simdgroup>
+using namespace metal;
+#pragma METAL fp math_mode(safe)
+
+struct VectorArgs {
+    uint previous; // available contiguous keys preceding this batch
+    uint rotation; // next physical slot in a full rotating cache
+    uint sliding;
+    uint blocks;
+};
+constant constexpr float scale = 0.08838834764831844f;
+constant constexpr uint kv_width = 256;
+
+// 32 lanes x 4 head dimensions. Every product accumulates in order.
+struct Partial {
+    float4 out;
+    float peak, sum;
+    inline void init() thread {
+        out = 0;
+        peak = -FLT_MAX;
+        sum = 0;
+    }
+    inline void add(float4 q, float4 k, float4 v) thread {
+        float score = 0;
+        for (uint d = 0; d < 4; ++d) score += q[d] * k[d];
+        score = simd_sum(score);
+        float next = max(peak, score);
+        float a = fast::exp(peak - next), b = fast::exp(score - next);
+        peak = next;
+        sum = sum * a + b;
+        out = out * a + b * v;
+    }
+};
+
+static inline float4 read_row(const device bfloat *p) {
+    return float4(*((device const bfloat4*)p));
+}
+
+static inline void write_row(device bfloat *p, float4 x) {
+    *((device bfloat4*)p) = bfloat4(x);
+}
+
+static inline float4 query(device const bfloat *q, uint r, uint head, uint lane) {
+    return scale * read_row(q + (r * 32 + head) * 128 + lane * 4);
+}
+
+// Exchange the SIMD and lane axes so simd_sum reduces over key chunks.
+// Each SIMD group writes four adjacent dimensions.
+static inline void finish(device bfloat *dst, threadgroup float *transpose,
+                          float4 o, float factor, float denom, uint sg, uint lane) {
+    float4 result;
+    for (uint d = 0; d < 4; ++d) {
+        transpose[lane * 32 + sg] = o[d];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float v = simd_sum(transpose[sg * 32 + lane] * factor);
+        result[d] = denom == 0 ? v : v / denom;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lane == 0) write_row(dst + sg * 4, result);
+}
+
+kernel void glimmer_sdpa_short(
+    device const bfloat *q, device const bfloat *k, device const bfloat *v,
+    device bfloat *out, constant VectorArgs &a,
+    uint2 g [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float transpose[1024], sums[32], peaks[32];
+    uint row = g.y, head = g.x;
+    uint off = (head / 16) * 128 + lane * 4;
+    float4 x = query(q, row, head, lane);
+    Partial p;
+    p.init();
+    for (uint i = sg; i < a.previous + row + 1; i += 32) {
+        uint j = off + i * kv_width;
+        p.add(x, read_row(k+j), read_row(v+j));
+    }
+    if (lane == 0) { sums[sg] = p.sum; peaks[sg] = p.peak; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float peak = peaks[lane];
+    float factor = fast::exp(peak - simd_max(peak));
+    float norm = simd_sum(sums[lane] * factor);
+    finish(out + (row * 32 + head) * 128, transpose, p.out, factor, norm, sg, lane);
+}
+
+kernel void glimmer_sdpa_partial(
+    device const bfloat *q, device const bfloat *k, device const bfloat *v,
+    device bfloat *partial, device float2 *stats, constant VectorArgs &a,
+    uint3 g [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row = g.y, head = g.x * 16 + sg;
+    uint end = a.previous + row + 1;
+    uint n = a.sliding ? min(end, 2048u) : end;
+    uint rotation = a.sliding && n == 2048 ? a.rotation + row + 1 : 0;
+    uint off = (end - n) * kv_width + g.x * 128 + lane * 4;
+    float4 x = query(q, row, head, lane);
+    Partial p;
+    p.init();
+    for (uint i = g.z; i < n; i += a.blocks) {
+        uint t = rotation ? ((i - rotation) & 2047) : i;
+        uint j = off + t * kv_width;
+        p.add(x, read_row(k+j), read_row(v+j));
+    }
+    uint slot = (row * 32 + head) * a.blocks + g.z;
+    if (lane == 0) stats[slot] = float2(p.sum, p.peak);
+    write_row(partial + slot * 128 + lane * 4, p.out);
+}
+
+// Past 8K keys MLX pairs queries from the same KV head. Two SIMD groups
+// process adjacent halves of a block, sharing loads across each query pair.
+kernel void glimmer_sdpa_gqa(
+    device const bfloat *q, device const bfloat *k, device const bfloat *v,
+    device bfloat *partial, device float2 *stats, constant VectorArgs &a,
+    uint3 g [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 results[32 * 32];
+    threadgroup float2 meta[32];
+    uint row = g.y, head = g.x * 16, pair = (sg % 8) * 2;
+    uint n = a.previous + row + 1;
+    uint chunk = (n + a.blocks - 1) / a.blocks;
+    uint sub = (chunk + 1) / 2;
+    uint start = g.z * chunk + (sg / 8) * sub;
+    uint end = min(min(start + sub, (g.z + 1) * chunk), n);
+    uint off = g.x * 128 + lane * 4;
+    float4 x = query(q,row,head + pair,lane);
+    float4 y = query(q,row,head + pair + 1,lane);
+    Partial p[2];
+    p[0].init();
+    p[1].init();
+    for (uint t = start; t < end; ++t) {
+        float4 key = read_row(k + off + t * kv_width);
+        float4 val = read_row(v + off + t * kv_width);
+        p[0].add(x, key, val);
+        p[1].add(y, key, val);
+    }
+    for (uint j = 0; j < 2; ++j) {
+        uint i = (pair + j) * 2 + (sg / 8);
+        float inv = p[j].sum > 0 ? 1.0f / p[j].sum : 0;
+        results[i * 32 + lane] = p[j].out * inv;
+        if (lane == 0) meta[i] = float2(p[j].sum, p[j].peak);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float peak = max(meta[sg*2].y, meta[sg*2+1].y);
+    float sum = 0;
+    float4 o = 0;
+    for (uint j = sg*2; j < sg*2 + 2; ++j) {
+        float w = meta[j].x * fast::exp(meta[j].y - peak);
+        sum += w;
+        o += w * results[j * 32 + lane];
+    }
+    uint slot = (row * 32 + head + sg) * a.blocks + g.z;
+    if (lane == 0) stats[slot] = float2(sum, peak);
+    write_row(partial + slot * 128 + lane * 4, o);
+}
+
+kernel void glimmer_sdpa_reduce(
+    device const bfloat *partial, device const float2 *stats,
+    device bfloat *out, constant VectorArgs &a,
+    uint g [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float transpose[1024];
+    stats += g * a.blocks;
+    partial += g * a.blocks * 128;
+    float peak = -FLT_MAX;
+    for (uint i = lane; i < a.blocks; i += 32) peak = max(peak, stats[i].y);
+    peak = simd_max(peak);
+    float sum = 0;
+    for (uint i = lane; i < a.blocks; i += 32)
+        sum += fast::exp(stats[i].y - peak) * stats[i].x;
+    sum = simd_sum(sum);
+    float4 o = 0;
+    for (uint i = sg; i < a.blocks; i += 32)
+        o += fast::exp(stats[i].y - peak) * read_row(partial + i*128 + lane*4);
+    finish(out + g * 128, transpose, o, 1, sum, sg, lane);
+}
