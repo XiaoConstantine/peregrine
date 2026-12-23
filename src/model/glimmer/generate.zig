@@ -44,6 +44,34 @@ const Policy = struct {
     full: usize = 0,
     pause: usize = 0,
 
+    // On M5 a 16-row matrix verify streams the same weights as a scalar
+    // step. Attention becomes significant at long contexts, where eight
+    // rows usually win. Do not penalize truncated rounds (shared batch,
+    // split boundary or end of request) as if the model had rejected them.
+    fn matrixDefault(pos: usize) usize {
+        return if (pos >= 80 * 1024) 8 else c.proposals;
+    }
+
+    fn recordMatrix(self: *Policy, rows: usize, used: usize, pos: usize) void {
+        if (rows == 1) self.pause -|= 1;
+        if (rows < self.width) return;
+        self.rounds += 1;
+        self.emitted += used;
+        self.full += @intFromBool(used >= 8);
+        if (self.rounds < 16) return;
+
+        // Recover the cost of drafting at least one token every five
+        // rounds. Re-probe after 16 plain tokens, even on long answers.
+        self.* = if (self.emitted < 20)
+            .{ .width = 8, .pause = 16 }
+        else if (self.emitted < 40 and self.full == 0)
+            .{ .width = 8 }
+        else if (self.full >= 4)
+            .{ .width = c.proposals }
+        else
+            .{ .width = matrixDefault(pos) };
+    }
+
     fn record(self: *Policy, rows: usize, used: usize) void {
         if (rows == 1) {
             self.pause -|= 1;
@@ -202,6 +230,7 @@ pub const Generation = struct {
         if (budget == 0) return error.ContextExceeded;
         if (override) |id| if (id >= c.vocab) return error.InvalidToken;
         if (self.anchor == null) {
+            if (self.model.kernels.decode == .nax) self.policy.width = Policy.matrixDefault(self.state.pos.length);
             const sampled = self.pick(0);
             self.anchor = override orelse sampled;
             return self.anchor.?;
@@ -211,7 +240,11 @@ pub const Generation = struct {
         const sampled = self.pick(block.at);
         const token = override orelse sampled;
         if (!block.consume(token, self.state, &self.stats)) {
-            self.policy.record(block.ids.len, block.at);
+            if (self.width == 0) {
+                if (self.model.kernels.decode == .nax) {
+                    self.policy.recordMatrix(block.ids.len, block.at, self.state.pos.length);
+                } else self.policy.record(block.ids.len, block.at);
+            }
             self.active = null;
         }
         self.anchor = token;
@@ -241,6 +274,25 @@ test "Glimmer speculation can re-probe after low acceptance" {
     for (0..8) |_| p.record(4, 4);
     try std.testing.expectEqual(8, p.width);
     for (0..16) |_| p.record(p.width, p.width);
+    try std.testing.expectEqual(c.proposals, p.width);
+}
+
+test "Glimmer matrix widths include the long-context crossover and re-probe" {
+    const pos = 108 * 1024;
+    try std.testing.expectEqual(c.proposals, Policy.matrixDefault(60 * 1024));
+    var p: Policy = .{ .width = Policy.matrixDefault(pos) };
+    try std.testing.expectEqual(8, p.width);
+    for (0..16) |_| p.recordMatrix(8, 8, pos);
+    try std.testing.expectEqual(c.proposals, p.width);
+    // Another stream taking verifier slots cannot retire this stream.
+    for (0..32) |_| p.recordMatrix(8, 1, pos);
+    try std.testing.expectEqual(0, p.rounds);
+    for (0..16) |_| p.recordMatrix(c.proposals, 1, pos);
+    try std.testing.expectEqual(16, p.pause);
+    for (0..16) |_| p.recordMatrix(1, 1, pos);
+    try std.testing.expectEqual(0, p.pause);
+    try std.testing.expectEqual(8, p.width);
+    for (0..16) |_| p.recordMatrix(8, 4, 0);
     try std.testing.expectEqual(c.proposals, p.width);
 }
 

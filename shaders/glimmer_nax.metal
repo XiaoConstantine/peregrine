@@ -8,6 +8,7 @@
 #include "swiglu_nax.h"
 
 instantiate_kernel("glimmer_qmv_nax_8", affine_qmv_nax, bfloat16_t, 64, 8, 8, 32)
+instantiate_kernel("glimmer_half_mma", affine_qmv_nax, bfloat16_t, 64, 8, 8, 32, 8)
 instantiate_kernel("glimmer_qmm_nax_8", affine_qmm_t_nax, bfloat16_t, 64, 8, false, true, false, 64, 64, 64, 4, 1, true)
 instantiate_kernel("glimmer_split_nax_8", affine_qmm_t_nax_splitk, bfloat16_t, 64, 8, false, true, false, 64, 64, 64, 4, 1)
 

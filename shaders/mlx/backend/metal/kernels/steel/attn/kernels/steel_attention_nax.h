@@ -459,6 +459,22 @@ template <
       }
     }
 
+    // Peregrine: for aligned, global Glimmer tiles, issue the V loads
+    // before softmax. Preserve the order of the probability x V product.
+    const bool early = CacheQ && align_K && do_causal && !has_window;
+    NAXTile<T, 1, 2> values[TV / 2][TK];
+    if (early) {
+      STEEL_PRAGMA_UNROLL
+      for (short d = 0; d < TV / 2; ++d) {
+        STEEL_PRAGMA_UNROLL
+        for (short ik = 0; ik < TK; ++ik) {
+          values[d][ik].load(
+              V + ik * kU * int(params->V_strides[2]) + d * 2 * kU,
+              int(params->V_strides[2]));
+        }
+      }
+    }
+
     // Do softmax
 
     // Temp variables
@@ -512,7 +528,9 @@ template <
 
           const int V_load_off = ik * kU * int(params->V_strides[2]) + id * kU;
 
-          if (!align_K && is_last_k) {
+          if (early) {
+            Vtile = values[id / 2][ik];
+          } else if (!align_K && is_last_k) {
             Vtile.load_rows(
                 V + V_load_off,
                 int(params->V_strides[2]),

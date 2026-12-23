@@ -2177,7 +2177,7 @@ template <
 
 // Few rows of x times transposed weights, as fp_qmv_nax. Each thread reads 32
 // values of a weight row per K step, which lie in one quantization group.
-template <typename T, int group_size, int bits, int WK = 8, int BN = 32>
+template <typename T, int group_size, int bits, int WK = 8, int BN = 32, int Rows = 16>
 [[kernel]] void affine_qmv_nax(
     const device uint32_t* w [[buffer(0)]],
     const device T* scales [[buffer(1)]],
@@ -2214,7 +2214,9 @@ template <typename T, int group_size, int bits, int WK = 8, int BN = 32>
   biases += (y_col + fm) * static_cast<int64_t>(row_groups);
   x += fm * static_cast<int64_t>(K) + k_lane;
   y += y_col;
-  const bool x_rows[2] = {fm < M, fm + 8 < M};
+  // The narrow Glimmer variant can drop the second load entirely.
+  // Both variants retain the same MMA and partial-sum reduction.
+  const bool x_rows[2] = {fm < M, Rows > 8 && fm + 8 < M};
 
   NAXTile<float, 1, TN> Dtile;
   Dtile.clear();

@@ -67,6 +67,7 @@ pub const Kernels = struct {
     split_attention: P = undefined,
     split_groups: usize = 0,
     mlp8: ?P = null,
+    half_mma: ?P = null,
 
     pub fn init(a: std.mem.Allocator, device: *m.Device, lib: m.Library, bits: c.Bits, draft: bool) !Kernels {
         const f = Family.of(device);
@@ -115,7 +116,10 @@ pub const Kernels = struct {
                 k.all.appendAssumeCapacity(p.*);
             }
         }
-        if (k.native and bits == .q8) k.mlp8 = try k.add(device, lib, "glimmer_mlp8");
+        if (k.native and bits == .q8) {
+            k.mlp8 = try k.add(device, lib, "glimmer_mlp8");
+            k.half_mma = try k.add(device, lib, "glimmer_half_mma");
+        }
         k.tail_softmax = try k.add(device, lib, "block_softmax_precise_bfloat16");
         if (k.native) {
             k.tail_pv = try k.add(device, lib, "glimmer_tail_pv_nax");
@@ -193,7 +197,7 @@ pub const Kernels = struct {
                 const outputs: usize = if (v == 8) 4 else 8;
                 return dispatch(ws, mm.verify[i], io, &offsets, .{ div(rows, v), n / outputs, 1 }, .{ 32, 2, 1 });
             },
-            .mma => return dispatch(ws, mm.mma.?, io, &offsets, .{ n / 32, 1, 1 }, .{ 32, 8, 1 }),
+            .mma => return dispatch(ws, if (rows <= 8 and self.half_mma != null) self.half_mma.? else mm.mma.?, io, &offsets, .{ n / 32, 1, 1 }, .{ 32, 8, 1 }),
             .wide => |v| return dispatch(ws, mm.wide[v - 2], io, &offsets, .{ div(rows, v), n / 8, 1 }, .{ 32, 2, 1 }),
             .matrix => |s| {
                 const tile: usize = if (s.native) 64 else 32;
