@@ -196,7 +196,7 @@ fn close(self: *Responses, status: Status) !void {
     try self.done(item);
 }
 
-/// Qwen emits XML. Only send arguments once the call has been parsed and
+/// Only send arguments once the call has been parsed and
 /// converted to typed JSON by the model's existing tool reader.
 pub fn tool(self: *Responses, call: chat.ToolCall) !void {
     try self.close(.completed);
@@ -235,6 +235,17 @@ fn finish(self: *Responses, c: chat.Completion) !events.Final(Response) {
     return .{ .payload = result, .report = c.report() };
 }
 
+/// Boundaries within a single assistant turn matter for Glimmer's
+/// recipient-based format, even when the next item has the same type.
+pub fn boundary(self: *Responses) !void {
+    try self.close(.completed);
+}
+
+/// Serialize in the same order that the model emitted the items.
+pub fn finishJson(self: *Responses, a: std.mem.Allocator, c: chat.Completion) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, try self.finish(c), .{});
+}
+
 pub fn end(self: *Responses, c: chat.Completion) !void {
     const result = try self.finish(c);
     try self.emit(if (result.payload.status == .incomplete) "response.incomplete" else "response.completed", .{ .response = result });
@@ -247,7 +258,7 @@ pub fn json(gpa: std.mem.Allocator, options: Options, c: chat.Completion, assist
     if (assistant.content.len != 0) try self.delta(assistant.content, false);
     if (assistant.tool_call) |call| try self.tool(call);
     for (assistant.tool_calls) |call| try self.tool(call);
-    return std.json.Stringify.valueAlloc(gpa, try self.finish(c), .{});
+    return self.finishJson(gpa, c);
 }
 
 fn expectThought(item: std.json.ObjectMap, thought: String) !void {

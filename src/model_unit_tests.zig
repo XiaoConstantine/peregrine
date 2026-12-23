@@ -9,6 +9,8 @@ test {
     _ = @import("api/response.zig");
     _ = @import("api/responses.zig");
     _ = @import("api/messages.zig");
+    _ = @import("glimmer_chat.zig");
+    _ = @import("model/glimmer/format.zig");
     _ = @import("model/argmax.zig");
     _ = @import("model/block_attn.zig");
     _ = @import("model/block_linear.zig");

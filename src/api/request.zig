@@ -15,7 +15,8 @@ const stop_sequences = @import("../stop_sequences.zig");
 
 pub const WarmupMode = qwen_chat.RenderMode;
 pub const Endpoint = agent_input.Endpoint;
-pub const Template = enum { qwen35, qwen4 };
+const glimmer_chat = @import("../glimmer_chat.zig");
+pub const Template = enum { qwen35, qwen4, glimmer };
 
 pub const ChatParams = struct {
     pub const ToolMode = enum { none, single, parallel };
@@ -93,6 +94,8 @@ pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tok
 }
 
 pub const GenerationDefaults = struct {
+    glimmer: ?*const glimmer_chat.Template = null,
+    date: ?[]const u8 = null,
     max_thinking_tokens: ?u32 = null,
     thinking_transition: []const u8 = "",
     sample_thinking: bool = false,
@@ -118,13 +121,13 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
     defer parsed.deinit();
     if (parsed.value != .object) return error.MalformedChatRequest;
     const drop = jsonBoolDefault(&parsed.value.object, "drop_reasoning_history", defaults.drop_reasoning_history) catch return error.InvalidReasoningHistory;
-    if (drop and template != .qwen4) return error.ReasoningHistoryRequiresQwen4;
+    if (drop and template == .qwen35) return error.ReasoningHistoryRequiresQwen4;
     const max_thinking: ?u32 = switch (parsed.value.object.get("max_thinking_tokens") orelse .null) {
         .null => defaults.max_thinking_tokens,
         .integer => |n| if (n > 0 and n <= max_context_tokens) @intCast(n) else return error.InvalidThinkingLimit,
         else => return error.InvalidThinkingLimit,
     };
-    if (max_thinking != null and template != .qwen4) return error.ThinkingLimitRequiresQwen4;
+    if (max_thinking != null and template == .qwen35) return error.ThinkingLimitRequiresQwen4;
     const transition = try thinkingTransition(switch (parsed.value.object.get("thinking_transition") orelse .null) {
         .null => defaults.thinking_transition,
         .string => |s| s,
@@ -138,10 +141,10 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
     };
     if (threshold == 1) return error.InvalidToolLoopThreshold;
     if (threshold != 0 and template != .qwen4) return error.ToolLoopRequiresQwen4;
-    var root = try agent_input.normalize(parsed.arena.allocator(), endpoint, parsed.value.object, drop);
+    var root = try agent_input.normalize(parsed.arena.allocator(), endpoint, parsed.value.object, drop, template == .glimmer);
     try validateRequestModel(&root);
     try validateChatTextOnlyOptions(&root);
-    const mode = toolMode(endpoint, &root);
+    const mode = toolMode(if (template == .glimmer and endpoint == .chat) .responses else endpoint, &root);
     // Agent readers handle single-call turns. The Qwen4 chat template
     // rejects this option for legacy chat, whose behavior stays unchanged.
     if (endpoint != .chat) _ = root.orderedRemove("parallel_tool_calls");
@@ -155,6 +158,11 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
     errdefer gpa.free(collapsed);
     const rendered: qwen_chat.Prompt = switch (template) {
         .qwen35 => try qwen_chat.renderRequestPrompt(gpa, &root),
+        .glimmer => blk: {
+            const p = try glimmer_chat.render(gpa, &root, defaults.glimmer orelse return error.UnsupportedGlimmerTemplate, defaults.date);
+            tools = p.tools;
+            break :blk .{ .text = p.text, .thinking_disabled = p.direct, .response_format_validation = p.validation };
+        },
         .qwen4 => blk: {
             const p = try qwen4_chat.renderWithToolGuard(gpa, &root, if (endpoint.countOnly()) 0 else threshold);
             tools = p.tools;
@@ -167,7 +175,7 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
 
     const options = if (endpoint == .responses) try agent_input.ResponseOptions.init(gpa, parsed.value.object) else agent_input.ResponseOptions{};
     errdefer if (options.tools) |t| gpa.free(t);
-    var sampling = try generationOptions(&root, template, defaults.sample_thinking and !rendered.thinking_disabled);
+    var sampling = try generationOptions(&root, template, template == .glimmer or (defaults.sample_thinking and !rendered.thinking_disabled));
     if (tool_loop != null) {
         const seed = sampling.seed;
         sampling = model_preset;
@@ -181,7 +189,7 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
         .max_new_tokens = try requestedChatMaxTokens(&root, default_new_tokens, max_new_tokens),
         .max_thinking_tokens = max_thinking,
         .drop_reasoning_history = drop,
-        .repetition_guard = if (template == .qwen4) try jsonBoolDefault(&root, "repetition_guard", true) else false,
+        .repetition_guard = if (template != .qwen35) try jsonBoolDefault(&root, "repetition_guard", true) else false,
         .tool_loop = tool_loop,
         .collapsed = collapsed,
         .sampling = sampling,
@@ -291,8 +299,8 @@ fn generationOptions(root: *const std.json.ObjectMap, comptime template: Templat
     try validateOptionalLogprobs(root, "top_logprobs", false);
     try validateOptionalFalseBool(root, "store");
 
-    // do_sample selects the pinned Qwen4/yev3 generation_config.json.
-    // Explicit knobs override the preset. Plain requests remain greedy.
+    // Glimmer samples by default. Explicit knobs override either
+    // checkpoint preset and temperature zero always selects greedy.
     const sample: ?bool = switch (root.get("do_sample") orelse .null) {
         .null => null,
         .bool => |v| v,
@@ -300,7 +308,7 @@ fn generationOptions(root: *const std.json.ObjectMap, comptime template: Templat
     };
     const preset = sample orelse preset_default;
     const k: usize = switch (root.get("top_k") orelse .null) {
-        .null => if (preset) model_preset.top_k else 0,
+        .null => if (preset) (if (template == .glimmer) 64 else model_preset.top_k) else 0,
         .integer => |n| if (n >= 0) @intCast(n) else return error.InvalidTopK,
         else => return error.InvalidTopK,
     };
@@ -1211,4 +1219,66 @@ test "prior reasoning removal keeps user and assistant text and creates no phant
     try std.testing.expectError(error.InvalidReasoningHistory, parseGeneration(a, "{\"input\":\"hi\",\"drop_reasoning_history\":1}", 32, 4096, .qwen4, .responses));
     try std.testing.expectError(error.ReasoningHistoryRequiresQwen4, parseGeneration(a, chat, 32, 4096, .qwen35, .chat));
     try std.testing.expectError(error.UnsupportedResponseInput, parseGeneration(a, "{\"input\":[{\"type\":\"reasoning\",\"encrypted_content\":\"bad\"}],\"drop_reasoning_history\":true}", 32, 4096, .qwen4, .responses));
+}
+
+test "Glimmer Responses keeps ordered thoughts and commentary once and supports dropping earlier thoughts" {
+    const template = glimmer_chat.Template{
+        .arena = undefined,
+        .tools_intro = "",
+        .tools_examples = "",
+        .recipients = "recipients",
+        .tool_recipient = "",
+        .user_recipient = "",
+    };
+    const body =
+        \\{"reasoning":{"effort":"medium"},"input":[
+        \\{"role":"user","content":"look <|eot|>"},
+        \\{"type":"reasoning","summary":[{"type":"summary_text","text":"think one"}],"content":[{"type":"reasoning_text","text":"think one"}]},
+        \\{"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking"}]},
+        \\{"type":"reasoning","summary":[{"type":"summary_text","text":"think two"}]},
+        \\{"type":"function_call","name":"list","call_id":"id0","arguments":"{}"},
+        \\{"type":"function_call_output","call_id":"id0","output":"ok"},
+        \\{"type":"function_call","name":"list","call_id":"id0","arguments":"{}"},
+        \\{"type":"function_call_output","call_id":"id0","output":"done"}]}
+    ;
+    const a = std.testing.allocator;
+    var req = try parseGenerationWithDefaults(a, body, 128, 4096, .glimmer, .responses, .{ .glimmer = &template, .date = "2026-01-01" });
+    defer req.deinit(a);
+    try std.testing.expectEqual(64, req.sampling.top_k);
+    try std.testing.expectEqual(1, req.sampling.temperature);
+    try std.testing.expectEqual(0.95, req.sampling.top_p);
+    for ([_][]const u8{
+        "Reasoning strength: 32.",                                                                                                                           "look < |eot|>",
+        "to=self<|message|>think one<|eom|><|start|>assistant to=commentary<|message|>checking<|eom|><|start|>assistant to=self<|message|>think two<|eom|>",
+    }) |s| try std.testing.expectEqual(1, std.mem.count(u8, req.prompt, s));
+    try std.testing.expectEqual(2, std.mem.count(u8, req.prompt, "<|start|>tool list"));
+    var drop = try parseGenerationWithDefaults(a, body, 128, 4096, .glimmer, .responses, .{ .glimmer = &template, .drop_reasoning_history = true, .date = "2026-01-01" });
+    defer drop.deinit(a);
+    try std.testing.expectEqual(0, std.mem.count(u8, drop.prompt, "think "));
+    try std.testing.expectEqual(1, std.mem.count(u8, drop.prompt, "checking"));
+}
+
+test "Glimmer honors explicit greedy settings and rejects media on the text server" {
+    const template = glimmer_chat.Template{
+        .arena = undefined,
+        .tools_intro = "",
+        .tools_examples = "",
+        .recipients = "",
+        .tool_recipient = "",
+        .user_recipient = "",
+    };
+    const defaults = GenerationDefaults{ .glimmer = &template, .date = "2026-01-01" };
+    const a = std.testing.allocator;
+    const text =
+        \\{"messages":[{"role":"user","content":"hello"}],"temperature":0,"max_tokens":12,"enable_thinking":false}
+    ;
+    var req = try parseGenerationWithDefaults(a, text, 128, 4096, .glimmer, .chat, defaults);
+    defer req.deinit(a);
+    try std.testing.expect(!req.sampling.enabled());
+    try std.testing.expectEqual(12, req.max_new_tokens);
+    try std.testing.expect(std.mem.endsWith(u8, req.prompt, "<|start|>assistant to=user<|message|>"));
+    const media =
+        \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}
+    ;
+    try std.testing.expectError(error.UnsupportedMessageContent, parseGenerationWithDefaults(a, media, 128, 4096, .glimmer, .chat, defaults));
 }

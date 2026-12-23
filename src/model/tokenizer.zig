@@ -1,8 +1,6 @@
-//! Byte-level BPE tokenizer for Qwen3.5 (GPT-2/cl100k family). Loads the vocab +
-//! merges from tokenizer.json, translating byte-level strings to raw bytes
-//! and resolving merge rules to token ids once at load time.
-//! No BOS; the eos is <|im_end|>. ASCII text uses a hand-written split;
-//! other text uses tokenizer.m's NFC and Unicode-class regex.
+//! Byte-level BPE for Peregrine's Qwen and Muse Glimmer checkpoints.
+//! The caller renders the template including any BOS. Unicode segmentation
+//! is shared with tokenizer.m and the added tokens precede byte BPE.
 
 const std = @import("std");
 
@@ -100,6 +98,7 @@ pub const Tokenizer = struct {
     special_start: [256]bool,
     /// tokenizer.json's normalizer is NFC (Qwen3.5) rather than none (Qwen4).
     nfc: bool,
+    glimmer: bool,
     merges: std.AutoHashMapUnmanaged([2]u32, Merge),
     eos_id: u32,
 
@@ -113,6 +112,14 @@ pub const Tokenizer = struct {
 
     /// Load tokenizer.json from `dir_path`.
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !Tokenizer {
+        return loadModel(gpa, io, dir_path, false);
+    }
+
+    pub fn loadGlimmer(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !Tokenizer {
+        return loadModel(gpa, io, dir_path, true);
+    }
+
+    fn loadModel(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, glimmer: bool) !Tokenizer {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -121,6 +128,14 @@ pub const Tokenizer = struct {
         defer dir.close(io);
         const json_bytes = try dir.readFileAlloc(io, "tokenizer.json", gpa, .limited(128 * 1024 * 1024));
         defer gpa.free(json_bytes);
+        // Glimmer 1.5's special IDs, split expression and ignore_merges
+        // behavior are a unit. Both supported affine packs use this file.
+        if (glimmer) {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(json_bytes, &digest, .{});
+            if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"))
+                return error.UnsupportedTokenizer;
+        }
 
         var parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_bytes, .{});
         defer parsed.deinit();
@@ -179,7 +194,7 @@ pub const Tokenizer = struct {
                     try special_tokens.append(a, .{ .content = content, .id = id });
                     if (content.len != 0) special_start[content[0]] = true;
                     if (id > max_id) max_id = id;
-                    if (std.mem.eql(u8, content, "<|im_end|>")) {
+                    if (std.mem.eql(u8, content, if (glimmer) "<|eot|>" else "<|im_end|>")) {
                         eos_id = id;
                         saw_eos = true;
                     }
@@ -249,6 +264,7 @@ pub const Tokenizer = struct {
             .special_tokens = try special_tokens.toOwnedSlice(a),
             .special_start = special_start,
             .nfc = nfc,
+            .glimmer = glimmer,
             .merges = rules,
             .eos_id = eos_id,
         };
@@ -267,8 +283,8 @@ pub const Tokenizer = struct {
     }
 
     /// Encode UTF-8 text to ids: pre-tokenize, then merge byte ids using BPE.
-    /// Caller owns the result. Token-exact vs HF on ASCII input;
-    /// the pre-tokenizer approximates the unicode \p{L}/\p{N} classes with ASCII.
+    /// Caller owns the result. Glimmer's case-sensitive splitting and
+    /// 1–3 digit groups also apply to all-ASCII input.
     pub fn encode(self: *const Tokenizer, gpa: std.mem.Allocator, text: []const u8) ![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
@@ -290,13 +306,13 @@ pub const Tokenizer = struct {
             var segment_end = i + 1;
             while (segment_end < text.len and self.matchSpecial(text[segment_end..]) == null) segment_end += 1;
             const segment = text[0..segment_end];
-            if (!allAscii(text[i..segment_end])) {
+            if (self.glimmer or !allAscii(text[i..segment_end])) {
                 var split: UnicodeSplit = .{ .tok = self, .gpa = gpa, .nodes = &nodes, .queue = &queue, .out = &out };
                 // NSString's UTF-8 initializer strips a leading U+FEFF, which
                 // is prompt content even at the start of a span.
                 const units = try std.unicode.utf8ToUtf16LeAlloc(gpa, text[i..segment_end]);
                 defer gpa.free(units);
-                if (!prg_split_unicode(units.ptr, units.len, self.nfc, &split, UnicodeSplit.emit)) return split.failure orelse error.InvalidUtf8;
+                if (!prg_split_unicode(units.ptr, units.len, self.nfc, self.glimmer, &split, UnicodeSplit.emit)) return split.failure orelse error.InvalidUtf8;
                 i = segment_end;
                 continue;
             }
@@ -314,6 +330,7 @@ pub const Tokenizer = struct {
         text: [*]const u16,
         len: usize,
         nfc: bool,
+        glimmer: bool,
         context: *UnicodeSplit,
         emit: *const fn (*UnicodeSplit, [*]const u8, usize) callconv(.c) bool,
     ) bool;
@@ -338,6 +355,9 @@ pub const Tokenizer = struct {
 
     fn matchSpecial(self: *const Tokenizer, text: []const u8) ?SpecialToken {
         if (!self.special_start[text[0]]) return null;
+        // All 2,048 Glimmer markers begin with <|. Avoid scanning the full
+        // table for every angle bracket in tool output and source code.
+        if (self.glimmer and (text.len < 2 or text[1] != '|')) return null;
         for (self.special_tokens) |special| {
             if (special.content.len > 0 and std.mem.startsWith(u8, text, special.content)) {
                 return special;
@@ -376,11 +396,8 @@ pub const Tokenizer = struct {
         queue: *MergeQueue,
         out: *std.ArrayList(u32),
     ) !void {
-        // Fast path: a pre-token that is itself a vocab entry is emitted directly.
-        // This is an optimization, not the `ignore_merges` flag (this model has
-        // ignore_merges=false): it is correct because every vocab token in this
-        // checkpoint BPE-reconstructs to its own id, so the shortcut and the full
-        // merge loop yield the same result. (Verified by fuzzing vs HF.)
+        // Required by Glimmer's ignore_merges=true. For Qwen this is an
+        // equivalent shortcut since its vocabulary re-merges to its own IDs.
         if (self.vocab.get(word)) |id| {
             try out.append(gpa, id);
             return;

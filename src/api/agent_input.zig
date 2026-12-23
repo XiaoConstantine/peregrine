@@ -97,6 +97,7 @@ const History = struct {
     a: Allocator,
     messages: Array,
     drop_reasoning: bool,
+    glimmer: bool,
     // Position within the batch of parallel calls, or null once resolved.
     calls: std.StringHashMapUnmanaged(?usize) = .empty,
     pending: usize = 0,
@@ -105,6 +106,12 @@ const History = struct {
 
     fn add(self: *History, role: []const u8, content: []const u8) !void {
         if (self.pending != 0) return error.UnmatchedToolCall;
+        if (self.glimmer and self.assistant_open and eq(role, "assistant")) {
+            // A progress message followed by another assistant segment
+            // in the same turn is addressed to commentary.
+            const last = &self.messages.items[self.messages.items.len - 1].object;
+            if ((try text(get(last.*, "content"))).len > 0) try last.put(self.a, "recipient", string("commentary"));
+        }
         try self.messages.append(try obj(self.a, .{ .role = string(role), .content = string(content) }));
         self.assistant_open = eq(role, "assistant");
     }
@@ -117,7 +124,7 @@ const History = struct {
     fn call(self: *History, id: []const u8, name: []const u8, args: Value) !void {
         const o = try self.assistant();
         const entry = try self.calls.getOrPut(self.a, id);
-        if (entry.found_existing) return error.UnmatchedToolCall;
+        if (entry.found_existing and (!self.glimmer or entry.value_ptr.* != null)) return error.UnmatchedToolCall;
         entry.value_ptr.* = self.pending;
         self.pending += 1;
         const arguments = if (args == .string) try std.json.parseFromSliceLeaky(Value, self.a, args.string, .{}) else args;
@@ -200,7 +207,12 @@ fn responseItem(h: *History, o: Object) !void {
             try parts(h.a, get(o, "summary"), "summary_text", "\n");
         // Validate first, then omit the whole item. A standalone reasoning
         // item must not leave an empty assistant turn in the prompt.
-        if (!h.drop_reasoning and reasoning.len != 0) try (try h.assistant()).put(h.a, "reasoning_content", string(reasoning));
+        if (!h.drop_reasoning and reasoning.len != 0) {
+            // A Glimmer turn can alternate private thoughts and progress
+            // messages. Start a distinct segment instead of losing a thought.
+            if (h.glimmer and h.assistant_open) try h.add("assistant", "");
+            try (try h.assistant()).put(h.a, "reasoning_content", string(reasoning));
+        }
         return;
     }
     return error.UnsupportedResponseInput;
@@ -229,8 +241,8 @@ fn responses(h: *History, src: Object, root: *Object, count: bool) !void {
         if (spec != .object) return error.InvalidRequestJson;
         if (get(spec.object, "effort") != .null) {
             const effort = try required(spec.object, "effort");
-            const level = if (eq(effort, "none")) "off" else if (eq(effort, "minimal")) "low" else if (eq(effort, "medium")) "high" else effort;
-            if (!eq(level, "off") and !eq(level, "low") and !eq(level, "high") and !eq(level, "xhigh")) return error.UnsupportedReasoningEffort;
+            const level = if (eq(effort, "none")) "off" else if (eq(effort, "minimal")) "low" else if (!h.glimmer and eq(effort, "medium")) "high" else effort;
+            if (!eq(level, "off") and !eq(level, "low") and !eq(level, "high") and !eq(level, "xhigh") and !(h.glimmer and eq(level, "medium"))) return error.UnsupportedReasoningEffort;
             try root.put(a, "reasoning_effort", string(level));
             try root.put(a, "enable_thinking", .{ .bool = !eq(level, "off") });
         }
@@ -339,7 +351,7 @@ fn messages(h: *History, src: Object, root: *Object, count: bool) !void {
     }
 }
 
-pub fn normalize(a: Allocator, endpoint: Endpoint, src: Object, drop_reasoning: bool) !Object {
+pub fn normalize(a: Allocator, endpoint: Endpoint, src: Object, drop_reasoning: bool, glimmer: bool) !Object {
     if (endpoint == .chat) {
         // This JSON is private to the request. Only remove the two explicit
         // assistant fields. Visible text can contain literal thought tags.
@@ -362,7 +374,7 @@ pub fn normalize(a: Allocator, endpoint: Endpoint, src: Object, drop_reasoning: 
         if (src.get(name)) |v| try root.put(a, name, v);
     }
     if (get(src, "tools") != .null) try root.put(a, "tools", try tools(a, get(src, "tools"), endpoint.anthropic()));
-    var history: History = .{ .a = a, .messages = Array.init(a), .drop_reasoning = drop_reasoning };
+    var history: History = .{ .a = a, .messages = Array.init(a), .drop_reasoning = drop_reasoning, .glimmer = glimmer };
     if (endpoint.anthropic())
         try messages(&history, src, &root, endpoint.countOnly())
     else
