@@ -20,6 +20,7 @@ const S = []const u8;
 pub const Config = struct {
     capacity: usize,
     cache_tokens: usize,
+    streams: usize = 1,
     draft_dir: ?S = null,
 };
 
@@ -40,11 +41,13 @@ pub const Limits = struct {
 };
 
 pub fn memory(target: usize, draft: usize, cfg: Config) Limits {
-    // Include both a complete prefill workspace and the longest verification
-    // split. The assistant needs its own KV and context projections.
+    // Only weights and scratch are shared. A round, even with all
+    // streams active, never submits more than 16 verifier rows.
+    const each = states.bytes(cfg.capacity, cfg.cache_tokens >= c.chunk, draft != 0) +
+        @as(usize, if (draft != 0) c.draft_bytes else 0);
     return .{
         .weights = target + draft,
-        .states = states.bytes(cfg.capacity, cfg.cache_tokens >= c.chunk, draft != 0),
+        .states = cfg.streams * each,
         .scratch = (800 << 20) + @as(usize, if (draft != 0) 512 << 20 else 0),
     };
 }
@@ -66,6 +69,7 @@ pub const Model = struct {
     /// Keep the device address stable for buffers and memory accounting.
     pub fn open(a: A, io: std.Io, repo: *const st.Repository, bits: c.Bits, cfg: Config) !*Model {
         if (cfg.capacity == 0 or cfg.capacity > c.context) return error.InvalidContext;
+        if (cfg.streams == 0 or cfg.streams > c.max_streams) return error.InvalidBatchSize;
         const target = try weights.inspect(repo, bits, weights.Target);
         var assistant: ?st.Repository = null;
         defer if (assistant) |*d| d.deinit();
@@ -84,7 +88,7 @@ pub const Model = struct {
         errdefer self.device.destroy();
         const room = self.device.recommendedWorkingSet();
         if (room > 0 and self.limits.total() > room) {
-            std.log.err("Glimmer needs {d:.2} GiB for weights, KV and scratch. Metal recommends {d:.2} GiB. Reduce --max-context, use --no-dflash or choose the 4-bit model.", .{
+            std.log.err("Glimmer needs {d:.2} GiB for weights, KV and scratch. Metal recommends {d:.2} GiB. Reduce --max-context or --glimmer-max-batch, use --no-dflash or choose the 4-bit model.", .{
                 @as(f64, @floatFromInt(self.limits.total())) / (1 << 30), @as(f64, @floatFromInt(room)) / (1 << 30),
             });
             return error.InsufficientMemory;
@@ -216,12 +220,53 @@ pub const Model = struct {
     }
 
     pub fn embed(self: *const Model, ws: *W, ids: B, x: B, rows: usize) !void {
-        const e = self.target.embed;
-        try ws.cmd.dispatch1D(self.kernels.get(.embed), &.{ e.weight, e.scales, e.biases, ids, x, try ws.u32buf(@intFromEnum(e.bits)) }, rows * c.dim);
+        return self.embedAt(ws, ids, x, 0, rows);
     }
 
+    fn embedAt(self: *const Model, ws: *W, ids: B, x: B, start: usize, rows: usize) !void {
+        const e = self.target.embed;
+        try ws.cmd.dispatch1DWithBindings(self.kernels.get(.embed), &.{
+            .{ .buffer = e.weight }, .{ .buffer = e.scales },                       .{ .buffer = e.biases },
+            .{ .buffer = ids },      .{ .buffer = x, .offset = start * c.dim * 2 }, .{ .buffer = try ws.u32buf(@intFromEnum(e.bits)) },
+        }, rows * c.dim);
+    }
+
+    pub const Piece = struct { s: *State, pos: Position, ids: B, rows: usize };
+    const Segment = struct {
+        piece: Piece,
+        start: usize,
+        absolute: B,
+        full: gpu.Vector = undefined,
+        local: gpu.Vector = undefined,
+    };
+
     pub fn forward(self: *Model, ws: *W, s: *State, pos: Position, ids: B, rows: usize, path: gpu.Path) !void {
+        return self.forwardPieces(ws, &.{.{ .s = s, .pos = pos, .ids = ids, .rows = rows }}, path);
+    }
+
+    /// Projection weights dominate decode. Stream the weights once for
+    /// several independent sequences without ever mixing their KV or
+    /// making the reduction of a row depend on its neighbors.
+    pub fn forwardPieces(self: *Model, ws: *W, pieces: []const Piece, path: gpu.Path) !void {
+        std.debug.assert(pieces.len >= 1 and pieces.len <= c.max_streams);
+        std.debug.assert(pieces.len == 1 or path == .verify);
         const k = &self.kernels;
+        const vector = path == .verify or pieces[0].rows <= 2;
+        var segments: [c.max_streams]Segment = undefined;
+        const streams = segments[0..pieces.len];
+        var rows: usize = 0;
+        var blocks: usize = 0;
+        for (pieces, streams) |piece, *seg| {
+            const pos = piece.pos;
+            seg.* = .{ .piece = piece, .start = rows, .absolute = try gpu.val(ws, pos.length) };
+            if (vector) {
+                seg.full = try gpu.Vector.init(ws, path, rows, piece.rows, blocks, pos.length, null);
+                seg.local = try gpu.Vector.init(ws, path, rows, piece.rows, blocks, @min(pos.length, c.window - 1), pos.rotation);
+                blocks += piece.rows * @max(seg.full.blocks, seg.local.blocks);
+            }
+            rows += piece.rows;
+        }
+        if (path == .verify and rows > c.proposals) return error.InvalidBlock;
         const x = try ws.scratch(rows * c.dim * 2);
         const norm = try ws.scratch(rows * c.dim * 2);
         const branch = try ws.scratch(rows * c.dim * 2);
@@ -231,36 +276,40 @@ pub const Model = struct {
         const attn = try ws.scratch(rows * c.q * 2);
         const gu = try ws.scratch(rows * 2 * c.mlp * 2);
         const act = try ws.scratch(rows * c.mlp * 2);
-        const vector = path == .verify or rows <= 2;
-        const blocks = if (vector) gpu.blockCount(pos.length + 1) else 0;
-        const partials = try ws.scratch(@max(16, rows * c.q * blocks * 2));
-        const stats = try ws.scratch(@max(16, rows * c.nq * blocks * 8));
-        try self.embed(ws, ids, x, rows);
+        const partials = try ws.scratch(@max(16, c.q * blocks * 2));
+        const stats = try ws.scratch(@max(16, c.nq * blocks * 8));
+        for (streams) |seg| try self.embedAt(ws, seg.piece.ids, x, seg.start, seg.piece.rows);
         ws.barrier();
         try k.norm(ws, x, self.target.norm, x, 0, rows);
         ws.barrier();
         try k.norm(ws, x, self.target.layers[0].pre, norm, 1, rows);
         ws.barrier();
         const mark = ws.scratchMark();
-        const absolute = try gpu.val(ws, pos.length);
         const yes = try ws.u32buf(1);
         const no = try ws.u32buf(0);
         for (&self.target.layers, 0..) |*l, i| {
             const local = c.local(i);
-            const write_pos = if (local) pos.cursor else pos.length;
-            const previous = if (local) @min(pos.length, c.window - 1) else pos.length;
-            const base = s.kv(i);
-            const write = base.skip(write_pos, c.kv);
-            const read = base.skip(write_pos - previous, c.kv);
             try k.linear(ws, l.qg, norm, rows, qg, path);
             try k.linear(ws, l.kv, norm, rows, kv, path);
             ws.barrier();
-            try gpu.dispatch(ws, k.get(.qk), &.{ qg, kv, q, write.keys, write.values, absolute, if (local) yes else no }, &.{ 0, 0, 0, write.k, write.v }, .{ rows * (c.nq + c.nk), 1, 1 }, .{ 32, 1, 1 });
+            for (streams) |*seg| {
+                const pos = seg.piece.pos;
+                const write = seg.piece.s.kv(i).skip(if (local) pos.cursor else pos.length, c.kv);
+                const off = seg.start * 2;
+                try gpu.dispatch(ws, k.get(.qk), &.{ qg, kv, q, write.keys, write.values, seg.absolute, if (local) yes else no }, &.{
+                    off * (2 * c.q), off * (2 * c.kv), off * c.q, write.k, write.v,
+                }, .{ seg.piece.rows * (c.nq + c.nk), 1, 1 }, .{ 32, 1, 1 });
+            }
             ws.barrier();
-            if (vector) {
-                try k.vectorAttention(ws, q, read, attn, rows, previous, if (local) pos.rotation else null, partials, stats, path);
-            } else {
-                try k.multiAttention(ws, q, read, attn, rows, previous, if (local) .sliding else .full);
+            for (streams) |*seg| {
+                const pos = seg.piece.pos;
+                const previous = if (local) @min(pos.length, c.window - 1) else pos.length;
+                const read = seg.piece.s.kv(i).skip(if (local) pos.cursor - previous else 0, c.kv);
+                if (vector) {
+                    try k.vectorAttention(ws, q, read, attn, if (local) seg.local else seg.full, partials, stats);
+                } else {
+                    try k.multiAttention(ws, q, read, attn, rows, previous, if (local) .sliding else .full);
+                }
             }
             ws.barrier();
             try ws.cmd.dispatch1D(k.get(.gate), &.{ attn, qg }, rows * c.q);
@@ -275,23 +324,49 @@ pub const Model = struct {
             const next = if (last) self.target.norm else self.target.layers[i + 1].pre;
             try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post_ff, next, norm, if (last) yes else no }, rows * 1024, 1024);
             ws.barrier();
-            if (s.features) |f| {
-                if (std.mem.indexOfScalar(u32, &c.taps, @intCast(i))) |j| {
-                    const off = pos.cursor * states.feature_bytes + j * c.dim * 2;
+            if (std.mem.indexOfScalar(u32, &c.taps, @intCast(i))) |j| {
+                for (streams) |*seg| if (seg.piece.s.features) |f| {
+                    const off = seg.piece.pos.cursor * states.feature_bytes + j * c.dim * 2;
                     try ws.cmd.dispatch1DWithBindings(k.get(.tap), &.{
-                        .{ .buffer = x }, .{ .buffer = f, .offset = off }, .{ .buffer = try gpu.val(ws, states.feature_width) },
-                    }, rows * c.dim / 4);
+                        .{ .buffer = x, .offset = seg.start * c.dim * 2 },    .{ .buffer = f, .offset = off },
+                        .{ .buffer = try gpu.val(ws, states.feature_width) },
+                    }, seg.piece.rows * c.dim / 4);
                     // The next projection consumes norm. The barrier after
                     // it completes the tap before x can be overwritten.
-                }
+                };
             }
             ws.resetReusableScratchTo(mark);
         }
         if (path == .verify) {
+            const s = pieces[0].s;
             try k.linear(ws, self.target.head, norm, rows, s.logits, .verify);
             ws.barrier();
             try ws.cmd.dispatch1D(k.get(.logits), &.{s.logits}, rows * c.vocab);
             try k.select(ws, s.logits, s.best, rows);
+            if (streams.len > 1) {
+                ws.barrier();
+                for (streams[1..]) |*seg| {
+                    const out = seg.piece.s;
+                    try ws.cmd.dispatch1D(k.get(.publish), &.{ s.logits, s.best, out.logits, out.best, try gpu.val(ws, seg.start), try gpu.val(ws, seg.piece.rows) }, seg.piece.rows * (c.vocab / 8));
+                }
+            }
         }
     }
 };
+
+test "Glimmer reserves each independent stream's full KV, frozen window and assistant state" {
+    for ([_]usize{ 2048, 65536, 131072, c.context }) |capacity| {
+        for ([_]usize{ 0, 3042728448 }) |draft| {
+            const cfg = Config{ .capacity = capacity, .cache_tokens = capacity };
+            const base = memory(29597008896, draft, cfg);
+            const each = states.bytes(capacity, true, draft != 0) + @as(usize, if (draft == 0) 0 else c.draft_bytes);
+            for (1..c.max_streams + 1) |n| {
+                var multi = cfg;
+                multi.streams = n;
+                const full = memory(29597008896, draft, multi);
+                try std.testing.expectEqual(n * each, full.states);
+                try std.testing.expectEqual(base.total() + (n - 1) * each, full.total());
+            }
+        }
+    }
+}

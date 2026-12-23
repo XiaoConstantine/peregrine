@@ -30,6 +30,8 @@ const Suite = struct {
     capacity: usize,
     cache_tokens: usize = 0,
     cases: []const Case,
+    // Indices of isolated cases to replay concurrently, with the same seeds.
+    batches: []const []const usize = &.{},
 };
 
 fn perSecond(tokens: usize, ns: u64) f64 {
@@ -37,7 +39,19 @@ fn perSecond(tokens: usize, ns: u64) f64 {
     return @as(f64, @floatFromInt(tokens)) * 1e9 / @as(f64, @floatFromInt(ns));
 }
 
-fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.State, draft: ?*gen.Draft, case: Case, w: *std.Io.Writer) !bool {
+const Reference = struct {
+    logits: [32]u8,
+    ids: [32]u8,
+    next: u32,
+
+    fn init(h: *Hash, ids: []const u32, next: u32) Reference {
+        var r = Reference{ .ids = undefined, .logits = h.finalResult(), .next = next };
+        Hash.hash(std.mem.sliceAsBytes(ids), &r.ids, .{});
+        return r;
+    }
+};
+
+fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.State, draft: ?*gen.Draft, case: Case, record: *Reference, w: *std.Io.Writer) !bool {
     if (case.prompt_ids.len == 0 or case.steps > state.capacity -| case.prompt_ids.len or
         case.verify == 0 or case.verify > cfg.proposals or
         (case.verify > 1 and case.greedy == null) or
@@ -92,7 +106,8 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         state.pos = pos.advanced(accepted, .verify);
     }
     const elapsed = time.monotonicNowNs() - start - hash_ns;
-    const digest = std.fmt.bytesToHex(hash.finalResult(), .lower);
+    record.* = Reference.init(&hash, ids, next);
+    const digest = std.fmt.bytesToHex(record.logits, .lower);
     const ok_ids = if (case.greedy) |expected| std.mem.eql(u32, ids, expected) else true;
     const ok_logits = if (case.logits_sha256) |expected| std.mem.eql(u8, &digest, expected) else true;
     try std.json.Stringify.value(.{
@@ -125,6 +140,91 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     try w.writeByte('\n');
     try w.flush();
     return ok_ids and ok_logits;
+}
+
+/// Decode one shared model step, consume each stream's accepted prefix,
+/// and compare every sampled ID and BF16 logit to its isolated run above.
+fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen.Stream, suite: Suite, refs: []const Reference, indices: []const usize, w: *std.Io.Writer) !bool {
+    const Run = struct {
+        seq: gen.Generation,
+        sampler: ?gl.sampling.Sampler,
+        h: Hash,
+        next: u32,
+        ids: []u32,
+        at: usize = 0,
+    };
+    var all: [cfg.max_streams]Run = undefined;
+    const runs = all[0..indices.len];
+    var total: usize = 0;
+    var initialized: usize = 0;
+    defer for (runs[0..initialized]) |*run| {
+        if (run.sampler) |*sampler| sampler.deinit(a);
+        a.free(run.ids);
+    };
+    for (runs, streams[0..runs.len], indices) |*run, *stream, index| {
+        if (index >= suite.cases.len) return error.InvalidTestCase;
+        const case = suite.cases[index];
+        if (case.verify != 1 or (case.sampling.stochastic() and case.sampling.seed == null)) return error.InvalidTestCase;
+        stream.state.checkpoint = 0;
+        _ = try model.prefill(&stream.state, case.prompt_ids);
+        run.* = .{ .ids = try a.alloc(u32, case.steps), .next = undefined, .seq = undefined, .sampler = null, .h = Hash.init(.{}) };
+        initialized += 1;
+        if (case.sampling.enabled()) run.sampler = try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids);
+        run.seq = stream.generation(model, if (run.sampler) |*sampler| sampler else null);
+        run.seq.width = case.draft_width;
+        run.next = try run.seq.next(case.steps + 1, null);
+        run.h.update(std.mem.sliceAsBytes(stream.state.row(0)));
+        total += run.ids.len;
+    }
+    const start = time.monotonicNowNs();
+    var overhead: u64 = 0;
+    var calls: usize = 0;
+    var peak: usize = 0;
+    while (true) {
+        var jobs: [cfg.max_streams]gen.Step = undefined;
+        var n: usize = 0;
+        for (runs) |*run| {
+            if (run.at < run.ids.len) {
+                jobs[n] = try run.seq.requestStep(run.ids.len - run.at);
+                n += 1;
+            }
+        }
+        if (n == 0) break;
+        try gen.batch(jobs[0..n]);
+        calls += 1;
+        peak = @max(peak, n);
+        for (runs) |*run| {
+            while (run.seq.active != null) {
+                run.ids[run.at] = run.next;
+                run.next = try run.seq.next(run.ids.len - run.at, null);
+                const t = time.monotonicNowNs();
+                run.h.update(std.mem.sliceAsBytes(run.seq.state.row(run.seq.last_row)));
+                overhead += time.monotonicNowNs() - t;
+                run.at += 1;
+            }
+        }
+    }
+    const elapsed = time.monotonicNowNs() - start - overhead;
+    var ok = true;
+    for (runs, indices) |*run, index| {
+        if (!std.meta.eql(refs[index], Reference.init(&run.h, run.ids, run.next))) {
+            std.debug.print("batch mismatch for {s}\n", .{suite.cases[index].name});
+            ok = false;
+        }
+    }
+    try std.json.Stringify.value(.{
+        .batch = indices,
+        .max_batch = peak,
+        .steps = total,
+        .calls = calls,
+        .decode_ms = time.msFromNs(elapsed),
+        .decode_tps = perSecond(total, elapsed),
+        .peak_bytes = model.device.memory.peak,
+        .serial_match = ok,
+    }, .{}, w);
+    try w.writeByte('\n');
+    try w.flush();
+    return ok;
 }
 
 const Inputs = struct {
@@ -178,6 +278,7 @@ const Inputs = struct {
         if (runs == 0) return error.Usage;
         var draft: ?S = null;
         var steps: usize = 128;
+        var streams: usize = 1;
         var width: usize = 0;
         var sample: gl.sampling.Options = .{};
         var prompts: std.ArrayList([]const u32) = .empty;
@@ -197,6 +298,9 @@ const Inputs = struct {
             const v = args[i];
             if (std.mem.eql(u8, key, "--dflash-dir")) {
                 draft = v;
+            } else if (std.mem.eql(u8, key, "--batch")) {
+                streams = try std.fmt.parseInt(u8, v, 10);
+                if (streams == 0 or streams > cfg.max_streams) return error.Usage;
             } else if (std.mem.eql(u8, key, "--steps")) {
                 steps = try std.fmt.parseInt(u32, v, 10);
             } else if (std.mem.eql(u8, key, "--width")) {
@@ -225,7 +329,13 @@ const Inputs = struct {
                 .sampling = sample,
             };
         }
-        return .{ .suite = .{ .cases = cases, .capacity = capacity }, .draft = draft };
+        const groups = try a.alloc([]const usize, if (streams > 1) cases.len else 0);
+        for (groups, 0..) |*g, idx| {
+            const indices = try a.alloc(usize, streams);
+            @memset(indices, idx);
+            g.* = indices;
+        }
+        return .{ .suite = .{ .cases = cases, .capacity = capacity, .batches = groups }, .draft = draft };
     }
 };
 
@@ -233,7 +343,7 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const inputs = Inputs.load(a, init.io, args) catch |e| {
-        std.debug.print("usage: glimmer-bench MODEL SUITE.json [DRAFT_DIR]\n       glimmer-bench MODEL --run RUNS ROWS... [--steps N] [--seed N] [--dflash-dir DIR] [--width N]\n", .{});
+        std.debug.print("usage: glimmer-bench MODEL SUITE.json [DRAFT_DIR]\n       glimmer-bench MODEL --run RUNS ROWS... [--steps N] [--seed N] [--batch N] [--dflash-dir DIR] [--width N]\n", .{});
         return e;
     };
     const suite = inputs.suite;
@@ -242,19 +352,32 @@ pub fn main(init: std.process.Init) !void {
     if (suite.bits != null and suite.bits.? != @intFromEnum(bits)) return error.WrongCheckpoint;
     var repo = try Repository.open(a, init.io, args[1]);
     defer repo.deinit();
-    const settings = gl.Config{ .draft_dir = inputs.draft, .capacity = suite.capacity, .cache_tokens = suite.cache_tokens };
+    var width: usize = 1;
+    for (suite.batches) |group| {
+        if (group.len < 2 or group.len > cfg.max_streams) return error.InvalidTestCase;
+        width = @max(width, group.len);
+    }
+    const settings = gl.Config{ .draft_dir = inputs.draft, .capacity = suite.capacity, .cache_tokens = suite.cache_tokens, .streams = width };
     const model = try gl.Model.open(std.heap.smp_allocator, init.io, &repo, bits, settings);
     defer model.close();
-    var state = try model.state(settings);
-    defer state.deinit();
-    var draft = if (settings.draft_dir != null) try gen.Draft.init(model) else null;
-    defer if (draft) |*d| d.deinit();
+    const streams = try a.alloc(gen.Stream, width);
+    var initialized: usize = 0;
+    defer for (streams[0..initialized]) |*s| s.deinit();
+    for (streams, 0..) |*s, i| {
+        s.* = try gen.Stream.init(model, settings, if (i == 0) null else &streams[0]);
+        initialized += 1;
+    }
+    const refs = try a.alloc(Reference, suite.cases.len);
     var storage: [16384]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &storage);
     var matched: usize = 0;
-    for (suite.cases) |case| {
-        matched += @intFromBool(try checkCase(a, init.io, model, &state, if (draft) |*d| d else null, case, &stdout.interface));
+    for (suite.cases, refs) |case, *ref| {
+        matched += @intFromBool(try checkCase(a, init.io, model, &streams[0].state, if (streams[0].draft) |*d| d else null, case, ref, &stdout.interface));
     }
-    if (!suite.cases[0].compact) std.debug.print("Glimmer {d}/{d} cases passed\n", .{ matched, suite.cases.len });
-    if (matched != suite.cases.len) return error.ParityMismatch;
+    for (suite.batches) |indices| {
+        matched += @intFromBool(try checkBatch(a, init.io, model, streams, suite, refs, indices, &stdout.interface));
+    }
+    const count = suite.cases.len + suite.batches.len;
+    if (!suite.cases[0].compact) std.debug.print("Glimmer {d}/{d} cases passed\n", .{ matched, count });
+    if (matched != count) return error.ParityMismatch;
 }

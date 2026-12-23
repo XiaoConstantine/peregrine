@@ -570,8 +570,8 @@ def serve_flags(name, args):
 
 def bench_args(name, args):
     if name in setup.GLIMMER_TARGETS:
-        if args.batch:
-            raise setup.SetupError("--batch is only available for Qwen4 benchmarks.")
+        if args.batch and args.batch > 8:
+            raise setup.SetupError("--batch for Glimmer must be between 1 and 8.")
         if args.width and args.width > 1 and not (args.dflash or args.dflash_dir):
             raise setup.SetupError("--width above 1 requires --dflash or --dflash-dir.")
         if args.prompt_file:
@@ -585,7 +585,7 @@ def bench_args(name, args):
             if runs > 65535 or max(rows) + (args.steps or 128) > 1048576:
                 raise setup.SetupError("Use up to 65535 runs and at most 1M tokens including --steps.")
             result = ["--run", str(runs), *map(str, rows)]
-        for key in ("steps", "seed", "width"):
+        for key in ("steps", "seed", "width", "batch"):
             if getattr(args, key) is not None:
                 result.extend([flag(key), str(getattr(args, key))])
         return result

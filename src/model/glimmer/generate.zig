@@ -8,8 +8,29 @@ const proposal = @import("draft.zig");
 const Sampler = gl.sampling.Sampler;
 pub const Draft = proposal.Draft;
 
+pub const Stream = struct {
+    state: gl.State,
+    draft: ?Draft,
+
+    pub fn init(model: *gl.Model, cfg: gl.Config, first: ?*const Stream) !Stream {
+        var state = try model.state(cfg);
+        errdefer state.deinit();
+        return .{ .state = state, .draft = if (model.draft == null) null else if (first) |f| try f.draft.?.cloneEmpty(model) else try Draft.init(model) };
+    }
+
+    pub fn deinit(self: *Stream) void {
+        if (self.draft) |*d| d.deinit();
+        self.state.deinit();
+    }
+
+    pub fn generation(self: *Stream, model: *gl.Model, sampler: ?*Sampler) Generation {
+        return .{ .model = model, .state = &self.state, .draft = if (self.draft) |*d| d else null, .sampler = sampler };
+    }
+};
+
 pub const Stats = struct {
     steps: usize = 0,
+    max_batch: usize = 1,
     drafted: usize = 0,
     accepted: usize = 0,
     rounds: usize = 0,
@@ -61,11 +82,91 @@ const Block = struct {
     }
 };
 
+pub const Step = struct {
+    seq: *Generation,
+    wanted: usize,
+};
+
+pub const Driver = struct {
+    context: *anyopaque,
+    submit: *const fn (*anyopaque, Step) anyerror!void,
+};
+
+/// One anchor per stream is mandatory. Share the remaining verifier rows
+/// fairly. Every truncated block is still a prefix of independent draws.
+fn widths(wanted: []const usize, result: []usize) void {
+    std.debug.assert(wanted.len > 0 and wanted.len <= c.max_streams and result.len == wanted.len);
+    @memset(result, 1);
+    var free = c.proposals - result.len;
+    while (free > 0) {
+        const before = free;
+        for (wanted, result) |w, *n| {
+            if (n.* == w) continue;
+            n.* += 1;
+            free -= 1;
+            if (free == 0) break;
+        }
+        if (free == before) break;
+    }
+}
+
+/// Encode a group of model steps. Inputs and output rows stay valid until
+/// their own stream consumes or rejects the row. No other request can
+/// advance an RNG, commit KV, or discard a pending proposal on its behalf.
+pub fn batch(jobs: []const Step) !void {
+    if (jobs.len == 0 or jobs.len > c.max_streams) return error.InvalidBlock;
+    const model = jobs[0].seq.model;
+    var requested: [c.max_streams]usize = undefined;
+    var granted: [c.max_streams]usize = undefined;
+    for (jobs, 0..) |job, i| {
+        const seq = job.seq;
+        if (seq.model != model or seq.active != null or seq.anchor == null or seq.anchor.? >= c.vocab or
+            job.wanted == 0 or job.wanted > gpu.verifyWidth(seq.state.pos.length, c.proposals) or
+            (job.wanted > 1 and seq.draft == null)) return error.InvalidBlock;
+        for (jobs[0..i]) |prev| if (prev.seq.state == seq.state) return error.InvalidBlock;
+        requested[i] = job.wanted;
+    }
+    widths(requested[0..jobs.len], granted[0..jobs.len]);
+    var pieces: [c.max_streams]gl.Model.Piece = undefined;
+    var next: [c.max_streams]proposal.Context = undefined;
+    var ws = try model.begin();
+    var submitted = false;
+    errdefer if (!submitted) ws.abort();
+    for (jobs, 0..) |job, i| {
+        const seq = job.seq;
+        const n = if (granted[i] < 3 and seq.width == 0) 1 else granted[i];
+        const pos = try seq.state.prepare(&model.kernels, &ws, n);
+        const ids = if (n > 1) blk: {
+            next[i] = try seq.draft.?.encode(model, seq.state, &ws, pos, seq.anchor.?, n);
+            break :blk seq.draft.?.ids;
+        } else try ws.u32buf(seq.anchor.?);
+        pieces[i] = .{ .s = seq.state, .pos = pos, .ids = ids, .rows = n };
+    }
+    try model.forwardPieces(&ws, pieces[0..jobs.len], .verify);
+    submitted = true;
+    try model.wait(&ws);
+    for (jobs, pieces[0..jobs.len], 0..) |job, p, i| {
+        const seq = job.seq;
+        if (p.rows == 1) {
+            seq.scalar[0] = seq.anchor.?;
+            seq.active = .{ .origin = p.pos, .ids = &seq.scalar };
+        } else {
+            seq.draft.?.context = next[i];
+            seq.active = .{ .origin = p.pos, .ids = p.ids.slice(u32)[0..p.rows] };
+            seq.stats.drafted += p.rows - 1;
+            seq.stats.rounds += 1;
+        }
+        seq.stats.steps += 1;
+        seq.stats.max_batch = @max(seq.stats.max_batch, jobs.len);
+    }
+}
+
 pub const Generation = struct {
     model: *gl.Model,
     state: *gl.State,
     draft: ?*Draft = null,
     sampler: ?*Sampler = null,
+    driver: ?Driver = null,
     // Zero adapts to observed acceptance. One is ordinary decode.
     width: usize = 0,
     policy: Policy = .{},
@@ -81,22 +182,18 @@ pub const Generation = struct {
         return self.state.greedy(i);
     }
 
-    fn start(self: *Generation, budget: usize) !void {
-        const anchor = self.anchor.?;
+    pub fn requestStep(self: *Generation, budget: usize) !Step {
         var n = if (self.width == 0) self.policy.width else self.width;
         n = gpu.verifyWidth(self.state.pos.length, @min(n, budget, c.proposals, self.state.capacity - self.state.pos.length));
         if (n == 0) return error.ContextExceeded;
         if (self.draft == null or (self.width == 0 and (self.policy.pause != 0 or n < 3))) n = 1;
-        if (n == 1) {
-            self.scalar[0] = anchor;
-            self.active = .{ .origin = try self.model.verify(self.state, &self.scalar), .ids = &self.scalar };
-        } else {
-            const block = try self.draft.?.round(self.model, self.state, anchor, n);
-            self.active = .{ .origin = block.pos, .ids = block.ids };
-            self.stats.drafted += n - 1;
-            self.stats.rounds += 1;
-        }
-        self.stats.steps += 1;
+        return .{ .seq = self, .wanted = n };
+    }
+
+    fn start(self: *Generation, budget: usize) !void {
+        const step = try self.requestStep(budget);
+        if (self.driver) |d| return d.submit(d.context, step);
+        return batch(&.{step});
     }
 
     /// budget includes the token about to be selected. An override is an
@@ -146,4 +243,26 @@ test "Glimmer speculation can re-probe after low acceptance" {
     try std.testing.expectEqual(8, p.width);
     for (0..16) |_| p.record(p.width, p.width);
     try std.testing.expectEqual(c.proposals, p.width);
+}
+
+test "Glimmer packed decode grants an anchor to every stream without exceeding the verifier" {
+    var rng = std.Random.DefaultPrng.init(572);
+    for (1..c.max_streams + 1) |n| {
+        var requested: [c.max_streams]usize = undefined;
+        var got: [c.max_streams]usize = undefined;
+        for (0..1024) |_| {
+            var total: usize = 0;
+            for (requested[0..n]) |*k| {
+                k.* = 1 + rng.random().uintLessThan(usize, c.proposals);
+                total += k.*;
+            }
+            widths(requested[0..n], got[0..n]);
+            var used: usize = 0;
+            for (requested[0..n], got[0..n]) |r, k| {
+                try std.testing.expect(k >= 1 and k <= r);
+                used += k;
+            }
+            try std.testing.expectEqual(@min(c.proposals, total), used);
+        }
+    }
 }

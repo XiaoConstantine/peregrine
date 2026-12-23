@@ -133,7 +133,8 @@ class Launcher(unittest.TestCase):
         self.assertIn(str(path), cmd)
         self.assertNotIn("--dflash-dir", self.cli(*args))
         self.assertIn("requires", self.cli(*args, "--width", "2", fails=True))
-        self.assertIn("--batch", self.cli(*args, "--batch", "2", fails=True))
+        self.assertIn("--batch 2", self.cli(*args, "--batch", "2"))
+        self.assertIn("--batch", self.cli(*args, "--batch", "9", fails=True))
 
     def test_glimmer_draft_fallback(self):
         def failed(*args):

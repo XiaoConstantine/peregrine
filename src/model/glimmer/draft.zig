@@ -14,12 +14,12 @@ const W = m.Workspace;
 const P = m.Pipeline;
 
 const keep = c.window - 1;
-const capacity = c.window * 3 + c.proposals;
+const capacity = c.draft_slots;
 const row_bytes = 2 * c.draft_kv;
 const stride = row_bytes * capacity;
 const planes = 2 * c.taps.len;
 
-const Context = struct {
+pub const Context = struct {
     epoch: usize = 0,
     length: usize = 0,
     cursor: usize = 0,
@@ -67,12 +67,6 @@ const Pipelines = struct {
     }
 };
 
-pub const Round = struct {
-    pos: Position,
-    // Owned by the draft until the next round. Slot zero is the anchor.
-    ids: []const u32,
-};
-
 pub const Draft = struct {
     p: Pipelines,
     context: Context = .{},
@@ -81,11 +75,19 @@ pub const Draft = struct {
 
     pub fn init(target: *model.Model) !Draft {
         if (target.draft == null) return error.MissingDraft;
-        const p = try Pipelines.init(target);
+        return allocate(try Pipelines.init(target), target);
+    }
+
+    /// A second stream needs private KV and proposal IDs. Pipelines and
+    /// parameters are immutable throughout the lifetime of the model.
+    pub fn cloneEmpty(self: *const Draft, target: *model.Model) !Draft {
+        return allocate(self.p, target);
+    }
+
+    fn allocate(p: Pipelines, target: *model.Model) !Draft {
         var kv = try target.device.createPrivateBuffer(stride * planes);
         errdefer kv.destroy();
-        const ids = try target.device.createSharedBuffer(c.proposals * 4);
-        return .{ .p = p, .kv = kv, .ids = ids };
+        return .{ .p = p, .kv = kv, .ids = try target.device.createSharedBuffer(c.proposals * 4) };
     }
 
     pub fn deinit(self: *Draft) void {
@@ -206,24 +208,18 @@ pub const Draft = struct {
         ws.barrier();
     }
 
-    pub fn round(self: *Draft, t: *model.Model, s: *State, anchor: u32, rows: usize) !Round {
-        if (rows < 2 or rows > gpu.verifyWidth(s.pos.length, c.proposals) or anchor >= c.vocab) return error.InvalidBlock;
+    // Append only accepted context, then generate proposal IDs in the
+    // same submission as the other sequences and the shared target.
+    // The caller commits the returned context after the GPU completes.
+    pub fn encode(self: *Draft, t: *model.Model, s: *State, ws: *W, pos: Position, anchor: u32, rows: usize) !Context {
+        std.debug.assert(rows >= 2 and rows <= c.proposals);
         const ids = self.ids.slice(u32)[0..rows];
         ids[0] = anchor;
         @memset(ids[1..], @import("format.zig").mask);
-        var ws = try t.begin();
-        const next = blk: {
-            errdefer ws.abort();
-            const pos = try s.prepare(&t.kernels, &ws, rows);
-            const plan = self.context.plan(s.epoch, pos);
-            try self.extend(t, &ws, s.features.?, plan);
-            try self.project(t, &ws, plan.next, rows);
-            try t.forward(&ws, s, pos, self.ids, rows, .verify);
-            break :blk .{ pos, plan.next };
-        };
-        try t.wait(&ws);
-        self.context = next[1];
-        return .{ .pos = next[0], .ids = ids };
+        const plan = self.context.plan(s.epoch, pos);
+        try self.extend(t, ws, s.features.?, plan);
+        try self.project(t, ws, plan.next, rows);
+        return plan.next;
     }
 };
 

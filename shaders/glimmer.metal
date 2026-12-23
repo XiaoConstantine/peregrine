@@ -170,3 +170,13 @@ kernel void glimmer_copy_rows(
     uint group = i / span;
     dst[group * dst_stride + i % span] = src[group * src_stride + i % span];
 }
+
+// Only the lead stream is already in place. Publish the other streams'
+// verified rows to their own shared storage before releasing the batch.
+kernel void glimmer_publish(
+    device const uint4 *logits, device const uint *best,
+    device uint4 *out, device uint *ids,
+    constant uint &first, constant uint &rows, uint i [[thread_position_in_grid]]) {
+    out[i] = logits[first * (202048 / 8) + i];
+    if (i < rows) ids[i] = best[first + i];
+}

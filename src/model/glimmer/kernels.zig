@@ -38,6 +38,7 @@ const Plain = enum {
     gate,
     swiglu,
     tap,
+    publish,
     logits,
     copy_rows,
     sdpa_short,
@@ -295,22 +296,16 @@ pub const Kernels = struct {
         }, .{ .x = c.h / 64, .y = 1, .z = c.nq }, .{ .x = 32, .y = 2, .z = 2 });
     }
 
-    pub fn vectorAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, rows: usize, prev: usize, rotation: ?usize, partials: B, stats: B, path: Path) !void {
-        const pair = path == .prefill and rows == 2;
-        const blocks = blockCount(prev + 1);
-        const params = try ws.valueBuf(VectorArgs, .{
-            .previous = @intCast(prev),
-            .rotation = @intCast(rotation orelse 0),
-            .sliding = if (rotation == null) 0 else if (pair) 2 else 1,
-            .blocks = @intCast(blocks),
-        });
-        const offsets = [_]usize{ 0, kv.k, kv.v };
-        if (blocks == 0) return dispatch(ws, self.get(.sdpa_short), &.{ q, kv.keys, kv.values, out, params }, &offsets, .{ c.nq, rows, 1 }, .{ 1024, 1, 1 });
-        std.debug.assert(partials.length >= rows * c.q * blocks * 2 and stats.length >= rows * c.nq * blocks * 8);
-        const first = self.get(if (!pair and prev + 1 >= 8192 and rotation == null) .sdpa_gqa else .sdpa_partial);
-        try dispatch(ws, first, &.{ q, kv.keys, kv.values, partials, stats, params }, &offsets, .{ c.nk, rows, blocks }, .{ 32, 16, 1 });
+    pub fn vectorAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, v: Vector, partials: B, stats: B) !void {
+        const offset = v.start * c.q * 2;
+        if (v.blocks == 0) return dispatch(ws, self.get(.sdpa_short), &.{ q, kv.keys, kv.values, out, v.params }, &.{ offset, kv.k, kv.v, offset }, .{ c.nq, v.rows, 1 }, .{ 1024, 1, 1 });
+        const po = v.first_block * c.q * 2;
+        const so = v.first_block * c.nq * 8;
+        std.debug.assert(partials.length >= po + v.rows * c.q * v.blocks * 2 and stats.length >= so + v.rows * c.nq * v.blocks * 8);
+        const first = self.get(if (v.gqa) .sdpa_gqa else .sdpa_partial);
+        try dispatch(ws, first, &.{ q, kv.keys, kv.values, partials, stats, v.params }, &.{ offset, kv.k, kv.v, po, so }, .{ c.nk, v.rows, v.blocks }, .{ 32, 16, 1 });
         ws.barrier();
-        try ws.cmd.dispatch1DWithThreadgroup(self.get(.sdpa_reduce), &.{ partials, stats, out, params }, c.nq * rows * 1024, 1024);
+        try dispatch(ws, self.get(.sdpa_reduce), &.{ partials, stats, out, v.params }, &.{ po, so, offset }, .{ c.nq * v.rows, 1, 1 }, .{ 1024, 1, 1 });
     }
 
     pub fn copy(self: *const Kernels, ws: *W, src: B, dst: B, src_offset: usize, dst_offset: usize, span: usize, src_stride: usize, dst_stride: usize, count: usize) !void {
@@ -367,6 +362,35 @@ pub fn verifyWidth(pos: usize, wanted: usize) usize {
     return wanted;
 }
 
+// One plan for all global layers and one for all local layers of a
+// stream. A packed forward shares only the independent projection math.
+pub const Vector = struct {
+    params: B,
+    blocks: usize,
+    first_block: usize,
+    start: usize,
+    rows: usize,
+    gqa: bool,
+
+    pub fn init(ws: *W, path: Path, start: usize, rows: usize, first_block: usize, prev: usize, rotation: ?usize) !Vector {
+        const pair = path == .prefill and rows == 2;
+        const blocks = blockCount(prev + 1);
+        const params = try ws.valueBuf(VectorArgs, .{
+            .previous = @intCast(prev),
+            .rotation = @intCast(rotation orelse 0),
+            .sliding = if (rotation == null) 0 else if (pair) 2 else 1,
+            .blocks = @intCast(blocks),
+        });
+        return .{
+            .params = params,
+            .blocks = blocks,
+            .first_block = first_block,
+            .start = start,
+            .rows = rows,
+            .gqa = !pair and prev + 1 >= 8192 and rotation == null,
+        };
+    }
+};
 const VectorArgs = extern struct { previous: u32, rotation: u32, sliding: u32, blocks: u32 };
 const AttnParams = extern struct {
     b: i32 = 1,
