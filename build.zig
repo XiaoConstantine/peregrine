@@ -233,6 +233,7 @@ fn addMetallib(b: *std.Build) *std.Build.Step.InstallFile {
         "argmax",
         "mlx_gemm",
         "glimmer",
+        "glimmer_dflash",
         "glimmer_linear",
         "glimmer_nax",
         "glimmer_prefill",

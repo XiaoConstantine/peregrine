@@ -13,6 +13,8 @@ test {
     _ = @import("model/glimmer/config.zig");
     _ = @import("model/glimmer/format.zig");
     _ = @import("model/glimmer/kernels.zig");
+    _ = @import("model/glimmer/draft.zig");
+    _ = @import("model/glimmer/generate.zig");
     _ = @import("model/glimmer/state.zig");
     _ = @import("model/glimmer/weights.zig");
     _ = @import("model/argmax.zig");

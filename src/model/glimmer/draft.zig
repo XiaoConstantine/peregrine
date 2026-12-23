@@ -1,0 +1,249 @@
+//! Glimmer's five-layer DFlash2 proposal model. Each round runs the
+//! assistant, selector and target in one submission. Proposal KV is
+//! ephemeral. Only hidden states from accepted target positions extend
+//! the assistant context.
+const std = @import("std");
+const m = @import("../../runtime/metal.zig");
+const c = @import("config.zig");
+const gpu = @import("kernels.zig");
+const model = @import("model.zig");
+const State = model.State;
+const Position = model.Position;
+const B = m.Buffer;
+const W = m.Workspace;
+const P = m.Pipeline;
+
+const keep = c.window - 1;
+const capacity = c.window * 3 + c.proposals;
+const row_bytes = 2 * c.draft_kv;
+const stride = row_bytes * capacity;
+const planes = 2 * c.taps.len;
+
+const Context = struct {
+    epoch: usize = 0,
+    length: usize = 0,
+    cursor: usize = 0,
+
+    fn plan(self: Context, epoch: usize, pos: Position) Plan {
+        // The first projection consumes only the last window, even if a
+        // million-token prompt preceded it. A re-probe after a long scalar
+        // interval can discard the entire previous window in the same way.
+        const reset = epoch != self.epoch or pos.length < self.length or pos.length - self.length >= keep;
+        const add = if (reset) @min(keep, pos.length) else pos.length - self.length;
+        const move = !reset and self.cursor >= 2 * c.window;
+        const base = if (reset) 0 else if (move) keep else self.cursor;
+        return .{
+            .count = add,
+            .start = pos.length - add,
+            .from = pos.cursor - add,
+            .write = base,
+            .copy = if (move) self.cursor - keep else null,
+            .next = .{ .epoch = epoch, .cursor = base + add, .length = pos.length },
+        };
+    }
+};
+const Plan = struct {
+    count: usize,
+    start: usize,
+    from: usize,
+    write: usize,
+    copy: ?usize,
+    next: Context,
+};
+
+const Pipelines = struct {
+    conv: P,
+    query: P,
+    kv: P,
+    first: P,
+    other: P,
+    select: P,
+    fn init(target: *model.Model) !Pipelines {
+        var p: Pipelines = undefined;
+        inline for (std.meta.fields(Pipelines), .{ "glimmer_draft_conv", "glimmer_draft_query", "glimmer_draft_kv", "df_first", "df_other", "glimmer_draft_select" }) |field, name| {
+            @field(p, field.name) = try target.kernels.add(&target.device, target.lib, name);
+        }
+        return p;
+    }
+};
+
+pub const Round = struct {
+    pos: Position,
+    // Owned by the draft until the next round. Slot zero is the anchor.
+    ids: []const u32,
+};
+
+pub const Draft = struct {
+    p: Pipelines,
+    context: Context = .{},
+    kv: B,
+    ids: B,
+
+    pub fn init(target: *model.Model) !Draft {
+        if (target.draft == null) return error.MissingDraft;
+        const p = try Pipelines.init(target);
+        var kv = try target.device.createPrivateBuffer(stride * planes);
+        errdefer kv.destroy();
+        const ids = try target.device.createSharedBuffer(c.proposals * 4);
+        return .{ .p = p, .kv = kv, .ids = ids };
+    }
+
+    pub fn deinit(self: *Draft) void {
+        self.ids.destroy();
+        self.kv.destroy();
+        self.* = undefined;
+    }
+
+    fn layer(self: *const Draft, i: usize) gpu.KV {
+        return .{ .keys = self.kv, .values = self.kv, .k = 2 * i * stride, .v = (2 * i + 1) * stride };
+    }
+
+    fn writeKV(self: *const Draft, ws: *W, kv: gpu.KV, proj: B, norm: B, position: usize, rows: usize) !void {
+        try gpu.dispatch(ws, self.p.kv, &.{ proj, norm, kv.keys, kv.values, try gpu.val(ws, position) }, &.{ 0, 0, kv.k, kv.v }, .{ rows * 8, 1, 1 }, .{ 32, 1, 1 });
+    }
+
+    fn extend(self: *const Draft, t: *const model.Model, ws: *W, features: B, plan: Plan) !void {
+        const d = &t.draft.?;
+        const k = &t.kernels;
+        const rows = plan.count;
+        const mark = ws.scratchMark();
+        defer ws.resetReusableScratchTo(mark);
+        if (plan.copy) |start| try k.copy(ws, self.kv, self.kv, start * row_bytes, 0, keep * row_bytes, stride, stride, planes);
+        if (rows != 0) {
+            const context = try ws.scratch(rows * c.dim * 2);
+            try k.linearAt(ws, d.fc, features, plan.from, rows, context, .draft);
+            ws.barrier();
+            try k.norm(ws, context, d.hidden_norm, context, 2, rows);
+            ws.barrier();
+            const kv = try ws.scratch(rows * c.draft_kv * 2 * 2);
+            const level = ws.scratchMark();
+            for (&d.layers, 0..) |*l, i| {
+                try k.linear(ws, l.kv, context, rows, kv, .draft);
+                ws.barrier();
+                try self.writeKV(ws, self.layer(i).skip(plan.write, c.draft_kv), kv, l.knorm, plan.start, rows);
+                ws.barrier();
+                ws.resetReusableScratchTo(level);
+            }
+        }
+        ws.barrier();
+    }
+
+    fn project(self: *Draft, t: *model.Model, ws: *W, context: Context, rows: usize) !void {
+        const d = &t.draft.?;
+        const k = &t.kernels;
+        const mark = ws.scratchMark();
+        defer ws.resetReusableScratchTo(mark);
+        const x = try ws.scratch(rows * c.dim * 2);
+        const norm = try ws.scratch(rows * c.dim * 2);
+        const prepared = try ws.scratch(rows * c.dim * 2);
+        const branch = try ws.scratch(rows * c.dim * 2);
+        const delta = try ws.scratch(rows * c.conv_dim * 2);
+        const q = try ws.scratch(rows * c.q * 2);
+        const kv = try ws.scratch(rows * 2 * c.draft_kv * 2);
+        const attn = try ws.scratch(rows * c.q * 2);
+        const gu = try ws.scratch(rows * 2 * c.mlp * 2);
+        const act = try ws.scratch(rows * c.mlp * 2);
+        const pre = try ws.u32buf(0);
+        const post = try ws.u32buf(1);
+        const previous = @min(keep, context.length);
+        // No target embedding norm or target output scale is applied here.
+        try t.embed(ws, self.ids, x, rows);
+        ws.barrier();
+        const level = ws.scratchMark();
+        for (&d.layers, 0..) |*l, i| {
+            const cache = self.layer(i);
+            const write = cache.skip(context.cursor, c.draft_kv);
+            const read = cache.skip(context.cursor - previous, c.draft_kv);
+            try k.norm(ws, x, l.pre, norm, 2, rows);
+            ws.barrier();
+            try k.linear(ws, l.attn_conv.proj, norm, rows, delta, .draft);
+            ws.barrier();
+            try ws.cmd.dispatch1D(self.p.conv, &.{ norm, l.attn_conv.base, delta, prepared, pre }, rows * c.dim);
+            ws.barrier();
+            try k.linear(ws, l.q, prepared, rows, q, .draft);
+            try k.linear(ws, l.kv, prepared, rows, kv, .draft);
+            ws.barrier();
+            try ws.cmd.dispatch1DWithThreadgroup(self.p.query, &.{ q, l.qnorm, try gpu.val(ws, context.length) }, rows * 32 * 32, 32);
+            try self.writeKV(ws, write, kv, l.knorm, context.length, rows);
+            ws.barrier();
+            try k.multiAttention(ws, q, read, attn, rows, previous, .draft);
+            ws.barrier();
+            try k.linear(ws, l.out, attn, rows, branch, .draft);
+            ws.barrier();
+            try ws.cmd.dispatch1D(self.p.conv, &.{ branch, l.attn_conv.base, delta, x, post }, rows * c.dim);
+            ws.barrier();
+            try k.norm(ws, x, l.post, norm, 2, rows);
+            ws.barrier();
+            try k.linear(ws, l.mlp_conv.proj, norm, rows, delta, .draft);
+            ws.barrier();
+            try ws.cmd.dispatch1D(self.p.conv, &.{ norm, l.mlp_conv.base, delta, prepared, pre }, rows * c.dim);
+            ws.barrier();
+            try k.mlp(ws, l.mlp, prepared, branch, gu, act, rows, .draft);
+            ws.barrier();
+            try ws.cmd.dispatch1D(self.p.conv, &.{ branch, l.mlp_conv.base, delta, x, post }, rows * c.dim);
+            ws.barrier();
+            ws.resetReusableScratchTo(level);
+        }
+        const count = rows - 1;
+        try gpu.dispatch(ws, k.get(.norm), &.{ x, d.norm, norm, try ws.u32buf(2) }, &.{c.dim * 2}, .{ count, 1, 1 }, .{ 1024, 1, 1 });
+        ws.barrier();
+        const proj = try ws.scratch(count * c.rank * 2);
+        var scores = try ws.scratch(count * c.vocab * 2);
+        try k.linear(ws, d.projection, norm, count, proj, .draft);
+        try k.linear(ws, t.target.head, norm, count, scores, .draft);
+        ws.barrier();
+        // Reuse Peregrine's generic top-16 reduction over 256 columns.
+        var size: usize = c.vocab;
+        while (size > 16) {
+            const tiles = gpu.div(size, 256);
+            const dest = try ws.scratch(count * tiles * 16 * 8);
+            try gpu.dispatch(ws, if (size == c.vocab) self.p.first else self.p.other, &.{ scores, dest, try gpu.val(ws, size) }, &.{}, .{ tiles, count, 1 }, .{ 32, 1, 1 });
+            ws.barrier();
+            scores = dest;
+            size = tiles * 16;
+        }
+        try ws.cmd.dispatch1DWithThreadgroup(self.p.select, &.{ scores, proj, d.pred, d.succ, self.ids, try gpu.val(ws, count) }, 512, 512);
+        ws.barrier();
+    }
+
+    pub fn round(self: *Draft, t: *model.Model, s: *State, anchor: u32, rows: usize) !Round {
+        if (rows < 2 or rows > gpu.verifyWidth(s.pos.length, c.proposals) or anchor >= c.vocab) return error.InvalidBlock;
+        const ids = self.ids.slice(u32)[0..rows];
+        ids[0] = anchor;
+        @memset(ids[1..], @import("format.zig").mask);
+        var ws = try t.begin();
+        const next = blk: {
+            errdefer ws.abort();
+            const pos = try s.prepare(&t.kernels, &ws, rows);
+            const plan = self.context.plan(s.epoch, pos);
+            try self.extend(t, &ws, s.features.?, plan);
+            try self.project(t, &ws, plan.next, rows);
+            try t.forward(&ws, s, pos, self.ids, rows, .verify);
+            break :blk .{ pos, plan.next };
+        };
+        try t.wait(&ws);
+        self.context = next[1];
+        return .{ .pos = next[0], .ids = ids };
+    }
+};
+
+test "Glimmer draft cache projects only accepted target positions and discards stale windows" {
+    var p = Position{ .length = 110000, .cursor = 4095 };
+    var d: Context = .{};
+    const first = d.plan(1, p);
+    try std.testing.expectEqual(keep, first.count);
+    try std.testing.expectEqual(p.length - keep, first.start);
+    d = first.next;
+    for (0..6000) |i| {
+        const n = i % c.proposals + 1;
+        p = p.compacted().advanced(n, .verify);
+        const next = d.plan(1, p.compacted());
+        try std.testing.expectEqual(n, next.count);
+        try std.testing.expectEqual(d.length, next.start);
+        try std.testing.expect(next.next.cursor >= keep and next.next.cursor + c.proposals <= capacity);
+        if (next.copy) |from| try std.testing.expect(from >= keep);
+        d = next.next;
+    }
+    try std.testing.expectEqual(keep, d.plan(2, p).count);
+    try std.testing.expectEqual(keep, d.plan(1, .{ .length = p.length + 4096, .cursor = 2112 }).count);
+}

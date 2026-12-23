@@ -102,7 +102,7 @@ pub const Kernels = struct {
                     .{ .index = 200, .value = i & 2 != 0 }, .{ .index = 201, .value = i & 1 != 0 },
                     .{ .index = 300, .value = false },      .{ .index = 301, .value = kind != 2 },
                     .{ .index = 302, .value = false },      .{ .index = 303, .value = false },
-                }, &.{.{ .index = 304, .value = if (kind == 0) 0 else c.window }});
+                }, &.{.{ .index = 304, .value = if (kind == 1) c.window else 0 }});
                 k.all.appendAssumeCapacity(p.*);
             }
         }
@@ -142,33 +142,38 @@ pub const Kernels = struct {
     }
 
     pub fn linear(self: *const Kernels, ws: *W, l: Linear, x: B, rows: usize, out: B, path: Path) !void {
+        return self.linearAt(ws, l, x, 0, rows, out, path);
+    }
+
+    pub fn linearAt(self: *const Kernels, ws: *W, l: Linear, x: B, start: usize, rows: usize, out: B, path: Path) !void {
+        const offsets = [_]usize{ 0, 0, 0, start * l.k * 2 };
         const n = l.n;
         const k = l.k;
         std.debug.assert(rows > 0 and rows <= c.chunk and k % 512 == 0 and n % 64 == 0);
-        std.debug.assert(x.length >= 2 * k * rows and out.length >= 2 * n * rows);
+        std.debug.assert(x.length >= 2 * k * (start + rows) and out.length >= 2 * n * rows);
         const mm = &self.mm[@intFromBool(l.bits == .q8)].?;
         const r = route(self.native, path, rows, n, k, l.bits);
         var buffers = [_]B{ l.weight, l.scales, l.biases, x, out, try val(ws, k), try val(ws, n), try val(ws, rows), undefined, undefined };
         const io = buffers[0..8];
         switch (r) {
-            .single => return dispatch(ws, mm.single, buffers[0..7], &.{}, .{ 1, n / 8, 1 }, .{ 32, 2, 1 }),
+            .single => return dispatch(ws, mm.single, buffers[0..7], &offsets, .{ 1, n / 8, 1 }, .{ 32, 2, 1 }),
             .verify => |v| {
                 const i: usize = if (v == 2) 0 else if (v == 4) 1 else 2;
                 const outputs: usize = if (v == 8) 4 else 8;
-                return dispatch(ws, mm.verify[i], io, &.{}, .{ div(rows, v), n / outputs, 1 }, .{ 32, 2, 1 });
+                return dispatch(ws, mm.verify[i], io, &offsets, .{ div(rows, v), n / outputs, 1 }, .{ 32, 2, 1 });
             },
-            .mma => return dispatch(ws, mm.mma.?, io, &.{}, .{ n / 32, 1, 1 }, .{ 32, 8, 1 }),
-            .wide => |v| return dispatch(ws, mm.wide[v - 2], io, &.{}, .{ div(rows, v), n / 8, 1 }, .{ 32, 2, 1 }),
+            .mma => return dispatch(ws, mm.mma.?, io, &offsets, .{ n / 32, 1, 1 }, .{ 32, 8, 1 }),
+            .wide => |v| return dispatch(ws, mm.wide[v - 2], io, &offsets, .{ div(rows, v), n / 8, 1 }, .{ 32, 2, 1 }),
             .matrix => |s| {
                 const tile: usize = if (s.native) 64 else 32;
                 const grid: Grid = .{ n / tile, div(rows, tile), s.parts };
                 const group: Grid = if (s.native) .{ 128, 1, 1 } else .{ 32, 2, 2 };
-                if (s.parts == 1) return dispatch(ws, mm.matrix, io, &.{}, grid, group);
+                if (s.parts == 1) return dispatch(ws, mm.matrix, io, &offsets, grid, group);
                 const stride = rows * n;
                 buffers[4] = try ws.scratch(s.parts * stride * 4);
                 buffers[8] = try val(ws, k / s.parts);
                 buffers[9] = try val(ws, stride);
-                try dispatch(ws, if (s.native) mm.split else mm.portable_split, &buffers, &.{}, grid, group);
+                try dispatch(ws, if (s.native) mm.split else mm.portable_split, &buffers, &offsets, grid, group);
                 ws.barrier();
                 try ws.cmd.dispatch1D(self.accum, &.{ buffers[4], out, try val(ws, s.parts), buffers[9], buffers[6] }, stride);
             },
