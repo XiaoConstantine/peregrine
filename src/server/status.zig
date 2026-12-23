@@ -101,7 +101,11 @@ pub fn start(server: *net.Server, s: Settings) !Status {
         std.debug.print("  Draft     {s}   Up to {d} stream{s}   Disable with --no-dflash\n", .{ s.draft, s.dflash_streams, if (s.dflash_streams == 1) "" else "s" });
     } else std.debug.print("  Draft     {s}\n", .{s.draft});
     if (s.max_thinking_tokens) |n| std.debug.print("  Thinking  Up to {d} tokens, subject to the output limit\n", .{n});
-    if (s.sample_thinking) std.debug.print("  Sampling  Model preset for thinking requests\n", .{});
+    if (s.glimmer_decode != null) {
+        std.debug.print("  Sampling  Model preset (temperature 1, top-k 64, top-p 0.95)\n", .{});
+    } else if (s.sample_thinking) {
+        std.debug.print("  Sampling  Model preset for thinking requests\n", .{});
+    }
     if (s.drop_reasoning_history) std.debug.print("  History   Omit prior reasoning\n", .{});
     if (s.tool_loop_threshold != 0) std.debug.print("  Tool loop Keep two copies and sample after {d} identical tool turns\n", .{s.tool_loop_threshold});
     if (s.seed_per_prompt) std.debug.print("  Seeds     Repeatable per prompt when sampling\n", .{});

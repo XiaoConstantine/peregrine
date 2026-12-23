@@ -369,7 +369,9 @@ def status(args):
     print(f"  Draft     {s['draft']}{detail}")
     if s.get("max_thinking_tokens"):
         print(f"  Thinking  Up to {s['max_thinking_tokens']:,} tokens, subject to the output limit")
-    if s.get("sample_thinking"):
+    if s.get("glimmer_decode"):
+        print("  Sampling  Model preset (temperature 1, top-k 64, top-p 0.95)")
+    elif s.get("sample_thinking"):
         print("  Sampling  Model preset for thinking requests")
     if s.get("drop_reasoning_history"):
         print("  History   Omit prior reasoning")

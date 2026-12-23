@@ -502,6 +502,12 @@ class Launcher(unittest.TestCase):
         self.assertTrue(Path(args[1]).is_file())
         _, args = json.loads(self.cli("pi", "--port", port, "--list-models", "peregrine-local"))
         self.assertEqual(args[-4:], ["--thinking", "off", "--list-models", "peregrine-local"])
+        config.update(glimmer_decode="nax", sample_thinking=True)
+        status = self.cli("status", "--port", port)
+        self.assertIn("Decode    nax", status)
+        self.assertIn("temperature 1, top-k 64, top-p 0.95", status)
+        self.assertNotIn("for thinking requests", status)
+        config.update(glimmer_decode=None, sample_thinking=False)
         original_id = config["model"]
         for bits in (8, 4):
             config.update(model=f"muse-glimmer-1.5-30b-{bits}bit")
