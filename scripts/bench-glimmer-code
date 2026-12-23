@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Reproduce single-stream 8-bit Glimmer measurements using only this checkout and local weights."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CODE = {
+    "go": "Write a Go LRU cache with generics, tests and comments.",
+    "python": "Implement an LRU cache in Python with get, put, deletion and invalidation. Include tests.",
+    "ts": "Write a TypeScript library for parsing JSON lines with streaming, input validation, and tests.",
+    "sql": ("Write a Python sqlite3 database migration tool with up and down commands, locking, "
+            "and transaction rollback. Include unit tests."),
+    "js": "Implement a concurrent, cancellable work queue in JavaScript with tests and an example.",
+}
+REVIEW = "\nReview this code. Find one real bug or risk, explain it, and write a corrected version of the function."
+LENGTHS = {"32k": 32768, "8k": 8192, "60k": 61440, "108k": 110592}
+
+
+def render(model, directory):
+    # Compile the CPU template oracle separately. Its date is pinned and it
+    # shares the server's actual template renderer and tokenizer.
+    binary = directory / "inputs"
+    subprocess.run(["zig", "build-exe", "src/glimmer_inputs.zig", "src/model/tokenizer.m",
+                    "-OReleaseFast", "-lc", "-framework", "Foundation", f"-femit-bin={binary}"],
+                   cwd=ROOT, check=True)
+    source = "".join(f"\n// {p.relative_to(ROOT)}\n" + p.read_text()
+                     for p in sorted((ROOT / "src/model/qwen4").glob("*.zig")))
+    files = []
+    prompts = {**CODE, "review": source + REVIEW}
+    for name, text in prompts.items():
+        path = directory / f"{name}.json"
+        path.write_text(json.dumps(dict(messages=[dict(role="user", content=text)],
+                                        reasoning_effort="high" if name == "review" else "off")))
+        files.append(path)
+    output = subprocess.check_output([binary, model, *files]).splitlines()
+    if len(output) != len(files):
+        raise SystemExit("Wrong number of tokenized inputs.")
+    return {name: json.loads(row)["ids"] for name, row in zip(prompts, output)}
+
+
+def build_cases(prompts, args):
+    cases = []
+    # Put the first cold prefill directly after loading the model. All
+    # following cases start with an empty prefix cache too.
+    for name in args.only or ["32k", *CODE, "8k", "60k", "108k"]:
+        if name in CODE:
+            cases.append(dict(name=name, prompt_ids=prompts[name], steps=512))
+            continue
+        size = LENGTHS[name]
+        full = prompts["review"]
+        if len(full) < size:
+            raise SystemExit("Insufficient source for the requested context.")
+        # Trim code only. Preserve the system prefix and the user question.
+        ids = full[:size - 64] + full[-64:]
+        if name == "32k":
+            cases.append(dict(name=name, prompt_ids=ids, steps=0))
+        else:
+            for seed in args.seeds:
+                cases.append(dict(name=f"{name}-{seed}", prompt_ids=ids, steps=700,
+                                  sampling=dict(temperature=1.0, top_k=64, top_p=0.95, seed=seed)))
+    return cases
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("draft", nargs="?", type=Path, help="8-bit DFlash2 directory")
+    parser.add_argument("--bench", type=Path, default=ROOT / "zig-out/bin/glimmer-bench")
+    parser.add_argument("--only", choices=[*CODE, *LENGTHS], nargs="+")
+    parser.add_argument("--seeds", type=int, default=[7], nargs="+")
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--width", type=int, choices=range(17), default=0, help="0 auto, 1 scalar")
+    parser.add_argument("--check", action="store_true", help="replay all cases without drafting and require the same IDs and logit hashes")
+    parser.add_argument("--emit", type=Path, help="save inputs and exit without loading a model")
+    args = parser.parse_args()
+    if args.repeat < 1 or any(not 0 <= s < 2**64 for s in args.seeds):
+        parser.error("use a positive repeat count and unsigned 64-bit seeds")
+    if not args.draft and args.width > 1:
+        parser.error("a speculative width requires a draft")
+    with tempfile.TemporaryDirectory() as td:
+        directory = Path(td)
+        base = build_cases(render(args.model.resolve(), directory), args)
+        capacity = max(len(c["prompt_ids"]) + c["steps"] for c in base)
+        cases = [dict(c, name=f"{c['name']}.{i}", reset=True, draft_width=args.width)
+                 for i in range(args.repeat) for c in base]
+        if args.check:
+            cases.extend(dict(c, name=c["name"] + ".scalar", reset=False, draft_width=1)
+                         for c in base if c["steps"])
+        data = json.dumps(dict(bits=8, decode="nax", capacity=capacity, cache_tokens=capacity,
+                               cases=cases), separators=(",", ":")).encode()
+        path = args.emit or directory / "bench.json"
+        path.write_bytes(data)
+        print(f"Input SHA-256 {hashlib.sha256(data).hexdigest()}", file=sys.stderr)
+        if args.emit:
+            return
+        cmd = [args.bench, args.model, path] + ([args.draft] if args.draft else [])
+        expected, rates = {}, []
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as proc:
+            for c in cases:
+                line = proc.stdout.readline()
+                if not line:
+                    raise SystemExit(f"Missing measurement for {c['name']}")
+                print(line, end="", flush=True)
+                r = json.loads(line)
+                name = c["name"].split(".")[0]
+                values = (r["ids"], r["next"], r["logits_sha256"])
+                if (r["name"] != c["name"] or r["decode"] != "nax" or
+                        r["prompt"] != len(c["prompt_ids"]) or len(r["ids"]) != c["steps"] or
+                        (c["reset"] and r["reused"] != 0) or values != expected.setdefault(name, values)):
+                    raise SystemExit(f"Mismatch at {c['name']}")
+                if not c["reset"]:
+                    continue
+                end = next((i + 1 for i, token in enumerate(r["ids"]) if token in (200001, 200008)), None)
+                note = f"  first end token at {end}" if end and end < c["steps"] else ""
+                print(f"{c['name']:16} {r['prompt']:7} input  {r['prefill_ms']/1000:7.3f} s  "
+                      f"{r['decode_tps']:6.1f} tok/s  {r['steps']:4} steps{note}", file=sys.stderr)
+                if name in CODE:
+                    rates.append(r["decode_tps"])
+            if proc.stdout.read() or proc.wait() != 0:
+                raise SystemExit("Benchmark failed or returned an unexpected number of cases.")
+        if args.check:
+            print("Scalar replay matched all token IDs and full-logit hashes.", file=sys.stderr)
+        if rates:
+            print(f"Direct code median {statistics.median(rates):.1f} tok/s", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
