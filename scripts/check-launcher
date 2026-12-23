@@ -122,6 +122,19 @@ class Launcher(unittest.TestCase):
         (q4 / "chat_template.jinja").unlink()
         self.assertIn("chat_template.jinja", self.cli(*args, "--model", "glimmer-4bit", fails=True))
 
+    def test_glimmer_bench(self):
+        path = self.snapshot("glimmer")
+        draft = self.snapshot("glimmer-draft")
+        args = ("bench", "--offline", "--dry-run", "--model", "glimmer")
+        cmd = self.cli(*args, "--dflash", "--width", "8", "--seed", "0", "--steps", "64", "2", "8192")
+        self.assertIn("bench-glimmer", cmd)
+        self.assertIn("--run 2 8192 --steps 64 --seed 0 --width 8 --dflash-dir", cmd)
+        self.assertIn(str(draft), cmd)
+        self.assertIn(str(path), cmd)
+        self.assertNotIn("--dflash-dir", self.cli(*args))
+        self.assertIn("requires", self.cli(*args, "--width", "2", fails=True))
+        self.assertIn("--batch", self.cli(*args, "--batch", "2", fails=True))
+
     def test_glimmer_draft_fallback(self):
         def failed(*args):
             raise setup.SetupError("network unavailable")

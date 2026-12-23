@@ -208,7 +208,15 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
                                        'or for Bash\n'
                                        '  eval "$(%(prog)s bash)"')
     completion.add_argument("shell", choices=["zsh", "bash"])
-    bench = sub.add_parser("bench", help="measure Qwen4 prefill and decode")
+    bench = sub.add_parser("bench", help="measure Qwen4 or Glimmer prefill and decode")
+    bench.add_argument("--model", type=preset, metavar="NAME", help="qwen4 (default), glimmer or glimmer-4bit")
+    controls = bench.add_argument_group("Glimmer")
+    controls.add_argument("--steps", type=number(1, 1048575), metavar="N", help="fixed target decode steps (128)")
+    controls.add_argument("--seed", type=number(0, 2**64-1), metavar="N", help="use reproducible model sampling (default greedy)")
+    controls.add_argument("--width", type=number(1, 16), metavar="N", help="verification width with a draft (auto)")
+    draft = controls.add_mutually_exclusive_group()
+    draft.add_argument("--dflash", action="store_true", help="benchmark with the pinned assistant (default target only)")
+    draft.add_argument("--dflash-dir", type=Path, metavar="DIR", help="benchmark with a local Glimmer assistant")
     bench.add_argument("--repo", "--model-dir", dest="model_dir", type=Path, metavar="DIR")
     bench.add_argument("--dry-run", action="store_true")
     bench.add_argument("--offline", action="store_true")
@@ -216,7 +224,7 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g.add_argument("--batch", type=number(1, 128), metavar="N", help="stream count")
     g.add_argument("--prompt-file", type=Path, metavar="FILE", help="tokenize plain UTF-8 text")
     bench.add_argument("rows", nargs="*", type=number(1, 2**32-1), metavar="N", help="RUNS ROWS... (5 128 512 2048 8192)")
-    bench.set_defaults(model="qwen4", directory=None, dflash=False, dflash_dir=None, no_dflash=False,
+    bench.set_defaults(directory=None, no_dflash=False,
                        mtp=False, mtp_dir=None, no_mtp=False)
     return p, sub.choices
 
@@ -467,6 +475,10 @@ def choose(args):
             raise setup.SetupError(f"Model in '{path}' does not match {name or 'a supported MLX checkpoint'}.")
         name = name or family
         setup.local(name, path)
+    if args.command == "bench":
+        name = name or "qwen4"
+        if name not in ("qwen4", *setup.GLIMMER_TARGETS):
+            raise setup.SetupError("bench supports qwen4, glimmer and glimmer-4bit.")
     if not name:
         raise setup.SetupError("Choose --model qwen4, --model glimmer, --model glimmer-4bit, --model yev3, --model qwen35 or --model-dir DIR. "
                                f"Run '{PROGRAM} models' to see local files.")
@@ -556,7 +568,30 @@ def serve_flags(name, args):
     return flags
 
 
-def bench_args(args):
+def bench_args(name, args):
+    if name in setup.GLIMMER_TARGETS:
+        if args.batch:
+            raise setup.SetupError("--batch is only available for Qwen4 benchmarks.")
+        if args.width and args.width > 1 and not (args.dflash or args.dflash_dir):
+            raise setup.SetupError("--width above 1 requires --dflash or --dflash-dir.")
+        if args.prompt_file:
+            if len(args.rows) > 1 or not args.prompt_file.is_file():
+                raise setup.SetupError("--prompt-file expects an existing file and at most a run count.")
+            result = ["--run", str(args.rows[0] if args.rows else 3), "--prompt-file", str(args.prompt_file.absolute())]
+        else:
+            if len(args.rows) == 1:
+                raise setup.SetupError("bench needs a run count and token counts, e.g. peregrine bench --model glimmer 3 8192")
+            runs, *rows = args.rows or [3, 2048, 8192]
+            if runs > 65535 or max(rows) + (args.steps or 128) > 1048576:
+                raise setup.SetupError("Use up to 65535 runs and at most 1M tokens including --steps.")
+            result = ["--run", str(runs), *map(str, rows)]
+        for key in ("steps", "seed", "width"):
+            if getattr(args, key) is not None:
+                result.extend([flag(key), str(getattr(args, key))])
+        return result
+    if args.dflash or args.dflash_dir or args.width or args.steps or args.seed is not None:
+        raise setup.SetupError("--steps, --seed, --width and draft flags require a Glimmer benchmark.")
+
     if args.prompt_file:
         if len(args.rows) > 1 or not args.prompt_file.is_file():
             raise setup.SetupError("--prompt-file expects an existing file and at most a run count.")
@@ -578,7 +613,7 @@ def launch(args):
     glimmer = name in setup.GLIMMER_TARGETS
     automatic = not bench and (name == "qwen4" or glimmer) and not draft and not args.no_dflash
     draft_flag = "dflash" if draft == "glimmer-draft" else draft
-    flags = bench_args(args) if bench else serve_flags(name, args) if args.command == "serve" else []
+    flags = bench_args(name, args) if bench else serve_flags(name, args) if args.command == "serve" else []
     offline = args.offline or os.environ.get("HF_HUB_OFFLINE", "").upper() in {"1", "ON", "YES", "TRUE"}
     if not preparing and not bench and not args.dry_run:
         check_port(args.host, args.port)
@@ -649,7 +684,7 @@ def launch(args):
             os.environ["HF_HUB_CACHE"] = str(setup.hub())
         else:
             flags.append("--no-dflash")
-    cmd = (["zig", "build", "bench-qwen4", "-Doptimize=ReleaseFast", "--", str(directory)]
+    cmd = (["zig", "build", "bench-glimmer" if glimmer else "bench-qwen4", "-Doptimize=ReleaseFast", "--", str(directory)]
            if bench else [str(setup.APP), "serve", str(directory)]) + flags
     if args.dry_run:
         print("peregrine: dry-run command:", shlex.join(cmd))
