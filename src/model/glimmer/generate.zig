@@ -2,7 +2,6 @@
 //! unexamined or rejected proposal never advances the sampler or KV cursor.
 const std = @import("std");
 const gl = @import("model.zig");
-const gpu = @import("kernels.zig");
 const c = @import("config.zig");
 const proposal = @import("draft.zig");
 const Sampler = gl.sampling.Sampler;
@@ -121,7 +120,7 @@ pub fn batch(jobs: []const Step) !void {
     for (jobs, 0..) |job, i| {
         const seq = job.seq;
         if (seq.model != model or seq.active != null or seq.anchor == null or seq.anchor.? >= c.vocab or
-            job.wanted == 0 or job.wanted > gpu.verifyWidth(seq.state.pos.length, c.proposals) or
+            job.wanted == 0 or job.wanted > seq.model.verifyWidth(seq.state.pos.length, c.proposals) or
             (job.wanted > 1 and seq.draft == null)) return error.InvalidBlock;
         for (jobs[0..i]) |prev| if (prev.seq.state == seq.state) return error.InvalidBlock;
         requested[i] = job.wanted;
@@ -184,7 +183,7 @@ pub const Generation = struct {
 
     pub fn requestStep(self: *Generation, budget: usize) !Step {
         var n = if (self.width == 0) self.policy.width else self.width;
-        n = gpu.verifyWidth(self.state.pos.length, @min(n, budget, c.proposals, self.state.capacity - self.state.pos.length));
+        n = self.model.verifyWidth(self.state.pos.length, @min(n, budget, c.proposals, self.state.capacity - self.state.pos.length));
         if (n == 0) return error.ContextExceeded;
         if (self.draft == null or (self.width == 0 and (self.policy.pause != 0 or n < 3))) n = 1;
         return .{ .seq = self, .wanted = n };

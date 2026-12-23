@@ -31,6 +31,7 @@ const Socket = std.posix.fd_t;
 
 pub const Options = struct {
     bits: config.Bits,
+    decode: config.Decode = .auto,
     batch_limit: usize,
     webui: bool,
     max_total_tokens: usize,
@@ -205,11 +206,11 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
     const snapshot = "models--exa-quants--Muse-Glimmer-1.5-30B-assistant-MLX-8bit/snapshots/" ++ pin;
     const cached = if (options.no_dflash or options.dflash_dir != null) null else @import("hf_snapshot.zig").path(a, io, snapshot) catch null;
     defer if (cached) |p| a.free(p);
-    var cfg = gl.Config{ .capacity = options.max_total_tokens, .streams = options.batch_limit, .cache_tokens = options.prefix_cache_tokens, .draft_dir = options.dflash_dir orelse cached };
+    var cfg = gl.Config{ .decode = options.decode, .capacity = options.max_total_tokens, .streams = options.batch_limit, .cache_tokens = options.prefix_cache_tokens, .draft_dir = options.dflash_dir orelse cached };
     const model = gl.Model.open(a, io, repo, options.bits, cfg) catch |err| blk: {
         // A bad or oversized automatic draft must not prevent target-only use.
         // An explicit directory is a requirement and its error reaches the CLI.
-        if (cached == null) return err;
+        if (cached == null or err == error.RequiresM5Glimmer8Bit) return err;
         std.log.warn("Automatic Glimmer DFlash2 unavailable ({s}). Using ordinary decoding.", .{@errorName(err)});
         cfg.draft_dir = null;
         break :blk try gl.Model.open(a, io, repo, options.bits, cfg);
@@ -265,6 +266,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .seed_per_prompt = options.base_seed != null,
             .sample_thinking = true,
             .lookup = "GPU",
+            .glimmer_decode = @tagName(model.kernels.decode),
             .draft = if (model.draft != null) "DFlash2" else "off",
             .dflash_streams = if (model.draft != null) cfg.streams else 0,
             .keep_warm_seconds = if (idle != null) options.keep_warm_seconds else 0,

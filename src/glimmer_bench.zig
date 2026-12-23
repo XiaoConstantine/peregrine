@@ -3,7 +3,6 @@
 const std = @import("std");
 const gl = @import("model/glimmer/model.zig");
 const gen = @import("model/glimmer/generate.zig");
-const kernel = @import("model/glimmer/kernels.zig");
 const cfg = @import("model/glimmer/config.zig");
 const Repository = @import("model/safetensors.zig").Repository;
 const time = @import("runtime/time.zig");
@@ -26,6 +25,7 @@ const Case = struct {
     reject: bool = false,
 };
 const Suite = struct {
+    decode: cfg.Decode = .mlx,
     bits: ?u8 = null,
     capacity: usize,
     cache_tokens: usize = 0,
@@ -84,7 +84,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         calls = seq.stats.steps;
         rejected = seq.stats.drafted - seq.stats.accepted;
     } else while (at < case.steps) {
-        const rows = @min(case.steps - at, kernel.verifyWidth(state.pos.length, case.verify));
+        const rows = @min(case.steps - at, model.verifyWidth(state.pos.length, case.verify));
         var input: [cfg.proposals]u32 = undefined;
         input[0] = next;
         if (rows > 1) @memcpy(input[1..rows], case.greedy.?[at + 1 ..][0 .. rows - 1]);
@@ -112,6 +112,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     const ok_logits = if (case.logits_sha256) |expected| std.mem.eql(u8, &digest, expected) else true;
     try std.json.Stringify.value(.{
         .name = case.name,
+        .decode = @tagName(model.kernels.decode),
         .bits = @intFromEnum(model.bits),
         .prompt = case.prompt_ids.len,
         .steps = case.steps,
@@ -281,6 +282,7 @@ const Inputs = struct {
         var streams: usize = 1;
         var width: usize = 0;
         var sample: gl.sampling.Options = .{};
+        var decode: cfg.Decode = .auto;
         var prompts: std.ArrayList([]const u32) = .empty;
         var tok = try Tokenizer.loadGlimmer(std.heap.smp_allocator, io, args[1]);
         defer tok.deinit();
@@ -306,6 +308,8 @@ const Inputs = struct {
             } else if (std.mem.eql(u8, key, "--width")) {
                 width = try std.fmt.parseInt(u8, v, 10);
                 if (width > cfg.proposals) return error.Usage;
+            } else if (std.mem.eql(u8, key, "--glimmer-decode")) {
+                decode = std.meta.stringToEnum(cfg.Decode, v) orelse return error.Usage;
             } else if (std.mem.eql(u8, key, "--seed")) {
                 sample = .{ .temperature = 1, .top_p = 0.95, .top_k = 64, .seed = try std.fmt.parseInt(u64, v, 10) };
             } else if (std.mem.eql(u8, key, "--prompt-file")) {
@@ -335,7 +339,7 @@ const Inputs = struct {
             @memset(indices, idx);
             g.* = indices;
         }
-        return .{ .suite = .{ .cases = cases, .capacity = capacity, .batches = groups }, .draft = draft };
+        return .{ .suite = .{ .decode = decode, .cases = cases, .capacity = capacity, .batches = groups }, .draft = draft };
     }
 };
 
@@ -343,7 +347,7 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const inputs = Inputs.load(a, init.io, args) catch |e| {
-        std.debug.print("usage: glimmer-bench MODEL SUITE.json [DRAFT_DIR]\n       glimmer-bench MODEL --run RUNS ROWS... [--steps N] [--seed N] [--batch N] [--dflash-dir DIR] [--width N]\n", .{});
+        std.debug.print("usage: glimmer-bench MODEL SUITE.json [DRAFT_DIR]\n       glimmer-bench MODEL --run RUNS ROWS... [--steps N] [--seed N] [--batch N] [--glimmer-decode auto|mlx|nax] [--dflash-dir DIR] [--width N]\n", .{});
         return e;
     };
     const suite = inputs.suite;
@@ -357,7 +361,7 @@ pub fn main(init: std.process.Init) !void {
         if (group.len < 2 or group.len > cfg.max_streams) return error.InvalidTestCase;
         width = @max(width, group.len);
     }
-    const settings = gl.Config{ .draft_dir = inputs.draft, .capacity = suite.capacity, .cache_tokens = suite.cache_tokens, .streams = width };
+    const settings = gl.Config{ .decode = suite.decode, .draft_dir = inputs.draft, .capacity = suite.capacity, .cache_tokens = suite.cache_tokens, .streams = width };
     const model = try gl.Model.open(std.heap.smp_allocator, init.io, &repo, bits, settings);
     defer model.close();
     const streams = try a.alloc(gen.Stream, width);

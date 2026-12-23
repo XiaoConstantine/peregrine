@@ -26,6 +26,34 @@ pub const conv_dim = 4 * dim / 16;
 
 pub const Bits = enum(u8) { q4 = 4, q8 = 8 };
 
+/// MLX uses a scalar reduction for one row and a matrix reduction for
+/// full tiles on M5. Use one reduction for every target row in a reply,
+/// including the last prompt token, retries and the final short block.
+pub const Decode = enum {
+    auto,
+    mlx,
+    nax,
+
+    pub fn select(self: Decode, bits: Bits, native: bool) !Decode {
+        const supported = native and bits == .q8;
+        return switch (self) {
+            .auto => if (supported) .nax else .mlx,
+            .nax => if (supported) .nax else error.RequiresM5Glimmer8Bit,
+            .mlx => .mlx,
+        };
+    }
+};
+
+test "Glimmer fixed decode reductions require the matching GPU and quantization" {
+    const expect = std.testing.expectEqual;
+    try expect(.mlx, try Decode.auto.select(.q4, true));
+    try expect(.mlx, try Decode.auto.select(.q8, false));
+    try expect(.nax, try Decode.auto.select(.q8, true));
+    try expect(.mlx, try Decode.mlx.select(.q8, true));
+    try std.testing.expectError(error.RequiresM5Glimmer8Bit, Decode.nax.select(.q8, false));
+    try std.testing.expectError(error.RequiresM5Glimmer8Bit, Decode.nax.select(.q4, true));
+}
+
 pub fn local(layer: usize) bool {
     return layer % 4 != 3;
 }

@@ -212,7 +212,7 @@ kernel void glimmer_split_reduce(
     device const float4 *partial, device const float *sums, device const float *peaks,
     device bfloat4 *out, constant uint &blocks, uint3 g [[threadgroup_position_in_grid]],
     uint3 grid [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    uint base = (g.y * grid.x + g.x) * blocks;
+    uint base = ((g.z * grid.y + g.y) * grid.x + g.x) * blocks;
     float peak = -FLT_MAX;
     for (uint i = lane; i < blocks; i += 32) peak = max(peak, peaks[base + i]);
     peak = simd_max(peak);
@@ -223,5 +223,5 @@ kernel void glimmer_split_reduce(
     float4 acc = 0;
     for (uint i = 0; i < blocks; ++i)
         acc += fast::exp(peaks[base + i] - peak) * partial[(base + i) * 32 + lane];
-    out[(g.x * 32 + g.y) * 32 + lane] = bfloat4(acc * (sum == 0 ? 0 : 1 / sum));
+    out[((g.z * grid.x + g.x) * 32 + g.y) * 32 + lane] = bfloat4(acc * (sum == 0 ? 0 : 1 / sum));
 }

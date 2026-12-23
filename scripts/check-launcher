@@ -101,6 +101,8 @@ class Launcher(unittest.TestCase):
         q4 = self.snapshot("glimmer-4bit")
         args = ("serve", "--dry-run", "--offline")
         self.assertIn("--no-dflash", self.cli(*args, "--model", "glimmer"))
+        self.assertIn("--glimmer-decode mlx", self.cli(*args, "--model", "glimmer", "--glimmer-decode", "mlx"))
+        self.assertIn("does not apply", self.cli(*args, "--model", "qwen4", "--glimmer-decode", "mlx", fails=True))
         self.assertIn("--dflash", self.cli(*args, "--model", "glimmer", "--dflash", fails=True))
         draft = self.snapshot("glimmer-draft")
         for name, folder in (("glimmer", q8), ("glimmer-8bit", q8), (setup.REPOS["glimmer-4bit"], q4)):
@@ -131,6 +133,7 @@ class Launcher(unittest.TestCase):
         args = ("bench", "--offline", "--dry-run", "--model", "glimmer")
         cmd = self.cli(*args, "--dflash", "--width", "8", "--seed", "0", "--steps", "64", "2", "8192")
         self.assertIn("bench-glimmer", cmd)
+        self.assertIn("--glimmer-decode nax", self.cli(*args, "--glimmer-decode", "nax"))
         self.assertIn("--run 2 8192 --steps 64 --seed 0 --width 8 --dflash-dir", cmd)
         self.assertIn(str(draft), cmd)
         self.assertIn(str(path), cmd)

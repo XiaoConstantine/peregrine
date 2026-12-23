@@ -157,6 +157,8 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g.add_argument("--prefix-cache-tokens", type=number(1, 2**63-1, {"k": 1024, "m": 1048576}), metavar="N",
                    help="RAM cache (Glimmer and Qwen4 auto, 1 disables it, Qwen3.5 24K)")
     g = serve.add_argument_group("Glimmer")
+    g.add_argument("--glimmer-decode", choices=("auto", "mlx", "nax"),
+                    help="auto uses fixed NAX tiles for 8-bit Glimmer on M5. mlx follows single-row MLX.")
     g.add_argument("--glimmer-max-batch", type=number(1, 8), metavar="N",
                    help="concurrent streams with independent KV (1 to 8, default 1)")
     g = serve.add_argument_group("Glimmer, Qwen4 and yev3")
@@ -214,6 +216,8 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     bench = sub.add_parser("bench", help="measure Qwen4 or Glimmer prefill and decode")
     bench.add_argument("--model", type=preset, metavar="NAME", help="qwen4 (default), glimmer or glimmer-4bit")
     controls = bench.add_argument_group("Glimmer")
+    controls.add_argument("--glimmer-decode", choices=("auto", "mlx", "nax"),
+                    help="auto uses fixed NAX tiles for 8-bit Glimmer on M5. mlx follows single-row MLX.")
     controls.add_argument("--steps", type=number(1, 1048575), metavar="N", help="fixed target decode steps (128)")
     controls.add_argument("--seed", type=number(0, 2**64-1), metavar="N", help="use reproducible model sampling (default greedy)")
     controls.add_argument("--width", type=number(1, 16), metavar="N", help="verification width with a draft (auto)")
@@ -360,6 +364,8 @@ def status(args):
     print(f"  Metal     {s['metal_bytes_at_start']/2**30:.2f} GiB at startup   {s['lookup']} lookup")
     n = s.get("dflash_streams")
     detail = f"   Up to {n} stream{'s' if n > 1 else ''}   Disable with --no-dflash" if n else ""
+    if s.get("glimmer_decode") in ("mlx", "nax"):
+        print(f"  Decode    {s['glimmer_decode']}")
     print(f"  Draft     {s['draft']}{detail}")
     if s.get("max_thinking_tokens"):
         print(f"  Thinking  Up to {s['max_thinking_tokens']:,} tokens, subject to the output limit")
@@ -519,13 +525,13 @@ def serve_flags(name, args):
     agent = q35 if args.agent is None else args.agent
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
-    batching = ("glimmer_max_batch", "qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
+    batching = ("glimmer_max_batch", "glimmer_decode", "qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
                 "max_thinking_tokens", "thinking_transition", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
                "prewarm_request_file", "prefix_state_file", "no_prefix_state")
     invalid = batching if q35 else prewarm
     if not q35 and name not in setup.GLIMMER_TARGETS:
-        invalid += ("glimmer_max_batch",)
+        invalid += ("glimmer_max_batch", "glimmer_decode")
     if name in setup.GLIMMER_TARGETS:
         invalid += ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "thinking_transition",
                     "tool_loop_threshold", "loop_log")
@@ -590,10 +596,12 @@ def bench_args(name, args):
             if runs > 65535 or max(rows) + (args.steps or 128) > 1048576:
                 raise setup.SetupError("Use up to 65535 runs and at most 1M tokens including --steps.")
             result = ["--run", str(runs), *map(str, rows)]
-        for key in ("steps", "seed", "width", "batch"):
+        for key in ("steps", "seed", "width", "batch", "glimmer_decode"):
             if getattr(args, key) is not None:
                 result.extend([flag(key), str(getattr(args, key))])
         return result
+    if args.glimmer_decode:
+        raise setup.SetupError("--glimmer-decode requires a Glimmer benchmark.")
     if args.dflash or args.dflash_dir or args.width or args.steps or args.seed is not None:
         raise setup.SetupError("--steps, --seed, --width and draft flags require a Glimmer benchmark.")
 

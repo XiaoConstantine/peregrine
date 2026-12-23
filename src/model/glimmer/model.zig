@@ -18,6 +18,7 @@ const W = m.Workspace;
 const S = []const u8;
 
 pub const Config = struct {
+    decode: c.Decode = .auto,
     capacity: usize,
     cache_tokens: usize,
     streams: usize = 1,
@@ -99,6 +100,7 @@ pub const Model = struct {
         errdefer self.lib.destroy();
         self.kernels = try gpu.Kernels.init(a, &self.device, self.lib, bits, assistant != null);
         errdefer self.kernels.deinit();
+        self.kernels.decode = try cfg.decode.select(bits, self.kernels.native);
         self.pool = try a.create(m.ScratchPool);
         errdefer a.destroy(self.pool);
         self.pool.* = .{};
@@ -193,8 +195,13 @@ pub const Model = struct {
 
     /// Verification is a transaction. The caller advances through the
     /// longest accepted prefix only, and leaves the excess rows invisible.
+    pub fn verifyWidth(self: *const Model, pos: usize, wanted: usize) usize {
+        if (self.kernels.decode == .nax) return gpu.matrixWidth(pos, wanted);
+        return gpu.verifyWidth(pos, wanted);
+    }
+
     pub fn verify(self: *Model, s: *State, ids: []const u32) !Position {
-        if (ids.len == 0 or ids.len > gpu.verifyWidth(s.pos.length, c.proposals)) return error.InvalidBlock;
+        if (ids.len == 0 or ids.len > self.verifyWidth(s.pos.length, c.proposals)) return error.InvalidBlock;
         for (ids) |id| if (id >= c.vocab) return error.InvalidToken;
         var ws = try self.begin();
         const pos = blk: {
@@ -230,8 +237,8 @@ pub const Model = struct {
         piece: Piece,
         start: usize,
         absolute: B,
-        full: gpu.Vector = undefined,
-        local: gpu.Vector = undefined,
+        full: gpu.Attention = undefined,
+        local: gpu.Attention = undefined,
     };
 
     pub fn forward(self: *Model, ws: *W, s: *State, pos: Position, ids: B, rows: usize, path: gpu.Path) !void {
@@ -254,9 +261,9 @@ pub const Model = struct {
             const pos = piece.pos;
             seg.* = .{ .piece = piece, .start = rows, .absolute = try gpu.val(ws, pos.length) };
             if (vector) {
-                seg.full = try gpu.Vector.init(ws, path, rows, piece.rows, blocks, pos.length, null);
-                seg.local = try gpu.Vector.init(ws, path, rows, piece.rows, blocks, @min(pos.length, c.window - 1), pos.rotation);
-                blocks += piece.rows * @max(seg.full.blocks, seg.local.blocks);
+                seg.full = try gpu.Attention.init(k, ws, path, rows, piece.rows, blocks, pos.length, null);
+                seg.local = try gpu.Attention.init(k, ws, path, rows, piece.rows, blocks, @min(pos.length, c.window - 1), pos.rotation);
+                blocks += piece.rows * @max(seg.full.vectorBlocks(), seg.local.vectorBlocks());
             }
             rows += piece.rows;
         }
@@ -300,7 +307,8 @@ pub const Model = struct {
                 const previous = if (local) @min(pos.length, c.window - 1) else pos.length;
                 const read = seg.piece.s.kv(i).skip(if (local) pos.cursor - previous else 0, c.kv);
                 if (vector) {
-                    try k.vectorAttention(ws, q, read, attn, if (local) seg.local else seg.full, partials, stats);
+                    const plan = if (local) &seg.local else &seg.full;
+                    try plan.encode(k, ws, q, read, attn, partials, stats);
                 } else {
                     try k.multiAttention(ws, q, read, attn, rows, previous, if (local) .sliding else .full);
                 }

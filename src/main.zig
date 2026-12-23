@@ -1,4 +1,4 @@
-//! Serve Qwen3.5 and Qwen4 checkpoints.
+//! Serve Qwen3.5, Qwen4 and Muse Glimmer checkpoints.
 
 const std = @import("std");
 const Io = std.Io;
@@ -108,6 +108,9 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             overrides.prefill_chunk_group_size = out.options.prefill_chunk_group_size;
         } else if (std.mem.eql(u8, argv[i], "--max-active-connections")) {
             out.options.max_active_connections = try nextInt(usize, argv, &i, problem);
+        } else if (cli.eq(argv[i], "--glimmer-decode")) {
+            const raw = try nextArg(argv, &i, problem);
+            out.options.glimmer_decode = std.meta.stringToEnum(@TypeOf(out.options.glimmer_decode.?), raw) orelse return problem.fail("--glimmer-decode expects auto, mlx or nax");
         } else if (cli.eq(argv[i], "--glimmer-max-batch")) {
             out.options.glimmer_max_batch = try nextInt(usize, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--qwen4-max-batch")) {
@@ -322,6 +325,9 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expect((try parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--no-dflash" })).options.no_dflash);
     try std.testing.expectError(error.Usage, parseServe(&(draft ++ .{ "/tmp/draft", "--no-dflash" })));
     try std.testing.expectError(error.Usage, parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--no-dflash", "--dflash-dir", "/tmp/draft" }));
+    const decode = [_][]const u8{ "peregrine", "serve", "/tmp/glimmer", "--glimmer-decode" };
+    try std.testing.expect((try parseServe(&(decode ++ .{"mlx"}))).options.glimmer_decode == .mlx);
+    try std.testing.expectError(error.Usage, parseServe(&(decode ++ .{"fastest"})));
     const glimmer_batch = [_][]const u8{ "peregrine", "serve", "/tmp/glimmer", "--glimmer-max-batch" };
     try std.testing.expectEqual(@as(usize, 8), (try parseServe(&(glimmer_batch ++ .{"8"}))).options.glimmer_max_batch);
     const batch = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--qwen4-max-batch" };
@@ -388,6 +394,7 @@ fn directory(io: Io, arena: std.mem.Allocator, label: []const u8, path: []const 
 
 fn serveError(sv: ServeArgs, err: anyerror) noreturn {
     switch (err) {
+        error.RequiresM5Glimmer8Bit => fail("--glimmer-decode nax needs the 8-bit Glimmer checkpoint and M5 matrix support. Use --glimmer-decode auto.", .{}),
         error.AddressInUse => fail("port {d} is in use. Stop the other server or choose another --port.", .{sv.port}),
         error.AddressUnavailable => fail("cannot bind to {s}. Try --host 127.0.0.1.", .{sv.host}),
         error.MalformedIndex, error.NoShardsFound, error.MalformedHeader, error.TruncatedHeader => fail("incomplete or invalid weights in '{s}'. Check the safetensors index and all shards ({s}).", .{ sv.model_dir, @errorName(err) }),

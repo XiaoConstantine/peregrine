@@ -56,6 +56,7 @@ pub const Options = struct {
     /// Null fits up to eight streams to memory. CPU lookup stays serial.
     qwen4_max_batch: ?usize = null,
     glimmer_max_batch: ?usize = null,
+    glimmer_decode: ?@import("model/glimmer/config.zig").Decode = null,
     max_thinking_tokens: ?u32 = null,
     thinking_transition: []const u8 = "",
     sample_thinking: bool = false,
@@ -229,6 +230,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
             return error.IncompatibleMtp;
         };
     }
+    if (!glimmer and options.glimmer_decode != null) {
+        log.err("--glimmer-decode requires Glimmer", .{});
+        return error.InvalidServerOptions;
+    }
     if (!glimmer and options.glimmer_max_batch != null) {
         log.err("--glimmer-max-batch requires Glimmer", .{});
         return error.InvalidServerOptions;
@@ -270,6 +275,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     if (glimmer) return @import("server/glimmer.zig").run(gpa, io, model_dir, &repo, &listener, .{
         .bits = if (kind == .glimmer_q4) .q4 else .q8,
         .batch_limit = options.glimmer_max_batch orelse 1,
+        .decode = options.glimmer_decode orelse .auto,
         .webui = options.webui,
         .max_total_tokens = max_total,
         .default_new_tokens = caps.default_new,

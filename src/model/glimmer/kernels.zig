@@ -50,6 +50,7 @@ const Plain = enum {
 };
 
 pub const Kernels = struct {
+    decode: c.Decode = .mlx,
     native: bool,
     all: std.ArrayList(P) = .empty,
     a: std.mem.Allocator,
@@ -177,7 +178,10 @@ pub const Kernels = struct {
         std.debug.assert(rows > 0 and rows <= c.chunk and k % 512 == 0 and n % 64 == 0);
         std.debug.assert(x.length >= 2 * k * (start + rows) and out.length >= 2 * n * rows);
         const mm = &self.mm[@intFromBool(l.bits == .q8)].?;
-        const r = route(self.native, path, rows, n, k, l.bits);
+        const r: Route = if (path == .verify and self.decode == .nax)
+            .mma
+        else
+            route(self.native, path, rows, n, k, l.bits);
         var buffers = [_]B{ l.weight, l.scales, l.biases, x, out, try val(ws, k), try val(ws, n), try val(ws, rows), undefined, undefined };
         const io = buffers[0..8];
         switch (r) {
@@ -249,14 +253,8 @@ pub const Kernels = struct {
             const groups = div(rows * (c.nq / c.nk), if (self.native) 16 else 32);
             const nk = div(keys, 32);
             const span = div(nk, @max(1, self.split_groups / (c.nk * groups)));
-            const blocks = div(nk, span);
-            const count = c.nq * rows * blocks;
-            const partials = try ws.scratch(count * c.h * 4);
-            const sums = try ws.scratch(count * 4);
-            const peaks = try ws.scratch(count * 4);
-            try dispatch(ws, self.split_attention, &.{ q, kv.keys, kv.values, partials, sums, peaks, try ws.valueBuf(AttnParams, params), try val(ws, span) }, &.{ 0, kv.k, kv.v }, .{ blocks * groups, c.nk, 1 }, .{ 32, if (self.native) 1 else 8, 1 });
-            ws.barrier();
-            return dispatch(ws, self.get(.split_reduce), &.{ partials, sums, peaks, out, try val(ws, blocks) }, &.{}, .{ rows, c.nq, 1 }, .{ 32, 1, 1 });
+            const tile = try Tile.init(ws, params, groups, span, 0);
+            return tile.encode(self, ws, q, kv, out);
         }
         const p = self.attn[@intFromEnum(kind)][alignment];
         try dispatch(ws, p, &.{ q, kv.keys, kv.values, out, try ws.valueBuf(AttnParams, params) }, &.{ 0, kv.k, kv.v }, .{ div(rows, bq), c.nq, 1 }, .{ 32, 4, 1 });
@@ -319,6 +317,133 @@ pub const Kernels = struct {
         }, count * span / 16);
     }
 };
+
+/// Share the same causal split as MLX's four-query global attention and
+/// eight-query sliding attention. Keep the split a function of the key
+/// position alone. The dispatch grid may pack a different number of real
+/// queries, without padding the sequence or letting the verifier see future KV.
+const Tile = struct {
+    const keys_per_block = 32;
+    queries: usize,
+    batches: usize,
+    groups: usize,
+    blocks: usize,
+    offset: usize,
+    params: B,
+    span_arg: B,
+    blocks_arg: B,
+    partials: B,
+    sums: B,
+    peaks: B,
+
+    fn init(ws: *W, params: AttnParams, groups: usize, span: usize, start: usize) !Tile {
+        const queries: usize = @intCast(params.ql);
+        const batches: usize = @intCast(params.b);
+        const blocks = div(@intCast(params.nk), span);
+        const count = c.nq * queries * batches * blocks;
+        return .{
+            .queries = queries,
+            .batches = batches,
+            .groups = groups,
+            .blocks = blocks,
+            .offset = start * c.q * 2,
+            .params = try ws.valueBuf(AttnParams, params),
+            .span_arg = try val(ws, span),
+            .blocks_arg = try val(ws, blocks),
+            .partials = try ws.scratch(count * c.h * 4),
+            .sums = try ws.scratch(count * 4),
+            .peaks = try ws.scratch(count * 4),
+        };
+    }
+
+    fn encode(t: Tile, k: *const Kernels, ws: *W, q: B, kv: KV, out: B) !void {
+        try dispatch(ws, k.split_attention, &.{ q, kv.keys, kv.values, t.partials, t.sums, t.peaks, t.params, t.span_arg }, &.{ t.offset, kv.k, kv.v }, .{ t.blocks * t.groups, c.nk, t.batches }, .{ 32, if (k.native) 1 else 8, 1 });
+        ws.barrier();
+        return dispatch(ws, k.get(.split_reduce), &.{ t.partials, t.sums, t.peaks, out, t.blocks_arg }, &.{ 0, 0, 0, t.offset }, .{ t.queries, c.nq, t.batches }, .{ 32, 1, 1 });
+    }
+
+    fn decode(ws: *W, start: usize, rows: usize, prev: usize, local: bool) !Tile {
+        // After the local window fills, consecutive queries each start
+        // one key later. Treat them as single-query batches with overlapping
+        // 2048-row spans. No physical ring rearrangement or mask is needed.
+        const rolling = local and prev == c.window - 1;
+        const queries = if (rolling) 1 else rows;
+        const keys = prev + queries;
+        const nk = div(keys, keys_per_block);
+        const params = AttnParams{
+            .b = @intCast(if (rolling) rows else 1),
+            .ql = @intCast(queries),
+            .kl = @intCast(keys),
+            .gqa_factor = c.nq / c.nk,
+            .nq = 1,
+            .nk = @intCast(nk),
+            .nq_aligned = @intFromBool(queries == 16),
+            .nk_aligned = @intCast(keys / keys_per_block),
+            .ql_rem = @intCast(queries % 16),
+            .kl_rem = @intCast(keys % keys_per_block),
+            .ql_off = @intCast(prev),
+            .q_strides = .{ c.q, c.h, c.q },
+            .o_strides = .{ c.q, c.h, c.q },
+            .k_strides = .{ c.kv, c.h, c.kv },
+            .v_strides = .{ c.kv, c.h, c.kv },
+        };
+        const span = div(nk, if (local) local_blocks else global_blocks);
+        return init(ws, params, queries, span, start);
+    }
+
+    const global_blocks = 40;
+    const local_blocks = 20;
+};
+
+pub const Attention = union(enum) {
+    tiled: Tile,
+    single: Vector,
+
+    pub fn init(k: *const Kernels, ws: *W, path: Path, start: usize, rows: usize, first_block: usize, prev: usize, rotation: ?usize) !Attention {
+        if (k.decode == .nax and path == .verify and prev + 1 >= 128) {
+            return .{ .tiled = try Tile.decode(ws, start, rows, prev, rotation != null) };
+        }
+        return .{ .single = try Vector.init(ws, path, start, rows, first_block, prev, rotation) };
+    }
+
+    pub fn vectorBlocks(self: Attention) usize {
+        return switch (self) {
+            .single => |v| v.blocks,
+            .tiled => 0,
+        };
+    }
+
+    pub fn encode(self: *const Attention, k: *const Kernels, ws: *W, q: B, kv: KV, out: B, partials: B, stats: B) !void {
+        switch (self.*) {
+            .single => |v| try k.vectorAttention(ws, q, kv, out, v, partials, stats),
+            .tiled => |t| try t.encode(k, ws, q, kv, out),
+        }
+    }
+};
+
+/// Split spans must be the same as if each position were evaluated
+/// separately. Clip a proposal at each span change or window transition.
+pub fn matrixWidth(pos: usize, wanted: usize) usize {
+    if (pos + 1 < 128) return @min(wanted, 127 - pos);
+    const global_step = Tile.keys_per_block * Tile.global_blocks;
+    const local_step = Tile.keys_per_block * Tile.local_blocks;
+    var room = @min(wanted, global_step - pos % global_step);
+    if (pos + 1 < c.window) room = @min(room, local_step - pos % local_step, c.window - 1 - pos);
+    return room;
+}
+
+test "Glimmer matrix verification never changes the split of an accepted prefix" {
+    for (0..c.context) |pos| {
+        const count = matrixWidth(pos, c.proposals);
+        try std.testing.expect(count >= 1 and count <= c.proposals);
+        const first = pos + 1;
+        const last = pos + count;
+        try std.testing.expectEqual(first < 128, last < 128);
+        try std.testing.expectEqual(first < c.window, last < c.window);
+        try std.testing.expectEqual(div(div(first, 32), 40), div(div(last, 32), 40));
+        try std.testing.expectEqual(div(div(@min(first, c.window), 32), 20), div(div(@min(last, c.window), 32), 20));
+    }
+}
 
 pub const KV = struct {
     keys: B,

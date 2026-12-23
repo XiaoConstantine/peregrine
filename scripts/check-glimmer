@@ -29,7 +29,7 @@ def cases_for(ref, draft):
             cases.append(dict(name=f"draft-{n}", reset=False, **expected))
         # Force all rows through the verifier even if the real draft seldom
         # guesses them. Exercise both a fully accepted and a discarded suffix.
-        if n in (0, 17, 2048, 2051, 8192) or n == ref["cases"][-1]["rows"]:
+        if n in (0, 17, 119, 634, 1275, 2048, 2051, 8192) or n == ref["cases"][-1]["rows"]:
             for width in (4, 8, 16):
                 for reject in (False, True):
                     name = "rollback" if reject else "accept"
@@ -69,7 +69,7 @@ def run(args):
             raise SystemExit("Batch comparison needs at least one nonempty decode.")
         order = [cold[0], cold[-1]] if not seed else [seed[-1], cold[0], seed[1], cold[-1], seed[0]]
         batches = [[order[i % len(order)] for i in range(n)] for n in (2, 4, 8) if n <= args.batch]
-    suite = dict(bits=ref["bits"], capacity=capacity, cache_tokens=capacity, cases=cases, batches=batches)
+    suite = dict(bits=ref["bits"], decode=ref.get("decode","mlx"), capacity=capacity, cache_tokens=capacity, cases=cases, batches=batches)
     with tempfile.TemporaryDirectory() as tmp:
         fixture = Path(tmp) / "check.json"
         fixture.write_text(json.dumps(suite, separators=(",", ":")))
@@ -87,6 +87,8 @@ def run(args):
     baseline = {}
     for c, r in zip(cases, reports):
         name = c["name"]
+        if r.get("decode") != suite["decode"]:
+            raise SystemExit(f"Wrong Glimmer decoder for {name}")
         if r["name"] != name:
             raise SystemExit(f"Missing result for {name}")
         if "greedy" in c and (r["ids_ok"] is not True or r["logits_ok"] is not True):

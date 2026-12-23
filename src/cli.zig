@@ -43,6 +43,7 @@ pub const serve =
     \\  --prefix-cache-tokens N       Reuse prompt prefixes (Glimmer/Qwen4 auto, Qwen3.5 8K)
     \\
     \\Glimmer
+    \\  --glimmer-decode MODE         auto (M5 8-bit uses nax), mlx (single-row reference), nax
     \\  --glimmer-max-batch N         Concurrent streams with independent KV (1 to 8, default 1)
     \\
     \\Glimmer, Qwen4 and yev3

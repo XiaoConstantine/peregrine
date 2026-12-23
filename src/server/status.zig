@@ -20,6 +20,7 @@ pub const Settings = struct {
     batch_limit: usize,
     max_active_connections: usize,
     lookup: []const u8,
+    glimmer_decode: ?[]const u8 = null,
     max_thinking_tokens: ?u32 = null,
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
@@ -95,6 +96,7 @@ pub fn start(server: *net.Server, s: Settings) !Status {
         \\  Metal     {d:.2} GiB at startup   {s} lookup
         \\
     , .{ s.name, s.model, s.max_total_tokens, s.max_new_tokens, s.batch_limit, @as(f64, @floatFromInt(s.metal_bytes_at_start)) / (1 << 30), s.lookup });
+    if (s.glimmer_decode) |mode| std.debug.print("  Decode    {s}   Change with --glimmer-decode\n", .{mode});
     if (s.dflash_streams != 0) {
         std.debug.print("  Draft     {s}   Up to {d} stream{s}   Disable with --no-dflash\n", .{ s.draft, s.dflash_streams, if (s.dflash_streams == 1) "" else "s" });
     } else std.debug.print("  Draft     {s}\n", .{s.draft});
