@@ -1146,11 +1146,20 @@ template <
   const int n_rows = gqa * qL;
   const int row_groups = (n_rows + kU - 1) / kU;
 
-  const int split = tid.x / row_groups;
+  // Two adjacent queries visit almost the same keys and values. Run
+  // the same split of the pair side by side, keeping the original split
+  // and reduction order within each row. Leave an odd final row alone.
+  int x = tid.x;
+  int batch = tid.z;
+  if ((tid.z | 1u) < tpg.z) {
+    const uint index = tid.x + (tid.z & 1u) * tpg.x;
+    batch = int((tid.z & ~1u) | (index & 1u));
+    x = int(index >> 1);
+  }
+  const int split = x / row_groups;
   const int blocks = tpg.x / row_groups;
-  const int tm = kU * (tid.x % row_groups);
+  const int tm = kU * (x % row_groups);
   const int kv_head = tid.y;
-  const int batch = tid.z;
   // With Q length one, the batch number is the physical proposal
   // index. A zero batch stride shares the unrotated prefix. Otherwise
   // the rolling local window starts one key later for each depth.
@@ -1322,6 +1331,27 @@ template <
       }
     }
 
+    // Issue value loads while the independent softmax is still ahead.
+    NAXTile<T, 1, 2> values[TDh / 2][TK];
+    STEEL_PRAGMA_UNROLL
+    for (short id = 0; id < TDh; id += 2) {
+      STEEL_PRAGMA_UNROLL
+      for (short ik = 0; ik < TK; ik++) {
+        thread auto& Vtile = values[id / 2][ik];
+        const int V_load_off = ik * kU * int(params->V_strides[2]) + id * kU;
+
+        if (Tree && delta && kb == last/BK) {
+          glimmer_load_leaf<T,1,2>(Vtile, V + V_load_off,
+              int(params->V_strides[2]), last - kb * BK - ik * kU, delta);
+        } else if (!align_K && is_last_k) {
+          Vtile.load_rows(
+              V + V_load_off, int(params->V_strides[2]), lim_rows_k - ik * kU);
+        } else {
+          Vtile.load(V + V_load_off, int(params->V_strides[2]));
+        }
+      }
+    }
+
     metal::vec<AccumType, kRowsPT> new_max;
     metal::vec<AccumType, kRowsPT> factor;
     STEEL_PRAGMA_UNROLL
@@ -1353,20 +1383,7 @@ template <
     for (short id = 0; id < TDh; id += 2) {
       STEEL_PRAGMA_UNROLL
       for (short ik = 0; ik < TK; ik++) {
-        NAXTile<T, 1, 2> Vtile;
-
-        const int V_load_off = ik * kU * int(params->V_strides[2]) + id * kU;
-
-        if (Tree && delta && kb == last/BK) {
-          glimmer_load_leaf<T,1,2>(Vtile, V + V_load_off,
-              int(params->V_strides[2]), last - kb * BK - ik * kU, delta);
-        } else if (!align_K && is_last_k) {
-          Vtile.load_rows(
-              V + V_load_off, int(params->V_strides[2]), lim_rows_k - ik * kU);
-        } else {
-          Vtile.load(V + V_load_off, int(params->V_strides[2]));
-        }
-
+        thread auto& Vtile = values[id / 2][ik];
         otile_t::NAXFrag_t::mma(
             Otile.frag_at(0, id),
             Otile.frag_at(0, id + 1),
