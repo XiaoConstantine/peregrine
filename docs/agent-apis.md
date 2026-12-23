@@ -1,8 +1,8 @@
 # Agent APIs
 
-Qwen4, yev3 and Qwen3.5 serve Chat Completions, OpenAI Responses and
-Anthropic Messages. They share a tokenizer, generation queue, prefix cache
-and [dashboard](cli.md#dashboard). Peregrine runs the model. The client
+[Muse Glimmer](glimmer.md), Qwen4, yev3 and Qwen3.5 serve Chat Completions, OpenAI Responses and
+Anthropic Messages. On a given server the three APIs share a tokenizer,
+generation queue, prefix cache and [dashboard](cli.md#dashboard). Peregrine runs the model. The client
 runs any tools and keeps the conversation history.
 
 ## Connect mu
@@ -12,6 +12,15 @@ Start Peregrine and wait for **Ready**.
 ```sh
 ./peregrine serve --model qwen4
 ```
+
+For [8-bit Glimmer](glimmer.md), use
+`./peregrine serve --model glimmer --max-thinking-tokens 2K`.
+With the default 4,096-token output cap, this leaves about half the turn
+for [an answer or tool call](glimmer.md#live-responses-api).
+Set the model `id` below to `muse-glimmer-1.5-30b-8bit` and `name` to `Glimmer`.
+Add `"reasoning": true` to the model entry, then start mu with
+`mu -provider peregrine -model muse-glimmer-1.5-30b-8bit -continuity=true -thinking high`.
+Keep thinking enabled for tools. Glimmer samples by default.
 
 When mu omits the output limit, Peregrine allows up to `--max-new-tokens`
 (4,096 by default) or the remaining context, whichever is smaller.
@@ -81,8 +90,9 @@ curl -sS http://127.0.0.1:8080/v1/messages \
   -d '{"model":"qwen4-35b-a3b-4bit","max_tokens":64,"messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Set `"stream":true` for server-sent events. All three APIs use greedy
-decoding by default.
+Set `"stream":true` for server-sent events. All three APIs use the same
+[decoding defaults](#sampling) for a given model. Glimmer samples by default.
+Qwen4, yev3 and Qwen3.5 start in greedy mode.
 
 | POST | Request and result |
 | --- | --- |
@@ -115,13 +125,13 @@ both fields as sensitive. Send the item back unchanged. Peregrine reads
 ## Prior reasoning
 
 In a tool loop, Qwen4 normally sees earlier reasoning since the latest user
-message. It can copy those thoughts and repeat a tool call. With Qwen4 or
-yev3, try `--drop-reasoning-history` on the server or send
+message. Glimmer includes all the prior thoughts you send. To omit them
+on Glimmer, Qwen4 or yev3, use `--drop-reasoning-history` on the server or send
 `"drop_reasoning_history": true` on one request. This keeps current thinking,
 visible answers, tool calls and tool results. Any plans recorded only in
 earlier thoughts will be missing. Keep important state in messages or tools.
 
-Responses omits prior reasoning items from the rendered prompt. Chat
+With this option, Responses omits prior reasoning items from the rendered prompt. Chat
 Completions omits the assistant's `reasoning_content` and `reasoning` fields
 even with `preserve_thinking` enabled. Literal text is unchanged. Messages
 already accepts only text and tool blocks. Counts use the same rendering
@@ -177,6 +187,10 @@ should limit retries and check side effects before executing any action again.
 
 ## Sampling
 
+Glimmer samples at temperature 1, top-k 64 and top-p 0.95 unless you override
+the request settings. Use `"temperature": 0` for greedy decoding or specify
+`seed` to replay a sample. See [Glimmer decoding modes](glimmer.md#exactness).
+
 On Qwen4 and yev3, add `"do_sample": true` to any generation request to use
 the checkpoint preset. It sets temperature to 1, top-k to 20 and top-p to
 0.95. The server option `--sample-thinking` selects this preset only when
@@ -227,13 +241,15 @@ The dashboard's request details show **Sampled** for random draws.
 
 ## Thinking limit
 
-For Qwen4 and yev3, `--max-thinking-tokens 12K` caps a thought at 12,288
+For Glimmer, Qwen4 and yev3, `--max-thinking-tokens 12K` caps reasoning at 12,288
 tokens even if the output cap is higher. Override it for a single request
 with `"max_thinking_tokens": 8192`. Use an integer from 1 to 1,048,576.
 Omitting it or sending `null` inherits the server setting. This option
 does not turn thinking on or change the total output limit. It affects
-thinking-enabled Chat Completions and Responses. Messages accepts the
-parameter but currently runs with thinking disabled.
+thinking-enabled Chat Completions and Responses. On Glimmer, it also
+applies to Messages. Use `"thinking":{"type":"disabled"}` for a direct
+Glimmer Messages reply without tools. Qwen4 and yev3 run Messages with
+thinking disabled.
 
 Peregrine first clamps output to the remaining context. At 1,024 tokens or
 more, it reserves one eighth of that space, up to 2,048 tokens, for the
@@ -249,9 +265,14 @@ keeping the standard one.
 | 16,384 | 14,336 | 12,288 | 12,288 |
 | 32,768 | 30,720 | 28,672 | 12,288 |
 
-The last three columns show when Peregrine closes a thought. With tools
-and a 16,384-token output limit, the automatic setting
-leaves 4,095 tokens for a reply after the one-token `</think>` marker.
+The last three columns show when Peregrine closes a thought. Glimmer
+starts a new assistant block at that point. With tools enabled it can still
+choose a tool. Without tools it goes straight to the user. The block markers
+count against the output limit. The `peregrine_loop.closed_thinking` field
+records the intervention.
+
+On Qwen4 and yev3, with tools and a 16,384-token output limit, the automatic
+setting leaves 4,095 tokens for a reply after the one-token `</think>` marker.
 Closing waits for a complete character and any pending client stop sequence.
 It can interrupt legitimate long reasoning. It never splits a tool call.
 

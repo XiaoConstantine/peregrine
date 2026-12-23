@@ -1,13 +1,14 @@
 # <img src="src/server/chat/falcon.svg" alt="" width="48" height="48" align="absmiddle"> Peregrine
 
-Run Qwen locally on Apple Silicon with Zig and Metal. Chat in your browser,
+Run Qwen or [Muse Glimmer](docs/glimmer.md) locally on Apple Silicon with Zig and Metal. Chat in your browser,
 connect [mu](docs/agent-apis.md#connect-mu) or [Pi](docs/cli.md#connect-pi),
 or use [OpenAI Responses or Anthropic Messages](docs/agent-apis.md).
 
 ## Quick start
 
 You need an Apple Silicon Mac with full Xcode and Python 3.9 or later.
-Check [Qwen4 GPU support](docs/qwen4-serving.md#m5-ultra-kernels) before downloading.
+Check [Qwen4 GPU support](docs/qwen4-serving.md#m5-ultra-kernels) or
+[Glimmer memory requirements](docs/glimmer.md#context-and-memory) before downloading.
 
 ```sh
 git clone https://github.com/XiaoConstantine/peregrine.git
@@ -24,12 +25,15 @@ terminal to stop.
 | Model | Launch command | First run |
 | --- | --- | --- |
 | [Qwen4-35B-A3B](docs/qwen4-serving.md) | `./peregrine serve --model qwen4` | 31 GB + 790 MB for DFlash2 on M5 Ultra |
+| [Muse Glimmer 1.5 30B](docs/glimmer.md) | `./peregrine serve --model glimmer` | 33.5 GB for 8-bit weights + 3 GB for DFlash2 |
 | [Qwen3.5-9B](docs/qwen35.md) | `./peregrine serve --model qwen35` | 6 GB download |
 | [yev3-35b-a3b](docs/systemone.md) | `./peregrine serve --model yev3` | 85 GB free for conversion |
 
 Qwen4 starts at about 30.4 GiB with DFlash2 on a 96 GiB M5 Ultra,
 29.1 GiB without it, or 18.1 GiB with CPU lookup.
-Allow additional memory for context and scratch buffers.
+[8-bit Glimmer](docs/glimmer.md#performance-on-m5-ultra) starts at about 33 GiB
+with DFlash2 and one 128K stream. Allow additional memory for longer contexts
+and scratch buffers.
 
 In another terminal, run `./peregrine status`, connect an installed Pi client
 with `./peregrine pi`, or send a request directly.
@@ -40,8 +44,9 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-The `model` field is optional. Thinking is off by default. Set
-`"enable_thinking": true` for reasoning. Pass functions in `tools`.
+The `model` field is optional. Qwen4 starts with thinking off. Set
+`"enable_thinking": true` for reasoning. [Glimmer](docs/glimmer.md) samples and
+reasons by default. Pass functions in `tools`.
 
 ## Qwen4 options
 
@@ -64,7 +69,7 @@ for installation, local checkpoints, offline use and troubleshooting.
 Batching and DFlash2 require native M5 Ultra kernels and GPU lookup.
 CPU lookup serves one generation at a time.
 
-## Speed on M5 Ultra
+## Qwen4 speed on M5 Ultra
 
 Measured on an M5 Ultra with a 64-core GPU and 96 GiB of memory.
 

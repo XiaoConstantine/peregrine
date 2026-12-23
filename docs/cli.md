@@ -27,6 +27,8 @@ model to preview a launch.
 | Preset | Checkpoint | Speculative decoding |
 | --- | --- | --- |
 | `qwen4` | [Qwen4-35B-A3B](qwen4-serving.md) | [DFlash2](qwen4-speculation.md) by default on M5 Ultra with GPU lookup. Use `--no-dflash` to skip it. |
+| `glimmer` | [Muse Glimmer 1.5 30B, 8-bit](glimmer.md) | 8-bit DFlash2 by default. `--glimmer-decode mlx` selects stock MLX-LM arithmetic. |
+| `glimmer-4bit` | [Muse Glimmer 1.5 30B, 4-bit](glimmer.md) | Same 8-bit DFlash2 assistant. |
 | `yev3` | [yev3](systemone.md#setup) converted to 4-bit | Opt in with `--dflash` for generation. System One does not use the draft. |
 | `qwen35` | [Qwen3.5-9B](qwen35.md) | `--mtp` downloads [MTP](qwen35.md#mtp-speculative-decode). A local sidecar is used automatically unless you pass `--no-mtp` |
 
@@ -52,27 +54,29 @@ requires one. The server has no authentication. Keep the default
   when a request omits its output limit. Set `--default-new-tokens` to give
   those requests a lower limit. Explicit limits can go up to the server cap.
   Output always fits the space left after the rendered prompt.
-- On Qwen4 and yev3, `--max-thinking-tokens 12K` [limits reasoning](agent-apis.md#thinking-limit)
+- On Glimmer, Qwen4 and yev3, `--max-thinking-tokens 12K` [limits reasoning](agent-apis.md#thinking-limit)
   independently of total output. With tools and a 16K output limit, the
   automatic setting already leaves 4K for the closing marker and the reply.
   The flag keeps the 12K thinking limit even if you increase total output.
-- `--thinking-transition "I will act now."` adds an optional
+- On Qwen4 and yev3, `--thinking-transition "I will act now."` adds an optional
   [closing paragraph](agent-apis.md#optional-thinking-transition) inside
   the thinking budget on a forced close for repetition or budget. It is
   off by default. Override it per request with `thinking_transition`.
+- Glimmer samples by default, including direct answers. See [Glimmer](glimmer.md)
+  for the 8-bit defaults, memory requirements and decoding modes.
 - Qwen4 and yev3 use greedy decoding by default. Add `--sample-thinking` to
   apply the [model sampling preset](agent-apis.md#sampling) to requests with
   thinking enabled. Use `--base-seed N` to [repeat samples](agent-apis.md#reproduce-a-sample)
   for each prompt. This option alone leaves greedy decoding enabled. The
   Ready summary and `./peregrine status` show both settings.
-- For agent tool loops on Qwen4 or yev3, `--drop-reasoning-history` omits
+- On Glimmer, Qwen4 and yev3, `--drop-reasoning-history` omits
   [prior thoughts](agent-apis.md#prior-reasoning) from prompts while keeping
   visible messages, calls and results. This is off by default.
-- `--tool-loop-threshold 2` [samples the next reply](agent-apis.md#repeated-tool-turns)
+- On Qwen4 and yev3, `--tool-loop-threshold 2` [samples the next reply](agent-apis.md#repeated-tool-turns)
   after two identical tool turns with unchanged results. The model sees
   only two copies of repeated turns. Usage counts the full input. Use 0
   to disable it (the default). Choose a higher threshold for polling.
-- For a private diagnostic session only, `--loop-log FILE` saves
+- For a private Qwen4 or yev3 diagnostic session, `--loop-log FILE` saves
   [sensitive replies after guard interventions](agent-apis.md#local-loop-evidence)
   from all Qwen4 or yev3 clients. This is off by default.
 - `./peregrine status` prints live limits, memory at startup and request
@@ -122,7 +126,8 @@ In a second terminal, with Pi already on your `PATH`, run
 
 Peregrine checks the local server and loads a [Pi extension](../scripts/peregrine_pi.mjs)
 for this process. The `peregrine-local` provider uses the reported model,
-context and maximum output. Thinking starts off. Pi retains its usual
+context and maximum output. Pi starts Glimmer at low reasoning effort for
+tool calls. Other models start with thinking off. Pi retains its usual
 session behavior. The launcher does not edit Pi's configuration.
 
 Use `./peregrine pi --port 8081 --dry-run` to check the connection on a
@@ -143,8 +148,8 @@ downloads. For Hub files it checks `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`,
 `HF_HOME` and `XDG_CACHE_HOME` in that order. Zig, the optional Python
 environment and converted yev3 weights live under `~/.cache/peregrine`.
 
-On a compatible Mac the Qwen4 launcher also fetches the pinned 790 MB
-DFlash2 draft. Use `--no-dflash` with `setup` and `serve` to skip it.
+Glimmer fetches its pinned 3 GB assistant. On a compatible Mac Qwen4
+fetches a 790 MB DFlash2 draft. Use `--no-dflash` with `setup` and `serve` to skip it.
 If a download fails, the draft is missing offline or memory is tight,
 the server explains why and continues with ordinary decoding.
 **Ready** and `./peregrine status` show the active draft and its stream limit.

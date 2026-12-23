@@ -1,0 +1,207 @@
+# Muse Glimmer 1.5 30B
+
+Peregrine serves the text model on Apple Silicon. Start with the 8-bit model on an M5 Ultra.
+
+```sh
+./peregrine serve --model glimmer
+```
+
+Wait for **Ready**, then open [Chat](http://127.0.0.1:8080/chat) or [Dashboard](http://127.0.0.1:8080/dashboard).
+Run `./peregrine status` to see the actual checkpoint, decoder, draft and startup memory. Stop the server with Ctrl-C.
+
+| Model | Target download | Optional assistant |
+|---|---:|---:|
+| `glimmer` or `glimmer-8bit` | [MLX 8-bit](https://huggingface.co/netprojects/Muse-Glimmer-1.5-30B-MLX-8bit), 33.5 GB | [DFlash2 8-bit](https://huggingface.co/exa-quants/Muse-Glimmer-1.5-30B-assistant-MLX-8bit), 3 GB |
+| `glimmer-4bit` | [MLX 4-bit](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit), 19.5 GB | Same assistant |
+
+The launcher fetches the assistant by default. Use `--no-dflash` to skip it, `--dflash` to require it, or `--offline` to use only local files. If the automatic assistant is unavailable, check the **Draft** line for the fallback. Download sizes are decimal. If the text weights alone exceed Metal’s recommended memory budget, `serve` skips the automatic model download. Use `./peregrine setup --model glimmer` to prepare the files anyway.
+
+## Requests
+
+Chat Completions, Responses and Messages use the same engine. This example streams a direct, greedy code reply.
+
+```sh
+curl -N http://127.0.0.1:8080/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"muse-glimmer-1.5-30b-8bit","input":"Write a Go LRU cache with tests.","reasoning":{"effort":"none"},"temperature":0,"stream":true}'
+```
+
+- Glimmer samples at temperature 1, top-k 64 and top-p 0.95 by default. Supply `seed` for repeatable draws or `temperature: 0` for greedy decoding.
+- Omitted effort selects `xhigh`. Use `low`, `medium` or `high` to reduce thinking. For Chat Completions use `reasoning_effort`. For a direct reply use `"enable_thinking": false` on Chat Completions or `"thinking":{"type":"disabled"}` on Messages. Leave thinking enabled for tools.
+- For [Mu](agent-apis.md), use the Responses endpoint and the model ID above. The 4-bit ID is `muse-glimmer-1.5-30b-4bit`. `./peregrine pi` starts Pi with low effort unless you specify another level.
+- Use `--max-thinking-tokens` or the request field `max_thinking_tokens` to leave room for an answer or tool call. For long code reviews, start with `./peregrine serve --model glimmer --max-thinking-tokens 2K --max-new-tokens 16K` and set the client’s output cap to 16,384 too. Qwen4’s thinking transition and tool-loop controls are unavailable on Glimmer.
+- Only text input is supported. Function calls use Glimmer's native ATEM format internally and normal API tool events on the wire.
+
+## Context and memory
+
+By default, one stream has a 128K context including up to 4,096 output tokens. For longer tool calls or code, try `--max-new-tokens 16K` and match the client limit. The 8-bit server used 32.96 GiB of Metal memory at startup on a 96 GiB M5 Ultra, or 29.50 GiB with `--no-dflash`. The checkpoint declares support for 1,048,576 tokens. Native reference tests cover inputs through 110,592 tokens. Use `--max-context` and `--max-new-tokens` to change the limits. Available memory must cover all configured streams.
+
+- `--glimmer-max-batch` defaults to 1. Set it to 2 through 8 to share target verification between concurrent requests. Each slot owns its KV state, sampler, draft history and prompt checkpoint.
+- The 13 global layers use 13 KiB of KV per context token per stream. The other 39 layers keep a 2,048-token sliding window. One 128K stream uses 1.625 GiB of global KV.
+- Each slot can restore one matching prompt prefix at a complete 2,048-token boundary before the final input token. `--prefix-cache-tokens` limits the checkpoint length per slot. The global prefix stays in place. Glimmer keeps a separate copy of the sliding window and any required assistant features. Generated tokens are verified again when replayed as input. The Qwen4 disk cache does not apply.
+
+## Exactness
+
+`--glimmer-decode auto` uses `nax` on the 8-bit checkpoint when M5 matrix kernels are available. Otherwise it uses `mlx`. For seed replay, keep the target checkpoint, decoder, rendered input and sampling settings fixed. Glimmer's system prefix includes the current date, so the same request sent on another day can produce a different answer.
+
+- `mlx` follows the one-token MLX-LM reductions. Choose it when matching stock native logits matters.
+- `nax` uses matrix reductions even for a single row. The MLX reference repeats a row to select the same matrix kernels and keeps only the real row in the KV cache. Different rounding can change the selected token and the rest of the answer.
+- In both modes the target selects every token. DFlash2 proposes candidates. Verification commits the matching prefix, and a rejected row consumes no extra random draws. Prefix reuse and batching keep the same arithmetic as an isolated request in that mode.
+
+On the same input and generated history, the two modes chose the same
+greedy token at 6,740 of 6,772 positions (99.53%). A single difference can
+change the rest of a reply. This comparison measures rounding sensitivity.
+It does not measure code quality.
+
+In automatic NAX mode the 8-bit verifier starts with 16 rows, or 10 once the prompt
+reaches 80K. It adjusts to how many tokens the target accepts. After a
+low-acceptance stretch it can pause drafting for 16 tokens and try again.
+When the last 16 output tokens match text in the prompt, the verifier can
+check the continuation directly from that prompt. In `mlx` mode the 8-bit
+verifier uses at most six rows per stream, sharing each weight conversion
+across the rows while keeping the one-token accumulation order.
+
+## Performance on M5 Ultra
+
+These results use one stream on a 96 GiB M5 Ultra with a 64-core GPU,
+the 8-bit target and assistant listed above, and automatic NAX verification.
+The first table uses `7226ee5`. Cold prefill starts with the weights
+loaded and zero prompt tokens reused.
+It includes the last input token and computation of the first output logits.
+Decode timing starts after the first prediction. It excludes prefill and time
+spent hashing logits.
+
+| Workload | Input tokens | Cold prefill | Decode, tokens/s |
+| --- | ---: | ---: | ---: |
+| Five short code prompts, greedy | 169–179 | 0.15 s | 160.1 median, 140.0–188.3 range |
+| Code review, temperature 1 | 8,192 | 4.37 s | 140.8 / 133.6 |
+| Read code only | 32,768 | 18.31 s | — |
+| Code review, temperature 1 | 61,440 | 35.72 s | 108.3 / 102.6 |
+| Code review, temperature 1 | 110,592 | 70.12 s | 85.9 / 90.5 |
+
+The short prompts request Go, Python, TypeScript, SQLite migrations and
+JavaScript with reasoning off. Each short run measures 512 decode steps.
+The reviews use high effort, top-k 64, top-p 0.95 and seeds 7 and 42, in that
+order. All six 700-step samples were still reasoning at the cutoff.
+At seed 7, a longer run went through 20,480 steps at all three lengths
+without reaching a visible answer. Decode speed alone cannot predict how
+soon you will see text. The [live API tests](#live-responses-api) use a
+thinking limit to leave room for the answer.
+The benchmark fixes the prompt date at 2026-12-22.
+
+A separate check used 12 more short code prompts and three more review
+prompts, fixed after tuning. Across three fresh processes, short code ran at
+a median of 142.95 tokens/s. The 8K, 60K and 108K reviews ran at medians of
+121.4, 78.2 and 74.6 tokens/s. Cold 32K took 18.28–18.37 s. These are
+fixed-length tests. They include reasoning before any visible answer.
+
+With `--glimmer-decode mlx` at `2e3c779`, the same fixed-length workload yielded
+106.8 tokens/s for short code and medians of 89.7, 61.2 and 51.6 tokens/s
+for 8K, 60K and 108K. Both modes use the same 8-bit weights. The generated
+text can differ because of the [reduction order](#exactness).
+
+For complete answers to those five greedy prompts in the default mode, the median rose to
+**223.0 tokens/s** (194.1–236.8). Answers took 2,048 to 5,614 predictions
+including the end token. Two exceeded the server's default 4,096-token cap.
+The checks verify the model's predictions. They do not run the generated code.
+
+The following reviews ran to completion at the same three input lengths
+with reasoning off, temperature 1 and seed 7. The scalar column uses the same target
+and NAX arithmetic, one row at a time. All IDs and BF16 logits matched.
+
+| Input | Generated, including end | Scalar tokens/s | DFlash2 tokens/s |
+| ---: | ---: | ---: | ---: |
+| 8,192 | 1,373 | 32.6 | 121.0 |
+| 61,440 | 774 | 31.2 | 87.8 |
+| 110,592 | 1,413 | 30.0 | 88.6 |
+
+### Live Responses API
+
+Three cold 32K prompts took 18.09–18.16 s to prefill. The first streamed
+delta reached the client in 18.19 s at the median. Immediate repeats reused
+30,720 tokens, giving a median of 1.33 s to the first delta. The timer starts
+before sending the HTTP request. The first delta can be reasoning.
+
+For long reviews, try `"max_thinking_tokens": 2048` in a Responses request
+with `"max_output_tokens": 4096`. This gave the model room to finish all
+three reviews at high effort. Tool calls or long patches can require a larger
+output cap. The live prompts used the server date of 2026-12-23, temperature 1
+and seed 7. The target-only JSON replies and streamed DFlash2 replies matched
+on the reasoning and visible text, generated token count and stop reason.
+
+| Input | Output tokens | Target only, tokens/s | DFlash2, tokens/s |
+| ---: | ---: | ---: | ---: |
+| 8,192 | 3,609 | 32.7 | 137.9 |
+| 61,440 | 3,459 | 31.2 | 86.9 |
+| 110,592 | 3,905 | 30.0 | 97.9 |
+
+## Reproduce on M5 Ultra
+
+Stop any other model process before timing. The quick benchmark uses a generated code prompt.
+The first argument is the repeat count, followed by prompt lengths.
+
+```sh
+./peregrine bench --model glimmer --offline --dflash --steps 128 --seed 7 3 8192 61440
+```
+
+The quick benchmark decodes a fixed number of steps. It defaults to greedy
+decoding and no assistant. `--seed 7` enables Glimmer sampling. Use
+`--prompt-file FILE` instead of the token counts to measure a plain UTF-8
+prompt. Use the script below for chat formatting and natural stopping.
+
+For the code workloads and exactness checks, use the local target and assistant
+snapshot directories. These commands assume the default Hugging Face cache.
+Run them from the checkout with Zig 0.16.0 on `PATH`. If the launcher installed
+Zig, use `export PATH="$HOME/.cache/peregrine/zig-aarch64-macos-0.16.0:$PATH"`.
+Each check prints a summary on stderr. Save the per-request JSON output to
+a fresh directory for comparison.
+
+```sh
+results="$(mktemp -d)"
+echo "$results"
+hub="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}"
+target="$hub/models--netprojects--Muse-Glimmer-1.5-30B-MLX-8bit/snapshots/2c96156d3f82580d20215edfe95f17806a34d151"
+draft="$hub/models--exa-quants--Muse-Glimmer-1.5-30B-assistant-MLX-8bit/snapshots/$(cat src/model/glimmer/dflash-revision.txt)"
+ref=src/model/glimmer/testdata
+zig build install-bench-glimmer -Doptimize=ReleaseFast
+scripts/bench-glimmer-code "$target" "$draft" --seeds 7 42 --check > "$results/fixed.jsonl"
+scripts/bench-glimmer-code "$target" "$draft" --only go python ts sql js \
+  --code-tokens 8192 --until-end --check > "$results/short.jsonl"
+scripts/bench-glimmer-code "$target" "$draft" --only 8k 60k 108k \
+  --review-effort none --review-tokens 4096 --seeds 7 --until-end --check > "$results/review.jsonl"
+scripts/check-glimmer "$target" "$ref/m5u-8bit-nax.json" "$draft" --batch 8 \
+  --assistant-reference "$ref/m5u-8bit-assistant.json" > "$results/native.jsonl"
+scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-long.json" "$draft" > "$results/long.jsonl"
+```
+
+With `--until-end` the first prediction belongs to prefill and the last
+prediction can be an end token. `steps` counts the predictions after prefill.
+A step-limit result means the model did not finish in the requested budget.
+The completed-code median excludes these runs. To measure longer high-effort
+reviews, repeat the review command with `--review-effort high --review-tokens 20480`.
+This benchmark stops only at the model’s end token or the step limit. It
+does not apply the server’s separate thinking limit.
+
+For each decode workload, `--check` compares the generated IDs, next ID
+and digest of every BF16 logit row to one-row decoding. The native fixtures cover
+cold and restored prefill, accepted and rejected blocks, seeded sampling and mixed batches. For stock
+MLX-LM use `m5u-8bit.json` and `m5u-8bit-long.json` without the assistant
+reference. [golden.py](../src/model/glimmer/testdata/golden.py) generates
+the target fixtures. [assistant.py](../src/model/glimmer/testdata/assistant.py)
+generates first-block proposals with MLX-VLM independently of target acceptance.
+The references use MLX 0.32.5, MLX-LM `9e1accb` and MLX-VLM 0.8.6 on M5 Ultra.
+
+With MLX and MLX-LM installed, add `--check-native` to verify the code
+prompts. It loads the reference only after Peregrine releases the weights.
+MLX reads the generated tokens and checks every BF16 logit and each greedy
+choice. For sampled replies, `--check` verifies the random draws against
+one-row decoding. To use stock single-row arithmetic in both Peregrine and
+the reference, run
+
+```sh
+scripts/bench-glimmer-code "$target" "$draft" --glimmer-decode mlx \
+  --seeds 7 42 --check --check-native > "$results/stock.jsonl"
+```
+
+To compare rendered input with the checkpoint’s own chat template and tokenizer,
+run `scripts/check-glimmer-inputs "$target" "$draft"` with Jinja2 and Hugging Face `tokenizers` installed.
