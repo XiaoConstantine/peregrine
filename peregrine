@@ -669,9 +669,11 @@ def launch(args):
             if not bench:
                 setup.note("Building Peregrine (ReleaseFast)…")
                 setup.run(zig, "build", "-Doptimize=ReleaseFast", cwd=ROOT, hint="Check 'peregrine doctor'.")
-            if (not preparing and not bench and not directory and name in ("qwen4", "yev3")
-                    and setup.problem(name, setup.cached(name))):
-                setup.check_qwen4_download(name, PROGRAM)
+            if not preparing and not bench and not directory and setup.problem(name, setup.cached(name)):
+                if glimmer:
+                    setup.check_glimmer_download(name, PROGRAM)
+                elif name in ("qwen4", "yev3"):
+                    setup.check_qwen4_download(name, PROGRAM)
             directory = directory or setup.prepare(name, offline)
             if draft:
                 draft_path = draft_path or setup.prepare(draft, offline)

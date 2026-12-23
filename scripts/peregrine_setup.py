@@ -34,6 +34,9 @@ REPOS = {
     "mtp": "mlx-community/Qwen3.5-9B-MTP-4bit",
 }
 GLIMMER_TARGETS = ("glimmer", "glimmer-4bit")
+# language_model.* tensors in the pinned snapshots. The vision tower is
+# downloaded in the same shards but never needs to be resident for text.
+GLIMMER_TEXT_BYTES = {"glimmer": 29_597_008_896, "glimmer-4bit": 15_670_313_984}
 GLIMMER_DRAFT_BYTES = 3_042_747_780
 REVISIONS = {
     "glimmer": "2c96156d3f82580d20215edfe95f17806a34d151",
@@ -115,6 +118,20 @@ def device():
     except (ValueError, TypeError, KeyError):
         pass
     return None
+
+
+def check_glimmer_download(name, program):
+    """Avoid a large automatic download when the weights alone cannot fit."""
+    info = device()
+    budget = info["metal_budget_bytes"] if info else 0
+    required = GLIMMER_TEXT_BYTES[name]
+    if not 0 < budget < required:
+        return
+    smaller = "glimmer-4bit" if budget > GLIMMER_TEXT_BYTES["glimmer-4bit"] else "qwen35"
+    raise SetupError(
+        f"Metal allows {budget / 2**30:.2f} GiB. {name} needs {required / 2**30:.2f} GiB "
+        f"for text weights alone. Skipped the download. Try '{program} serve --model {smaller}' "
+        f"or '{program} setup --model {name}' to prepare the files anyway.")
 
 
 def check_qwen4_download(name, program):
@@ -386,7 +403,7 @@ def default_glimmer_draft(name, offline, *, dry_run=False):
         # A necessary lower bound: target text weights and assistant only.
         # The engine adds sized KV and scratch before allocating anything.
         info = device()
-        target = 29_597_008_896 if name == "glimmer" else 15_670_313_984
+        target = GLIMMER_TEXT_BYTES[name]
         if info and 0 < info["metal_budget_bytes"] < target + GLIMMER_DRAFT_BYTES:
             note("Too little Metal memory for Glimmer DFlash2. Skipping the draft download.")
             return False
