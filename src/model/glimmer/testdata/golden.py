@@ -70,7 +70,15 @@ def matrix_logits(model, x, cache):
         layers.scaled_dot_product_attention = original
 
 
-def reference(model, ids, steps, decode, *, teacher=None):
+def configure_memory():
+    """Bound the idle allocation pool before loading a reference model."""
+    import mlx.core as mx
+
+    mx.set_cache_limit(2_000_000_000)
+    mx.clear_cache()
+
+
+def reference(model, ids, steps, decode, *, teacher=None, progress=None):
     """Return greedy IDs, the next choice and the full BF16 row digest.
 
     A recorded continuation holds the prefix fixed for every comparison.
@@ -80,9 +88,17 @@ def reference(model, ids, steps, decode, *, teacher=None):
         raise ValueError("one teacher token is required per step")
     import mlx.core as mx
     import numpy as np
-    from mlx_lm.models.cache import make_prompt_cache
+    from mlx_lm.models.cache import KVCache, make_prompt_cache
 
     cache = make_prompt_cache(model)
+    # MLX-LM expands each global cache by concatenating another 256
+    # positions. Released, progressively larger buffers can accumulate
+    # in MLX's pool. Reserve once, preserving the visible prefix and the
+    # native 256-token alignment. Sliding caches keep their own geometry.
+    for layer in cache:
+        if type(layer) is KVCache:
+            quantum = layer.step
+            layer.step = ((len(ids) + steps + quantum - 1) // quantum) * quantum
     # Match the final-token schedule of mlx_lm.generate_step, including
     # the cache transition from prompt concatenation to circular append.
     for start in range(0, len(ids) - 1, 2048):
@@ -102,6 +118,11 @@ def reference(model, ids, steps, decode, *, teacher=None):
         token = mx.argmax(logits - mx.logsumexp(logits, axis=-1, keepdims=True), axis=-1)
         mx.eval(token, logits)
         sha.update(np.asarray(logits.view(mx.uint16), dtype="<u2").tobytes())
+        del logits
+        if (i + 1) % 128 == 0:
+            mx.clear_cache()
+        if progress is not None and (i % 100 == 0 or i == steps):
+            progress(i, sha.hexdigest())
         if i < steps:
             greedy.append(token.item())
             if teacher is not None:
@@ -149,6 +170,7 @@ def main():
         suite["decode"] = args.decode
     if not args.no_reference:
         from mlx_lm.utils import load_model
+        configure_memory()
         suite["mlx_version"] = importlib.metadata.version("mlx")
         model, _ = load_model(args.model.resolve())
     for rows in args.rows:

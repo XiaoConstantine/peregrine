@@ -72,20 +72,24 @@ def build_cases(prompts, args):
     return cases
 
 
-def check_native(checkpoint, cases, traces, decode):
+def check_native(checkpoint, cases, traces, decode, *, progress=None):
     """Run only after the benchmark process releases the GPU weights."""
     import runpy
     import mlx.core as mx
     from mlx_lm.utils import load_model
 
-    reference = runpy.run_path(str(ROOT / "src/model/glimmer/testdata/golden.py"))["reference"]
+    oracle = runpy.run_path(str(ROOT / "src/model/glimmer/testdata/golden.py"))
+    oracle["configure_memory"]()
+    reference = oracle["reference"]
     model, _ = load_model(checkpoint.resolve())
     mx.eval(model.parameters())
     rows = 0
     for case in cases:
         name = case["name"]
         ids, expected_next, expected_hash = traces[name]
-        greedy, next_id, digest = reference(model, case["prompt_ids"], len(ids), decode, teacher=ids)
+        greedy, next_id, digest = reference(
+            model, case["prompt_ids"], len(ids), decode, teacher=ids, progress=progress
+        )
         if digest != expected_hash:
             raise SystemExit(f"Native {decode} logit mismatch at {name}: {digest} != {expected_hash}")
         if not case.get("sampling") and (greedy != ids or next_id != expected_next):
