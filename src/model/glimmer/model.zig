@@ -98,9 +98,8 @@ pub const Model = struct {
         errdefer self.queue.destroy();
         self.lib = try self.device.loadDefaultLibrary();
         errdefer self.lib.destroy();
-        self.kernels = try gpu.Kernels.init(a, &self.device, self.lib, bits, assistant != null);
+        self.kernels = try gpu.Kernels.init(a, &self.device, self.lib, bits, assistant != null, cfg.decode);
         errdefer self.kernels.deinit();
-        self.kernels.decode = try cfg.decode.select(bits, self.kernels.native);
         self.pool = try a.create(m.ScratchPool);
         errdefer a.destroy(self.pool);
         self.pool.* = .{};

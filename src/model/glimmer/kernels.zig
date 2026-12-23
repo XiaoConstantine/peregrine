@@ -52,7 +52,7 @@ const Plain = enum {
 };
 
 pub const Kernels = struct {
-    decode: c.Decode = .mlx,
+    decode: c.Decode,
     native: bool,
     all: std.ArrayList(P) = .empty,
     a: std.mem.Allocator,
@@ -63,18 +63,20 @@ pub const Kernels = struct {
     arg_tiles: P = undefined,
     arg_merge: P = undefined,
     // full, sliding, bidirectional draft
-    attn: [3][4]P = undefined,
+    attn: [3]?[4]P = .{ null, null, null },
     tail_pv: P = undefined,
     tail_softmax: P = undefined,
     split_attention: P = undefined,
-    tree_attention: P = undefined,
+    tree_attention: ?P = null,
     split_groups: usize = 0,
     mlp8: ?P = null,
     half_mma: ?P = null,
 
-    pub fn init(a: std.mem.Allocator, device: *m.Device, lib: m.Library, bits: c.Bits, draft: bool) !Kernels {
+    pub fn init(a: std.mem.Allocator, device: *m.Device, lib: m.Library, bits: c.Bits, draft: bool, decode: c.Decode) !Kernels {
         const f = Family.of(device);
-        var k = Kernels{ .a = a, .native = f.nax() };
+        // Resolve the mode before building any conditional pipeline. The
+        // verifier must use the same selection as the initializer.
+        var k = Kernels{ .a = a, .native = f.nax(), .decode = try decode.select(bits, f.nax()) };
         errdefer k.deinit();
         inline for (std.meta.fields(Plain)) |field| {
             k.plain[field.value] = try k.add(device, lib, "glimmer_" ++ field.name);
@@ -110,7 +112,8 @@ pub const Kernels = struct {
         }
         for (k.attn[0..if (draft) @as(usize, 3) else 2], 0..) |*set, kind| {
             const name = if (!k.native) "glimmer_attn" else if (kind == @intFromEnum(AttentionKind.full)) "glimmer_global_nax" else "glimmer_attn_nax";
-            for (set, 0..) |*p, i| {
+            var group: [4]P = undefined;
+            for (&group, 0..) |*p, i| {
                 try k.all.ensureUnusedCapacity(a, 1);
                 p.* = try device.createPipelineWithConstants(lib, name, &.{
                     .{ .index = 200, .value = i & 2 != 0 }, .{ .index = 201, .value = i & 1 != 0 },
@@ -119,6 +122,7 @@ pub const Kernels = struct {
                 }, &.{.{ .index = 304, .value = if (kind == 1) c.window else 0 }});
                 k.all.appendAssumeCapacity(p.*);
             }
+            set.* = group;
         }
         if (k.native and bits == .q8) {
             k.mlp8 = try k.add(device, lib, "glimmer_mlp8");
@@ -144,10 +148,11 @@ pub const Kernels = struct {
         k.all.appendAssumeCapacity(k.split_attention);
         if (k.native and draft and bits == .q8) {
             try k.all.ensureUnusedCapacity(a, 1);
-            k.tree_attention = try device.createPipelineWithBoolConstants(lib, "glimmer_tree_attention_nax", &.{
+            const tree = try device.createPipelineWithBoolConstants(lib, "glimmer_tree_attention_nax", &.{
                 .{ .index = 201, .value = false }, .{ .index = 301, .value = true },
             });
-            k.all.appendAssumeCapacity(k.tree_attention);
+            k.all.appendAssumeCapacity(tree);
+            k.tree_attention = tree;
         }
         return k;
     }
@@ -194,7 +199,7 @@ pub const Kernels = struct {
         const k = l.k;
         std.debug.assert(rows > 0 and rows <= c.chunk and k % 512 == 0 and n % 64 == 0);
         std.debug.assert(x.length >= 2 * k * (start + rows) and out.length >= 2 * n * rows);
-        const mm = &self.mm[@intFromBool(l.bits == .q8)].?;
+        const mm = if (self.mm[@intFromBool(l.bits == .q8)]) |*set| set else return error.MissingGlimmerPipeline;
         const r: Route = if (path == .verify and self.decode == .nax)
             .mma
         else
@@ -208,7 +213,10 @@ pub const Kernels = struct {
                 const outputs: usize = if (v == 8) 4 else 8;
                 return dispatch(ws, mm.verify[i], io, &offsets, .{ div(rows, v), n / outputs, 1 }, .{ 32, 2, 1 });
             },
-            .mma => return dispatch(ws, if (rows <= 8 and self.half_mma != null) self.half_mma.? else mm.mma.?, io, &offsets, .{ n / 32, 1, 1 }, .{ 32, 8, 1 }),
+            .mma => {
+                const p = if (rows <= 8) self.half_mma orelse mm.mma else mm.mma;
+                return dispatch(ws, p orelse return error.MissingGlimmerPipeline, io, &offsets, .{ n / 32, 1, 1 }, .{ 32, 8, 1 });
+            },
             .wide => |v| return dispatch(ws, mm.wide[v - 2], io, &offsets, .{ div(rows, v), n / 8, 1 }, .{ 32, 2, 1 }),
             .matrix => |s| {
                 const tile: usize = if (s.native) 64 else 32;
@@ -246,6 +254,18 @@ pub const Kernels = struct {
         }
         ws.barrier();
         try self.linear(ws, l.down, act, rows, output, path);
+    }
+
+    fn attentionPipeline(self: *const Kernels, kind: AttentionKind, alignment: usize) !P {
+        const group = self.attn[@intFromEnum(kind)] orelse return error.MissingGlimmerPipeline;
+        return group[alignment];
+    }
+
+    fn tilePipeline(self: *const Kernels, tree: bool) !P {
+        if (!tree) return self.split_attention;
+        // A linear split would ignore the branch mask. Fail before Metal
+        // sees a handle if a caller supplies depths without a tree kernel.
+        return self.tree_attention orelse error.MissingGlimmerPipeline;
     }
 
     pub fn multiAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, rows: usize, prev: usize, kind: AttentionKind) !void {
@@ -302,7 +322,7 @@ pub const Kernels = struct {
             const tile = try Tile.init(ws, params, groups, span, 0);
             return tile.encode(self, ws, q, kv, out);
         }
-        const p = self.attn[@intFromEnum(kind)][alignment];
+        const p = try self.attentionPipeline(kind, alignment);
         try dispatch(ws, p, &.{ q, kv.keys, kv.values, out, try ws.valueBuf(AttnParams, params) }, &.{ 0, kv.k, kv.v }, .{ div(rows, bq), c.nq, 1 }, .{ 32, if (self.native) 2 else 4, 1 });
     }
 
@@ -414,7 +434,7 @@ const Tile = struct {
         const tree = t.depth != null;
         const width: usize = if (tree) 2 else if (k.native) 1 else 8;
         const z = if (tree) div(t.batches, 2) else t.batches;
-        try dispatch(ws, if (tree) k.tree_attention else k.split_attention, inputs, &.{ t.offset, kv.k, kv.v }, .{ t.blocks * t.groups, c.nk, z }, .{ 32, width, 1 });
+        try dispatch(ws, try k.tilePipeline(tree), inputs, &.{ t.offset, kv.k, kv.v }, .{ t.blocks * t.groups, c.nk, z }, .{ 32, width, 1 });
         ws.barrier();
         return dispatch(ws, k.get(.split_reduce), &.{ t.partials, t.sums, t.peaks, out, t.blocks_arg }, &.{ 0, 0, 0, t.offset }, .{ t.queries, c.nq, t.batches }, .{ 32, 1, 1 });
     }
@@ -526,6 +546,25 @@ fn tailKind(rows: usize, prev: usize, kind: AttentionKind) TailKind {
     if (kind == .draft) return .vector;
     std.debug.assert(rows >= 3);
     return if (kind == .full and prev + rows >= 128) .split else .unfused;
+}
+
+test "Glimmer verifier refuses unloaded pipelines before Metal dispatch" {
+    // CPU-only stand-ins for distinct opaque handles. No GPU calls.
+    var handles: [2]u8 = .{ 0, 0 };
+    const split = P{ .handle = @ptrCast(&handles[0]) };
+    const tree = P{ .handle = @ptrCast(&handles[1]) };
+    var k = Kernels{ .a = std.testing.allocator, .native = true, .decode = .nax, .split_attention = split };
+    try std.testing.expectEqual(split, try k.tilePipeline(false));
+    try std.testing.expectError(error.MissingGlimmerPipeline, k.tilePipeline(true));
+    try std.testing.expectError(error.MissingGlimmerPipeline, k.attentionPipeline(.draft, 0));
+    try std.testing.expect(!k.fusedMlp(.prefill, 64));
+    k.mlp8 = split;
+    try std.testing.expect(k.fusedMlp(.prefill, 64));
+    try std.testing.expect(!k.fusedMlp(.verify, 8));
+    try std.testing.expect(!k.fusedMlp(.verify, 16));
+    k.tree_attention = tree;
+    try std.testing.expectEqual(tree, try k.tilePipeline(true));
+    try std.testing.expectEqual(split, try k.tilePipeline(false));
 }
 
 test "Glimmer prefill tail distinguishes masked windows from full KV and proposal rows" {
