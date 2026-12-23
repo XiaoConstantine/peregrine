@@ -231,7 +231,7 @@ pub const Model = struct {
         const attn = try ws.scratch(rows * c.q * 2);
         const gu = try ws.scratch(rows * 2 * c.mlp * 2);
         const act = try ws.scratch(rows * c.mlp * 2);
-        const vector = path == .verify or rows == 1;
+        const vector = path == .verify or rows <= 2;
         const blocks = if (vector) gpu.blockCount(pos.length + 1) else 0;
         const partials = try ws.scratch(@max(16, rows * c.q * blocks * 2));
         const stats = try ws.scratch(@max(16, rows * c.nq * blocks * 8));
@@ -258,7 +258,7 @@ pub const Model = struct {
             try gpu.dispatch(ws, k.get(.qk), &.{ qg, kv, q, write.keys, write.values, absolute, if (local) yes else no }, &.{ 0, 0, 0, write.k, write.v }, .{ rows * (c.nq + c.nk), 1, 1 }, .{ 32, 1, 1 });
             ws.barrier();
             if (vector) {
-                try k.vectorAttention(ws, q, read, attn, rows, previous, if (local) pos.rotation else null, partials, stats);
+                try k.vectorAttention(ws, q, read, attn, rows, previous, if (local) pos.rotation else null, partials, stats, path);
             } else {
                 try k.multiAttention(ws, q, read, attn, rows, previous, if (local) .sliding else .full);
             }

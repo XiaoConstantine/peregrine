@@ -49,7 +49,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--rows", type=int, nargs="+", default=[0, 1, 17, 223, 2048, 2049, 2115, 4096, 8192])
+    parser.add_argument("--rows", type=int, nargs="+", default=[0, 1, 2, 3, 5, 8, 9, 17, 223, 2048, 2049, 2050, 2051, 2053, 2056, 2115, 4096, 8192])
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--verify", type=int, action="append", default=[])
     parser.add_argument("--no-reference", action="store_true", help="write benchmark inputs on CPU")

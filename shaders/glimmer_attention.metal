@@ -94,13 +94,16 @@ kernel void glimmer_sdpa_partial(
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     uint row = g.y, head = g.x * 16 + sg;
     uint end = a.previous + row + 1;
-    uint n = a.sliding ? min(end, 2048u) : end;
-    uint rotation = a.sliding && n == 2048 ? a.rotation + row + 1 : 0;
+    // Multi-row prefill sees a chronological concatenation, even in a
+    // local layer. Only single-token decode rotates the physical slots.
+    uint n = a.sliding == 1 ? min(end, 2048u) : end;
+    uint rotation = a.sliding == 1 && n == 2048 ? a.rotation + row + 1 : 0;
     uint off = (end - n) * kv_width + g.x * 128 + lane * 4;
     float4 x = query(q, row, head, lane);
     Partial p;
     p.init();
     for (uint i = g.z; i < n; i += a.blocks) {
+        if (a.sliding == 2 && i + 2048 < end) continue;
         uint t = rotation ? ((i - rotation) & 2047) : i;
         uint j = off + t * kv_width;
         p.add(x, read_row(k+j), read_row(v+j));
@@ -176,4 +179,49 @@ kernel void glimmer_sdpa_reduce(
     for (uint i = sg; i < a.blocks; i += 32)
         o += fast::exp(stats[i].y - peak) * read_row(partial + i*128 + lane*4);
     finish(out + g * 128, transpose, o, 1, sum, sg, lane);
+}
+
+// At 3..8 prompt rows the 16 query heads per KV head no longer fit the
+// vector kernel. MLX uses an unfused BF16 attention for small or masked
+// keys. Keep the BF16 scale, dot reduction and probability rounding.
+kernel void glimmer_tail_score(
+    device const bfloat4 *q, device const bfloat4 *k,
+    device bfloat *scores, constant uint &rows, constant uint &keys,
+    uint3 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    uint col = g.x, row = g.y, head = g.z;
+    uint j = (head * rows + row) * keys + col;
+    uint last = keys - rows + row;
+    if (col > last || col + 2048 <= last) {
+        if (lane == 0) scores[j] = as_type<bfloat>(ushort(0xff7f));
+        return;
+    }
+    q += (row * 32 + head) * 32;
+    k += (col * 2 + head / 16) * 32;
+    const ushort lanes = (rows <= 5 || keys <= 64) ? 32 : 16;
+    float sum = 0;
+    for (ushort i = lane; i < 32; i += lanes)
+        sum += dot(float4(k[i]), float4(q[i] * bfloat(scale)));
+    for (ushort off = lanes / 2; off > 0; off >>= 1)
+        sum += simd_shuffle_down(sum, off);
+    if (lane == 0) scores[j] = bfloat(sum);
+}
+
+// MLX split SDPA reduces the per-block numerators in order and the
+// denominators across the SIMD group. The output is token-major.
+kernel void glimmer_split_reduce(
+    device const float4 *partial, device const float *sums, device const float *peaks,
+    device bfloat4 *out, constant uint &blocks, uint3 g [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint base = (g.y * grid.x + g.x) * blocks;
+    float peak = -FLT_MAX;
+    for (uint i = lane; i < blocks; i += 32) peak = max(peak, peaks[base + i]);
+    peak = simd_max(peak);
+    float sum = 0;
+    for (uint i = lane; i < blocks; i += 32)
+        sum += fast::exp(peaks[base + i] - peak) * sums[base + i];
+    sum = simd_sum(sum);
+    float4 acc = 0;
+    for (uint i = 0; i < blocks; ++i)
+        acc += fast::exp(peaks[base + i] - peak) * partial[(base + i) * 32 + lane];
+    out[(g.x * 32 + g.y) * 32 + lane] = bfloat4(acc * (sum == 0 ? 0 : 1 / sum));
 }

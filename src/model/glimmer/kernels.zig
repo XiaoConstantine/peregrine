@@ -44,6 +44,8 @@ const Plain = enum {
     sdpa_partial,
     sdpa_reduce,
     sdpa_gqa,
+    tail_score,
+    split_reduce,
 };
 
 pub const Kernels = struct {
@@ -58,6 +60,10 @@ pub const Kernels = struct {
     arg_merge: P = undefined,
     // full, sliding, bidirectional draft
     attn: [3][4]P = undefined,
+    tail_pv: P = undefined,
+    tail_softmax: P = undefined,
+    split_attention: P = undefined,
+    split_groups: usize = 0,
 
     pub fn init(a: std.mem.Allocator, device: *m.Device, lib: m.Library, bits: c.Bits, draft: bool) !Kernels {
         const f = Family.of(device);
@@ -106,6 +112,24 @@ pub const Kernels = struct {
                 k.all.appendAssumeCapacity(p.*);
             }
         }
+        k.tail_softmax = try k.add(device, lib, "block_softmax_precise_bfloat16");
+        if (k.native) {
+            k.tail_pv = try k.add(device, lib, "glimmer_tail_pv_nax");
+        } else {
+            try k.all.ensureUnusedCapacity(a, 1);
+            k.tail_pv = try device.createPipelineWithBoolConstants(lib, "steel_gemm_fused_nn_bfloat16_bfloat16_bm64_bn64_bk16_wm2_wn2", &.{
+                .{ .index = 10, .value = true },   .{ .index = 100, .value = false }, .{ .index = 110, .value = false },
+                .{ .index = 200, .value = false }, .{ .index = 201, .value = true },  .{ .index = 202, .value = false },
+            });
+            k.all.appendAssumeCapacity(k.tail_pv);
+        }
+        k.split_groups = if (k.native) 320 else 160;
+        if (f.class == 'g' or f.class == 'p') k.split_groups /= 2;
+        try k.all.ensureUnusedCapacity(a, 1);
+        k.split_attention = try device.createPipelineWithBoolConstants(lib, if (k.native) "glimmer_split_attention_nax" else "glimmer_split_attention", &.{
+            .{ .index = 201, .value = false }, .{ .index = 301, .value = true },
+        });
+        k.all.appendAssumeCapacity(k.split_attention);
         return k;
     }
 
@@ -194,8 +218,10 @@ pub const Kernels = struct {
 
     pub fn multiAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, rows: usize, prev: usize, kind: AttentionKind) !void {
         const keys = rows + prev;
-        const bq: usize = if (self.native) 64 else 32;
-        const bk = bq / 2;
+        const split = tailKind(rows, prev, kind);
+        if (split == .unfused) return self.tailAttention(ws, q, kv, out, rows, keys);
+        const bq: usize = if (split == .split) 16 else if (self.native) 64 else 32;
+        const bk = if (split == .split) 32 else bq / 2;
         const stride: i64 = if (kind == .draft) c.draft_kv else c.kv;
         const strides = [3]i64{ @as(i64, @intCast(keys)) * stride, c.h, stride };
         const alignment: usize = 2 * @as(usize, @intFromBool(rows % bq == 0)) + @intFromBool(keys % bk == 0);
@@ -215,22 +241,73 @@ pub const Kernels = struct {
             .v_strides = strides,
             .o_strides = .{ @intCast(rows * c.q), c.h, c.q },
         };
+        if (split == .split) {
+            // Split the KV axis. All such tails have a full chunk as
+            // prefix, so the last 32-key tile is always partial.
+            std.debug.assert(keys % 32 != 0);
+            const groups = div(rows * (c.nq / c.nk), if (self.native) 16 else 32);
+            const nk = div(keys, 32);
+            const span = div(nk, @max(1, self.split_groups / (c.nk * groups)));
+            const blocks = div(nk, span);
+            const count = c.nq * rows * blocks;
+            const partials = try ws.scratch(count * c.h * 4);
+            const sums = try ws.scratch(count * 4);
+            const peaks = try ws.scratch(count * 4);
+            try dispatch(ws, self.split_attention, &.{ q, kv.keys, kv.values, partials, sums, peaks, try ws.valueBuf(AttnParams, params), try val(ws, span) }, &.{ 0, kv.k, kv.v }, .{ blocks * groups, c.nk, 1 }, .{ 32, if (self.native) 1 else 8, 1 });
+            ws.barrier();
+            return dispatch(ws, self.get(.split_reduce), &.{ partials, sums, peaks, out, try val(ws, blocks) }, &.{}, .{ rows, c.nq, 1 }, .{ 32, 1, 1 });
+        }
         const p = self.attn[@intFromEnum(kind)][alignment];
         try dispatch(ws, p, &.{ q, kv.keys, kv.values, out, try ws.valueBuf(AttnParams, params) }, &.{ 0, kv.k, kv.v }, .{ div(rows, bq), c.nq, 1 }, .{ 32, 4, 1 });
     }
 
-    pub fn vectorAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, rows: usize, prev: usize, rotation: ?usize, partials: B, stats: B) !void {
+    // MLX falls back to two matrix products and precise softmax for
+    // 3..8 query rows when a window mask is present or K is very short.
+    fn tailAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, rows: usize, keys: usize) !void {
+        const scores = try ws.scratch(c.nq * rows * keys * 2);
+        const m_buf = try val(ws, rows);
+        const n_buf = try val(ws, keys);
+        try dispatch(ws, self.get(.tail_score), &.{ q, kv.keys, scores, m_buf, n_buf }, &.{ 0, kv.k }, .{ keys, rows, c.nq }, .{ 32, 1, 1 });
+        ws.barrier();
+        const threads = 32 * div(keys, 128);
+        try ws.cmd.dispatch1DWithThreadgroup(self.tail_softmax, &.{ scores, scores, n_buf }, rows * c.nq * threads, threads);
+        ws.barrier();
+        if (self.native) return dispatch(ws, self.tail_pv, &.{ scores, kv.values, out, m_buf, n_buf }, &.{ 0, kv.v }, .{ c.h / 32, 1, c.nq }, .{ 32, 1, 1 });
+
+        const Gemm = @import("../qwen4/gpu.zig").GemmParams;
+        const stride: i64 = @intCast(rows * keys);
+        const params = Gemm{
+            .m = @intCast(rows),
+            .n = c.h,
+            .k = @intCast(keys),
+            .lda = @intCast(keys),
+            .ldb = c.kv,
+            .ldd = c.q,
+            .tiles_n = c.h / 64,
+            .tiles_m = 1,
+            .batch_stride_d = c.h,
+            .k_iterations = @intCast(keys / 16),
+        };
+        try ws.cmd.dispatchThreadgroups3D(self.tail_pv, &.{
+            .{ .index = 0, .buffer = scores },                                          .{ .index = 1, .buffer = kv.values, .offset = kv.v },
+            .{ .index = 3, .buffer = out },                                             .{ .index = 4, .buffer = try ws.valueBuf(Gemm, params) },
+            .{ .index = 6, .buffer = try ws.valueBuf([2]i32, .{ c.nk, c.nq / c.nk }) }, .{ .index = 7, .buffer = try ws.valueBuf([4]i64, .{ (c.nq / c.nk) * stride, stride, c.h, 0 }) },
+        }, .{ .x = c.h / 64, .y = 1, .z = c.nq }, .{ .x = 32, .y = 2, .z = 2 });
+    }
+
+    pub fn vectorAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, rows: usize, prev: usize, rotation: ?usize, partials: B, stats: B, path: Path) !void {
+        const pair = path == .prefill and rows == 2;
         const blocks = blockCount(prev + 1);
         const params = try ws.valueBuf(VectorArgs, .{
             .previous = @intCast(prev),
             .rotation = @intCast(rotation orelse 0),
-            .sliding = @intFromBool(rotation != null),
+            .sliding = if (rotation == null) 0 else if (pair) 2 else 1,
             .blocks = @intCast(blocks),
         });
         const offsets = [_]usize{ 0, kv.k, kv.v };
         if (blocks == 0) return dispatch(ws, self.get(.sdpa_short), &.{ q, kv.keys, kv.values, out, params }, &offsets, .{ c.nq, rows, 1 }, .{ 1024, 1, 1 });
         std.debug.assert(partials.length >= rows * c.q * blocks * 2 and stats.length >= rows * c.nq * blocks * 8);
-        const first = self.get(if (prev + 1 >= 8192 and rotation == null) .sdpa_gqa else .sdpa_partial);
+        const first = self.get(if (!pair and prev + 1 >= 8192 and rotation == null) .sdpa_gqa else .sdpa_partial);
         try dispatch(ws, first, &.{ q, kv.keys, kv.values, partials, stats, params }, &offsets, .{ c.nk, rows, blocks }, .{ 32, 16, 1 });
         ws.barrier();
         try ws.cmd.dispatch1DWithThreadgroup(self.get(.sdpa_reduce), &.{ partials, stats, out, params }, c.nq * rows * 1024, 1024);
@@ -259,6 +336,23 @@ pub const KV = struct {
     }
 };
 pub const AttentionKind = enum { full, sliding, draft };
+const TailKind = enum { fused, unfused, split };
+
+fn tailKind(rows: usize, prev: usize, kind: AttentionKind) TailKind {
+    if (kind == .draft or rows > 8) return .fused;
+    std.debug.assert(rows >= 3);
+    return if (kind == .full and prev + rows >= 128) .split else .unfused;
+}
+
+test "Glimmer prefill tail distinguishes masked windows from full KV and proposal rows" {
+    for (3..9) |n| {
+        try std.testing.expectEqual(.unfused, tailKind(n, 0, .full));
+        try std.testing.expectEqual(.unfused, tailKind(n, c.window - 1, .sliding));
+        try std.testing.expectEqual(.split, tailKind(n, c.chunk, .full));
+        try std.testing.expectEqual(.fused, tailKind(n, c.chunk, .draft));
+    }
+    try std.testing.expectEqual(.fused, tailKind(9, 0, .full));
+}
 
 pub fn blockCount(n: usize) usize {
     return if (n < 1024) 0 else if (n < 16384) 128 else if (n < 65536) 512 else 1024;
