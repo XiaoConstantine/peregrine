@@ -222,8 +222,8 @@ pub const Draft = struct {
         ws.barrier();
     }
 
-    // Append only accepted context, then generate proposal IDs in the
-    // same submission as the other sequences and the shared target.
+    // Append only accepted context, then generate proposal IDs on
+    // the same queue as the shared target.
     // The caller commits the returned context after the GPU completes.
     pub fn encode(self: *Draft, t: *model.Model, s: *State, ws: *W, pos: Position, anchor: u32, rows: usize, tree: bool) !Context {
         std.debug.assert(rows >= 2 and rows <= c.proposals);

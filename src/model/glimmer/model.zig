@@ -241,14 +241,30 @@ pub const Model = struct {
         local: gpu.Attention = undefined,
     };
 
+    /// Consume the workspace even on error. Start the GPU on proposals
+    /// and the first four layers while encoding the remaining target.
+    /// The commands share one queue and tracked buffers. Keep the same
+    /// workspace so no CPU-written constant can be recycled mid-round.
+    pub fn verifyBatch(self: *Model, ws: *W, pieces: []const Piece) !void {
+        var head: ?m.PendingCommandBuffer = null;
+        self.forwardPieces(ws, pieces, .verify, &head) catch |err| {
+            ws.abort();
+            if (head) |*p| p.wait() catch {};
+            return err;
+        };
+        const result = self.wait(ws);
+        if (head) |*p| self.gpu_ns += try p.waitProfile() orelse 0;
+        try result;
+    }
+
     pub fn forward(self: *Model, ws: *W, s: *State, pos: Position, ids: B, rows: usize, path: gpu.Path) !void {
-        return self.forwardPieces(ws, &.{.{ .s = s, .pos = pos, .ids = ids, .rows = rows }}, path);
+        return self.forwardPieces(ws, &.{.{ .s = s, .pos = pos, .ids = ids, .rows = rows }}, path, null);
     }
 
     /// Projection weights dominate decode. Stream the weights once for
     /// several independent sequences without ever mixing their KV or
     /// making the reduction of a row depend on its neighbors.
-    pub fn forwardPieces(self: *Model, ws: *W, pieces: []const Piece, path: gpu.Path) !void {
+    fn forwardPieces(self: *Model, ws: *W, pieces: []const Piece, path: gpu.Path, head: ?*?m.PendingCommandBuffer) !void {
         std.debug.assert(pieces.len >= 1 and pieces.len <= c.max_streams);
         std.debug.assert(pieces.len == 1 or path == .verify);
         const k = &self.kernels;
@@ -299,6 +315,11 @@ pub const Model = struct {
         const mapped = try ws.u32buf(3);
         const mlp_layout = if (gu == null) try ws.u32buf(2) else no;
         for (&self.target.layers, 0..) |*l, i| {
+            if (i == 4) if (head) |first| {
+                const tail = try self.queue.beginConcurrentCommandBuffer();
+                first.* = ws.cmd.commit();
+                ws.cmd = tail;
+            };
             const local = c.local(i);
             const last = i + 1 == c.layers;
             const finish = last and path == .prefill;

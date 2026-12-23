@@ -258,9 +258,8 @@ pub fn batch(jobs: []const Step) !void {
         } else try ws.u32buf(seq.anchor.?);
         pieces[i] = .{ .s = seq.state, .pos = pos, .ids = ids, .rows = n, .depth = if (tree) seq.draft.?.depth else null };
     }
-    try model.forwardPieces(&ws, pieces[0..jobs.len], .verify);
     submitted = true;
-    try model.wait(&ws);
+    try model.verifyBatch(&ws, pieces[0..jobs.len]);
     for (jobs, pieces[0..jobs.len], 0..) |job, p, i| {
         const seq = job.seq;
         if (p.rows == 1) {
