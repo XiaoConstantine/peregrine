@@ -35,7 +35,7 @@ curl -N http://127.0.0.1:8080/v1/responses \
 
 ## Context and memory
 
-Both Glimmer checkpoints default to **272K (278,528 tokens)** per stream, including up to 4,096 output tokens. For longer tool calls or code, try `--max-new-tokens 16K` and match the client limit. The checkpoint supports up to 1,048,576 tokens. Native reference tests cover inputs through 110,592 tokens.
+Both Glimmer checkpoints default to **272K (278,528 tokens)** per stream, including up to 4,096 output tokens. For longer tool calls or code, try `--max-new-tokens 16K` and match the client limit. The checkpoint supports up to 1,048,576 tokens. On the M5 Ultra, the 8-bit NAX decoder matches the MLX reference at 278,511 input tokens plus 17 decode steps.
 
 At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or 32.11 GiB with `--no-dflash`, including scratch space. Before uploading weights, Peregrine compares the total for all streams with Metal’s recommended working set. If the automatic assistant won’t fit, Peregrine retries without it. If the target still won’t fit, reduce `--max-context` (try `128K`), lower `--glimmer-max-batch` or choose `glimmer-4bit`.
 
@@ -186,6 +186,7 @@ zig build install-bench-glimmer -Doptimize=ReleaseFast
 "$guard" "$results/native.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax.json" "$draft" --batch 8 \
   --assistant-reference "$ref/m5u-8bit-assistant.json" > "$results/native.jsonl"
 "$guard" "$results/long.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-long.json" "$draft" > "$results/long.jsonl"
+"$guard" "$results/272k.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-272k.json" "$draft" > "$results/272k.jsonl"
 )
 ```
 
@@ -204,7 +205,10 @@ and digest of every BF16 logit row to one-row decoding. The native fixtures cove
 cold and restored prefill, accepted and rejected blocks, seeded sampling and mixed batches. For stock
 MLX-LM use `m5u-8bit.json` and `m5u-8bit-long.json` without the assistant
 reference. [golden.py](../src/model/glimmer/testdata/golden.py) generates
-the target fixtures. [assistant.py](../src/model/glimmer/testdata/assistant.py)
+the target fixtures. The 272K fixture uses `--rows 278510 --steps 17 --decode nax --compact`.
+It compares all 18 BF16 logit vectors through the last position after cold
+prefill, restore, DFlash2, and forced acceptance and rollback at widths 4, 8 and 16.
+[assistant.py](../src/model/glimmer/testdata/assistant.py)
 generates first-block proposals with MLX-VLM independently of target acceptance.
 The references use MLX 0.32.5, MLX-LM `9e1accb` and MLX-VLM 0.8.6 on M5 Ultra.
 
