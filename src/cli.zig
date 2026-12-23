@@ -23,7 +23,7 @@ pub const overview =
 pub const serve =
     \\Usage  peregrine serve DIR [options]
     \\
-    \\Serve a local Qwen4, yev3 or Qwen3.5 MLX checkpoint in the foreground.
+    \\Serve a local Muse Glimmer, Qwen4, yev3 or Qwen3.5 MLX checkpoint in the foreground.
     \\Pass DIR directly or with --model-dir DIR. For named models and downloads
     \\use the source launcher, e.g. ./peregrine serve --model qwen4.
     \\After Ready, open the printed URL. Press Ctrl+C to stop the server.
@@ -37,24 +37,26 @@ pub const serve =
     \\  --socket-timeout-s N          Timeout, e.g. 30s or 2m (30s, max 1h)
     \\
     \\Generation
-    \\  --max-total-tokens N          Prompt plus output (Qwen4 128K, Qwen3.5 8K)
+    \\  --max-total-tokens N          Prompt plus output (Glimmer/Qwen4 128K, Qwen3.5 8K)
     \\  --max-new-tokens N            Output cap, subject to remaining context (4096)
     \\  --default-new-tokens N        Limit if omitted (defaults to --max-new-tokens)
-    \\  --prefix-cache-tokens N       Reuse prompt prefixes (Qwen4 auto, Qwen3.5 8K)
+    \\  --prefix-cache-tokens N       Reuse prompt prefixes (Glimmer/Qwen4 auto, Qwen3.5 8K)
     \\
-    \\Qwen4 and yev3
+    \\Glimmer, Qwen4 and yev3
     \\  --max-thinking-tokens N       Close thinking early to leave room for the answer (auto)
-    \\  --thinking-transition TEXT    End capped or looping thoughts with this text (off)
-    \\  --sample-thinking             Use the model sampling preset for thinking requests (off)
     \\  --drop-reasoning-history      Omit prior reasoning from agent prompts (off)
-    \\  --tool-loop-threshold N       Keep two copies and sample after N identical tool turns (0 off, N >= 2)
-    \\  --loop-log FILE               Save sensitive replies on guard hits to a new file (off)
     \\  --base-seed N                 Derive sampling seeds per prompt (default random)
-    \\  --qwen4-max-batch N           Stream limit, 1 to 128 (auto, up to 8)
     \\  --keep-warm N                 M5 Ultra idle window (15s, 0 to 60m)
     \\  --no-warm-on-type             Disable chat typing hints
-    \\  --no-dflash                   Disable the cached Qwen4 draft (on by default on M5 Ultra)
+    \\  --no-dflash                   Disable the cached DFlash2 draft
     \\  --dflash-dir DIR              Use a specific DFlash2 snapshot (yev3 opts in)
+    \\
+    \\Qwen4 and yev3
+    \\  --thinking-transition TEXT    End capped or looping thoughts with this text (off)
+    \\  --sample-thinking             Use the model sampling preset for thinking requests (off)
+    \\  --tool-loop-threshold N       Keep two copies and sample after N identical tool turns (0 off, N >= 2)
+    \\  --loop-log FILE               Save sensitive replies on guard hits to a new file (off)
+    \\  --qwen4-max-batch N           Stream limit, 1 to 128 (auto, up to 8)
     \\  --prefix-cache-dir DIR        Existing directory for SSD spill (off)
     \\  --prefix-cache-disk-gib N     SSD quota when enabled (32G)
     \\
@@ -68,9 +70,9 @@ pub const serve =
     \\  --prefix-state-file FILE     Saved warmup state (in ~/.cache/peregrine)
     \\  --no-prefix-state            Disable warmup persistence
     \\
-    \\Token counts accept K (1024) and M (1048576). Qwen4 supports up to 1M
+    \\Token counts accept K (1024) and M (1048576). Glimmer and Qwen4 support up to 1M
     \\tokens when memory allows. --max-context is an alias for --max-total-tokens.
-    \\Set --prefix-cache-tokens 1 to disable Qwen4 prefix reuse.
+    \\Set --prefix-cache-tokens 1 to disable Glimmer or Qwen4 prefix reuse.
     \\
     \\  peregrine serve ./my-model --port 8081 --max-total-tokens 64K
     \\

@@ -52,6 +52,17 @@ class Launcher(unittest.TestCase):
             return folder
         configs = {"qwen35": {"text_config": {"model_type": "qwen3_5_text"}},
                    "mtp": {"model_type": "qwen3_5_mtp"}}
+        if name == "glimmer-draft":
+            (folder / "config.json").write_text(json.dumps({
+                "dflash_config": {}, "num_target_layers": 52, "vocab_size": 202048,
+            }))
+            with (folder / "model.safetensors").open("wb") as f:
+                f.truncate(setup.GLIMMER_DRAFT_BYTES)
+            return folder
+        if name in setup.GLIMMER_TARGETS:
+            configs[name] = {"text_config": {"model_type": "muse_glimmer_text"},
+                             "quantization": {"bits": 8 if name == "glimmer" else 4}}
+            (folder / "chat_template.jinja").write_text("test")
         config = configs.get(name, {"text_config": {"model_type": "qwen4_moe_text"}})
         (folder / "config.json").write_text(json.dumps(config))
         if name == "yev3":
@@ -84,6 +95,45 @@ class Launcher(unittest.TestCase):
             self.assertIn(setup.DOWNLOAD_REVISIONS[name], plan)
         self.assertNotIn(setup.REPOS["dflash"], self.cli("setup", "--model", "qwen4", "--no-dflash", "--dry-run"))
         self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_glimmer_targets_and_optional_assistant(self):
+        q8 = self.snapshot("glimmer")
+        q4 = self.snapshot("glimmer-4bit")
+        args = ("serve", "--dry-run", "--offline")
+        self.assertIn("--no-dflash", self.cli(*args, "--model", "glimmer"))
+        self.assertIn("--dflash", self.cli(*args, "--model", "glimmer", "--dflash", fails=True))
+        draft = self.snapshot("glimmer-draft")
+        for name, folder in (("glimmer", q8), ("glimmer-8bit", q8), (setup.REPOS["glimmer-4bit"], q4)):
+            plan = self.cli(*args, "--model", name, "--max-context", "64K", "--base-seed", "1")
+            self.assertIn(str(folder), plan)
+            self.assertIn(str(draft), plan)
+            self.assertIn("65536", plan)
+            self.assertNotIn("--no-dflash", plan)
+            self.assertNotIn(setup.REPOS["dflash"], plan)
+            direct = self.cli(*args, "--model-dir", folder, "--dflash")
+            self.assertIn("--dflash-dir", direct)
+            self.assertNotIn("--glimmer-draft-dir", direct)
+            self.assertNotIn(str(draft), self.cli(*args, "--model", name, "--no-dflash"))
+        for flag in ("--prefix-cache-dir .", "--qwen4-max-batch 8", "--tool-loop-threshold 4"):
+            self.assertIn("does not apply", self.cli(*args, "--model", "glimmer", *flag.split(), fails=True))
+        self.assertIn("does not match", self.cli(*args, "--model", "glimmer", "--model-dir", q4, fails=True))
+        wrong = self.snapshot("dflash")
+        self.assertIn("config.json", self.cli(*args, "--model", "glimmer", "--dflash-dir", wrong, fails=True))
+        (q4 / "chat_template.jinja").unlink()
+        self.assertIn("chat_template.jinja", self.cli(*args, "--model", "glimmer-4bit", fails=True))
+
+    def test_glimmer_draft_fallback(self):
+        def failed(*args):
+            raise setup.SetupError("network unavailable")
+
+        with patch.object(setup, "cached", return_value=self.home / "missing"), \
+             patch.object(setup, "device", return_value={"metal_budget_bytes": 25 << 30}), \
+             patch.object(setup, "prepare", side_effect=failed) as download:
+            self.assertFalse(setup.default_glimmer_draft("glimmer", False))
+            self.assertFalse(setup.default_glimmer_draft("glimmer-4bit", True))
+            download.assert_not_called()
+            self.assertFalse(setup.default_glimmer_draft("glimmer-4bit", False))
+            download.assert_called_once_with("glimmer-draft", False)
 
     def test_errors_before_setup(self):
         for args, message in [

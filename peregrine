@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
 import peregrine_setup as setup
 
 ROOT = setup.ROOT
-PRESETS = ("qwen4", "yev3", "qwen35")
+PRESETS = ("qwen4", "yev3", "qwen35", *setup.GLIMMER_TARGETS)
 
 
 def program():
@@ -81,10 +81,12 @@ def thinking_transition(raw):
 
 
 def preset(raw):
+    if raw == "glimmer-8bit":
+        return "glimmer"
     for name in PRESETS:
         if raw in (name, setup.REPOS[name]) or (name == "qwen35" and raw == "qwen3.5"):
             return name
-    raise argparse.ArgumentTypeError(f"unknown model {raw!r}. Choose qwen4, yev3 or qwen35, or use --model-dir DIR")
+    raise argparse.ArgumentTypeError(f"unknown model {raw!r}. Choose glimmer, glimmer-4bit, qwen4, yev3 or qwen35, or use --model-dir DIR")
 
 
 def network(parser, serve=False):
@@ -124,15 +126,15 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
         g = cmd.add_argument_group("model")
         g.add_argument("directory", metavar="DIR", nargs="?", help=argparse.SUPPRESS)
         g.add_argument("--model", metavar="NAME", type=preset,
-                       help="qwen4 (31 GB), yev3 (85 GB to convert), qwen35 (6 GB) or the matching Hub ID")
+                       help="glimmer (8-bit, 33.5 GB), glimmer-4bit (19.5 GB), qwen4 (31 GB), yev3 (85 GB to convert), qwen35 (6 GB) or the matching Hub ID")
         g.add_argument("--model-dir", "--repo", metavar="DIR", type=Path, help="use local weights")
         g.add_argument("--offline", action="store_true", help="never download tools or weights")
         g.add_argument("--dry-run", action="store_true", help="show the plan without making changes")
         g = cmd.add_argument_group("speculative decoding")
         draft = g.add_mutually_exclusive_group()
         draft.add_argument("--no-dflash", action="store_true",
-                           help="skip DFlash2 (default on for Qwen4 with native M5 Ultra GPU lookup, 790 MB)")
-        draft.add_argument("--dflash", action="store_true", help="require the pinned draft files for Qwen4 or yev3")
+                           help="skip DFlash2 (on for Glimmer, 3 GB, and supported Qwen4, 790 MB)")
+        draft.add_argument("--dflash", action="store_true", help="require the pinned draft files for Glimmer, Qwen4 or yev3")
         draft.add_argument("--dflash-dir", metavar="DIR", type=Path, help="use a specific local DFlash2 snapshot")
         mtp = g.add_mutually_exclusive_group()
         mtp.add_argument("--mtp", action="store_true", help="get the Qwen3.5 MTP sidecar (default uses a local one if found)")
@@ -149,24 +151,25 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g = serve.add_argument_group("generation and caching")
     tokens = number(1, 1048576, {"k": 1024, "m": 1048576})
     g.add_argument("--max-total-tokens", "--max-context", type=tokens, metavar="N",
-                   help="input + output (Qwen4 128K up to 1M, Qwen3.5 64K)")
+                   help="input + output (Glimmer and Qwen4 128K up to 1M, Qwen3.5 64K)")
     g.add_argument("--max-new-tokens", type=tokens, metavar="N", help="output cap, subject to remaining context (4096)")
     g.add_argument("--default-new-tokens", type=tokens, metavar="N", help="limit if omitted (defaults to --max-new-tokens)")
     g.add_argument("--prefix-cache-tokens", type=number(1, 2**63-1, {"k": 1024, "m": 1048576}), metavar="N",
-                   help="RAM cache (Qwen4 auto, 1 disables it, Qwen3.5 24K)")
-    g = serve.add_argument_group("Qwen4 and yev3")
-    g.add_argument("--max-thinking-tokens", type=tokens, metavar="N", help="close Qwen4 thinking early to leave room for the answer (auto)")
-    g.add_argument("--thinking-transition", type=thinking_transition, metavar="TEXT",
-                   help="end capped or looping Qwen4 thoughts with this text (off)")
-    g.add_argument("--sample-thinking", action="store_true", help="use the model sampling preset for thinking requests (off)")
+                   help="RAM cache (Glimmer and Qwen4 auto, 1 disables it, Qwen3.5 24K)")
+    g = serve.add_argument_group("Glimmer, Qwen4 and yev3")
+    g.add_argument("--max-thinking-tokens", type=tokens, metavar="N", help="close thinking early to leave room for the answer (auto)")
     g.add_argument("--drop-reasoning-history", action="store_true", help="omit prior reasoning from agent prompts (off)")
-    g.add_argument("--tool-loop-threshold", type=number(0, 2**32-1), metavar="N", help="keep two copies and sample after N identical tool turns (0 off, N >= 2)")
-    g.add_argument("--loop-log", type=Path, metavar="FILE", help="save sensitive replies on guard hits to a new file (off)")
     g.add_argument("--base-seed", type=number(0, 2**64-1), metavar="N", help="derive sampling seeds per prompt (default random)")
-    g.add_argument("--qwen4-max-batch", type=number(1, 128), metavar="N", help="decode streams (auto up to 8)")
     g.add_argument("--keep-warm", type=number(0, 3600, {"s": 1, "m": 60}), metavar="N",
                    help="M5 Ultra idle window after a request (15s, 0 to 60m)")
     g.add_argument("--no-warm-on-type", action="store_true", help="disable chat typing hints")
+    g = serve.add_argument_group("Qwen4 and yev3")
+    g.add_argument("--thinking-transition", type=thinking_transition, metavar="TEXT",
+                   help="end capped or looping Qwen4 thoughts with this text (off)")
+    g.add_argument("--sample-thinking", action="store_true", help="use the model sampling preset for thinking requests (off)")
+    g.add_argument("--tool-loop-threshold", type=number(0, 2**32-1), metavar="N", help="keep two copies and sample after N identical tool turns (0 off, N >= 2)")
+    g.add_argument("--loop-log", type=Path, metavar="FILE", help="save sensitive replies on guard hits to a new file (off)")
+    g.add_argument("--qwen4-max-batch", type=number(1, 128), metavar="N", help="decode streams (auto up to 8)")
     g.add_argument("--prefix-cache-dir", type=Path, metavar="DIR", help="spill to a writable SSD directory (off)")
     g.add_argument("--prefix-cache-disk-gib", type=number(1, 2**32-1, {"g": 1}), metavar="N",
                    help="SSD quota when enabled (32G)")
@@ -219,16 +222,16 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
 
 
 def models(paths):
-    print("Model     Local files      Hugging Face checkpoint")
+    print("Model          Local files      Hugging Face checkpoint")
     for name, repo in setup.REPOS.items():
         path = setup.cached(name)
         issue = setup.problem(name, path)
         state = "available" if not issue else "incomplete" if path.exists() else "not installed"
-        print(f"{name:<9} {state:<16} {repo}")
+        print(f"{name:<14} {state:<16} {repo}")
         if paths or (issue and (path.exists() or setup.override(name))):
             print(f"          {path}" + (f" ({issue})" if issue else ""))
-    print(f"\nServe qwen4, yev3 or qwen35 with '{PROGRAM} serve --model NAME'.")
-    print("Qwen4 uses DFlash2 on M5 Ultra by default (--no-dflash to skip).")
+    print(f"\nServe glimmer, glimmer-4bit, qwen4, yev3 or qwen35 with '{PROGRAM} serve --model NAME'.")
+    print("Glimmer and Qwen4 on M5 Ultra use DFlash2 by default (--no-dflash to skip).")
     print("Optional drafts: --dflash for yev3 and --mtp for Qwen3.5.")
 
 
@@ -461,11 +464,11 @@ def choose(args):
         except (OSError, ValueError, TypeError, AttributeError):
             raise setup.SetupError(f"Missing or invalid config.json in '{path}'. Choose an MLX checkpoint directory.")
         if family not in PRESETS or (name and family != ("qwen4" if name == "yev3" else name)):
-            raise setup.SetupError(f"Model in '{path}' does not match {name or 'a supported Qwen checkpoint'}.")
+            raise setup.SetupError(f"Model in '{path}' does not match {name or 'a supported MLX checkpoint'}.")
         name = name or family
         setup.local(name, path)
     if not name:
-        raise setup.SetupError("Choose --model qwen4, --model yev3, --model qwen35 or --model-dir DIR. "
+        raise setup.SetupError("Choose --model qwen4, --model glimmer, --model glimmer-4bit, --model yev3, --model qwen35 or --model-dir DIR. "
                                f"Run '{PROGRAM} models' to see local files.")
     return name, path
 
@@ -473,10 +476,10 @@ def choose(args):
 def draft_for(name, args):
     if args.dflash or args.dflash_dir:
         if name == "qwen35":
-            raise setup.SetupError("DFlash2 requires Qwen4. Use --mtp for Qwen3.5.")
+            raise setup.SetupError("DFlash2 requires Qwen4 or Glimmer. Use --mtp for Qwen3.5.")
         if args.mtp or args.mtp_dir:
             raise setup.SetupError("Choose one draft, --dflash or --mtp.")
-        return "dflash", args.dflash_dir
+        return ("glimmer-draft" if name in setup.GLIMMER_TARGETS else "dflash"), args.dflash_dir
     if args.mtp or args.mtp_dir:
         if name != "qwen35":
             raise setup.SetupError("MTP requires Qwen3.5. Use --dflash for Qwen4.")
@@ -505,7 +508,11 @@ def serve_flags(name, args):
                 "max_thinking_tokens", "thinking_transition", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
                "prewarm_request_file", "prefix_state_file", "no_prefix_state")
-    for key in batching if q35 else prewarm:
+    invalid = batching if q35 else prewarm
+    if name in setup.GLIMMER_TARGETS:
+        invalid += ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "thinking_transition",
+                    "tool_loop_threshold", "loop_log")
+    for key in invalid:
         if supplied(getattr(args, key)):
             raise setup.SetupError(f"{flag(key)} does not apply to {name}.")
     if args.prefix_cache_disk_gib and not args.prefix_cache_dir:
@@ -568,7 +575,9 @@ def launch(args):
         draft_path = setup.local(draft, draft_path.expanduser().absolute())
     bench = args.command == "bench"
     preparing = args.command == "setup" or getattr(args, "setup_only", False)
-    automatic = not bench and name == "qwen4" and not draft and not args.no_dflash
+    glimmer = name in setup.GLIMMER_TARGETS
+    automatic = not bench and (name == "qwen4" or glimmer) and not draft and not args.no_dflash
+    draft_flag = "dflash" if draft == "glimmer-draft" else draft
     flags = bench_args(args) if bench else serve_flags(name, args) if args.command == "serve" else []
     offline = args.offline or os.environ.get("HF_HUB_OFFLINE", "").upper() in {"1", "ON", "YES", "TRUE"}
     if not preparing and not bench and not args.dry_run:
@@ -585,7 +594,7 @@ def launch(args):
         if missing and setup.override(model):
             setup.local(model, cache)
         if missing and offline:
-            recipe = f"{PROGRAM} setup --model {name}" + (f" --{draft}" if draft else "")
+            recipe = f"{PROGRAM} setup --model {name}" + (f" --{draft_flag}" if draft else "")
             raise setup.SetupError(f"Offline: {model} at '{cache}': {missing}. "
                                    f"Run '{recipe}' online or use a complete local directory.")
         if args.dry_run:
@@ -595,7 +604,8 @@ def launch(args):
     if args.dry_run:
         directory = directory or setup.cached(name)
         if automatic:
-            automatic = setup.default_dflash(directory, offline, dry_run=True)
+            automatic = (setup.default_glimmer_draft(name, offline, dry_run=True) if glimmer else
+                         setup.default_dflash(directory, offline, dry_run=True))
         if draft:
             draft_path = draft_path or setup.cached(draft)
         if not bench:
@@ -613,17 +623,17 @@ def launch(args):
             if draft:
                 draft_path = draft_path or setup.prepare(draft, offline)
             elif automatic:
-                automatic = setup.default_dflash(directory, offline)
+                automatic = setup.default_glimmer_draft(name, offline) if glimmer else setup.default_dflash(directory, offline)
     if preparing:
         if not args.dry_run:
             print(f"Prepared {name} at {directory}")
             start = [PROGRAM, "serve", "--model", name, "--offline"]
             if args.directory or args.model_dir:
                 start.extend(["--model-dir", str(directory)])
-            if draft and getattr(args, draft + "_dir"):
-                start.extend([f"--{draft}-dir", str(draft_path)])
+            if draft and getattr(args, draft_flag + "_dir"):
+                start.extend([f"--{draft_flag}-dir", str(draft_path)])
             elif draft:
-                start.append(f"--{draft}")
+                start.append(f"--{draft_flag}")
             elif args.no_dflash:
                 start.append("--no-dflash")
             elif args.no_mtp:
@@ -631,7 +641,7 @@ def launch(args):
             print(f"Start with {shlex.join(start)}")
         return
     if draft:
-        flags.extend([f"--{draft}-dir", str(draft_path)])
+        flags.extend([f"--{draft_flag}-dir", str(draft_path)])
     elif not bench and name != "qwen35":
         if automatic:
             # Keep the native cache search in sync with expanduser/expandvars.

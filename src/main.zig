@@ -388,11 +388,13 @@ fn serveError(sv: ServeArgs, err: anyerror) noreturn {
         error.AddressUnavailable => fail("cannot bind to {s}. Try --host 127.0.0.1.", .{sv.host}),
         error.MalformedIndex, error.NoShardsFound, error.MalformedHeader, error.TruncatedHeader => fail("incomplete or invalid weights in '{s}'. Check the safetensors index and all shards ({s}).", .{ sv.model_dir, @errorName(err) }),
         error.FileNotFound, error.NotDir => fail("missing checkpoint or setup file for '{s}'. Check config.json, tokenizer.json, the weight shards and any optional paths.", .{sv.model_dir}),
-        error.UnsupportedArchitecture, error.InvalidConfig, error.UnsupportedQuantization, error.NotQwen35_9B, error.NotQwen4_35B_A3B, error.MissingField, error.Syntax => fail("unsupported checkpoint at '{s}'. Expected an MLX 4-bit Qwen4-35B-A3B, yev3 or Qwen3.5-9B directory ({s}).", .{ sv.model_dir, @errorName(err) }),
-        error.IncompatibleDraftModel => fail("use --dflash-dir with Qwen4 or --mtp-dir with Qwen3.5", .{}),
+        error.UnsupportedArchitecture, error.InvalidConfig, error.UnsupportedQuantization, error.NotQwen35_9B, error.NotQwen4_35B_A3B, error.MissingField, error.Syntax => fail("unsupported checkpoint at '{s}'. Expected Glimmer 1.5 30B MLX (4/8-bit), Qwen4-35B-A3B, yev3 or Qwen3.5-9B MLX (4-bit) ({s}).", .{ sv.model_dir, @errorName(err) }),
+        error.IncompatibleDraftModel => fail("use the matching --dflash-dir with Qwen4 or Glimmer, or --mtp-dir with Qwen3.5", .{}),
         error.IncompatibleDFlash2 => fail("invalid DFlash2 checkpoint at '{s}'. Use the supported draft or --no-dflash.", .{sv.options.dflash_dir orelse ""}),
         error.IncompatibleMtp => fail("invalid MTP checkpoint at '{s}'. Use the 4-bit Qwen3.5-9B sidecar. To disable MTP, pass --no-mtp to the launcher or omit --mtp-dir on the native binary.", .{sv.options.mtp_dir orelse ""}),
-        error.BufferCreateFailed, error.OutOfMemory => fail("insufficient memory for '{s}'. Try a shorter --max-total-tokens or fewer streams.", .{sv.model_dir}),
+        error.UnsupportedGlimmerTemplate => fail("unsupported chat_template.jinja in '{s}'. Use a pinned Muse Glimmer 1.5 MLX snapshot.", .{sv.model_dir}),
+        error.UnsupportedTokenizer => fail("unsupported tokenizer.json in '{s}'. Check the model and revision.", .{sv.model_dir}),
+        error.InsufficientMemory, error.BufferCreateFailed, error.OutOfMemory => fail("insufficient memory for '{s}'. Try a shorter --max-total-tokens or fewer streams.", .{sv.model_dir}),
         else => fail("could not start '{s}' ({s})", .{ sv.model_dir, @errorName(err) }),
     }
 }

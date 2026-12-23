@@ -25,12 +25,20 @@ APP = ROOT / "zig-out/bin/peregrine"
 
 REPOS = {
     "qwen4": "mlx-community/Qwen4-35B-A3B-4bit-text",
+    "glimmer": "netprojects/Muse-Glimmer-1.5-30B-MLX-8bit",
+    "glimmer-4bit": "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
+    "glimmer-draft": "exa-quants/Muse-Glimmer-1.5-30B-assistant-MLX-8bit",
     "yev3": "choyiny/yev3-35b-a3b",
     "qwen35": "mlx-community/Qwen3.5-9B-4bit",
     "dflash": "incoai/Qwen4-35B-A3B-DFlash2",
     "mtp": "mlx-community/Qwen3.5-9B-MTP-4bit",
 }
+GLIMMER_TARGETS = ("glimmer", "glimmer-4bit")
+GLIMMER_DRAFT_BYTES = 3_042_747_780
 REVISIONS = {
+    "glimmer": "2c96156d3f82580d20215edfe95f17806a34d151",
+    "glimmer-4bit": "1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607",
+    "glimmer-draft": (ROOT / "src/model/glimmer/dflash-revision.txt").read_text().strip(),
     "qwen4": "a273992c21ffb7ce7fdfd67c360a6497d5bb364f",
     "yev3": "aed2538426a841a28ac5aa51e1703f0408338d78",
     # The native server looks up this same snapshot when launched directly.
@@ -207,10 +215,12 @@ def cached(name):
 def identify(path):
     config = json.loads((path / "config.json").read_text())
     if "dflash_config" in config:
-        return "dflash"
+        return "glimmer-draft" if config.get("num_target_layers") == 52 and config.get("vocab_size") == 202048 else "dflash"
     if config.get("model_type") == "qwen3_5_mtp":
         return "mtp"
     model_type = config.get("text_config", {}).get("model_type")
+    if model_type == "muse_glimmer_text":
+        return {4: "glimmer-4bit", 8: "glimmer"}.get(config.get("quantization", {}).get("bits"))
     return {"qwen4_moe_text": "qwen4", "qwen3_5_text": "qwen35"}.get(model_type)
 
 
@@ -236,7 +246,17 @@ def problem(name, path):
             return f"config.json does not match {name}"
     except (OSError, ValueError, AttributeError, TypeError):
         return "missing or invalid config.json"
+    if name == "glimmer-draft":
+        try:
+            weights = path / "model.safetensors"
+            if weights.is_file() and weights.stat().st_size == GLIMMER_DRAFT_BYTES:
+                return None
+            return "missing or incomplete Glimmer draft weights"
+        except OSError:
+            return "unreadable model.safetensors"
     required = ["model.safetensors.index.json"]
+    if name in GLIMMER_TARGETS:
+        required.append("chat_template.jinja")
     if name != "mtp":
         required.append("tokenizer.json")
     if name == "yev3":
@@ -290,7 +310,7 @@ def download(name, *files, dest=None):
         args.extend(["--local-dir", dest])
     else:
         args.extend(["--cache-dir", hub()])
-    flag = "--dflash-dir" if name == "dflash" else "--model-dir"
+    flag = "--dflash-dir" if name in ("dflash", "glimmer-draft") else "--model-dir"
     run(*args, hint=f"Retry the same command to resume, or use {flag} with a local checkpoint.")
 
 
@@ -343,12 +363,39 @@ def prepare(name, offline):
         convert_yev()
     else:
         size = {"qwen4": " (about 31 GB)", "dflash": " (about 790 MB)",
-                "qwen35": " (about 6 GB)", "mtp": " (about 164 MB)"}.get(name, "")
+                "glimmer": " (about 33.5 GB)", "glimmer-4bit": " (about 19.5 GB)",
+                "glimmer-draft": " (about 3 GB)", "qwen35": " (about 6 GB)", "mtp": " (about 164 MB)"}.get(name, "")
         if path.exists():
             note(f"Checkpoint incomplete ({issue}). Checking the Hub cache…")
         note(f"Downloading {REPOS[name]}{size}…")
-        download(name, *(["config.json", "model.safetensors"] if name == "dflash" else []))
+        download(name, *(["config.json", "model.safetensors"] if name in ("dflash", "glimmer-draft") else []))
     return local(name, cached(name))
+
+
+def default_glimmer_draft(name, offline, *, dry_run=False):
+    """The native memory planner checks actual context and available bytes."""
+    path = cached("glimmer-draft")
+    issue = problem("glimmer-draft", path)
+    if issue and offline:
+        note(f"Offline: Glimmer DFlash2 unavailable at '{path}' ({issue}). Using ordinary decoding.")
+        return False
+    if dry_run:
+        action = "download" if issue else "use"
+        print(f"Would {action} {REPOS['glimmer-draft']} ({path}).")
+    elif issue:
+        # A necessary lower bound: target text weights and assistant only.
+        # The engine adds sized KV and scratch before allocating anything.
+        info = device()
+        target = 29_597_008_896 if name == "glimmer" else 15_670_313_984
+        if info and 0 < info["metal_budget_bytes"] < target + GLIMMER_DRAFT_BYTES:
+            note("Too little Metal memory for Glimmer DFlash2. Skipping the draft download.")
+            return False
+        try:
+            prepare("glimmer-draft", False)
+        except (SetupError, OSError) as error:
+            note(f"Glimmer DFlash2 download failed. Continuing with ordinary decoding. {error}")
+            return False
+    return True
 
 
 def default_dflash(target, offline, *, dry_run=False):
