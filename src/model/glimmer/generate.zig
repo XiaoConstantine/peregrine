@@ -48,16 +48,17 @@ const Policy = struct {
     full: usize = 0,
     pause: usize = 0,
 
-    // On M5 a 16-row matrix verify streams the same weights as a scalar
-    // step. Attention becomes significant at long contexts, where eight
-    // rows usually win. Do not penalize truncated rounds (shared batch,
-    // split boundary or end of request) as if the model had rejected them.
+    // Verification streams the same weights at every width. At 108K,
+    // ten rows captured most of the extra matches on M5 Ultra without
+    // paying for sixteen rows of attention on low-acceptance prompts.
     fn matrixDefault(pos: usize) usize {
-        return if (pos >= 80 * 1024) 8 else c.proposals;
+        return if (pos >= 80 * 1024) 10 else c.proposals;
     }
 
     fn recordMatrix(self: *Policy, rows: usize, used: usize, pos: usize) void {
         if (rows == 1) self.pause -|= 1;
+        // Shared slots, tile boundaries and the output cap can truncate
+        // a block independently of what the model accepted.
         if (rows < self.width) return;
         self.rounds += 1;
         self.emitted += used;
@@ -464,8 +465,12 @@ test "Glimmer matrix widths include the long-context crossover and re-probe" {
     const pos = 108 * 1024;
     try std.testing.expectEqual(c.proposals, Policy.matrixDefault(60 * 1024));
     var p: Policy = .{ .width = Policy.matrixDefault(pos) };
+    try std.testing.expectEqual(10, p.width);
+    for (0..16) |_| p.recordMatrix(10, 2, pos);
     try std.testing.expectEqual(8, p.width);
-    for (0..16) |_| p.recordMatrix(8, 8, pos);
+    for (0..16) |_| p.recordMatrix(8, 4, pos);
+    try std.testing.expectEqual(10, p.width);
+    for (0..16) |_| p.recordMatrix(10, 8, pos);
     try std.testing.expectEqual(c.proposals, p.width);
     // Another stream taking verifier slots cannot retire this stream.
     for (0..32) |_| p.recordMatrix(8, 1, pos);
