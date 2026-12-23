@@ -347,7 +347,10 @@ pub const Kernels = struct {
         const so = v.first_block * c.nq * 8;
         std.debug.assert(partials.length >= po + v.rows * c.q * v.blocks * 2 and stats.length >= so + v.rows * c.nq * v.blocks * 8);
         const first = self.get(if (v.draft) .draft_partial else if (v.gqa) .sdpa_gqa else .sdpa_partial);
-        try dispatch(ws, first, &.{ q, kv.keys, kv.values, partials, stats, v.params }, &.{ offset, kv.k, kv.v, po, so }, .{ c.nk, v.rows, v.blocks }, .{ 32, 16, 1 });
+        // Grouped attention uses four heads per SIMD group, once for
+        // each half of the key block. Other vector kernels use one head.
+        const groups: usize = if (v.gqa) 8 else 16;
+        try dispatch(ws, first, &.{ q, kv.keys, kv.values, partials, stats, v.params }, &.{ offset, kv.k, kv.v, po, so }, .{ c.nk, v.rows, v.blocks }, .{ 32, groups, 1 });
         ws.barrier();
         try dispatch(ws, self.get(.sdpa_reduce), &.{ partials, stats, out, v.params }, &.{ po, so, offset }, .{ c.nq * v.rows, 1, 1 }, .{ 1024, 1, 1 });
     }

@@ -122,8 +122,9 @@ kernel void glimmer_vector_partial(
 template [[host_name("glimmer_sdpa_partial")]] kernel decltype(glimmer_vector_partial<false>) glimmer_vector_partial<false>;
 template [[host_name("glimmer_draft_partial")]] kernel decltype(glimmer_vector_partial<true>) glimmer_vector_partial<true>;
 
-// Past 8K keys MLX pairs queries from the same KV head. Two SIMD groups
-// process adjacent halves of a block, sharing loads across each query pair.
+// At 8K keys and above stock MLX splits each block into two halves.
+// Share one KV read across four query heads. The two halves still
+// normalize independently before the ordered merge and BF16 store.
 kernel void glimmer_sdpa_gqa(
     device const bfloat *q, device const bfloat *k, device const bfloat *v,
     device bfloat *partial, device float2 *stats, constant VectorArgs &a,
@@ -131,42 +132,51 @@ kernel void glimmer_sdpa_gqa(
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float4 results[32 * 32];
     threadgroup float2 meta[32];
-    uint row = g.y, head = g.x * 16, pair = (sg % 8) * 2;
+    const uint row = g.y, head = g.x * 16, first = (sg % 4) * 4;
+    const uint half_index = sg / 4;
     uint n = a.previous + row + 1;
     uint chunk = (n + a.blocks - 1) / a.blocks;
     uint sub = (chunk + 1) / 2;
-    uint start = g.z * chunk + (sg / 8) * sub;
+    uint start = g.z * chunk + half_index * sub;
     uint end = min(min(start + sub, (g.z + 1) * chunk), n);
     uint off = g.x * 128 + lane * 4;
-    float4 x = query(q,row,head + pair,lane);
-    float4 y = query(q,row,head + pair + 1,lane);
-    Partial p[2];
-    p[0].init();
-    p[1].init();
+    float4 x[4];
+    Partial p[4];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j) {
+        x[j] = query(q, row, head + first + j, lane);
+        p[j].init();
+    }
     for (uint t = start; t < end; ++t) {
         float4 key = read_row(k + off + t * kv_width);
         float4 val = read_row(v + off + t * kv_width);
-        p[0].add(x, key, val);
-        p[1].add(y, key, val);
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 4; ++j) p[j].add(x[j], key, val);
     }
-    for (uint j = 0; j < 2; ++j) {
-        uint i = (pair + j) * 2 + (sg / 8);
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j) {
+        uint i = (first + j) * 2 + half_index;
         float inv = p[j].sum > 0 ? 1.0f / p[j].sum : 0;
         results[i * 32 + lane] = p[j].out * inv;
         if (lane == 0) meta[i] = float2(p[j].sum, p[j].peak);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float peak = max(meta[sg*2].y, meta[sg*2+1].y);
-    float sum = 0;
-    float4 o = 0;
-    for (uint j = sg*2; j < sg*2 + 2; ++j) {
-        float w = meta[j].x * fast::exp(meta[j].y - peak);
-        sum += w;
-        o += w * results[j * 32 + lane];
+    // Eight SIMD groups each merge two of the sixteen output heads.
+    #pragma clang loop unroll(full)
+    for (uint output = 0; output < 2; ++output) {
+        const uint i = sg + output * 8;
+        float peak = max(meta[i*2].y, meta[i*2+1].y);
+        float sum = 0;
+        float4 o = 0;
+        for (uint j = i*2; j < i*2 + 2; ++j) {
+            float w = meta[j].x * fast::exp(meta[j].y - peak);
+            sum += w;
+            o += w * results[j * 32 + lane];
+        }
+        uint slot = (row * 32 + head + i) * a.blocks + g.z;
+        if (lane == 0) stats[slot] = float2(sum, peak);
+        write_row(partial + slot * 128 + lane * 4, o);
     }
-    uint slot = (row * 32 + head + sg) * a.blocks + g.z;
-    if (lane == 0) stats[slot] = float2(sum, peak);
-    write_row(partial + slot * 128 + lane * 4, o);
 }
 
 kernel void glimmer_sdpa_reduce(

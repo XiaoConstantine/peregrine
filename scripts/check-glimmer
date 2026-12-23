@@ -28,6 +28,10 @@ def copy_prompt():
 
 def cases_for(ref, draft):
     cases = []
+    # Six hits the stock 8-bit tile exactly. With 17 steps the all-accepted
+    # run also covers a five-row tail, where the last load is padded.
+    stock_q8 = ref["bits"] == 8 and ref.get("decode", "mlx") == "mlx"
+    widths = (4, 6, 8, 16) if stock_q8 else (4, 8, 16)
     for item in ref["cases"]:
         n = item["rows"]
         prompt = synthetic(n)
@@ -41,7 +45,7 @@ def cases_for(ref, draft):
         # Force all rows through the verifier even if the real draft seldom
         # guesses them. Exercise both a fully accepted and a discarded suffix.
         if n in (0, 17, 119, 634, 1275, 2048, 2051, 8192) or n == ref["cases"][-1]["rows"]:
-            for width in (4, 8, 16):
+            for width in widths:
                 for reject in (False, True):
                     name = "rollback" if reject else "accept"
                     cases.append(dict(name=f"{name}-{width}-{n}", reset=False, verify=width,
