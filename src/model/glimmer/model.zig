@@ -144,51 +144,45 @@ pub const Model = struct {
     /// publish complete chunk boundaries. Skip the vocabulary projection
     /// on every chunk which cannot generate the next token.
     pub fn prefill(self: *Model, s: *State, ids: []const u32) !Prefill {
-        return self.prefillWhile(s, ids, {}, uninterrupted);
+        var result: Prefill = .{};
+        var first = true;
+        while (!try self.prefillChunk(s, ids, first, &result)) first = false;
+        return result;
     }
 
-    fn uninterrupted(_: void) bool {
-        return true;
-    }
-
-    pub fn prefillWhile(self: *Model, s: *State, ids: []const u32, ctx: anytype, comptime keepGoing: fn (@TypeOf(ctx)) bool) !Prefill {
-        if (ids.len == 0 or ids.len > s.capacity) return error.ContextExceeded;
-        for (ids) |id| if (id >= c.vocab) return error.InvalidToken;
+    /// Release the queue between prompt chunks. The caller retains the
+    /// same stream, including the unfinished KV, across these submissions.
+    /// The time charged to the prompt excludes other streams' GPU work.
+    pub fn prefillChunk(self: *Model, s: *State, ids: []const u32, first: bool, result: *Prefill) !bool {
+        if (first) {
+            if (ids.len == 0 or ids.len > s.capacity) return error.ContextExceeded;
+            for (ids) |id| if (id >= c.vocab) return error.InvalidToken;
+        }
         const start = clock.monotonicNowNs();
         const gpu_start = self.gpu_ns;
-        var result: Prefill = .{};
-        const save = s.savePoint(ids.len);
-        var first = true;
         errdefer s.checkpoint = 0;
-        while (true) {
-            if (!keepGoing(ctx)) return error.Canceled;
-            var ws = try self.begin();
-            var submitted = false;
-            errdefer if (!submitted) ws.abort();
-            if (first) {
-                result.reused = try s.restore(&self.kernels, &ws, ids);
-                first = false;
-            }
-            const from = s.pos.length;
-            const last = from == ids.len - 1;
-            const rows = if (last) 1 else @min(c.chunk, ids.len - 1 - from);
-            const pos = try s.prepare(&self.kernels, &ws, rows);
-            const path: gpu.Path = if (last) .verify else .prefill;
-            try self.forward(&ws, s, pos, try tokens(&ws, ids[from..][0..rows]), rows, path);
-            const after = pos.advanced(rows, path);
-            if (!last and after.length == save) {
-                ws.barrier();
-                try s.save(&self.kernels, &ws, ids, after);
-                result.saved = after.length;
-            }
-            submitted = true;
-            try self.wait(&ws);
-            s.pos = after;
-            if (last) break;
+        var ws = try self.begin();
+        var submitted = false;
+        errdefer if (!submitted) ws.abort();
+        if (first) result.reused = try s.restore(&self.kernels, &ws, ids);
+        const from = s.pos.length;
+        const last = from == ids.len - 1;
+        const rows = if (last) 1 else @min(c.chunk, ids.len - 1 - from);
+        const pos = try s.prepare(&self.kernels, &ws, rows);
+        const path: gpu.Path = if (last) .verify else .prefill;
+        try self.forward(&ws, s, pos, try tokens(&ws, ids[from..][0..rows]), rows, path);
+        const after = pos.advanced(rows, path);
+        if (!last and after.length == s.savePoint(ids.len)) {
+            ws.barrier();
+            try s.save(&self.kernels, &ws, ids, after);
+            result.saved = after.length;
         }
-        result.gpu_ns = self.gpu_ns - gpu_start;
-        result.elapsed_ns = clock.monotonicNowNs() - start;
-        return result;
+        submitted = true;
+        try self.wait(&ws);
+        s.pos = after;
+        result.gpu_ns += self.gpu_ns - gpu_start;
+        result.elapsed_ns += clock.monotonicNowNs() - start;
+        return last;
     }
 
     pub fn step(self: *Model, s: *State, id: u32) !void {

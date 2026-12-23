@@ -45,6 +45,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("server/glimmer_output.zig");
+    _ = @import("server/glimmer_batch.zig");
     _ = @import("model/glimmer/draft.zig");
     _ = @import("model/glimmer/generate.zig");
     _ = @import("model/glimmer/state.zig");

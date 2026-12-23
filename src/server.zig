@@ -55,6 +55,7 @@ pub const Options = struct {
     max_active_connections: usize = 32,
     /// Null fits up to eight streams to memory. CPU lookup stays serial.
     qwen4_max_batch: ?usize = null,
+    glimmer_max_batch: ?usize = null,
     max_thinking_tokens: ?u32 = null,
     thinking_transition: []const u8 = "",
     sample_thinking: bool = false,
@@ -116,6 +117,7 @@ pub const Options = struct {
         // Use the larger default context until run() detects the checkpoint.
         if (tokenProblem(self.tokenCaps(.qwen4_35b_a3b))) |msg| return msg;
         const batch = self.qwen4_max_batch orelse qwen4_server.default_batch;
+        if (self.glimmer_max_batch) |n| if (n == 0 or n > @import("model/glimmer/config.zig").max_streams) return "--glimmer-max-batch must be between 1 and 8";
         if (self.qwen35PrefixTokens() == 0) return "--prefix-cache-tokens must be positive (use 1 to disable Qwen4 caching)";
         if (self.prefix_cache_disk_gib == 0) return "--prefix-cache-disk-gib must be positive";
         if (self.prefix_cache_disk_gib != null and self.prefix_cache_dir == null) return "--prefix-cache-disk-gib requires --prefix-cache-dir DIR";
@@ -227,6 +229,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
             return error.IncompatibleMtp;
         };
     }
+    if (!glimmer and options.glimmer_max_batch != null) {
+        log.err("--glimmer-max-batch requires Glimmer", .{});
+        return error.InvalidServerOptions;
+    }
     if (kind != .qwen4_35b_a3b and options.qwen4_max_batch != null) {
         log.err("--qwen4-max-batch requires Qwen4", .{});
         return error.InvalidServerOptions;
@@ -263,6 +269,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     defer repo.deinit();
     if (glimmer) return @import("server/glimmer.zig").run(gpa, io, model_dir, &repo, &listener, .{
         .bits = if (kind == .glimmer_q4) .q4 else .q8,
+        .batch_limit = options.glimmer_max_batch orelse 1,
         .webui = options.webui,
         .max_total_tokens = max_total,
         .default_new_tokens = caps.default_new,

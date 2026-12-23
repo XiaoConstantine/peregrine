@@ -442,6 +442,41 @@ def check_glimmer(model, settings, engine):
         assert record["reuse_tokens"] == cached and record["generated_tokens"] == warm["usage"]["output_tokens"]
         assert request("/v1/metrics")["dflash_enabled"] == (settings["draft"] == "DFlash2")
         print("PASS Glimmer cold and cached output, prompt reuse and telemetry")
+        if settings["batch_limit"] > 1:
+            check_glimmer_batch(plain, settings["batch_limit"])
+
+
+def check_glimmer_batch(base, width):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    jobs = []
+    for i in range(width):
+        prompt = f"Write the complete Go implementation of countUnique{i}, with comments and tests."
+        opts = dict(input=prompt, max_output_tokens=67 + i * 3)
+        if i % 2:
+            opts.update(seed=str(8001 + i), temperature=0.8, top_k=16)
+        jobs.append({**base, **opts})
+
+    def generate(payload):
+        r = request("/v1/responses", payload)
+        text = [p["text"] for item in r["output"] if item["type"] == "message" for p in item["content"]]
+        assert text
+        return r["status"], r["usage"]["output_tokens"], text, r.get("peregrine_seed")
+
+    serial = list(map(generate, jobs))
+    start = Barrier(width)
+
+    def together(payload):
+        start.wait(timeout=10)
+        return generate(payload)
+
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        assert list(pool.map(together, jobs)) == serial
+    rows = request("/v1/metrics/history")["records"][-width:]
+    assert 1 < max(row["batch_size"] for row in rows) <= width
+    assert request("/v1/metrics")["batch"]["limit"] == width
+    print(f"PASS Glimmer {width} concurrent greedy and seeded clients reproduce serial responses")
 
 
 def check_engine(settings):

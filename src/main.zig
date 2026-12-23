@@ -108,6 +108,8 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             overrides.prefill_chunk_group_size = out.options.prefill_chunk_group_size;
         } else if (std.mem.eql(u8, argv[i], "--max-active-connections")) {
             out.options.max_active_connections = try nextInt(usize, argv, &i, problem);
+        } else if (cli.eq(argv[i], "--glimmer-max-batch")) {
+            out.options.glimmer_max_batch = try nextInt(usize, argv, &i, problem);
         } else if (std.mem.eql(u8, argv[i], "--qwen4-max-batch")) {
             out.options.qwen4_max_batch = try nextInt(usize, argv, &i, problem);
         } else if (cli.eq(argv[i], "--max-thinking-tokens")) {
@@ -320,6 +322,8 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expect((try parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--no-dflash" })).options.no_dflash);
     try std.testing.expectError(error.Usage, parseServe(&(draft ++ .{ "/tmp/draft", "--no-dflash" })));
     try std.testing.expectError(error.Usage, parseServe(&.{ "peregrine", "serve", "/tmp/qwen4", "--no-dflash", "--dflash-dir", "/tmp/draft" }));
+    const glimmer_batch = [_][]const u8{ "peregrine", "serve", "/tmp/glimmer", "--glimmer-max-batch" };
+    try std.testing.expectEqual(@as(usize, 8), (try parseServe(&(glimmer_batch ++ .{"8"}))).options.glimmer_max_batch);
     const batch = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--qwen4-max-batch" };
     try std.testing.expectEqual(@as(usize, 128), (try parseServe(&(batch ++ .{"128"}))).options.qwen4_max_batch);
     const warm = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--keep-warm" };

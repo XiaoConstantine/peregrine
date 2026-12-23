@@ -42,6 +42,9 @@ pub const serve =
     \\  --default-new-tokens N        Limit if omitted (defaults to --max-new-tokens)
     \\  --prefix-cache-tokens N       Reuse prompt prefixes (Glimmer/Qwen4 auto, Qwen3.5 8K)
     \\
+    \\Glimmer
+    \\  --glimmer-max-batch N         Concurrent streams with independent KV (1 to 8, default 1)
+    \\
     \\Glimmer, Qwen4 and yev3
     \\  --max-thinking-tokens N       Close thinking early to leave room for the answer (auto)
     \\  --drop-reasoning-history      Omit prior reasoning from agent prompts (off)

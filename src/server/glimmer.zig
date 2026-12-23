@@ -1,6 +1,6 @@
-//! Muse Glimmer 1.5 text serving. The model owns one forward workspace
-//! and one conversation KV. Request parsing and token counting run outside
-//! the generation lock. The dashboard reads only published counters.
+//! Muse Glimmer 1.5 text serving. Each stream owns its KV and draft.
+//! A batch shares one forward workspace, without holding the queue for
+//! tokenization, client I/O, or dashboard reads.
 const std = @import("std");
 const Io = std.Io;
 const metal = @import("../runtime/metal.zig");
@@ -11,6 +11,7 @@ const Template = @import("../glimmer_chat.zig").Template;
 const gl = @import("../model/glimmer/model.zig");
 const config = @import("../model/glimmer/config.zig");
 const gen = @import("../model/glimmer/generate.zig");
+const Batch = @import("glimmer_batch.zig");
 const fmt = @import("../model/glimmer/format.zig");
 const api = @import("../api/response.zig");
 const request = @import("../api/request.zig");
@@ -30,6 +31,7 @@ const Socket = std.posix.fd_t;
 
 pub const Options = struct {
     bits: config.Bits,
+    batch_limit: usize,
     webui: bool,
     max_total_tokens: usize,
     default_new_tokens: u32,
@@ -56,13 +58,13 @@ const Context = struct {
     tok: *const Tokenizer,
     prompt_template: *const Template,
     model: *gl.Model,
-    state: *gl.State,
-    draft: ?*gen.Draft,
+    batch: Batch,
+    cache_limit: u32,
     closer: []const u32,
     direct: []const u32,
-    generation: Io.Mutex = .init,
     publication: Io.Mutex = .init,
     cached: u32 = 0,
+    entries: u32 = 0,
     stats: metrics.CumulativeCacheStats = .{
         .hits = 0,
         .misses = 0,
@@ -116,8 +118,8 @@ const Context = struct {
             if (stop) return;
             if (delay) |ns| {
                 if (ns == 0) {
-                    if (self.generation.tryLock()) {
-                        defer self.generation.unlock(self.io);
+                    if (self.batch.tryStandby()) {
+                        defer self.batch.leave();
                         if (!self.idle.?.refresh(&self.model.queue)) {
                             std.log.warn("Glimmer Metal idle refresh failed. Disabling it.", .{});
                             return;
@@ -139,9 +141,9 @@ const Context = struct {
     fn snapshot(self: *Context) metrics.CacheSnapshot {
         return .{
             .cached_tokens = self.cached,
-            .max_cache_tokens = @intCast(self.state.limit),
-            .resident_entries = @intFromBool(self.cached != 0),
-            .reserved_tokens = @intCast(self.state.limit),
+            .max_cache_tokens = self.cache_limit,
+            .resident_entries = self.entries,
+            .reserved_tokens = self.cache_limit,
             .resident_tokens = self.cached,
             .pinned_entries = 0,
             .cached_logits = false,
@@ -149,11 +151,29 @@ const Context = struct {
         };
     }
 
-    fn publish(self: *Context, pre: ?gl.Prefill, count: usize, metric: *metrics.Request) void {
+    fn prefill(self: *Context, slot: *Batch.Slot, socket: Socket, prompt: []const u32) !gl.Prefill {
+        var result: gl.Prefill = .{};
+        var first = true;
+        while (true) {
+            self.batch.beginChunk();
+            defer self.batch.leave();
+            if (!connected(socket)) return error.Canceled;
+            if (try self.model.prefillChunk(&slot.stream.state, prompt, first, &result)) return result;
+            first = false;
+        }
+    }
+
+    fn publish(self: *Context, slot: *Batch.Slot, pre: ?gl.Prefill, count: usize, metric: *metrics.Request) void {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
-        if (self.cached != 0 and (pre == null or pre.?.reused == 0)) self.stats.evictions += 1;
-        self.cached = @intCast(self.state.checkpoint);
+        if (slot.published != 0) {
+            if (pre == null or pre.?.reused == 0) self.stats.evictions += 1;
+            self.cached -= slot.published;
+            self.entries -= 1;
+        }
+        slot.published = @intCast(slot.stream.state.checkpoint);
+        self.cached += slot.published;
+        self.entries += @intFromBool(slot.published != 0);
         if (pre) |p| {
             if (p.reused > 0) self.stats.hits += 1 else self.stats.misses += 1;
             self.stats.hit_tokens += p.reused;
@@ -167,10 +187,10 @@ const Context = struct {
         defer self.publication.unlock(self.io);
         return .{
             .busy = self.status.active.load(.monotonic) != 0,
-            .glimmer_draft = self.draft != null,
+            .glimmer = .{ .active_streams = self.batch.activeStreams(), .limit = self.batch.slots.len, .draft = self.model.draft != null },
             .cache = self.snapshot(),
             .stats = self.stats,
-            .config = .{ .max_cache_tokens = @intCast(self.state.limit), .prefill_chunk_tokens = config.chunk, .prefill_chunk_group_size = 1 },
+            .config = .{ .max_cache_tokens = self.cache_limit, .prefill_chunk_tokens = config.chunk, .prefill_chunk_group_size = 1 },
         };
     }
 };
@@ -185,7 +205,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
     const snapshot = "models--exa-quants--Muse-Glimmer-1.5-30B-assistant-MLX-8bit/snapshots/" ++ pin;
     const cached = if (options.no_dflash or options.dflash_dir != null) null else @import("hf_snapshot.zig").path(a, io, snapshot) catch null;
     defer if (cached) |p| a.free(p);
-    var cfg = gl.Config{ .capacity = options.max_total_tokens, .cache_tokens = options.prefix_cache_tokens, .draft_dir = options.dflash_dir orelse cached };
+    var cfg = gl.Config{ .capacity = options.max_total_tokens, .streams = options.batch_limit, .cache_tokens = options.prefix_cache_tokens, .draft_dir = options.dflash_dir orelse cached };
     const model = gl.Model.open(a, io, repo, options.bits, cfg) catch |err| blk: {
         // A bad or oversized automatic draft must not prevent target-only use.
         // An explicit directory is a requirement and its error reaches the CLI.
@@ -195,10 +215,15 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         break :blk try gl.Model.open(a, io, repo, options.bits, cfg);
     };
     defer model.close();
-    var state = try model.state(cfg);
-    defer state.deinit();
-    var draft = if (model.draft != null) try gen.Draft.init(model) else null;
-    defer if (draft) |*d| d.deinit();
+    const slots = try a.alloc(Batch.Slot, cfg.streams);
+    defer a.free(slots);
+    var initialized: usize = 0;
+    defer for (slots[0..initialized]) |*slot| slot.stream.deinit();
+    for (slots, 0..) |*slot, i| {
+        slot.* = .{ .stream = try gen.Stream.init(model, cfg, if (i == 0) null else &slots[0].stream) };
+        initialized += 1;
+    }
+    const cache_limit = slots[0].stream.state.limit * cfg.streams;
     const direct = try tok.encode(a, "<|eom|><|start|>assistant to=user<|message|>");
     defer a.free(direct);
     const closer = try tok.encode(a, "<|eom|><|start|>assistant");
@@ -210,7 +235,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
 
     // Initialize the command queue and scratch pool before reporting Ready.
     // A one-token prompt creates no cache entry or usage record.
-    _ = try model.prefill(&state, &.{fmt.bos});
+    _ = try model.prefill(&slots[0].stream.state, &.{fmt.bos});
     var ctx: Context = .{
         .gpa = a,
         .io = io,
@@ -219,8 +244,8 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         .tok = &tok,
         .prompt_template = &template,
         .model = model,
-        .state = &state,
-        .draft = if (draft) |*d| d else null,
+        .batch = .{ .io = io, .slots = slots },
+        .cache_limit = @intCast(cache_limit),
         .closer = closer,
         .direct = direct,
         .connection_slots = .{ .permits = options.max_active_connections },
@@ -234,17 +259,17 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .default_new_tokens = options.default_new_tokens,
             .max_new_tokens = options.max_new_tokens,
             .max_thinking_tokens = options.max_thinking_tokens,
-            .batch_limit = 1,
+            .batch_limit = cfg.streams,
             .max_active_connections = options.max_active_connections,
             .drop_reasoning_history = options.drop_reasoning_history,
             .seed_per_prompt = options.base_seed != null,
             .sample_thinking = true,
             .lookup = "GPU",
-            .draft = if (draft != null) "DFlash2" else "off",
-            .dflash_streams = @intFromBool(draft != null),
+            .draft = if (model.draft != null) "DFlash2" else "off",
+            .dflash_streams = if (model.draft != null) cfg.streams else 0,
             .keep_warm_seconds = if (idle != null) options.keep_warm_seconds else 0,
             .warm_on_type = idle != null and typing,
-            .prefix_cache_tokens = state.limit,
+            .prefix_cache_tokens = cache_limit,
             .metal_bytes_at_start = model.device.memory.current,
             .metal_budget_bytes = model.device.recommendedWorkingSet(),
         }),
@@ -280,23 +305,26 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     defer if (sampler) |*s| s.deinit(gpa);
 
     const queued = now();
-    ctx.generation.lockUncancelable(ctx.io);
-    defer ctx.generation.unlock(ctx.io);
+    const slot = ctx.batch.acquire(prompt);
+    defer ctx.batch.release(slot);
     const started = now();
     metric.record.setup_ms = ms(queued -| metric.record.started_mono_ns);
     metric.record.queue_ms = ms(started -| queued);
     if (!connected(socket)) return error.ConnectionResetByPeer;
     defer ctx.afterWork();
-    const pre = ctx.model.prefillWhile(ctx.state, prompt, socket, connected) catch |err| {
-        ctx.publish(null, prompt.len, metric);
+    const pre = ctx.prefill(slot, socket, prompt) catch |err| {
+        ctx.publish(slot, null, prompt.len, metric);
         return if (err == error.Canceled) error.ConnectionResetByPeer else err;
     };
-    ctx.publish(pre, prompt.len, metric);
+    metric.record.queue_ms += ms((now() -| started) -| pre.elapsed_ns);
+    ctx.publish(slot, pre, prompt.len, metric);
     metric.setPromptStats(@intCast(prompt.len), cap, @intCast(pre.reused), @intCast(prompt.len - pre.reused));
     metric.record.prefill_ms = ms(pre.elapsed_ns);
     metric.record.batch_size = 1;
     metric.record.sampled = params.sampling.stochastic();
     metric.setMode(if (metric.record.sampled) .sampled else .greedy);
+    var generation = slot.stream.generation(ctx.model, if (sampler) |*s| s else null);
+    generation.driver = ctx.batch.beginDecode(slot);
     var turn = Turn{
         .ctx = ctx,
         .socket = socket,
@@ -304,7 +332,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
         .out = &output,
         .prompt = prompt,
         .ids = ids,
-        .generation = .{ .model = ctx.model, .state = ctx.state, .draft = ctx.draft, .sampler = if (sampler) |*s| s else null },
+        .generation = generation,
         .result = .{
             .prompt_tokens = prompt.len,
             .completion_tokens = 0,
@@ -384,6 +412,7 @@ const Turn = struct {
         const st = t.generation.stats;
         const count = t.result.completion_tokens;
         r.generated_tokens = @intCast(count);
+        r.batch_size = @intCast(st.max_batch);
         if (t.first != 0) r.ttft_ms = ms(t.first -| r.started_mono_ns);
         r.decode_ms = ms(end -| start);
         if (r.decode_ms > 0) r.tok_s = @as(f64, @floatFromInt(count)) * 1000 / r.decode_ms;

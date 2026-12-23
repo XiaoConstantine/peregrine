@@ -156,6 +156,9 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g.add_argument("--default-new-tokens", type=tokens, metavar="N", help="limit if omitted (defaults to --max-new-tokens)")
     g.add_argument("--prefix-cache-tokens", type=number(1, 2**63-1, {"k": 1024, "m": 1048576}), metavar="N",
                    help="RAM cache (Glimmer and Qwen4 auto, 1 disables it, Qwen3.5 24K)")
+    g = serve.add_argument_group("Glimmer")
+    g.add_argument("--glimmer-max-batch", type=number(1, 8), metavar="N",
+                   help="concurrent streams with independent KV (1 to 8, default 1)")
     g = serve.add_argument_group("Glimmer, Qwen4 and yev3")
     g.add_argument("--max-thinking-tokens", type=tokens, metavar="N", help="close thinking early to leave room for the answer (auto)")
     g.add_argument("--drop-reasoning-history", action="store_true", help="omit prior reasoning from agent prompts (off)")
@@ -516,11 +519,13 @@ def serve_flags(name, args):
     agent = q35 if args.agent is None else args.agent
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
-    batching = ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
+    batching = ("glimmer_max_batch", "qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
                 "max_thinking_tokens", "thinking_transition", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
                "prewarm_request_file", "prefix_state_file", "no_prefix_state")
     invalid = batching if q35 else prewarm
+    if not q35 and name not in setup.GLIMMER_TARGETS:
+        invalid += ("glimmer_max_batch",)
     if name in setup.GLIMMER_TARGETS:
         invalid += ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "thinking_transition",
                     "tool_loop_threshold", "loop_log")
