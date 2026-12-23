@@ -20,7 +20,6 @@ const monotonicNowNs = runtime_time.monotonicNowNs;
 pub const ServedModel = struct { id: []const u8, aliases: []const []const u8 };
 pub const qwen35_9b: ServedModel = .{ .id = "qwen3.5-9b-4bit", .aliases = &.{ "qwen3.5-9b-q4", "mlx-community/Qwen3.5-9B-4bit" } };
 pub const qwen4_35b_a3b: ServedModel = .{ .id = "qwen4-35b-a3b-4bit", .aliases = &.{"mlx-community/Qwen4-35B-A3B-4bit-text"} };
-/// The model this process serves, set once at startup before serving.
 pub const glimmer_q4: ServedModel = .{
     .id = "muse-glimmer-1.5-30b-4bit",
     .aliases = &.{ "glimmer", "glimmer-4bit", "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit", "meta-models/Muse-Glimmer-1.5-30B" },
@@ -29,6 +28,7 @@ pub const glimmer_q8: ServedModel = .{
     .id = "muse-glimmer-1.5-30b-8bit",
     .aliases = &.{ "glimmer", "glimmer-8bit", "netprojects/Muse-Glimmer-1.5-30B-MLX-8bit", "meta-models/Muse-Glimmer-1.5-30B" },
 };
+/// The model this process serves, set once at startup before serving.
 pub var served: ServedModel = qwen35_9b;
 const me_response =
     "{\"object\":\"user\",\"id\":\"user_peregrine_local\",\"email\":\"local@peregrine.invalid\",\"name\":\"Peregrine Local User\",\"orgs\":{\"object\":\"list\",\"data\":[],\"has_more\":false}}";

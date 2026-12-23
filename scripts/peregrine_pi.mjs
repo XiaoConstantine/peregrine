@@ -2,6 +2,7 @@
 // server's actual context and output caps, even for a custom --max-context.
 export default function (pi) {
   const { baseUrl, ...model } = JSON.parse(process.env.PEREGRINE_PI_MODEL);
+  const glimmer = model.id.startsWith("muse-glimmer-");
   pi.registerProvider("peregrine-local", {
     name: "Peregrine",
     baseUrl,
@@ -16,9 +17,9 @@ export default function (pi) {
       compat: {
         supportsStore: false,
         supportsDeveloperRole: false,
-        supportsReasoningEffort: false,
+        supportsReasoningEffort: glimmer,
         supportsUsageInStreaming: true,
-        thinkingFormat: "qwen",
+        thinkingFormat: glimmer ? "openai" : "qwen",
         maxTokensField: "max_tokens",
       },
     }],

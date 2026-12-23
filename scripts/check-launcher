@@ -502,6 +502,15 @@ class Launcher(unittest.TestCase):
         self.assertTrue(Path(args[1]).is_file())
         _, args = json.loads(self.cli("pi", "--port", port, "--list-models", "peregrine-local"))
         self.assertEqual(args[-4:], ["--thinking", "off", "--list-models", "peregrine-local"])
+        original_id = config["model"]
+        for bits in (8, 4):
+            config.update(model=f"muse-glimmer-1.5-30b-{bits}bit")
+            model, args = json.loads(self.cli("pi", "--port", port, "--no-session"))
+            self.assertEqual(model["id"], config["model"])
+            self.assertEqual(args[-3:], ["--thinking", "low", "--no-session"])
+            _, args = json.loads(self.cli("pi", "--port", port, "--thinking=high"))
+            self.assertEqual(args[-2:], [config["model"], "--thinking=high"])
+        config.update(model=original_id)
         self.assertFalse((self.home / ".pi").exists())
         config.update(draft="DFlash2", dflash_streams=4)
         self.assertIn("Up to 4 streams   Disable with --no-dflash", self.cli("status", "--port", port))

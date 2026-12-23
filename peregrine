@@ -401,7 +401,10 @@ def pi(args):
         baseUrl=base, id=s["model"], name=s["name"],
         contextWindow=s["max_total_tokens"], maxTokens=s["max_new_tokens"]))
     extra = args.pi_args
-    thinking = [] if any(arg.split("=")[0] == "--thinking" for arg in extra) else ["--thinking", "off"]
+    # Glimmer's tool template needs reasoning. Keep the lowest normal
+    # effort unless the Pi user picked one on the command line.
+    default = "low" if s["model"].startswith("muse-glimmer-") else "off"
+    thinking = [] if any(arg.split("=")[0] == "--thinking" for arg in extra) else ["--thinking", default]
     os.execv(client, [client, "--extension", str(ROOT / "scripts/peregrine_pi.mjs"),
                       "--provider", "peregrine-local", "--model", s["model"], *thinking, *extra])
 
