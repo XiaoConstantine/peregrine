@@ -288,20 +288,31 @@ pub const Model = struct {
         const mark = ws.scratchMark();
         const yes = try ws.u32buf(1);
         const no = try ws.u32buf(0);
+        // The last prompt chunk's final token takes the verification path.
+        // All other prompt rows need only the last layer's KV. No later
+        // projection or assistant tap consumes its residual.
+        comptime {
+            std.debug.assert(!c.local(c.layers - 1));
+            std.debug.assert(std.mem.indexOfScalar(u32, &c.taps, c.layers - 1) == null);
+        }
+        const kv_only = try ws.u32buf(2);
         const mlp_layout = if (gu == null) try ws.u32buf(2) else no;
         for (&self.target.layers, 0..) |*l, i| {
             const local = c.local(i);
-            try k.linear(ws, l.qg, norm, rows, qg, path);
+            const last = i + 1 == c.layers;
+            const finish = last and path == .prefill;
+            if (!finish) try k.linear(ws, l.qg, norm, rows, qg, path);
             try k.linear(ws, l.kv, norm, rows, kv, path);
             ws.barrier();
             for (streams) |*seg| {
                 const pos = seg.piece.pos;
                 const write = seg.piece.s.kv(i).skip(if (local) pos.cursor else pos.length, c.kv);
                 const off = seg.start * 2;
-                try gpu.dispatch(ws, k.get(.qk), &.{ qg, kv, q, write.keys, write.values, seg.absolute, if (local) yes else no }, &.{
+                try gpu.dispatch(ws, k.get(.qk), &.{ qg, kv, q, write.keys, write.values, seg.absolute, if (finish) kv_only else if (local) yes else no }, &.{
                     off * (2 * c.q), off * (2 * c.kv), off * c.q, write.k, write.v,
-                }, .{ seg.piece.rows * (c.nq + c.nk), 1, 1 }, .{ 32, 1, 1 });
+                }, .{ seg.piece.rows * (if (finish) @as(usize, c.nk) else c.nq + c.nk), 1, 1 }, .{ 32, 1, 1 });
             }
+            if (finish) return;
             ws.barrier();
             for (streams) |*seg| {
                 const pos = seg.piece.pos;
@@ -323,7 +334,6 @@ pub const Model = struct {
             ws.barrier();
             try k.mlp(ws, l.mlp, norm, branch, gu, act, rows, path);
             ws.barrier();
-            const last = i + 1 == c.layers;
             const next = if (last) self.target.norm else self.target.layers[i + 1].pre;
             try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post_ff, next, norm, if (last) yes else no }, rows * 1024, 1024);
             ws.barrier();
