@@ -1,0 +1,403 @@
+//! Muse Glimmer 1.5 text serving. The model owns one forward workspace
+//! and one conversation KV. Request parsing and token counting run outside
+//! the generation lock. The dashboard reads only published counters.
+const std = @import("std");
+const Io = std.Io;
+const metal = @import("../runtime/metal.zig");
+const Family = @import("../model/qwen4/gpu.zig").Family;
+const Repository = @import("../model/safetensors.zig").Repository;
+const Tokenizer = @import("../model/tokenizer.zig").Tokenizer;
+const Template = @import("../glimmer_chat.zig").Template;
+const gl = @import("../model/glimmer/model.zig");
+const config = @import("../model/glimmer/config.zig");
+const gen = @import("../model/glimmer/generate.zig");
+const fmt = @import("../model/glimmer/format.zig");
+const api = @import("../api/response.zig");
+const request = @import("../api/request.zig");
+const Output = @import("glimmer_output.zig");
+const Status = @import("status.zig");
+const metrics = @import("metrics.zig");
+const errors = @import("errors.zig");
+const transport = @import("generation_http.zig");
+const now = @import("../runtime/time.zig").monotonicNowNs;
+const ms = @import("../runtime/time.zig").msFromNs;
+const effective = @import("generation_limits.zig").effectiveMaxNewTokens;
+const WarmWindow = @import("warm_window.zig").WarmWindow;
+const A = std.mem.Allocator;
+const S = []const u8;
+const Request = std.http.Server.Request;
+const Socket = std.posix.fd_t;
+
+pub const Options = struct {
+    bits: config.Bits,
+    webui: bool,
+    max_total_tokens: usize,
+    default_new_tokens: u32,
+    max_new_tokens: u32,
+    max_thinking_tokens: ?u32,
+    drop_reasoning_history: bool,
+    base_seed: ?u64,
+    prefix_cache_tokens: usize,
+    max_active_connections: usize,
+    socket_timeout_seconds: u32,
+    keep_warm_seconds: u32,
+    warm_on_type: bool,
+    no_dflash: bool,
+    dflash_dir: ?S,
+};
+
+const Context = struct {
+    gpa: A,
+    io: Io,
+    options: Options,
+    status: Status,
+    metrics: metrics.MetricsState,
+    connection_slots: Io.Semaphore,
+    tok: *const Tokenizer,
+    prompt_template: *const Template,
+    model: *gl.Model,
+    state: *gl.State,
+    draft: ?*gen.Draft,
+    closer: []const u32,
+    direct: []const u32,
+    generation: Io.Mutex = .init,
+    publication: Io.Mutex = .init,
+    cached: u32 = 0,
+    stats: metrics.CumulativeCacheStats = .{
+        .hits = 0,
+        .misses = 0,
+        .hit_tokens = 0,
+        .computed_tokens = 0,
+        .evictions = 0,
+        .prefill_chunk_tokens = config.chunk,
+        .prefill_chunk_group_size = 1,
+    },
+    idle: ?*metal.IdleResidency,
+    window: WarmWindow = .{},
+    ready: Io.Event = .unset,
+    stopping: bool = false,
+
+    pub const template = request.Template.glimmer;
+    pub const serveChat = chat;
+
+    pub fn caps(self: *const Context) errors.TokenCaps {
+        return .{ .default_new = self.options.default_new_tokens, .max_new_cap = self.options.max_new_tokens, .max_total = self.options.max_total_tokens };
+    }
+
+    pub fn generationDefaults(self: *const Context) request.GenerationDefaults {
+        return .{ .glimmer = self.prompt_template, .max_thinking_tokens = self.options.max_thinking_tokens, .drop_reasoning_history = self.options.drop_reasoning_history };
+    }
+
+    // Keep the weights resident for a bounded time after use. A typing
+    // hint carries no text. Neither timer nor hint can interrupt a forward.
+    pub fn typingHint(self: *Context) void {
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
+        self.window.hint(now());
+        self.ready.set(self.io);
+    }
+
+    fn afterWork(self: *Context) void {
+        if (self.idle == null) return;
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
+        self.window.afterWork(now(), self.options.keep_warm_seconds);
+        self.ready.set(self.io);
+    }
+
+    fn standby(self: *Context) void {
+        while (true) {
+            self.publication.lockUncancelable(self.io);
+            const stop = self.stopping;
+            const delay = self.window.delay(now());
+            if (delay == 0) self.window.next = now() + WarmWindow.interval;
+            self.ready.reset();
+            self.publication.unlock(self.io);
+            if (stop) return;
+            if (delay) |ns| {
+                if (ns == 0) {
+                    if (self.generation.tryLock()) {
+                        defer self.generation.unlock(self.io);
+                        if (!self.idle.?.refresh(&self.model.queue)) {
+                            std.log.warn("Glimmer Metal idle refresh failed. Disabling it.", .{});
+                            return;
+                        }
+                    }
+                } else self.ready.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(ns) } }) catch {};
+            } else self.ready.waitUncancelable(self.io);
+        }
+    }
+
+    fn stopStandby(self: *Context, thread: std.Thread) void {
+        self.publication.lockUncancelable(self.io);
+        self.stopping = true;
+        self.ready.set(self.io);
+        self.publication.unlock(self.io);
+        thread.join();
+    }
+
+    fn snapshot(self: *Context) metrics.CacheSnapshot {
+        return .{
+            .cached_tokens = self.cached,
+            .max_cache_tokens = @intCast(self.state.limit),
+            .resident_entries = @intFromBool(self.cached != 0),
+            .reserved_tokens = @intCast(self.state.limit),
+            .resident_tokens = self.cached,
+            .pinned_entries = 0,
+            .cached_logits = false,
+            .evictions_total = self.stats.evictions,
+        };
+    }
+
+    fn publish(self: *Context, pre: ?gl.Prefill, count: usize, metric: *metrics.Request) void {
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
+        if (self.cached != 0 and (pre == null or pre.?.reused == 0)) self.stats.evictions += 1;
+        self.cached = @intCast(self.state.checkpoint);
+        if (pre) |p| {
+            if (p.reused > 0) self.stats.hits += 1 else self.stats.misses += 1;
+            self.stats.hit_tokens += p.reused;
+            self.stats.computed_tokens += count - p.reused;
+        }
+        metric.setCacheSnapshot(self.snapshot());
+    }
+
+    pub fn dashboardSnapshot(self: *Context) metrics.Live {
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
+        return .{
+            .busy = self.status.active.load(.monotonic) != 0,
+            .cache = self.snapshot(),
+            .stats = self.stats,
+            .config = .{ .max_cache_tokens = @intCast(self.state.limit), .prefill_chunk_tokens = config.chunk, .prefill_chunk_group_size = 1 },
+        };
+    }
+};
+
+pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Server, options: Options) !void {
+    api.served = if (options.bits == .q8) api.glimmer_q8 else api.glimmer_q4;
+    var tok = try Tokenizer.loadGlimmer(a, io, dir);
+    defer tok.deinit();
+    var template = try Template.load(a, io, dir);
+    defer template.deinit();
+    const pin = comptime std.mem.trimEnd(u8, @embedFile("../model/glimmer/dflash-revision.txt"), "\r\n");
+    const snapshot = "models--exa-quants--Muse-Glimmer-1.5-30B-assistant-MLX-8bit/snapshots/" ++ pin;
+    const cached = if (options.no_dflash or options.dflash_dir != null) null else @import("hf_snapshot.zig").path(a, io, snapshot) catch null;
+    defer if (cached) |p| a.free(p);
+    var cfg = gl.Config{ .capacity = options.max_total_tokens, .cache_tokens = options.prefix_cache_tokens, .draft_dir = options.dflash_dir orelse cached };
+    const model = gl.Model.open(a, io, repo, options.bits, cfg) catch |err| blk: {
+        // A bad or oversized automatic draft must not prevent target-only use.
+        // An explicit directory is a requirement and its error reaches the CLI.
+        if (cached == null) return err;
+        std.log.warn("Automatic Glimmer DFlash2 unavailable ({s}). Using ordinary decoding.", .{@errorName(err)});
+        cfg.draft_dir = null;
+        break :blk try gl.Model.open(a, io, repo, options.bits, cfg);
+    };
+    defer model.close();
+    var state = try model.state(cfg);
+    defer state.deinit();
+    var draft = if (model.draft != null) try gen.Draft.init(model) else null;
+    defer if (draft) |*d| d.deinit();
+    const direct = try tok.encode(a, "<|eom|><|start|>assistant to=user<|message|>");
+    defer a.free(direct);
+    const closer = try tok.encode(a, "<|eom|><|start|>assistant");
+    defer a.free(closer);
+    const typing = options.warm_on_type and options.webui;
+    const warm = Family.of(&model.device).m5Ultra() and (typing or options.keep_warm_seconds > 0);
+    var idle = if (warm) metal.IdleResidency.init(a, &model.device, &.{model.weights.owned.items}) else null;
+    defer if (idle) |*set| set.deinit();
+
+    // Initialize the command queue and scratch pool before reporting Ready.
+    // A one-token prompt creates no cache entry or usage record.
+    _ = try model.prefill(&state, &.{fmt.bos});
+    var ctx: Context = .{
+        .gpa = a,
+        .io = io,
+        .options = options,
+        .metrics = metrics.MetricsState.init(io),
+        .tok = &tok,
+        .prompt_template = &template,
+        .model = model,
+        .state = &state,
+        .draft = if (draft) |*d| d else null,
+        .closer = closer,
+        .direct = direct,
+        .connection_slots = .{ .permits = options.max_active_connections },
+        .idle = if (idle) |*set| set else null,
+        .status = try Status.start(listener, .{
+            .webui = options.webui,
+            .dashboard = options.webui,
+            .model = api.served.id,
+            .name = if (options.bits == .q8) "Muse Glimmer 1.5 30B (8-bit text)" else "Muse Glimmer 1.5 30B (4-bit text)",
+            .max_total_tokens = options.max_total_tokens,
+            .default_new_tokens = options.default_new_tokens,
+            .max_new_tokens = options.max_new_tokens,
+            .max_thinking_tokens = options.max_thinking_tokens,
+            .batch_limit = 1,
+            .max_active_connections = options.max_active_connections,
+            .drop_reasoning_history = options.drop_reasoning_history,
+            .seed_per_prompt = options.base_seed != null,
+            .sample_thinking = true,
+            .lookup = "GPU",
+            .draft = if (draft != null) "DFlash2" else "off",
+            .dflash_streams = @intFromBool(draft != null),
+            .keep_warm_seconds = if (idle != null) options.keep_warm_seconds else 0,
+            .warm_on_type = idle != null and typing,
+            .prefix_cache_tokens = state.limit,
+            .metal_bytes_at_start = model.device.memory.current,
+            .metal_budget_bytes = model.device.recommendedWorkingSet(),
+        }),
+    };
+    const thread = if (idle != null) try std.Thread.spawn(.{}, Context.standby, .{&ctx}) else null;
+    defer if (thread) |t| ctx.stopStandby(t);
+    ctx.afterWork();
+    return transport.serve(listener, &ctx);
+}
+
+// Darwin reports a read half-close on a socket even when the client
+// still expects a response. Observe the write side without consuming data.
+fn connected(socket: Socket) bool {
+    const P = std.posix.POLL;
+    var fds = [_]std.posix.pollfd{.{ .fd = socket, .events = P.OUT, .revents = 0 }};
+    _ = std.posix.poll(&fds, 0) catch return true;
+    return fds[0].revents & (P.ERR | P.NVAL | P.HUP) == 0;
+}
+
+fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket: Socket, metric: *metrics.Request) !void {
+    const gpa = ctx.gpa;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prompt = try ctx.tok.encode(gpa, params.prompt);
+    defer gpa.free(prompt);
+    const cap = try effective(prompt.len, params.max_new_tokens, ctx.options.max_total_tokens);
+    var encoder = try api.Stream.init(gpa, params, prompt.len);
+    defer encoder.deinit(gpa);
+    var output = try Output.init(gpa, a, params, &encoder, cap);
+    const ids = try a.alloc(u32, cap);
+    var sampler = if (params.sampling.enabled()) try gl.sampling.Sampler.init(gpa, ctx.io, params.samplerOptions(ctx.options.base_seed), config.vocab, prompt) else null;
+    defer if (sampler) |*s| s.deinit(gpa);
+
+    const queued = now();
+    ctx.generation.lockUncancelable(ctx.io);
+    defer ctx.generation.unlock(ctx.io);
+    const started = now();
+    metric.record.setup_ms = ms(queued -| metric.record.started_mono_ns);
+    metric.record.queue_ms = ms(started -| queued);
+    if (!connected(socket)) return error.ConnectionResetByPeer;
+    defer ctx.afterWork();
+    const pre = ctx.model.prefillWhile(ctx.state, prompt, socket, connected) catch |err| {
+        ctx.publish(null, prompt.len, metric);
+        return if (err == error.Canceled) error.ConnectionResetByPeer else err;
+    };
+    ctx.publish(pre, prompt.len, metric);
+    metric.setPromptStats(@intCast(prompt.len), cap, @intCast(pre.reused), @intCast(prompt.len - pre.reused));
+    metric.record.prefill_ms = ms(pre.elapsed_ns);
+    metric.record.batch_size = 1;
+    metric.record.sampled = params.sampling.stochastic();
+    metric.setMode(if (metric.record.sampled) .sampled else .greedy);
+    var turn = Turn{
+        .ctx = ctx,
+        .socket = socket,
+        .metric = metric,
+        .out = &output,
+        .prompt = prompt,
+        .ids = ids,
+        .generation = .{ .model = ctx.model, .state = ctx.state, .draft = ctx.draft, .sampler = if (sampler) |*s| s else null },
+        .result = .{
+            .prompt_tokens = prompt.len,
+            .completion_tokens = 0,
+            .hit_max = false,
+            .text = "",
+            .cached_tokens = pre.reused,
+            .cache_write_tokens = pre.saved -| pre.reused,
+            .sample_seed = if (metric.record.sampled) sampler.?.initial else null,
+        },
+    };
+    if (!params.stream) {
+        try turn.runDecode();
+        const body = try output.json(turn.result);
+        defer gpa.free(body);
+        return req.respond(body, .{ .keep_alive = true, .extra_headers = &api.json_ct });
+    }
+    var buffer: [16 * 1024]u8 = undefined;
+    var stream = try req.respondStreaming(&buffer, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &api.sse_ct } });
+    output.writer = &stream;
+    turn.streamDecode(&stream) catch |err| {
+        metric.record.error_kind = metrics.errorKind(err);
+        if (err == error.WriteFailed or err == error.ConnectionResetByPeer) return err;
+        try api.writeSseError(&stream, &encoder, err);
+    };
+    try api.writeSseDone(&stream, &encoder);
+    try stream.end();
+}
+
+const Turn = struct {
+    ctx: *Context,
+    socket: Socket,
+    metric: *metrics.Request,
+    out: *Output,
+    prompt: []const u32,
+    ids: []u32,
+    generation: gen.Generation,
+    result: api.Completion,
+    first: u64 = 0,
+
+    fn streamDecode(t: *Turn, w: *std.http.BodyWriter) !void {
+        try api.writeSseRole(t.ctx.gpa, w, t.out.encoder);
+        try api.flushSse(w);
+        try t.runDecode();
+        try api.writeSseFinish(t.ctx.gpa, w, t.out.encoder, api.finishReason(t.result), t.result, t.out.params.stream_include_usage);
+    }
+
+    fn runDecode(t: *Turn) !void {
+        const start = now();
+        defer t.record(start, now());
+        var inject: []const u32 = &.{};
+        for (t.ids, 0..) |*slot, i| {
+            if (i % 8 == 0 and !connected(t.socket)) return error.ConnectionResetByPeer;
+            if (t.out.close) {
+                inject = if (t.out.force_user) t.ctx.direct else t.ctx.closer;
+                t.out.close = false;
+            }
+            slot.* = try t.generation.next(t.ids.len - i, if (inject.len != 0) inject[0] else null);
+            if (i == 0) t.first = now();
+            const accepted = t.ids[0 .. i + 1];
+            if (inject.len != 0) {
+                inject = inject[1..];
+                if (inject.len == 0) {
+                    if (t.generation.sampler) |s| s.reset(t.prompt, accepted);
+                }
+            }
+            t.result.completion_tokens = accepted.len;
+            try t.out.feed(t.prompt, accepted, t.ctx.tok.id_to_token[slot.*]);
+            if (t.out.stopped) break;
+        }
+        try t.out.finish(&t.result);
+        t.metric.setReply(t.result);
+        t.ctx.status.chatUsage(t.prompt.len, t.result.completion_tokens);
+    }
+
+    fn record(t: *Turn, start: u64, end: u64) void {
+        const r = &t.metric.record;
+        const st = t.generation.stats;
+        const count = t.result.completion_tokens;
+        r.generated_tokens = @intCast(count);
+        if (t.first != 0) r.ttft_ms = ms(t.first -| r.started_mono_ns);
+        r.decode_ms = ms(end -| start);
+        if (r.decode_ms > 0) r.tok_s = @as(f64, @floatFromInt(count)) * 1000 / r.decode_ms;
+        if (count > 1 and end > t.first) {
+            r.itl_ms = ms(end - t.first) / @as(f64, @floatFromInt(count - 1));
+            r.emit_tok_s = 1000 / r.itl_ms;
+        }
+        r.decode_steps = @intCast(st.steps + @intFromBool(count > 0));
+        if (r.decode_steps != 0) r.tokens_per_step = @as(f64, @floatFromInt(count)) / @as(f64, @floatFromInt(r.decode_steps));
+        r.verify_rounds = @intCast(st.rounds);
+        if (st.drafted != 0) {
+            t.metric.setMode(.dflash);
+            r.accepted = @intCast(st.accepted);
+            r.attempted = @intCast(st.drafted);
+            r.acceptance = @as(f64, @floatFromInt(st.accepted)) / @as(f64, @floatFromInt(st.drafted));
+        }
+    }
+};

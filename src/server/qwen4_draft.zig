@@ -8,31 +8,6 @@ const log = std.log.scoped(.peregrine_serve);
 const revision = std.mem.trimEnd(u8, @embedFile("../model/qwen4/dflash-revision.txt"), "\r\n");
 const snapshot = "models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/" ++ revision;
 
-fn env(comptime key: [:0]const u8) ?[]const u8 {
-    const value = std.mem.span(std.c.getenv(key) orelse return null);
-    return if (value.len == 0) null else value;
-}
-
-fn cached(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
-    // Same precedence as scripts/peregrine_setup.py. Resolve relative
-    // cache roots once, before handing the directory to the weight loader.
-    const bases = .{
-        .{ "HF_HUB_CACHE", "" },
-        .{ "HUGGINGFACE_HUB_CACHE", "" },
-        .{ "HF_HOME", "hub" },
-        .{ "XDG_CACHE_HOME", "huggingface/hub" },
-        .{ "HOME", ".cache/huggingface/hub" },
-    };
-    inline for (bases) |base| {
-        if (env(base[0])) |root| {
-            const cwd = if (std.fs.path.isAbsolute(root)) null else try std.process.currentPathAlloc(io, gpa);
-            defer if (cwd) |buf| gpa.free(buf);
-            return std.fs.path.join(gpa, &.{ cwd orelse "", root, base[1], snapshot });
-        }
-    }
-    return error.NoCacheDirectory;
-}
-
 /// 'available' excludes all target settings, including automatic cache space.
 pub fn load(
     gpa: std.mem.Allocator,
@@ -53,7 +28,7 @@ pub fn load(
         log.warn("Too little spare memory for DFlash2. Keeping the context, batch and prefix cache.", .{});
         return null;
     }
-    const automatic = if (requested == null) cached(gpa, io) catch |err| {
+    const automatic = if (requested == null) @import("hf_snapshot.zig").path(gpa, io, snapshot) catch |err| {
         log.warn("Cannot find the DFlash2 cache ({s}). Using ordinary decoding.", .{@errorName(err)});
         return null;
     } else null;

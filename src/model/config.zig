@@ -1,4 +1,4 @@
-//! Checkpoint detection for the Qwen series Peregrine serves. Each supported
+//! Checkpoint detection for the model families Peregrine serves. Each supported
 //! model has fixed dimensions compiled into its own module, so a checkpoint
 //! must match one exact fingerprint before any weights are uploaded.
 
@@ -7,6 +7,8 @@ const std = @import("std");
 pub const ModelKind = enum {
     qwen35_9b,
     qwen4_35b_a3b,
+    glimmer_q4,
+    glimmer_q8,
 };
 
 const Quantization = struct {
@@ -96,7 +98,7 @@ const Qwen4Config = struct {
 const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
 /// Load-time guard: returns the model a checkpoint directory holds, or an
-/// error when it is not one of the exact MLX affine q4 checkpoints served.
+/// error when it is not one of the exact MLX affine checkpoints served.
 pub fn detect(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !ModelKind {
     var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
     defer dir.close(io);
@@ -115,6 +117,12 @@ pub fn detect(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !ModelKi
     if (std.mem.eql(u8, model_type, "qwen4_moe_text")) {
         try verifyQwen4(gpa, bytes);
         return .qwen4_35b_a3b;
+    }
+    if (std.mem.eql(u8, model_type, "muse_glimmer_text")) {
+        return switch (try @import("glimmer/config.zig").verify(gpa, bytes)) {
+            .q4 => .glimmer_q4,
+            .q8 => .glimmer_q8,
+        };
     }
     return error.UnsupportedArchitecture;
 }

@@ -83,6 +83,7 @@ pub const Options = struct {
         return self.max_total_tokens orelse switch (kind) {
             .qwen35_9b => self.qwen35_default_total_tokens,
             .qwen4_35b_a3b => qwen4_server.default_context_tokens,
+            .glimmer_q4, .glimmer_q8 => 128 * 1024,
         };
     }
 
@@ -214,14 +215,19 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         log.err("{s} (model context of {d} tokens)", .{ msg, max_total });
         return error.InvalidServerOptions;
     }
-    if (kind == .qwen4_35b_a3b and options.mtp_dir != null) return error.IncompatibleDraftModel;
+    const glimmer = kind == .glimmer_q4 or kind == .glimmer_q8;
+    if (glimmer and (options.thinking_transition.len != 0 or options.tool_loop_threshold != 0 or options.loop_log != null)) {
+        log.err("--thinking-transition, --tool-loop-threshold and --loop-log require Qwen4 or yev3", .{});
+        return error.InvalidServerOptions;
+    }
+    if (kind != .qwen35_9b and options.mtp_dir != null) return error.IncompatibleDraftModel;
     if (options.mtp_dir) |path| {
         mtp_mod.verifyFingerprint(gpa, io, path) catch |err| {
             log.info("MTP config check failed ({s})", .{@errorName(err)});
             return error.IncompatibleMtp;
         };
     }
-    if (kind == .qwen35_9b and options.qwen4_max_batch != null) {
+    if (kind != .qwen4_35b_a3b and options.qwen4_max_batch != null) {
         log.err("--qwen4-max-batch requires Qwen4", .{});
         return error.InvalidServerOptions;
     }
@@ -246,15 +252,32 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         return error.InvalidServerOptions;
     }
     if (options.dflash_dir) |path| {
-        if (kind != .qwen4_35b_a3b or options.mtp_dir != null) return error.IncompatibleDraftModel;
+        if (kind == .qwen35_9b or options.mtp_dir != null) return error.IncompatibleDraftModel;
         if (!std.fs.path.isAbsolute(path)) return error.DraftRequiresAbsolutePath;
     }
     var listener = try Status.reserve(host, port);
     defer listener.deinit(io);
     log.info("loading {s}", .{model_dir});
-    std.debug.print("Loading {s} weights…\n", .{if (kind == .qwen35_9b) "Qwen3.5" else "Qwen4"});
+    std.debug.print("Loading {s} weights…\n", .{if (glimmer) "Muse Glimmer" else if (kind == .qwen35_9b) "Qwen3.5" else "Qwen4"});
     var repo = try safetensors.Repository.open(gpa, io, model_dir);
     defer repo.deinit();
+    if (glimmer) return @import("server/glimmer.zig").run(gpa, io, model_dir, &repo, &listener, .{
+        .bits = if (kind == .glimmer_q4) .q4 else .q8,
+        .webui = options.webui,
+        .max_total_tokens = max_total,
+        .default_new_tokens = caps.default_new,
+        .max_new_tokens = caps.max_new_cap,
+        .prefix_cache_tokens = options.prefix_cache_tokens orelse max_total,
+        .max_active_connections = options.max_active_connections,
+        .max_thinking_tokens = options.max_thinking_tokens,
+        .drop_reasoning_history = options.drop_reasoning_history,
+        .base_seed = options.base_seed,
+        .socket_timeout_seconds = options.socket_timeout_seconds,
+        .keep_warm_seconds = options.keep_warm_seconds orelse 15,
+        .warm_on_type = options.warm_on_type,
+        .no_dflash = options.no_dflash,
+        .dflash_dir = options.dflash_dir,
+    });
     if (kind == .qwen4_35b_a3b) return qwen4_server.run(gpa, io, model_dir, &repo, &listener, .{
         .webui = options.webui,
         .max_total_tokens = max_total,
