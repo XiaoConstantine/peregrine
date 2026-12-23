@@ -84,7 +84,9 @@ template <
     int WN,
     typename MaskType = float,
     typename AccumType = float,
-    bool CacheQ = false>
+    bool CacheQ = false,
+    int QPitch = 0,
+    int KVPitch = 0>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void attention_nax(
     const device T* Q [[buffer(0)]],
     const device T* K [[buffer(1)]],
@@ -105,6 +107,11 @@ template <
   (void)simd_lane_id;
 
   // Move to correct block
+  // Glimmer's global prefill always reads a dense interleaved layout.
+  // Other attention layouts continue to provide their pitches at runtime.
+  const int q_pitch = QPitch ? QPitch : int(params->Q_strides[2]);
+  const int k_pitch = KVPitch ? KVPitch : int(params->K_strides[2]);
+  const int v_pitch = KVPitch ? KVPitch : int(params->V_strides[2]);
   ulong3 tidl{tid.x, tid.y, tid.z};
 
   Q += tidl.z * params->Q_strides[0] + // Batch
@@ -162,7 +169,7 @@ template <
 
   // Prepare mma tile offsets
   const short tm = kU * TQ * simd_group_id;
-  Q += tm * int(params->Q_strides[2]);
+  Q += tm * q_pitch;
 
   const short2 simd_coord = otile_t::NAXFrag_t::get_coord();
   const short sm = simd_coord.y;
@@ -245,9 +252,9 @@ template <
     for (short d = 0; d < TD; d++) {
       const device T* src = Q + d * kU;
       if (!align_Q && is_last_q) {
-        query[d].load_rows(src, int(params->Q_strides[2]), lim_rows_q);
+        query[d].load_rows(src, q_pitch, lim_rows_q);
       } else {
-        query[d].load(src, int(params->Q_strides[2]));
+        query[d].load(src, q_pitch);
       }
     }
   }
@@ -275,27 +282,27 @@ template <
           NAXTile<T, 1, 1> Qtile;
           NAXTile<T, 2, 1> Ktile;
 
-          const int Q_load_off = iq * kU * int(params->Q_strides[2]) + id * kU;
-          const int K_load_off = ik * kU * int(params->K_strides[2]) + id * kU;
+          const int Q_load_off = iq * kU * q_pitch + id * kU;
+          const int K_load_off = ik * kU * k_pitch + id * kU;
 
           if constexpr (CacheQ) {
             Qtile = query[id];
           } else if (!align_Q && is_last_q) {
             Qtile.load_rows(
                 Q + Q_load_off,
-                int(params->Q_strides[2]),
+                q_pitch,
                 lim_rows_q - iq * kU);
           } else {
-            Qtile.load(Q + Q_load_off, int(params->Q_strides[2]));
+            Qtile.load(Q + Q_load_off, q_pitch);
           }
 
           if (!align_K && is_last_k) {
             Ktile.load_rows(
                 K + K_load_off,
-                int(params->K_strides[2]),
+                k_pitch,
                 lim_rows_k - ik * kU);
           } else {
-            Ktile.load(K + K_load_off, int(params->K_strides[2]));
+            Ktile.load(K + K_load_off, k_pitch);
           }
 
           stile_t::NAXFrag_t::mma(
@@ -469,8 +476,8 @@ template <
         STEEL_PRAGMA_UNROLL
         for (short ik = 0; ik < TK; ++ik) {
           values[d][ik].load(
-              V + ik * kU * int(params->V_strides[2]) + d * 2 * kU,
-              int(params->V_strides[2]));
+              V + ik * kU * v_pitch + d * 2 * kU,
+              v_pitch);
         }
       }
     }
@@ -526,17 +533,17 @@ template <
         for (short ik = 0; ik < TK; ik++) {
           NAXTile<T, 1, 2> Vtile;
 
-          const int V_load_off = ik * kU * int(params->V_strides[2]) + id * kU;
+          const int V_load_off = ik * kU * v_pitch + id * kU;
 
           if (early) {
             Vtile = values[id / 2][ik];
           } else if (!align_K && is_last_k) {
             Vtile.load_rows(
                 V + V_load_off,
-                int(params->V_strides[2]),
+                v_pitch,
                 lim_rows_k - ik * kU);
           } else {
-            Vtile.load(V + V_load_off, int(params->V_strides[2]));
+            Vtile.load(V + V_load_off, v_pitch);
           }
 
           otile_t::NAXFrag_t::mma(
@@ -552,8 +559,8 @@ template <
     }
 
     // Prepare for next iteration
-    K += BK * int(params->K_strides[2]);
-    V += BK * int(params->V_strides[2]);
+    K += BK * k_pitch;
+    V += BK * v_pitch;
   }
 
   // Normalize output
@@ -1117,7 +1124,7 @@ template <
     int BD,
     int WN,
     typename AccumType = float, bool Tree = false>
-[[kernel, max_total_threads_per_threadgroup(WN * 32)]] void attention_split_nax(
+[[kernel, max_total_threads_per_threadgroup((Tree ? 2 : WN) * 32)]] void attention_split_nax(
     const device T* Q [[buffer(0)]],
     const device T* K [[buffer(1)]],
     const device T* V [[buffer(2)]],
@@ -1141,8 +1148,11 @@ template <
   static_assert(TDh % 2 == 0, "P@V accumulates output fragments in pairs");
   static_assert(TK % 2 == 0, "S fragments are computed pair by pair");
 
-  const int qL = params->qL;
-  const int gqa = params->gqa_factor;
+  // Glimmer packs 16 GQA heads per verifier row and two independent
+  // rows per threadgroup. A lone last row only needs the first group.
+  static_assert(!Tree || WN == 1, "Each tree row must fit one SIMD group");
+  const int qL = Tree ? 1 : params->qL;
+  const int gqa = Tree ? 16 : params->gqa_factor;
   const int n_rows = gqa * qL;
   const int row_groups = (n_rows + kU - 1) / kU;
 
@@ -1150,8 +1160,9 @@ template <
   // the same split of the pair side by side, keeping the original split
   // and reduction order within each row. Leave an odd final row alone.
   int x = tid.x;
-  int batch = tid.z;
-  if ((tid.z | 1u) < tpg.z) {
+  int batch = Tree ? int(tid.z * 2 + simd_group_id) : int(tid.z);
+  if (Tree && batch >= params->B) return;
+  if (!Tree && (tid.z | 1u) < tpg.z) {
     const uint index = tid.x + (tid.z & 1u) * tpg.x;
     batch = int((tid.z & ~1u) | (index & 1u));
     x = int(index >> 1);
@@ -1168,7 +1179,7 @@ template <
   const int tail = Tree ? (node >> 8) : 0;
   const int delta = batch - kv_row;
   const int last = params->qL_off + (Tree && params->K_strides[0]==0 ? kv_row : 0);
-  const short d_group = simd_group_id;
+  const short d_group = Tree ? 0 : simd_group_id;
 
   using otile_t = NAXTile<AccumType, 1, TDh>;
   using stile_t = NAXTile<AccumType, 1, TK>;

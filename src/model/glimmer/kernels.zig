@@ -109,9 +109,10 @@ pub const Kernels = struct {
             }
         }
         for (k.attn[0..if (draft) @as(usize, 3) else 2], 0..) |*set, kind| {
+            const name = if (!k.native) "glimmer_attn" else if (kind == @intFromEnum(AttentionKind.full)) "glimmer_global_nax" else "glimmer_attn_nax";
             for (set, 0..) |*p, i| {
                 try k.all.ensureUnusedCapacity(a, 1);
-                p.* = try device.createPipelineWithConstants(lib, if (k.native) "glimmer_attn_nax" else "glimmer_attn", &.{
+                p.* = try device.createPipelineWithConstants(lib, name, &.{
                     .{ .index = 200, .value = i & 2 != 0 }, .{ .index = 201, .value = i & 1 != 0 },
                     .{ .index = 300, .value = false },      .{ .index = 301, .value = kind != 2 },
                     .{ .index = 302, .value = false },      .{ .index = 303, .value = false },
@@ -268,8 +269,10 @@ pub const Kernels = struct {
             return self.vectorAttention(ws, q, kv, out, v, partials, stats);
         }
         if (split == .unfused) return self.tailAttention(ws, q, kv, out, rows, keys);
-        const bq: usize = if (split == .split) 16 else if (self.native) 64 else 32;
-        const bk = if (split == .split) 32 else bq / 2;
+        // Native tiles share two 16-row query groups. Keep 32 keys per
+        // reduction even on partial tiles and at the sliding boundary.
+        const bq: usize = if (split == .split) 16 else 32;
+        const bk: usize = if (self.native or split == .split) 32 else 16;
         const stride: i64 = if (kind == .draft) c.draft_kv else c.kv;
         const strides = [3]i64{ @as(i64, @intCast(keys)) * stride, c.h, stride };
         const alignment: usize = 2 * @as(usize, @intFromBool(rows % bq == 0)) + @intFromBool(keys % bk == 0);
@@ -300,7 +303,7 @@ pub const Kernels = struct {
             return tile.encode(self, ws, q, kv, out);
         }
         const p = self.attn[@intFromEnum(kind)][alignment];
-        try dispatch(ws, p, &.{ q, kv.keys, kv.values, out, try ws.valueBuf(AttnParams, params) }, &.{ 0, kv.k, kv.v }, .{ div(rows, bq), c.nq, 1 }, .{ 32, 4, 1 });
+        try dispatch(ws, p, &.{ q, kv.keys, kv.values, out, try ws.valueBuf(AttnParams, params) }, &.{ 0, kv.k, kv.v }, .{ div(rows, bq), c.nq, 1 }, .{ 32, if (self.native) 2 else 4, 1 });
     }
 
     // MLX falls back to two matrix products and precise softmax for
@@ -403,7 +406,12 @@ const Tile = struct {
     fn encode(t: Tile, k: *const Kernels, ws: *W, q: B, kv: KV, out: B) !void {
         const args = [_]B{ q, kv.keys, kv.values, t.partials, t.sums, t.peaks, t.params, t.span_arg, t.depth orelse t.span_arg };
         const inputs: []const B = if (t.depth != null) &args else args[0..8];
-        try dispatch(ws, if (t.depth != null) k.tree_attention else k.split_attention, inputs, &.{ t.offset, kv.k, kv.v }, .{ t.blocks * t.groups, c.nk, t.batches }, .{ 32, if (k.native) 1 else 8, 1 });
+        // Neighboring tree rows visit the same prefix. Schedule each
+        // pair together without changing any row's reduction order.
+        const tree = t.depth != null;
+        const width: usize = if (tree) 2 else if (k.native) 1 else 8;
+        const z = if (tree) div(t.batches, 2) else t.batches;
+        try dispatch(ws, if (tree) k.tree_attention else k.split_attention, inputs, &.{ t.offset, kv.k, kv.v }, .{ t.blocks * t.groups, c.nk, z }, .{ 32, width, 1 });
         ws.barrier();
         return dispatch(ws, k.get(.split_reduce), &.{ t.partials, t.sums, t.peaks, out, t.blocks_arg }, &.{ 0, 0, 0, t.offset }, .{ t.queries, c.nq, t.batches }, .{ 32, 1, 1 });
     }
