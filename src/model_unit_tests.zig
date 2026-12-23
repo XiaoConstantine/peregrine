@@ -2,6 +2,7 @@
 
 test {
     _ = @import("server/glimmer_output.zig");
+    _ = @import("server/glimmer_reject.zig");
     _ = @import("server/glimmer_batch.zig");
     _ = @import("server/status.zig");
     _ = @import("server/generation_limits.zig");

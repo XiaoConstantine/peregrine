@@ -8,6 +8,7 @@ const validation = @import("../response_format.zig");
 const stops = @import("../stop_sequences.zig");
 const utf8 = @import("../utf8_prefix.zig");
 const repeat = @import("repetition.zig");
+const Reject = @import("glimmer_reject.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 const Self = @This();
@@ -32,6 +33,7 @@ report: repeat.Report = .{},
 thinking_limit: ?usize,
 close: bool = false,
 force_user: bool = false,
+failed_at: ?fmt.State = null,
 
 pub fn init(gpa: A, a: A, params: *const request.ChatParams, encoder: *api.Stream, cap: usize) !Self {
     const tools = if (params.tools) |t| try std.json.parseFromSliceLeaky(std.json.Value, a, t, .{}) else .null;
@@ -95,6 +97,8 @@ fn flush(self: *Self, final: bool, thinking: bool) !void {
 pub fn feed(self: *Self, prompt: []const u32, ids: []const u32, piece: S) !void {
     const id = ids[ids.len - 1];
     const before = self.reader.state;
+    // A terminator can move a call to .ended before ATEM parsing fails.
+    errdefer self.failed_at = before;
     const event = try self.reader.feed(id, piece);
     switch (event) {
         .none => {
@@ -168,6 +172,54 @@ pub fn json(self: *Self, c: api.Completion) ![]u8 {
         .reasoning_content = if (self.reasoning.items.len > 0) self.reasoning.items else null,
         .tool_calls = self.calls.items,
     });
+}
+
+pub const Run = struct {
+    request_id: u64,
+    started_unix_ms: i64,
+    model_revision: ?S,
+    decode: S,
+    dflash: bool,
+    seed: ?u64,
+    batch_size: usize,
+    peak_batch_size: usize,
+    verify_rows: usize,
+    forced: bool,
+};
+
+/// Snapshot only committed IDs and scalar diagnostics before returning the
+/// stream to the batch. Both response paths report these three errors as
+/// invalid_model_output. A disconnect, length stop or tool schema mismatch
+/// is not a rejected model reply.
+pub fn rejection(self: *const Self, err: anyerror, ids: []const u32, pieces: []const S, run: Run) ?Reject.Entry {
+    switch (err) {
+        error.InvalidModelOutput, error.MalformedModelOutput, error.InvalidToolCall => {},
+        else => return null,
+    }
+    var sampling = self.params.sampling;
+    sampling.seed = run.seed;
+    return .{
+        .error_name = @errorName(err),
+        .request_id = run.request_id,
+        .started_unix_ms = run.started_unix_ms,
+        .rejected_unix_ms = @import("../runtime/time.zig").unixNowMs(),
+        .model = api.served.id,
+        .model_revision = run.model_revision,
+        .decode = run.decode,
+        .dflash = run.dflash,
+        .endpoint = @tagName(self.params.endpoint),
+        .stream = self.params.stream,
+        .sampling = sampling,
+        .batch_size = run.batch_size,
+        .peak_batch_size = run.peak_batch_size,
+        .verify_rows = run.verify_rows,
+        .forced = run.forced,
+        .parser_state = @tagName(self.failed_at orelse self.reader.state),
+        .parser_state_after = @tagName(self.reader.state),
+        .rejected_token_index = if (self.failed_at != null) ids.len - 1 else null,
+        .token_ids = ids,
+        .output_base64 = .{ .ids = ids, .pieces = pieces },
+    };
 }
 
 const Part = struct { u32, S };
@@ -316,4 +368,151 @@ test "Glimmer closes a thought at the budget and holds a stop across pieces" {
     const body = try out.json(c);
     defer gpa.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "secret") == null);
+}
+
+test "Glimmer rejection preserves exact committed bytes, state and seed on JSON and SSE paths" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const table = try gpa.alloc(S, fmt.vocab);
+    defer gpa.free(table);
+    @memset(table, "");
+    table[fmt.message] = "<|message|>";
+    table[fmt.eot] = "<|eot|>";
+    table[1] = " to=read";
+    table[2] = "<atem:function_calls><atem:invoke name=\"read\"><atem:parameter name=\"line\">";
+    // Include a Base64 block crossing, NUL and an invalid UTF-8 byte that
+    // cannot survive a round trip through the human-readable stream.
+    table[3] = ("x" ** 3072) ++ "\x00\xff</atem:invoke></atem:function_calls>";
+    table[4] = "bad header";
+    table[5] = " to=user";
+    table[6] = "hello";
+    table[7] = "oops</atem:parameter></atem:invoke></atem:function_calls>";
+    table[8] = "uncommitted draft row";
+    table[9] = "private prompt contents";
+    const Case = struct {
+        ids: []const u32,
+        err: ?anyerror = null,
+        before: S = "",
+        after: S = "",
+        validate: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .ids = &.{ 1, fmt.message, 2, 3, fmt.eot }, .err = error.InvalidToolCall, .before = "call", .after = "ended" },
+        .{ .ids = &.{ 4, fmt.message }, .err = error.InvalidModelOutput, .before = "header", .after = "header" },
+        .{ .ids = &.{ 5, fmt.message, 6, fmt.eot }, .err = error.InvalidModelOutput, .before = "ended", .after = "ended", .validate = true },
+        .{ .ids = &.{ 5, fmt.message, 6, fmt.eot } },
+        .{ .ids = &.{ 1, fmt.message, 2, 7, fmt.eot } }, // complete, wrong type
+    };
+    for ([_]request.Endpoint{ .chat, .responses, .messages }) |ep| {
+        for ([_]bool{ true, false }) |streaming| for (cases) |case| {
+            var storage = std.heap.ArenaAllocator.init(gpa);
+            defer storage.deinit();
+            const a = storage.allocator();
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var store = try Reject.open(io, tmp.dir, "rejects");
+            defer store.close();
+            var params = fixture(ep, streaming, null);
+            params.prompt = try a.dupe(u8, table[9]);
+            params.tools = try a.dupe(u8,
+                \\[{"type":"function","function":{"name":"read","description":"private definition","parameters":{"type":"object","properties":{"line":{"type":"integer"}}}}}]
+            );
+            params.sampling = .{ .temperature = 0.75, .top_k = 20, .top_p = 0.95, .frequency_penalty = 0.25 };
+            if (case.validate) params.response_format_validation = .json_object;
+            var wire: std.Io.Writer.Allocating = .init(a);
+            var buf: [256]u8 = undefined;
+            var stream: std.http.BodyWriter = .{
+                .http_protocol_output = &wire.writer,
+                .state = .none,
+                .writer = .{ .buffer = &buf, .vtable = &.{ .drain = std.http.BodyWriter.noneDrain } },
+            };
+            var enc = try api.Stream.init(gpa, &params, 1);
+            defer enc.deinit(gpa);
+            var out = try init(gpa, a, &params, &enc, 64);
+            if (streaming) {
+                out.writer = &stream;
+                try api.writeSseRole(gpa, &stream, &enc);
+            }
+            var ids: [64]u32 = @splat(8);
+            @memcpy(ids[0..case.ids.len], case.ids);
+            var c = api.Completion{ .text = "", .prompt_tokens = 1, .completion_tokens = 0, .hit_max = false };
+            const failure: ?anyerror = blk: {
+                for (case.ids, 1..) |id, n| {
+                    c.completion_tokens = n;
+                    out.feed(&.{9}, ids[0..n], table[id]) catch |err| break :blk err;
+                }
+                out.finish(&c) catch |err| break :blk err;
+                if (streaming) {
+                    try api.writeSseFinish(gpa, &stream, &enc, api.finishReason(c), c, true);
+                } else gpa.free(try out.json(c));
+                break :blk null;
+            };
+            try std.testing.expectEqual(case.err, failure);
+            const run = Run{
+                .request_id = 189,
+                .started_unix_ms = 123456,
+                .model_revision = null,
+                .decode = "nax",
+                .dflash = true,
+                .seed = std.math.maxInt(u64),
+                .batch_size = 2,
+                .peak_batch_size = 3,
+                .verify_rows = 8,
+                .forced = true,
+            };
+            const committed = ids[0..c.completion_tokens];
+            try std.testing.expect(out.rejection(error.WriteFailed, committed, table, run) == null);
+            if (failure) |err| {
+                if (streaming) try api.writeSseError(&stream, &enc, err);
+                store.record(out.rejection(err, committed, table, run).?);
+            }
+            if (streaming) {
+                try api.writeSseDone(&stream, &enc);
+                try stream.end();
+            }
+            var it = store.dir.iterate();
+            if (failure == null) {
+                try std.testing.expect(try it.next(io) == null);
+                continue;
+            }
+            const file = (try it.next(io)) orelse return error.MissingCapture;
+            const stat = try store.dir.statFile(io, file.name, .{ .follow_symlinks = false });
+            try std.testing.expectEqual(0o600, stat.permissions.toMode() & 0o7777);
+            const data = try store.dir.readFileAlloc(io, file.name, a, .limited(16384));
+            try std.testing.expect(try it.next(io) == null);
+            for ([_]S{ table[9], "private definition", table[8] }) |secret| {
+                try std.testing.expect(std.mem.indexOf(u8, data, secret) == null);
+            }
+            const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, data, .{})).object;
+            try std.testing.expectEqualStrings(@errorName(failure.?), obj.get("error_name").?.string);
+            try std.testing.expectEqualStrings("invalid_model_output", obj.get("error_code").?.string);
+            try std.testing.expectEqualStrings(case.before, obj.get("parser_state").?.string);
+            try std.testing.expectEqualStrings(case.after, obj.get("parser_state_after").?.string);
+            try std.testing.expectEqualStrings(@tagName(ep), obj.get("endpoint").?.string);
+            try std.testing.expectEqual(streaming, obj.get("stream").?.bool);
+            try std.testing.expectEqual(189, obj.get("request_id").?.integer);
+            try std.testing.expectEqual(2, obj.get("batch_size").?.integer);
+            try std.testing.expectEqual(3, obj.get("peak_batch_size").?.integer);
+            try std.testing.expectEqual(8, obj.get("verify_rows").?.integer);
+            try std.testing.expect(obj.get("forced").?.bool);
+            try std.testing.expect(obj.get("rejected_unix_ms").?.integer >= obj.get("started_unix_ms").?.integer);
+            const settings = obj.get("sampling").?.object;
+            try std.testing.expectEqualStrings("18446744073709551615", settings.get("seed").?.string);
+            try std.testing.expectEqual(0.75, settings.get("temperature").?.float);
+            try std.testing.expectEqual(20, settings.get("top_k").?.integer);
+            try std.testing.expectEqual(0.25, settings.get("frequency_penalty").?.float);
+            const index = obj.get("rejected_token_index").?;
+            if (case.validate) try std.testing.expect(index == .null) else try std.testing.expect(index.integer == case.ids.len - 1);
+            const tokens = obj.get("token_ids").?.array.items;
+            try std.testing.expectEqual(case.ids.len, tokens.len);
+            var expected: std.ArrayList(u8) = .empty;
+            for (case.ids, tokens) |id, token| {
+                try std.testing.expectEqual(id, token.integer);
+                try expected.appendSlice(a, table[id]);
+            }
+            const codec = std.base64.standard.Encoder;
+            const dest = try a.alloc(u8, codec.calcSize(expected.items.len));
+            try std.testing.expectEqualStrings(codec.encode(dest, expected.items), obj.get("output_base64").?.string);
+        };
+    }
 }

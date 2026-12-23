@@ -33,6 +33,21 @@ curl -N http://127.0.0.1:8080/v1/responses \
 - Only text input is supported. Function calls use Glimmer's native ATEM format internally and normal API tool events on the wire.
 - With tools enabled, Peregrine returns calls even if the tool is unknown or arguments are extra or missing. Values that fail type conversion stay as raw strings. Validate calls before execution and send errors back as tool results so the model can retry. Peregrine rejects malformed ATEM and conflicting recipient and function names.
 
+## Rejected replies
+
+Capture is off by default. For a private debugging session, run
+
+```sh
+./peregrine serve --model glimmer --glimmer-reject-dir "$HOME/.local/share/peregrine/glimmer-rejects"
+```
+
+Both Glimmer variants save one JSON file only when a streaming or non-streaming reply fails with `invalid_model_output`. A complete call that violates a tool schema still goes to the client and creates no file. Capture applies to **every client** of this server. Files exclude the input prompt, prompt IDs and tool definitions. **Generated reasoning, tool arguments and echoed private data can appear in the reply.** Keep the directory private and delete the files when you finish debugging. No reply text goes to the server log.
+
+- `request_id` matches the dashboard history. Timestamps are Unix milliseconds. The file includes the decoder, model revision when known, sampling options and actual `sampling.seed` (null for greedy, a decimal string for integers outside the JSON safe range). `batch_size` and `verify_rows` describe the step that produced the final token. `peak_batch_size` covers the whole request.
+- `token_ids` and `output_base64` contain committed output through the failing token, including control markers. Decode with `base64.b64decode(record["output_base64"])` in Python. `parser_state` and `parser_state_after` bracket the failure. `rejected_token_index` is zero-based or null for final validation. `forced` identifies a server-inserted final token.
+- Use a dedicated local directory. Peregrine creates it with mode `0700` or requires that you own it with that mode. Use a path without symlinks, including parent directories. Files use `0600`. The server never replaces or rotates files. Existing entries count toward the limits of 64 files and 64 MiB across restarts.
+- Startup reports the capture path or warns if capture is unavailable. A full directory or failed write skips the capture and leaves the client error unchanged. File I/O runs after the request releases its batch slot.
+
 ## Context and memory
 
 Both Glimmer checkpoints default to **272K (278,528 tokens)** per stream, including up to 4,096 output tokens. For longer tool calls or code, try `--max-new-tokens 16K` and match the client limit. The checkpoint supports up to 1,048,576 tokens. On the M5 Ultra, the 8-bit NAX decoder matches the MLX reference at 278,511 input tokens plus 17 decode steps.

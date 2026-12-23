@@ -30,6 +30,9 @@ pub const Stream = struct {
 pub const Stats = struct {
     steps: usize = 0,
     max_batch: usize = 1,
+    // Keep the producing step even after the last token consumes its block.
+    last_batch: usize = 1,
+    last_rows: usize = 1,
     drafted: usize = 0,
     accepted: usize = 0,
     rounds: usize = 0,
@@ -276,6 +279,8 @@ pub fn batch(jobs: []const Step) !void {
         }
         seq.stats.steps += 1;
         seq.stats.max_batch = @max(seq.stats.max_batch, jobs.len);
+        seq.stats.last_batch = jobs.len;
+        seq.stats.last_rows = p.rows;
     }
 }
 

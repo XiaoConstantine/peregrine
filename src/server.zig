@@ -57,6 +57,7 @@ pub const Options = struct {
     /// Null fits up to eight streams to memory. CPU lookup stays serial.
     qwen4_max_batch: ?usize = null,
     glimmer_max_batch: ?usize = null,
+    glimmer_reject_dir: ?[]const u8 = null,
     glimmer_decode: ?@import("model/glimmer/config.zig").Decode = null,
     max_thinking_tokens: ?u32 = null,
     thinking_transition: []const u8 = "",
@@ -120,6 +121,7 @@ pub const Options = struct {
         // actual checkpoint. An explicit context always takes precedence.
         if (tokenProblem(self.tokenCaps(.glimmer_q8))) |msg| return msg;
         const batch = self.qwen4_max_batch orelse qwen4_server.default_batch;
+        if (self.glimmer_reject_dir) |path| if (path.len == 0) return "--glimmer-reject-dir requires a directory path";
         if (self.glimmer_max_batch) |n| if (n == 0 or n > glimmer_config.max_streams) return "--glimmer-max-batch must be between 1 and 8";
         if (self.qwen35PrefixTokens() == 0) return "--prefix-cache-tokens must be positive (use 1 to disable Qwen4 caching)";
         if (self.prefix_cache_disk_gib == 0) return "--prefix-cache-disk-gib must be positive";
@@ -236,6 +238,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         log.err("--glimmer-decode requires Glimmer", .{});
         return error.InvalidServerOptions;
     }
+    if (!glimmer and options.glimmer_reject_dir != null) {
+        log.err("--glimmer-reject-dir requires Glimmer", .{});
+        return error.InvalidServerOptions;
+    }
     if (!glimmer and options.glimmer_max_batch != null) {
         log.err("--glimmer-max-batch requires Glimmer", .{});
         return error.InvalidServerOptions;
@@ -277,6 +283,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
     if (glimmer) return @import("server/glimmer.zig").run(gpa, io, model_dir, &repo, &listener, .{
         .bits = if (kind == .glimmer_q4) .q4 else .q8,
         .batch_limit = options.glimmer_max_batch orelse 1,
+        .reject_dir = options.glimmer_reject_dir,
         .decode = options.glimmer_decode orelse .auto,
         .webui = options.webui,
         .max_total_tokens = max_total,

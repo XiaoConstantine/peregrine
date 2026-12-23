@@ -16,6 +16,7 @@ const fmt = @import("../model/glimmer/format.zig");
 const api = @import("../api/response.zig");
 const request = @import("../api/request.zig");
 const Output = @import("glimmer_output.zig");
+const Reject = @import("glimmer_reject.zig");
 const Status = @import("status.zig");
 const metrics = @import("metrics.zig");
 const errors = @import("errors.zig");
@@ -32,6 +33,7 @@ const Socket = std.posix.fd_t;
 pub const Options = struct {
     bits: config.Bits,
     decode: config.Decode = .auto,
+    reject_dir: ?S = null,
     batch_limit: usize,
     webui: bool,
     max_total_tokens: usize,
@@ -53,6 +55,8 @@ const Context = struct {
     gpa: A,
     io: Io,
     options: Options,
+    rejects: ?*Reject,
+    revision: ?S,
     status: Status,
     metrics: metrics.MetricsState,
     connection_slots: Io.Semaphore,
@@ -196,6 +200,15 @@ const Context = struct {
     }
 };
 
+// A local model path can contain private information. Only record a
+// recognizable Hugging Face snapshot hash, never its parent directories.
+fn snapshotRevision(dir: S) ?S {
+    const name = std.fs.path.basename(dir);
+    if (name.len != 40 or !std.mem.eql(u8, std.fs.path.basename(std.fs.path.dirname(dir) orelse return null), "snapshots")) return null;
+    for (name) |ch| if (!std.ascii.isHex(ch)) return null;
+    return name;
+}
+
 pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Server, options: Options) !void {
     api.served = if (options.bits == .q8) api.glimmer_q8 else api.glimmer_q4;
     var tok = try Tokenizer.loadGlimmer(a, io, dir);
@@ -237,7 +250,11 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
     // Initialize the command queue and scratch pool before reporting Ready.
     // A one-token prompt creates no cache entry or usage record.
     _ = try model.prefill(&slots[0].stream.state, &.{fmt.bos});
+    var rejects = Reject.start(io, options.reject_dir);
+    defer if (rejects) |*store| store.close();
     var ctx: Context = .{
+        .rejects = if (rejects) |*store| store else null,
+        .revision = snapshotRevision(dir),
         .gpa = a,
         .io = io,
         .options = options,
@@ -306,6 +323,11 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     var sampler = if (params.sampling.enabled()) try gl.sampling.Sampler.init(gpa, ctx.io, params.samplerOptions(ctx.options.base_seed), config.vocab, prompt) else null;
     defer if (sampler) |*s| s.deinit(gpa);
 
+    // Register before acquire so release runs first on every exit. Only
+    // the request arena and immutable tokenizer table back the evidence.
+    var rejected: ?Reject.Entry = null;
+    defer if (rejected) |entry| ctx.rejects.?.record(entry);
+
     const queued = now();
     const slot = ctx.batch.acquire(prompt);
     defer ctx.batch.release(slot);
@@ -346,6 +368,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
         },
     };
     if (!params.stream) {
+        errdefer |err| rejected = turn.rejection(err);
         try turn.runDecode();
         const body = try output.json(turn.result);
         defer gpa.free(body);
@@ -355,6 +378,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     var stream = try req.respondStreaming(&buffer, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &api.sse_ct } });
     output.writer = &stream;
     turn.streamDecode(&stream) catch |err| {
+        rejected = turn.rejection(err);
         metric.record.error_kind = metrics.errorKind(err);
         if (err == error.WriteFailed or err == error.ConnectionResetByPeer) return err;
         try api.writeSseError(&stream, &encoder, err);
@@ -373,6 +397,25 @@ const Turn = struct {
     generation: gen.Generation,
     result: api.Completion,
     first: u64 = 0,
+    forced: bool = false,
+
+    fn rejection(t: *Turn, err: anyerror) ?Reject.Entry {
+        if (t.ctx.rejects == null) return null;
+        const st = t.generation.stats;
+        const r = &t.metric.record;
+        return t.out.rejection(err, t.ids[0..t.result.completion_tokens], t.ctx.tok.id_to_token, .{
+            .request_id = r.request_id,
+            .started_unix_ms = r.started_unix_ms,
+            .model_revision = t.ctx.revision,
+            .decode = @tagName(t.ctx.model.kernels.decode),
+            .dflash = t.ctx.model.draft != null,
+            .seed = t.result.sample_seed,
+            .batch_size = st.last_batch,
+            .peak_batch_size = st.max_batch,
+            .verify_rows = st.last_rows,
+            .forced = t.forced,
+        });
+    }
 
     fn streamDecode(t: *Turn, w: *std.http.BodyWriter) !void {
         try api.writeSseRole(t.ctx.gpa, w, t.out.encoder);
@@ -391,7 +434,8 @@ const Turn = struct {
                 inject = if (t.out.force_user) t.ctx.direct else t.ctx.closer;
                 t.out.close = false;
             }
-            slot.* = try t.generation.next(t.ids.len - i, if (inject.len != 0) inject[0] else null);
+            t.forced = inject.len != 0;
+            slot.* = try t.generation.next(t.ids.len - i, if (t.forced) inject[0] else null);
             if (i == 0) t.first = now();
             const accepted = t.ids[0 .. i + 1];
             if (inject.len != 0) {

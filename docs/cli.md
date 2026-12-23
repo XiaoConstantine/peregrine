@@ -78,6 +78,9 @@ requires one. The server has no authentication. Keep the default
   after two identical tool turns with unchanged results. The model sees
   only two copies of repeated turns. Usage counts the full input. Use 0
   to disable it (the default). Choose a higher threshold for polling.
+- On Glimmer, `--glimmer-reject-dir DIR` saves [rejected replies](glimmer.md#rejected-replies)
+  from all clients, including reasoning. It is off by default and limited to
+  64 files and 64 MiB in a private directory.
 - For a private Qwen4 or yev3 diagnostic session, `--loop-log FILE` saves
   [sensitive replies after guard interventions](agent-apis.md#local-loop-evidence)
   from all Qwen4 or yev3 clients. This is off by default.
