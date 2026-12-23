@@ -24,7 +24,7 @@ REVIEW = "\nReview this code. Find one real bug or risk, explain it, and write a
 LENGTHS = {"32k": 32768, "8k": 8192, "60k": 61440, "108k": 110592}
 
 
-def render(model, directory):
+def render(model, directory, effort):
     # Compile the CPU template oracle separately. Its date is pinned and it
     # shares the server's actual template renderer and tokenizer.
     binary = directory / "inputs"
@@ -38,7 +38,7 @@ def render(model, directory):
     for name, text in prompts.items():
         path = directory / f"{name}.json"
         path.write_text(json.dumps(dict(messages=[dict(role="user", content=text)],
-                                        reasoning_effort="high" if name == "review" else "off")))
+                                        reasoning_effort=effort if name == "review" else "off")))
         files.append(path)
     output = subprocess.check_output([binary, model, *files]).splitlines()
     if len(output) != len(files):
@@ -59,12 +59,15 @@ def build_cases(prompts, args):
         if len(full) < size:
             raise SystemExit("Insufficient source for the requested context.")
         # Trim code only. Preserve the system prefix and the user question.
-        ids = full[:size - 64] + full[-64:]
+        # Direct mode adds three ATEM control tokens. Keep the same
+        # final 61 user tokens in either case.
+        tail = 67 if args.review_effort == "none" else 64
+        ids = full[:size - tail] + full[-tail:]
         if name == "32k":
             cases.append(dict(name=name, prompt_ids=ids, steps=0))
         else:
             for seed in args.seeds:
-                cases.append(dict(name=f"{name}-{seed}", prompt_ids=ids, steps=700,
+                cases.append(dict(name=f"{name}-{seed}", prompt_ids=ids, steps=args.review_tokens,
                                   sampling=dict(temperature=1.0, top_k=64, top_p=0.95, seed=seed)))
     return cases
 
@@ -76,18 +79,24 @@ def main():
     parser.add_argument("--bench", type=Path, default=ROOT / "zig-out/bin/glimmer-bench")
     parser.add_argument("--only", choices=[*CODE, *LENGTHS], nargs="+")
     parser.add_argument("--seeds", type=int, default=[7], nargs="+")
+    parser.add_argument("--review-effort", choices=("none", "low", "medium", "high", "xhigh"),
+                        default="high", help="effort at 8K and above, none for direct answers")
+    parser.add_argument("--review-tokens", type=int, default=700, help="fixed output steps per review")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--width", type=int, choices=range(17), default=0, help="0 auto, 1 scalar")
     parser.add_argument("--check", action="store_true", help="replay all cases without drafting and require the same IDs and logit hashes")
     parser.add_argument("--emit", type=Path, help="save inputs and exit without loading a model")
     args = parser.parse_args()
+    longest = max((LENGTHS.get(k, 0) for k in (args.only or LENGTHS)), default=0)
+    if not 1 <= args.review_tokens <= 1048576 - longest:
+        parser.error("review length exceeds the available context or is not positive")
     if args.repeat < 1 or any(not 0 <= s < 2**64 for s in args.seeds):
         parser.error("use a positive repeat count and unsigned 64-bit seeds")
     if not args.draft and args.width > 1:
         parser.error("a speculative width requires a draft")
     with tempfile.TemporaryDirectory() as td:
         directory = Path(td)
-        base = build_cases(render(args.model.resolve(), directory), args)
+        base = build_cases(render(args.model.resolve(), directory, args.review_effort), args)
         capacity = max(len(c["prompt_ids"]) + c["steps"] for c in base)
         cases = [dict(c, name=f"{c['name']}.{i}", reset=True, draft_width=args.width)
                  for i in range(args.repeat) for c in base]
@@ -119,10 +128,12 @@ def main():
                 if not c["reset"]:
                     continue
                 end = next((i + 1 for i, token in enumerate(r["ids"]) if token in (200001, 200008)), None)
-                note = f"  first end token at {end}" if end and end < c["steps"] else ""
+                note = f"  first end token at {end}" if end is not None else ""
+                if end is not None and end < c["steps"]:
+                    note += " (fixed-step timing includes post-end tokens)"
                 print(f"{c['name']:16} {r['prompt']:7} input  {r['prefill_ms']/1000:7.3f} s  "
                       f"{r['decode_tps']:6.1f} tok/s  {r['steps']:4} steps{note}", file=sys.stderr)
-                if name in CODE:
+                if name in CODE and (end is None or end == c["steps"]):
                     rates.append(r["decode_tps"])
             if proc.stdout.read() or proc.wait() != 0:
                 raise SystemExit("Benchmark failed or returned an unexpected number of cases.")
