@@ -95,6 +95,7 @@ pub const Tokenizer = struct {
     id_to_token: [][]const u8,
     byte_ids: [256]u32,
     special_tokens: []SpecialToken,
+    marker_ids: std.StringHashMapUnmanaged(u32) = .empty,
     special_start: [256]bool,
     /// tokenizer.json's normalizer is NFC (Qwen3.5) rather than none (Qwen4).
     nfc: bool,
@@ -208,6 +209,12 @@ pub const Tokenizer = struct {
             }
         }.lt);
 
+        var marker_ids: std.StringHashMapUnmanaged(u32) = .empty;
+        if (glimmer) {
+            try marker_ids.ensureTotalCapacity(a, @intCast(special_tokens.items.len));
+            for (special_tokens.items) |t| marker_ids.putAssumeCapacityNoClobber(t.content, t.id);
+        }
+
         // id -> raw bytes, including literal special-token contents
         const token_count = std.math.add(usize, @as(usize, max_id), 1) catch return error.InvalidTokenizer;
         const id_to_token = try a.alloc([]const u8, token_count);
@@ -263,6 +270,7 @@ pub const Tokenizer = struct {
             .byte_ids = byte_ids,
             .special_tokens = try special_tokens.toOwnedSlice(a),
             .special_start = special_start,
+            .marker_ids = marker_ids,
             .nfc = nfc,
             .glimmer = glimmer,
             .merges = rules,
@@ -306,7 +314,7 @@ pub const Tokenizer = struct {
             var segment_end = i + 1;
             while (segment_end < text.len and self.matchSpecial(text[segment_end..]) == null) segment_end += 1;
             const segment = text[0..segment_end];
-            if (self.glimmer or !allAscii(text[i..segment_end])) {
+            if (!allAscii(text[i..segment_end])) {
                 var split: UnicodeSplit = .{ .tok = self, .gpa = gpa, .nodes = &nodes, .queue = &queue, .out = &out };
                 // NSString's UTF-8 initializer strips a leading U+FEFF, which
                 // is prompt content even at the start of a span.
@@ -317,7 +325,7 @@ pub const Tokenizer = struct {
                 continue;
             }
             while (i < segment_end) {
-                const end = nextPreToken(segment, i);
+                const end = if (self.glimmer) nextPreToken(segment, i, true) else nextPreToken(segment, i, false);
                 std.debug.assert(end > i);
                 try self.bpe(gpa, segment[i..end], &nodes, &queue, &out);
                 i = end;
@@ -357,7 +365,15 @@ pub const Tokenizer = struct {
         if (!self.special_start[text[0]]) return null;
         // All 2,048 Glimmer markers begin with <|. Avoid scanning the full
         // table for every angle bracket in tool output and source code.
-        if (self.glimmer and (text.len < 2 or text[1] != '|')) return null;
+        if (self.glimmer) {
+            if (text.len < 2 or text[1] != '|') return null;
+            // The pinned vocabulary has no marker containing an interior
+            // '>'. Bound the search even for malformed marker-like text.
+            const bound = @min(self.special_tokens[0].content.len, text.len);
+            const last = std.mem.indexOfScalar(u8, text[0..bound], '>') orelse return null;
+            const key = text[0 .. last + 1];
+            return .{ .content = key, .id = self.marker_ids.get(key) orelse return null };
+        }
         for (self.special_tokens) |special| {
             if (special.content.len > 0 and std.mem.startsWith(u8, text, special.content)) {
                 return special;
@@ -440,20 +456,14 @@ fn lower(c: u8) u8 {
     return if (c >= 'A' and c <= 'Z') c + 32 else c;
 }
 
-/// The pre-tokenizer split, one match at a time. Implements (ASCII subset of) the
-/// cl100k regex alternation IN ORDER: contractions, optional-prefix word, single
-/// digit, optional-space punctuation, whitespace-ending-in-newline, then the
-/// `\s+(?!\S)` / `\s+` whitespace rules (the last whitespace of a run before a
-/// word attaches to the word). Returns the end index of the pre-token at `i`.
 fn allAscii(t: []const u8) bool {
     for (t) |b| if (!std.ascii.isAscii(b)) return false;
     return true;
 }
 
-fn nextPreToken(t: []const u8, i: usize) usize {
+fn contractionEnd(t: []const u8, i: usize) usize {
     const n = t.len;
-    // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
-    if (t[i] == '\'' and i + 1 < n) {
+    if (i + 1 < n and t[i] == '\'') {
         const c1 = lower(t[i + 1]);
         if (i + 2 < n) {
             const c2 = lower(t[i + 2]);
@@ -461,25 +471,53 @@ fn nextPreToken(t: []const u8, i: usize) usize {
         }
         if (c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd') return i + 2;
     }
-    // 2. [^\r\n\p{L}\p{N}]?[\p{L}]+  (optional non-letter/digit lead, then letters)
+    return i;
+}
+
+/// ASCII forms of the checkpoint's ordered regex alternatives. Any
+/// non-ASCII segment still uses the full Unicode expression in tokenizer.m.
+fn nextPreToken(t: []const u8, i: usize, comptime glimmer: bool) usize {
+    const n = t.len;
+    // Glimmer attaches an optional contraction to the preceding word.
+    // Qwen takes it as a separate match at the current position.
+    if (!glimmer) {
+        const end = contractionEnd(t, i);
+        if (end != i) return end;
+    }
+    // 2. Optional non-letter/digit lead, then letters.
     {
         const opt = t[i] != '\r' and t[i] != '\n' and !isAlpha(t[i]) and !isDigit(t[i]);
         const ls = if (opt) i + 1 else i;
         if (ls < n and isAlpha(t[ls])) {
+            if (glimmer) {
+                // In ASCII the two Unicode word alternatives collapse
+                // to one nonempty run of capitals followed by lowercase,
+                // with either part individually optional.
+                var j = ls;
+                while (j < n and std.ascii.isUpper(t[j])) j += 1;
+                while (j < n and std.ascii.isLower(t[j])) j += 1;
+                return contractionEnd(t, j);
+            }
             var j = ls + 1;
             while (j < n and isAlpha(t[j])) j += 1;
             return j;
         }
     }
-    // 3. \p{N}  (a single digit)
-    if (isDigit(t[i])) return i + 1;
+    // 3. Up to three consecutive digits for Glimmer, one for Qwen.
+    if (isDigit(t[i])) {
+        var end = i + 1;
+        if (glimmer) while (end < n and end < i + 3 and isDigit(t[end])) {
+            end += 1;
+        };
+        return end;
+    }
     // 4. " ?[^\s\p{L}\p{N}]+[\r\n]*"  (optional one space, punctuation run, trailing CRLF)
     {
         var j = i;
         if (t[j] == ' ' and j + 1 < n and !isSpace(t[j + 1]) and !isAlpha(t[j + 1]) and !isDigit(t[j + 1])) j += 1;
         if (j < n and !isSpace(t[j]) and !isAlpha(t[j]) and !isDigit(t[j])) {
             while (j < n and !isSpace(t[j]) and !isAlpha(t[j]) and !isDigit(t[j])) j += 1;
-            while (j < n and (t[j] == '\r' or t[j] == '\n')) j += 1;
+            while (j < n and (t[j] == '\r' or t[j] == '\n' or (glimmer and t[j] == '/'))) j += 1;
             return j;
         }
     }
@@ -496,6 +534,18 @@ fn nextPreToken(t: []const u8, i: usize) usize {
     if (j == n) return j; // trailing whitespace -> all of it
     if (j - i >= 2) return j - 1; // leave the last ws char for the following word
     return i + 1; // a lone ws char before a word
+}
+
+test "Glimmer ASCII split keeps acronyms, contractions, grouped numbers and slash suffixes" {
+    const t = "parseHTTPResponse42N7 we'll O'REILLY 1234567 !\r\n//hi\n  \tEnd";
+    const want = [_][]const u8{ "parse", "HTTPResponse", "42", "N", "7", " we'll", " O'RE", "ILLY", " ", "123", "456", "7", " !\r\n//", "hi", "\n", "  ", "\tEnd" };
+    var i: usize = 0;
+    for (want) |piece| {
+        const end = nextPreToken(t, i, true);
+        try std.testing.expectEqualStrings(piece, t[i..end]);
+        i = end;
+    }
+    try std.testing.expectEqual(t.len, i);
 }
 
 test "jsonU32Value validates tokenizer id ranges" {

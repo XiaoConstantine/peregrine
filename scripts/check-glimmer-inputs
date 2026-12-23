@@ -50,6 +50,10 @@ def fixtures():
     # Contractions, NFC/NFD, punctuation next to line ends, emoji joiners,
     # marker-shaped user strings and a real BPE merge crossing each split.
     rng = random.Random(633)
+    yield dict(messages=[msg("user", "parseHTTPResponse42N7 we'll O'REILLY 1234567 !\r\n//hi\n  \tEnd")])
+    ascii_chars = [chr(i) for i in range(128)] + ["'RE", "AZ", "8675309", "JSONLines", "/\n/!!", "<|eot|>"]
+    for _ in range(6):
+        yield dict(messages=[msg("user", "".join(rng.choices(ascii_chars, k=2048)))])
     alphabet = list("AaaABCDEFGHIJxyz123456789 -.\r\n\t_[]'’<>~") + [
         "é", "e\u0301", "你好", "ඇ", "👨‍👩‍👧", "<|eot|>", "\u200b", "🐥", "’ll", "Я", "Ⅳ", "٢",
     ]
