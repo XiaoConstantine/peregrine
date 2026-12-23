@@ -1085,11 +1085,11 @@ template <
 ///////////////////////////////////////////////////////////////////////////////
 
 // clang-format off
-// A leaf shares its parent's history and substitutes only the
-// final key and value. All MMA and reduction indices stay unchanged.
+// An alternate path shares the main prefix and substitutes a contiguous
+// suffix of keys and values. Keep the same MMA and reduction indices.
 template <typename T, int TM, int TN>
-METAL_FUNC void glimmer_load_leaf(thread NAXTile<T, TM, TN>& tile, const device T *src,
-                                 int stride, int last, int delta) {
+METAL_FUNC void glimmer_load_path(thread NAXTile<T, TM, TN>& tile, const device T *src,
+                                 int stride, int last, int delta, int tail) {
   const short2 sc = BaseNAXFrag::get_coord();
   STEEL_PRAGMA_UNROLL
   for (short m = 0; m < TM; ++m) {
@@ -1098,7 +1098,7 @@ METAL_FUNC void glimmer_load_leaf(thread NAXTile<T, TM, TN>& tile, const device 
       STEEL_PRAGMA_UNROLL
       for (short r = 0; r < 2; ++r) {
         const int row = m * 16 + r * 8 + sc.y;
-        const int mapped = row == last ? row + delta : row;
+        const int mapped = row >= last - tail ? row + delta : row;
         const vec<T, 4> v = row <= last
             ? *(const device vec<T, 4>*)(src + mapped * stride + sc.x + n * 16)
             : vec<T, 4>(0);
@@ -1163,7 +1163,9 @@ template <
   // With Q length one, the batch number is the physical proposal
   // index. A zero batch stride shares the unrotated prefix. Otherwise
   // the rolling local window starts one key later for each depth.
-  const int kv_row = Tree ? int(depth[batch]) : batch;
+  const int node = Tree ? int(depth[batch]) : batch;
+  const int kv_row = Tree ? (node & 255) : batch;
+  const int tail = Tree ? (node >> 8) : 0;
   const int delta = batch - kv_row;
   const int last = params->qL_off + (Tree && params->K_strides[0]==0 ? kv_row : 0);
   const short d_group = simd_group_id;
@@ -1245,9 +1247,9 @@ template <
         NAXTile<T, 2, 1> Ktile;
         const int K_load_off = ik * kU * int(params->K_strides[2]) + id * kU;
 
-        if (Tree && delta && kb == last/BK) {
-          glimmer_load_leaf<T,2,1>(Ktile, K + K_load_off,
-              int(params->K_strides[2]), last - kb * BK - ik * kU, delta);
+        if (Tree && delta && kb >= (last - tail) / BK) {
+          glimmer_load_path<T,2,1>(Ktile, K + K_load_off,
+              int(params->K_strides[2]), last - kb * BK - ik * kU, delta, tail);
         } else if (!align_K && is_last_k) {
           Ktile.load_rows(
               K + K_load_off, int(params->K_strides[2]), lim_rows_k - ik * kU);
@@ -1340,9 +1342,9 @@ template <
         thread auto& Vtile = values[id / 2][ik];
         const int V_load_off = ik * kU * int(params->V_strides[2]) + id * kU;
 
-        if (Tree && delta && kb == last/BK) {
-          glimmer_load_leaf<T,1,2>(Vtile, V + V_load_off,
-              int(params->V_strides[2]), last - kb * BK - ik * kU, delta);
+        if (Tree && delta && kb >= (last - tail) / BK) {
+          glimmer_load_path<T,1,2>(Vtile, V + V_load_off,
+              int(params->V_strides[2]), last - kb * BK - ik * kU, delta, tail);
         } else if (!align_K && is_last_k) {
           Vtile.load_rows(
               V + V_load_off, int(params->V_strides[2]), lim_rows_k - ik * kU);

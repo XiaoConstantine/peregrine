@@ -58,9 +58,11 @@ const Pipelines = struct {
     first: P,
     other: P,
     select: P,
+    options: P,
+    paths: P,
     fn init(target: *model.Model) !Pipelines {
         var p: Pipelines = undefined;
-        inline for (std.meta.fields(Pipelines), .{ "glimmer_draft_conv", "glimmer_draft_query", "glimmer_draft_kv", "glimmer_df_first", "glimmer_df_other", "glimmer_draft_select" }) |field, name| {
+        inline for (std.meta.fields(Pipelines), .{ "glimmer_draft_conv", "glimmer_draft_query", "glimmer_draft_kv", "glimmer_df_first", "glimmer_df_other", "glimmer_draft_select", "glimmer_options", "glimmer_paths" }) |field, name| {
             @field(p, field.name) = try target.kernels.add(&target.device, target.lib, name);
         }
         return p;
@@ -208,7 +210,15 @@ pub const Draft = struct {
             scores = dest;
             size = tiles * 16;
         }
-        try ws.cmd.dispatch1DWithThreadgroup(self.p.select, &.{ scores, proj, d.pred, d.succ, self.ids, try gpu.val(ws, count), self.depth, try gpu.val(ws, @intFromBool(tree)) }, 512, 512);
+        const n = try gpu.val(ws, count);
+        if (tree) {
+            const options = try ws.scratch(count * 16 * 4 * 8);
+            try ws.cmd.dispatch1DWithThreadgroup(self.p.options, &.{ scores, proj, d.pred, d.succ, self.ids, options }, 512 * 16 * count, 512);
+            ws.barrier();
+            try ws.cmd.dispatch1DWithThreadgroup(self.p.paths, &.{ scores, options, self.ids, n, self.depth }, 32, 32);
+        } else {
+            try ws.cmd.dispatch1DWithThreadgroup(self.p.select, &.{ scores, proj, d.pred, d.succ, self.ids, n }, 512, 512);
+        }
         ws.barrier();
     }
 

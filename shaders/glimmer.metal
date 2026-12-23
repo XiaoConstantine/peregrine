@@ -125,7 +125,7 @@ kernel void glimmer_qk(
     uint row = kv_only ? group / 2 : group / 34;
     uint head = kv_only ? 32 + group % 2 : group % 34;
     uint col = lane * 4;
-    const uint position = offset + (mode == 3 ? depth[row] : row);
+    const uint position = offset + (mode == 3 ? (depth[row] & 255u) : row);
     bool key = head >= 32;
     uint qidx = row * Q + head * H + col;
     uint kidx = row * KV + (head % 2) * H + col;

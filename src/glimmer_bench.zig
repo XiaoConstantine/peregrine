@@ -153,6 +153,8 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .peak_bytes = model.device.memory.peak,
         .calls = calls,
         .draft_width = if (draft == null) 1 else case.draft_width,
+        .alternate_rows = seq.stats.alternate_rows,
+        .alternate_continuations = seq.stats.alternate_continuations,
         .drafted = seq.stats.drafted,
         .accepted = seq.stats.accepted,
         .assistant_blocks = case.assistant_blocks.len,

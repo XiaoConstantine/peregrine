@@ -63,31 +63,33 @@ kernel void glimmer_draft_kv(
 
 struct Candidate { float score; uint id; };
 
-// One SIMD group per candidate. Walk the shortlist autoregressively,
-// keeping the anchor in slot zero and handing the IDs directly to the
-// target embedding kernel. The score never participates in target sampling.
+static inline bfloat glimmer_edge(device const bfloat *proj, device const bfloat *pred,
+                                    device const bfloat *succ, uint row, uint prev, uint id, uint lane) {
+    // Match the reference BF16 row reduction. Each lane accumulates
+    // two groups of four neighboring products, then the SIMD sum.
+    bfloat edge = 0;
+    for (uint base = 4*lane; base < rank; base += 128) {
+        for (uint j = 0; j < 4; ++j) {
+            const uint col = base + j;
+            const bfloat x = pred[prev*rank+col] * proj[row*rank+col];
+            const bfloat product = x * succ[id*rank+col];
+            edge += product;
+        }
+    }
+    return bfloat(simd_sum(float(edge)));
+}
+
 kernel void glimmer_draft_select(
     device const Candidate *candidates, device const bfloat *proj,
     device const bfloat *pred, device const bfloat *succ,
-    device uint *ids, constant uint &n, device uint *depth, constant uint &tree,
+    device uint *ids, constant uint &n,
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float scores[16][16];
     uint prev = ids[0];
     for (uint row=0; row<n; ++row) {
         Candidate cand = candidates[row*16+sg];
         uint id = cand.id < vocab ? cand.id : 0;
-        // Match the reference BF16 row reduction. Each lane accumulates
-        // two groups of four neighboring products, then the SIMD sum.
-        bfloat edge = 0;
-        for (uint base = 4*lane; base < rank; base += 128) {
-            for (uint j = 0; j < 4; ++j) {
-                const uint col = base + j;
-                const bfloat x = pred[prev*rank+col] * proj[row*rank+col];
-                const bfloat product = x * succ[id*rank+col];
-                edge += product;
-            }
-        }
-        bfloat affinity = bfloat(simd_sum(float(edge)));
+        const bfloat affinity = glimmer_edge(proj, pred, succ, row, prev, id, lane);
         if (lane==0) scores[row][sg] = float(bfloat(cand.score)+affinity);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float score = lane<16 ? scores[row][lane] : -INFINITY;
@@ -97,62 +99,98 @@ kernel void glimmer_draft_select(
         uint best = simd_max(lane < 16 && peak == score ? lane : 0u);
         prev = candidates[row*16+best].id;
         if (prev>=vocab) prev = 0;
-        if (!tree && sg==0 && lane==0) ids[row+1]=prev;
+        if (sg==0 && lane==0) ids[row+1]=prev;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (!tree) return;
-    // A few uncertain early tokens can be worth more than a long tail.
-    // Score a prefix and up to three alternative leaves per position.
-    threadgroup float costs[64], step[16];
-    threadgroup uint choices[64];
-    if (sg<n) {
-        // Costs affect proposal order only. Keep them finite and
-        // monotonic even for a degenerate shortlist.
-        float s = lane<16 ? clamp(scores[sg][lane], -1e10f, 1e10f) : -INFINITY;
-        float best = simd_max(s);
-        float mass = 0;
-        for (uint i=0; i<4; ++i) {
-            const float z = simd_max(s);
-            const uint at = simd_max(lane < 16 && s == z ? lane : 0u);
-            const float gap = min(80.0f, (best-z)*(1.0f/1.5f));
-            mass += fast::exp(-gap);
-            if (!lane) {
-                costs[sg*4+i] = gap + (i ? 0.2f : 0.0f);
-                choices[sg*4+i] = candidates[sg*16+at].id;
-            }
-            if (lane==at) s = -INFINITY;
-        }
-        // Negative log probability plus a small penalty for depth.
-        // A leaf costs at least as much as the main token at this depth.
-        if (!lane) step[sg] = fast::log(mass) + 0.08f;
-    }
+}
+
+struct GlimmerChoice { uint candidate; float cost; };
+
+// For each depth and predecessor, rank the possible next tokens using
+// the assistant's conditional selector. Scores affect proposal order only.
+kernel void glimmer_options(
+    device const Candidate *candidates, device const bfloat *proj,
+    device const bfloat *pred, device const bfloat *succ,
+    device const uint *ids, device GlimmerChoice *choices,
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = group / 16, parent = group % 16;
+    if (!row && parent) return;
+    const uint prev = row ? candidates[(row - 1) * 16 + parent].id : ids[0];
+    const Candidate c = candidates[row * 16 + sg];
+    threadgroup float scores[16];
+    const bfloat affinity = glimmer_edge(proj, pred, succ, row, prev, c.id, lane);
+    if (!lane) scores[sg] = float(bfloat(c.score) + affinity);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Keep the first three main tokens. Rank at most 60 candidates
-    // in parallel, breaking exact ties by earlier depth then logit rank.
-    const uint t = sg*32 + lane;
-    if (t<n*4) {
-        float z = costs[t];
-        for (uint j=0; j<=t/4; j++) z += step[j];
-        costs[t] = (t%4==0 && t/4<3) ? 0 : z;
-    }
-    if (!t) depth[0] = 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t<n*4) {
-        const float v = costs[t];
-        uint rank = 0, leaves = 0;
-        for (uint j=0; j<n*4; ++j) {
-            const bool before = (costs[j]<v) || (costs[j]==v && j<t);
-            rank += before;
-            leaves += before && (j%4!=0);
+    if (sg) return;
+    float s = lane < 16 ? clamp(scores[lane], -1e10f, 1e10f) : -INFINITY;
+    const float best = simd_max(s);
+    // A softened top-four distribution estimates branch utility. A
+    // small depth cost favors shallow forks when confidences are close.
+    float mass = 0;
+    uint token = 0;
+    float cost = 0;
+    for (uint i = 0; i < 4; i++) {
+        const float z = simd_max(s);
+        const uint at = simd_max(lane < 16 && s == z ? lane : 0u);
+        const float gap = min(80.0f, (best - z) * (1.0f / 1.75f));
+        mass += fast::exp(-gap);
+        if (lane == i) {
+            token = at;
+            cost = gap;
         }
-        if (rank<n) {
-            const uint d = t/4+1;
-            // Main rows grow from the anchor and leaves from the end.
-            // Every selected leaf has a main parent at d-1.
-            const uint dst = t%4==0 ? d : n-leaves;
-            depth[dst]=d;
-            ids[dst]=choices[t]<vocab ? choices[t] : 0;
+        if (lane == at) s = -INFINITY;
+    }
+    if (lane < 4) choices[group * 4 + lane] = {token, cost + fast::log(mass) + 0.08f};
+}
+
+// Maintain one candidate per parent in a SIMD lane. Main-path nodes
+// may select siblings, each sibling may follow its own most likely path.
+kernel void glimmer_paths(
+    device const Candidate *candidates, device const GlimmerChoice *choices,
+    device uint *ids, constant uint &n, device uint *meta,
+    uint lane [[thread_index_in_simdgroup]]) {
+    // Lane zero is the anchor. Guarantee three main-path proposals,
+    // then allocate the remaining rows by cumulative path cost.
+    uint d = 0, parent = 0, choice = 0, branch = 0, span = 0;
+    float cost = 0;
+    bool active = !lane;
+    for (uint i = 1; i <= n; ++i) {
+        GlimmerChoice opt = {0, INFINITY};
+        if (active) opt = choices[(d * 16 + parent) * 4 + choice];
+        float trial = cost + opt.cost;
+        const float key = active && d < 3 && !branch && !choice ? 0.0f : trial;
+        const float low = simd_min(key);
+        const ushort owner = ushort(simd_min(key == low ? lane : 32u));
+        const uint dep = simd_broadcast(d, owner) + 1;
+        const uint next = simd_broadcast(opt.candidate, owner);
+        const uint stem = simd_broadcast(branch ? branch : (choice ? i : 0u), owner);
+        const uint count = stem ? simd_broadcast(span, owner) + 1 : 0;
+        const float path_cost = simd_broadcast(trial, owner);
+        if (lane == owner) {
+            ++choice;
+            active = !branch && choice < 4;
+        }
+        if (lane == i) {
+            parent = next;
+            d = dep;
+            cost = path_cost;
+            branch = stem;
+            span = count;
+            choice = 0;
+            active = dep < n;
         }
     }
+    // Pack one contiguous run per branch. Logical positions stay in
+    // the low byte. A positive high byte counts preceding branch rows.
+    const uint order = branch * 16 + d;
+    uint dst = 0;
+    for (ushort j = 0; j <= n; ++j) dst += simd_broadcast(order,j) < order;
+    if (lane && lane <= n) {
+        ids[dst] = candidates[(d - 1) * 16 + parent].id;
+        meta[dst] = d | ((max(span, 1u) - 1) << 8);
+    }
+    if (!lane) meta[0] = 0;
 }

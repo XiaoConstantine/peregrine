@@ -33,6 +33,8 @@ pub const Stats = struct {
     drafted: usize = 0,
     accepted: usize = 0,
     rounds: usize = 0,
+    alternate_rows: usize = 0,
+    alternate_continuations: usize = 0,
     copy_rounds: usize = 0,
     copied: usize = 0,
 };
@@ -103,20 +105,34 @@ const Block = struct {
     from_prompt: bool = false,
     at: usize = 0,
     row: usize = 0,
+    // The main path is stored first, followed by contiguous alternate
+    // paths. Low byte = logical row. High bytes = prior rows on this
+    // alternate path, zero for the first node after the fork.
     depth: ?[]const u32 = null,
 
     fn consume(self: *Block, id: u32, state: *gl.State, stats: *Stats) bool {
-        const leaf = self.row != self.at;
-        if (leaf) state.pending_leaf = self.row - self.at;
+        const alternate = self.row != self.at;
+        const span = if (alternate) self.depth.?[self.row] >> 8 else 0;
+        if (alternate) {
+            // The row whose logits we just consumed is committed even
+            // when no child matches the new target token.
+            state.pending_path = .{ .shift = self.row - self.at, .rows = 1 + span };
+            stats.alternate_rows += 1;
+            stats.alternate_continuations += @intFromBool(span != 0);
+        }
         self.at += 1;
         state.pos = self.origin.advanced(self.at, .verify);
-        // A leaf has verified one more target row but has no children.
-        // Its logits are consumed once, just like a full linear block.
-        if (leaf) return false;
-        self.row = self.at;
-        if (self.depth) |depth| {
-            while (self.row < self.ids.len) : (self.row += 1) {
-                if (depth[self.row] == self.at and self.ids[self.row] == id) break;
+        if (alternate) {
+            // Never jump from the last child to an unrelated sibling.
+            self.row += 1;
+            const child = self.at | ((span + 1) << 8);
+            if (self.row >= self.ids.len or self.depth.?[self.row] != child) return false;
+        } else {
+            self.row = self.at;
+            if (self.depth) |depth| {
+                while (self.row < self.ids.len) : (self.row += 1) {
+                    if (depth[self.row] == self.at and self.ids[self.row] == id) break;
+                }
             }
         }
         if (self.row >= self.ids.len or self.ids[self.row] != id) return false;
@@ -222,8 +238,8 @@ pub fn batch(jobs: []const Step) !void {
         const seq = job.seq;
         const n = if (granted[i] < 3 and seq.width == 0) 1 else granted[i];
         const pos = try seq.state.prepare(&model.kernels, &ws, n);
-        // Siblings use a split attention tile with one query per
-        // logical position. Steps sharing fewer than six rows stay linear.
+        // Branches substitute a suffix in the same split attention
+        // tiles as the main path. Small grants stay linear.
         const tree = job.prompt_at == null and model.kernels.decode == .nax and pos.length + 1 >= 128 and n >= 6;
         const ids = if (n > 1) blk: {
             if (job.prompt_at) |at| {
@@ -385,21 +401,51 @@ test "Glimmer sibling verification commits one KV row, no rejected siblings" {
     var state: gl.State = undefined;
     const origin: gl.Position = .{ .length = 8190, .cursor = 4095 };
     for ([_]u32{ 3, 6, 7, 99 }, [_]usize{ 2, 5, 6, 8 }) |id, row| {
-        state.pending_leaf = 0;
+        state.pending_path = null;
         var stats: Stats = .{};
         var b = Block{ .origin = origin, .ids = &ids, .depth = &depth };
         try std.testing.expect(b.consume(2, &state, &stats));
         try std.testing.expectEqual(row < ids.len, b.consume(id, &state, &stats));
         try std.testing.expectEqual(row, b.row);
-        try std.testing.expectEqual(0, state.pending_leaf);
+        try std.testing.expect(state.pending_path == null);
         try std.testing.expectEqual(8192, state.pos.length);
         if (row >= ids.len) continue;
         // 4 is a child of row 2 only. A leaf must start a new block.
         try std.testing.expectEqual(row == 2, b.consume(4, &state, &stats));
-        try std.testing.expectEqual(row - 2, state.pending_leaf);
+        try std.testing.expectEqual(row - 2, if (state.pending_path) |p| p.shift else 0);
         try std.testing.expectEqual(8193, state.pos.length);
         try std.testing.expectEqual(4098, state.pos.cursor);
         try std.testing.expectEqual(if (row == 2) @as(usize, 3) else 2, stats.accepted);
+    }
+}
+
+test "Glimmer commits a contiguous alternate path only through the last accepted row" {
+    // With a shift of one, the last two rows overlap their destination.
+    // Cross both a 32-key tile boundary and the rotating KV wrap.
+    const ids = [_]u32{ 1, 2, 3, 7, 8, 9, 10 };
+    const depth = [_]u32{ 0, 1, 2, 2, 3 | 256, 4 | 512, 5 };
+    const origin: gl.Position = .{ .length = 8189, .cursor = 4093, .rotation = 2045 };
+    for (1..4) |n| {
+        var state: gl.State = undefined;
+        state.pending_path = null;
+        var stats: Stats = .{};
+        var b = Block{ .origin = origin, .ids = &ids, .depth = &depth };
+        try std.testing.expect(b.consume(2, &state, &stats));
+        try std.testing.expect(b.consume(7, &state, &stats));
+        try std.testing.expect(state.pending_path == null);
+        for (0..n) |j| {
+            // 10 belongs to a different branch, even when its depth
+            // happens to be the next logical input position.
+            const more = j + 1 < n;
+            try std.testing.expectEqual(more, b.consume(if (more) ids[4 + j] else 10, &state, &stats));
+        }
+        try std.testing.expectEqual(n, state.pending_path.?.rows);
+        try std.testing.expectEqual(1, state.pending_path.?.shift);
+        try std.testing.expectEqual(origin.advanced(2 + n, .verify), state.pos);
+        try std.testing.expectEqual(c.window, state.pos.compacted().cursor);
+        try std.testing.expectEqual(n + 1, stats.accepted);
+        try std.testing.expectEqual(n, stats.alternate_rows);
+        try std.testing.expectEqual(n - 1, stats.alternate_continuations);
     }
 }
 

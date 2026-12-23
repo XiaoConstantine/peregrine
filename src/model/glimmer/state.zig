@@ -65,7 +65,7 @@ pub const State = struct {
     frozen_features: ?B,
     prefix: []u32,
     checkpoint: usize = 0,
-    pending_leaf: usize = 0,
+    pending_path: ?struct { shift: usize, rows: usize } = null,
     limit: usize,
     owns: std.ArrayList(B),
     epoch: usize = 0,
@@ -129,20 +129,25 @@ pub const State = struct {
 
     pub fn prepare(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, n: usize) !Position {
         if (n == 0 or n > c.chunk or n > self.capacity - self.pos.length) return error.ContextExceeded;
-        // A selected sibling is the last committed token of the block.
-        // Its physical row is later than its logical position. Move it beside the committed prefix before the next
-        // round can overwrite its slot or compact the local windows.
-        if (self.pending_leaf != 0) {
-            const dst = self.pos.length - 1;
-            const shift = self.pending_leaf;
-            std.debug.assert(dst + shift < self.capacity);
-            const start = self.pos.cursor - 1;
-            for (self.global) |g| try k.copy(ws, g, g, (dst + shift) * row_bytes, dst * row_bytes, row_bytes, 0, 0, 1);
-            try k.copy(ws, self.local, self.local, (start + shift) * row_bytes, start * row_bytes, row_bytes, slot_bytes, slot_bytes, planes);
-            const f = self.features.?;
-            try k.copy(ws, f, f, (start + shift) * feature_bytes, start * feature_bytes, feature_bytes, 0, 0, 1);
-            ws.barrier();
-            self.pending_leaf = 0;
+        // An accepted alternate path is a contiguous run after the
+        // main proposal. Move only its accepted rows. Copy forward in
+        // steps no larger than the shift so a run may overlap itself.
+        if (self.pending_path) |path| {
+            const shift = path.shift;
+            std.debug.assert(self.pos.length + shift <= self.capacity);
+            var rest = path.rows;
+            while (rest != 0) {
+                const dst = self.pos.length - rest;
+                const start = self.pos.cursor - rest;
+                const take = @min(rest, shift);
+                for (self.global) |g| try k.copy(ws, g, g, (dst + shift) * row_bytes, dst * row_bytes, take * row_bytes, 0, 0, 1);
+                try k.copy(ws, self.local, self.local, (start + shift) * row_bytes, start * row_bytes, take * row_bytes, slot_bytes, slot_bytes, planes);
+                const f = self.features.?;
+                try k.copy(ws, f, f, (start + shift) * feature_bytes, start * feature_bytes, take * feature_bytes, 0, 0, 1);
+                ws.barrier();
+                rest -= take;
+            }
+            self.pending_path = null;
         }
         const pos = self.pos.compacted();
         if (pos.cursor != self.pos.cursor) {
@@ -162,7 +167,7 @@ pub const State = struct {
     /// The global prefix is immutable while its local snapshot is valid.
     /// Drop that snapshot before the first write of a different prompt.
     pub fn restore(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32) !usize {
-        self.pending_leaf = 0;
+        self.pending_path = null;
         const n = self.restorePoint(ids);
         self.epoch +%= 1;
         if (n == 0) {
