@@ -325,6 +325,9 @@ fn messages(h: *History, src: Object, root: *Object, count: bool) !void {
     const thinking = get(src, "thinking");
     if (thinking != .null and (thinking != .object or !eq(try required(thinking.object, "type"), "disabled")))
         return error.UnsupportedThinking;
+    // Glimmer defaults to thinking. An explicit disabled block must also
+    // select its direct recipient in the token-count endpoint.
+    if (h.glimmer and thinking != .null) try root.put(a, "enable_thinking", .{ .bool = false });
     const output = get(src, "output_config");
     if (get(src, "output_format") != .null or (output != .null and (output != .object or get(output.object, "format") != .null)))
         return error.UnsupportedMessageFormat;

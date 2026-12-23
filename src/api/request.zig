@@ -1277,6 +1277,15 @@ test "Glimmer honors explicit greedy settings and rejects media on the text serv
     try std.testing.expect(!req.sampling.enabled());
     try std.testing.expectEqual(12, req.max_new_tokens);
     try std.testing.expect(std.mem.endsWith(u8, req.prompt, "<|start|>assistant to=user<|message|>"));
+    const direct =
+        \\{"messages":[{"role":"user","content":"hello"}],"thinking":{"type":"disabled"}}
+    ;
+    for ([_]Endpoint{ .messages, .message_tokens }) |ep| {
+        var msg = try parseGenerationWithDefaults(a, direct, 128, 4096, .glimmer, ep, defaults);
+        defer msg.deinit(a);
+        try std.testing.expect(msg.thinking_disabled);
+        try std.testing.expectEqualStrings(req.prompt, msg.prompt);
+    }
     const media =
         \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}
     ;

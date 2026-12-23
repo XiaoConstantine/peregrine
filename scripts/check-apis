@@ -401,6 +401,10 @@ def check_glimmer(model, settings, engine):
     answer = assistant["choices"][0]["message"]["content"]
     assert answer and answer == direct["output"][-1]["content"][0]["text"]
     assert direct["usage"]["input_tokens"] == assistant["usage"]["prompt_tokens"]
+    disabled = messages(dict(model=model, max_tokens=128, temperature=0, thinking={"type": "disabled"},
+                             messages=[dict(role="user", content=GREETING)]))
+    assert disabled["content"] == [dict(type="text", text=answer)]
+    assert disabled["usage"]["input_tokens"] == direct["usage"]["input_tokens"]
     short = responses(dict(plain, max_output_tokens=1))
     assert short["incomplete_details"] == {"reason": "max_output_tokens"}
     sample = dict(plain, seed="18446744073709551615")
@@ -429,6 +433,15 @@ def check_glimmer(model, settings, engine):
     print("PASS Glimmer Chat, Responses and Messages, JSON, SSE, counts, sampling, ATEM and tool replay")
     if engine:
         check_reasoning_history(model, settings["drop_reasoning_history"])
+        # Closing a thought inserts Glimmer's native user header. The same
+        # seed must yield the same answer over JSON and SSE.
+        limited = responses(dict(sample, input="Compute 148 * 97 - 96. Check the arithmetic. Reply only with the number.",
+                                 seed=7, reasoning={"effort": "high"}, max_thinking_tokens=8))
+        assert limited["usage"]["output_tokens_details"]["reasoning_tokens"] == 8
+        assert limited["peregrine_loop"]["closed_thinking"]["reason"] == "reasoning_budget"
+        assert limited["status"] == "completed" and limited["output"][-1]["type"] == "message"
+        assert limited["output"][-1]["content"][0]["text"].strip()
+        print("PASS Glimmer seeded thinking limit and visible answer after forced closure")
         assert settings["max_total_tokens"] >= 4096 and settings["prefix_cache_tokens"] >= 2048
         body = dict(plain, input="Unused notes\n" + ("tree " * 2340) + "\n" + GREETING,
                     max_output_tokens=48)
