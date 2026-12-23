@@ -194,6 +194,13 @@ pub const Kernels = struct {
     }
 
     pub fn linearAt(self: *const Kernels, ws: *W, l: Linear, x: B, start: usize, rows: usize, out: B, path: Path) !void {
+        return self.linearShaped(ws, l, x, start, rows, out, path, rows);
+    }
+
+    // Choose the K reduction from the full cold matrix but dispatch
+    // and size every buffer for only the rows being computed.
+    pub fn linearShaped(self: *const Kernels, ws: *W, l: Linear, x: B, start: usize, rows: usize, out: B, path: Path, logical: usize) !void {
+        std.debug.assert(logical == rows or (l.n == 2 * c.kv and l.bits == .q8 and path == .prefill and rows > 128 and logical > rows and logical <= c.chunk));
         const offsets = [_]usize{ 0, 0, 0, start * l.k * 2 };
         const n = l.n;
         const k = l.k;
@@ -203,7 +210,7 @@ pub const Kernels = struct {
         const r: Route = if (path == .verify and self.decode == .nax)
             .mma
         else
-            route(self.native, path, rows, n, k, l.bits);
+            route(self.native, path, logical, n, k, l.bits);
         var buffers = [_]B{ l.weight, l.scales, l.biases, x, out, try val(ws, k), try val(ws, n), try val(ws, rows), undefined, undefined };
         const io = buffers[0..8];
         switch (r) {
@@ -717,5 +724,18 @@ test "Glimmer stock verifier covers every block with the compiled tiles" {
         try std.testing.expectEqual(expected, route(true, .verify, rows, 2 * c.q, c.dim, .q8).verify);
         const q4: usize = if (rows == 2) 2 else if (rows <= 4) 4 else 8;
         try std.testing.expectEqual(q4, route(false, .verify, rows, 2 * c.q, c.dim, .q4).verify);
+    }
+}
+
+test "Glimmer tail checkpoint projection split matches actual Q8 dispatch for all eligible shapes" {
+    for (129..c.chunk + 1) |rows| {
+        const parts: usize = if (rows <= 1024) 4 else 2;
+        try std.testing.expectEqual(parts, route(true, .prefill, rows, 2 * c.kv, c.dim, .q8).matrix.parts);
+        try std.testing.expectEqual(1, route(true, .prefill, rows, 2 * c.q, c.dim, .q8).matrix.parts);
+        try std.testing.expectEqual(1, route(true, .prefill, rows, c.dim, c.q, .q8).matrix.parts);
+        try std.testing.expectEqual(1, route(true, .prefill, rows, c.dim, c.mlp, .q8).matrix.parts);
+        try std.testing.expectEqual(1, route(true, .prefill, rows, 2 * c.mlp, c.dim, .q8).matrix.parts);
+        try std.testing.expectEqual(TailKind.fused, tailKind(rows, c.window - 1, .sliding));
+        try std.testing.expectEqual(TailKind.fused, tailKind(rows, 8192, .full));
     }
 }

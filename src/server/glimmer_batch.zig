@@ -173,11 +173,11 @@ fn submitWith(self: *Self, step: gen.Step, comptime run: fn ([]const gen.Step) a
 
 test "Glimmer scheduling finds the longest idle checkpoint, then the least recent idle slot" {
     var slots: [3]Slot = undefined;
-    var prefix = [_]u32{ 11, 12, 13, 14 };
+    var prefix = [_]u32{11} ** 4097;
     for (&slots, 0..) |*slot, i| {
         slot.* = .{ .stream = undefined, .last = i + 10 };
         slot.stream.state.prefix = &prefix;
-        slot.stream.state.checkpoint = i;
+        slot.stream.state.checkpoint = i * 2048;
     }
     var q = Self{ .io = std.testing.io, .slots = &slots, .stamp = 13 };
     try std.testing.expect(q.tryStandby());
@@ -240,4 +240,41 @@ test "Glimmer join wakes every peer on failure and can immediately submit anothe
     try q.submitWith(.{ .seq = undefined, .wanted = 1 }, Worker.single);
     try std.testing.expect(q.tryStandby());
     q.leave();
+}
+
+test "Glimmer tail checkpoint two-worker affinity uses common IDs and excludes live state" {
+    var a = [_]u32{32} ** 6600;
+    var b = a;
+    b[4096 + 79] = 874;
+    var slots: [2]Slot = undefined;
+    for (&slots, 0..) |*s, i| {
+        s.* = .{ .stream = undefined, .last = i + 1 };
+        s.stream.state.checkpoint = 4096 + 1554;
+        s.stream.state.prefix = if (i == 0) &a else &b;
+    }
+    var q = Self{ .io = std.testing.io, .slots = &slots, .stamp = 2 };
+    const one = q.acquire(&b);
+    try std.testing.expect(one == &slots[1]);
+    try std.testing.expectEqual(4096 + 1536, one.stream.state.restorePoint(&b));
+    try std.testing.expectEqual(4096 + 64, slots[0].stream.state.restorePoint(&b));
+    try std.testing.expect(choose(&slots, &b) == &slots[0]);
+    const two = q.acquire(&a);
+    try std.testing.expect(two == &slots[0] and choose(&slots, &b) == null);
+    try std.testing.expectEqual(2, q.activeStreams());
+    q.release(two);
+    try std.testing.expect(choose(&slots, &b) == &slots[0]);
+    q.release(one);
+    try std.testing.expectEqual(0, q.activeStreams());
+    // A short request crosses the split. Both slots expose only the
+    // common 4096 and the least recent idle one wins.
+    try std.testing.expect(choose(&slots, b[0..5050]) == &slots[0]);
+    // A forked conversation diverges within both saved prefixes.
+    var changed = b;
+    changed[4096 + 700] += 1;
+    try std.testing.expect(choose(&slots, &changed) == &slots[1]);
+    try std.testing.expectEqual(4096 + 640, slots[1].stream.state.restorePoint(&changed));
+    changed[1024] += 1;
+    try std.testing.expect(choose(&slots, &changed) == &slots[0]);
+    try std.testing.expectEqual(0, slots[0].stream.state.restorePoint(&changed));
+    try std.testing.expectEqual(0, slots[1].stream.state.restorePoint(&changed));
 }

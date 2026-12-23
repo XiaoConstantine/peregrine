@@ -38,10 +38,19 @@ def cases_for(ref, draft):
         expected = dict(prompt_ids=prompt, steps=item["steps"], greedy=item["greedy"],
                         logits_sha256=item["logits_sha256"])
         cases.append(dict(name=f"cold-{n}", draft_width=1, **expected))
-        if n >= 2048:
+        if n >= 2048 or (ref.get("decode") == "nax" and n >= 193):
             cases.append(dict(name=f"restore-{n}", draft_width=1, reset=False, **expected))
         if draft:
             cases.append(dict(name=f"draft-{n}", reset=False, **expected))
+        if ref.get("decode") == "nax" and n == 4096:
+            # The same MLX reference must match after a partial checkpoint,
+            # a changed token inside it, and a fallback across the KV split.
+            for label, length, edit in (("extend", 3584, None), ("edit", 3584, 2500), ("split", 2781, None)):
+                earlier = prompt[:length]
+                if edit is not None:
+                    earlier[edit] += 1
+                cases.append(dict(name=f"prime-{label}", prompt_ids=earlier, steps=0))
+                cases.append(dict(name=f"tail-{label}", reset=False, **expected))
         # Force all rows through the verifier even if the real draft seldom
         # guesses them. Exercise both a fully accepted and a discarded suffix.
         if n in (0, 17, 119, 634, 1275, 2048, 2051, 8192) or n == ref["cases"][-1]["rows"]:
@@ -135,10 +144,18 @@ def run(args):
             raise SystemExit(f"Assistant mismatch at {name}")
         if "greedy" in c and (r["ids_ok"] is not True or r["logits_ok"] is not True):
             raise SystemExit(f"Target mismatch at {name}")
-        if name.startswith(("restore-", "draft-", "seed-", "copy-")):
-            expected = (r["prompt"] - 1) // 2048 * 2048
-            if name.startswith(("seed-", "copy-")) and c["draft_width"] == 1:
+        if name.startswith(("restore-", "draft-", "seed-", "copy-", "tail-")):
+            end = r["prompt"] - 1
+            limit = (capacity - 1) // 2048 * 2048
+            expected = end // 2048 * 2048
+            if name.startswith("tail-"):
+                expected = {"tail-extend": 3520, "tail-edit": 2496, "tail-split": 2048}[name]
+            elif name.startswith(("seed-", "copy-")) and c["draft_width"] == 1:
                 expected = 0
+            elif end <= limit and (r["decode"] == "nax" or r["saved"] % 2048):
+                # M5 Q8 can also prefill with NAX when single-row decode
+                # uses MLX arithmetic. Leave at least 129 rows to prefill.
+                expected += max(0, end - expected - 129) // 64 * 64
             if r["reused"] != expected:
                 raise SystemExit(f"Wrong reuse at {name}, got {r['reused']}, expected {expected}")
         if name.startswith(("seed-", "copy-")):

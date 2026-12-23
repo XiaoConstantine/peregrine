@@ -146,9 +146,9 @@ pub const Model = struct {
         self.gpu_ns += try pending.waitProfile() orelse 0;
     }
 
-    /// Encode the checkpoint restore before the first prompt product. Only
-    /// publish complete chunk boundaries. Skip the vocabulary projection
-    /// on every chunk which cannot generate the next token.
+    /// Encode the checkpoint restore before the first prompt product. A partial
+    /// checkpoint must resume on the same schedule as a cold prefill.
+    /// Skip the vocabulary projection until the final input token.
     pub fn prefill(self: *Model, s: *State, ids: []const u32) !Prefill {
         var result: Prefill = .{};
         var first = true;
@@ -173,7 +173,7 @@ pub const Model = struct {
         if (first) result.reused = try s.restore(&self.kernels, &ws, ids);
         const from = s.pos.length;
         const last = from == ids.len - 1;
-        const rows = if (last) 1 else @min(c.chunk, ids.len - 1 - from);
+        const rows = if (last) 1 else @min(c.chunk - from % c.chunk, ids.len - 1 - from);
         const pos = try s.prepare(&self.kernels, &ws, rows);
         const path: gpu.Path = if (last) .verify else .prefill;
         try self.forward(&ws, s, pos, try tokens(&ws, ids[from..][0..rows]), rows, path);
@@ -182,6 +182,9 @@ pub const Model = struct {
             ws.barrier();
             try s.save(&self.kernels, &ws, ids, after);
             result.saved = after.length;
+        } else if (!last and after.length + 1 == ids.len and self.bits == .q8 and self.kernels.native) {
+            try s.saveTail(&self.kernels, &ws, ids, after);
+            if (s.checkpoint > from / c.chunk * c.chunk) result.saved = s.checkpoint;
         }
         submitted = true;
         try self.wait(&ws);
@@ -317,6 +320,9 @@ pub const Model = struct {
         }
         const kv_only = try ws.u32buf(2);
         const mapped = try ws.u32buf(3);
+        // Only the narrow KV projection changes its K split between
+        // eligible prefill widths. Preserve the original reduction.
+        const kv_rows = if (path == .prefill) pieces[0].pos.length % c.chunk + rows else rows;
         const mlp_layout = if (gu == null) try ws.u32buf(2) else no;
         for (&self.target.layers, 0..) |*l, i| {
             if (i == 4) if (head) |first| {
@@ -328,7 +334,7 @@ pub const Model = struct {
             const last = i + 1 == c.layers;
             const finish = last and path == .prefill;
             if (!finish) try k.linear(ws, l.qg, norm, rows, qg, path);
-            try k.linear(ws, l.kv, norm, rows, kv, path);
+            try k.linearShaped(ws, l.kv, norm, 0, rows, kv, path, kv_rows);
             ws.barrier();
             for (streams) |*seg| {
                 const pos = seg.piece.pos;

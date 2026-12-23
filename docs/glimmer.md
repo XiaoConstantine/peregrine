@@ -41,7 +41,7 @@ At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or
 
 - **For agents, start with `--glimmer-max-batch 2`.** The default of 1 keeps a single prompt checkpoint. Switching conversations can evict it and cost about 36 seconds to reread 60K tokens on the 96 GiB M5 Ultra. Use up to 8 slots as memory allows. Each slot owns its KV state, sampler, draft history and checkpoint. Concurrent requests share target verification.
 - The 13 global layers use 13 KiB of KV per context token per stream. The other 39 layers keep a 2,048-token sliding window. One 272K stream uses 3.45 GiB of global KV, up from 1.625 GiB at 128K.
-- Each slot can restore one matching prompt prefix at a complete 2,048-token boundary before the final input token. `--prefix-cache-tokens` limits the checkpoint length per slot. The global prefix stays in place. Glimmer keeps a separate copy of the sliding window and any required assistant features. Generated tokens are verified again when replayed as input. The Qwen4 disk cache does not apply.
+- Each slot keeps one prompt checkpoint, limited by `--prefix-cache-tokens`. It can always reuse a matching 2,048-token chunk boundary. On M5 with 8-bit weights it can also reuse matching 64-token tiles of the last partial chunk if the original matrix reductions stay identical. Glimmer leaves at least 129 rows of that chunk for prefill and recomputes the final prompt token and previous replies. Reusing decode state there can change logits. The Qwen4 disk cache does not apply.
 
 ## Exactness
 

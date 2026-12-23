@@ -448,7 +448,13 @@ def check_glimmer(model, settings, engine):
         cold, warm = (request("/v1/responses", body) for _ in range(2))
         assert cold["usage"]["input_tokens_details"]["cached_tokens"] == 0
         cached = warm["usage"]["input_tokens_details"]["cached_tokens"]
-        assert cached > 0 and cached % 2048 == 0
+        stored = cold["usage"]["input_tokens_details"]["cache_write_tokens"]
+        end = cold["usage"]["input_tokens"] - 1
+        base = end // 2048 * 2048
+        expected = base
+        if stored > base:
+            expected += max(0, end - base - 129) // 64 * 64
+        assert 2048 <= cached == expected <= stored <= end, (cached, expected, stored, end)
         assert [(x["type"], x["content"]) for x in cold["output"]] == [
             (x["type"], x["content"]) for x in warm["output"]]
         record = request("/v1/metrics/history")["records"][-1]

@@ -159,26 +159,79 @@ pub const State = struct {
         return pos;
     }
 
-    pub fn restorePoint(self: *const State, ids: []const u32) usize {
-        const n = self.checkpoint;
-        return if (n > 0 and n < ids.len and std.mem.eql(u32, ids[0..n], self.prefix[0..n])) n else 0;
+    // A normal prefill never writes after 2*window. A verification can
+    // start at 2*window-1, then write every proposal (including rejected
+    // paths) before the next compaction. The remaining local slots can
+    // hold a partial prefill without extra GPU allocations.
+    const bank = 2 * c.window + c.proposals;
+    const bank_rows = slots - bank;
+    // Resume only at a complete NAX tile. Moving the start of a
+    // sliding attention tile can change the BF16 result.
+    const stride = 64;
+    comptime {
+        std.debug.assert(c.chunk == c.window and bank_rows >= c.chunk - stride and bank_rows > c.chunk / 2);
     }
 
-    /// The global prefix is immutable while its local snapshot is valid.
-    /// Drop that snapshot before the first write of a different prompt.
+    fn copyTail(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, from: usize, to: usize, n: usize) !void {
+        std.debug.assert(n > 0 and n <= bank_rows);
+        std.debug.assert((from == bank and to + n <= 2 * c.window) or
+            (to == bank and from + n <= 2 * c.window));
+        try k.copy(ws, self.local, self.local, from * row_bytes, to * row_bytes, n * row_bytes, slot_bytes, slot_bytes, planes);
+        if (self.features) |b| try k.copy(ws, b, b, from * feature_bytes, to * feature_bytes, n * feature_bytes, 0, 0, 1);
+    }
+
+    /// Preserve prefill rows only. The final prompt ID and generated
+    /// IDs use the verifier, whose reductions differ from cold prefill.
+    /// For a prompt shorter than a complete chunk, the
+    /// sliding window starts at position zero without a frozen prefix.
+    pub fn saveTail(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32, pos: Position) !void {
+        const rows = pos.length % c.chunk;
+        if (rows <= 128 or pos.length > self.limit) return;
+        const base = pos.length - rows;
+        std.debug.assert(pos.length + 1 == ids.len and base == self.checkpoint);
+        std.debug.assert(pos.cursor == @min(c.window, base) + rows);
+        const stored = @min(rows, bank_rows);
+        ws.barrier();
+        try self.copyTail(k, ws, pos.cursor - rows, bank, stored);
+        @memcpy(self.prefix[base..][0..stored], ids[base..][0..stored]);
+        self.checkpoint = base + stored;
+    }
+
+    // Above 128 rows, the narrow projection takes four K partitions
+    // through row 1024 and two after that. Leave at least 129 rows for
+    // the remaining prefill and keep the logical, cold split for them.
+    fn compatible(saved: usize, need: usize) usize {
+        if (saved <= 128 or need <= 128 or (saved <= 1024) != (need <= 1024)) return 0;
+        return @min(saved, need - 129) / stride * stride;
+    }
+
+    pub fn restorePoint(self: *const State, ids: []const u32) usize {
+        if (self.checkpoint == 0) return 0;
+        const r = self.checkpoint % c.chunk;
+        const base = self.checkpoint - r;
+        if (base >= ids.len or !std.mem.eql(u32, ids[0..base], self.prefix[0..base])) return 0;
+        if (r == 0) return base;
+        const extra = compatible(r, @min(ids.len - 1 - base, c.chunk));
+        const n = std.mem.findDiff(u32, ids[base..][0..extra], self.prefix[base..][0..extra]) orelse extra;
+        return base + n / stride * stride;
+    }
+
+    /// A full checkpoint stays valid while its global rows are unchanged.
+    /// Invalidate the extension before appending to the same global KV.
     pub fn restore(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32) !usize {
         self.pending_path = null;
         const n = self.restorePoint(ids);
         self.epoch +%= 1;
-        if (n == 0) {
-            self.checkpoint = 0;
-            self.pos = .{};
-        } else {
+        const extra = n % c.chunk;
+        self.checkpoint = n - extra;
+        const prior = @min(self.checkpoint, c.window);
+        if (prior != 0) {
             try k.copy(ws, self.frozen.?, self.local, 0, 0, c.window * row_bytes, c.window * row_bytes, slots * row_bytes, planes);
             if (self.frozen_features) |b| try k.copy(ws, b, self.features.?, 0, 0, c.window * feature_bytes, 0, 0, 1);
-            self.pos = .{ .cursor = c.window, .length = n };
-            ws.barrier();
         }
+        if (extra != 0) try self.copyTail(k, ws, bank, prior, extra);
+        self.pos = .{ .cursor = prior + extra, .length = n, .rotation = @min(n, c.window) % c.window };
+        if (n != 0) ws.barrier();
         return n;
     }
 
@@ -227,4 +280,113 @@ test "Glimmer long contexts grow by exactly thirteen KV pairs per token" {
     try std.testing.expectEqual(13 * 1024, per_token);
     try std.testing.expectEqual(13 * 1024 * 8192, bytes(16384, true, true) - bytes(8192, true, true));
     try std.testing.expectEqual(78 << 20, bytes(8192, true, false) - bytes(8192, false, false));
+}
+
+test "Glimmer tail checkpoint resolves exact common prefix, rerender and width changes" {
+    const expect = std.testing.expectEqual;
+    var previous = [_]u32{31} ** 8192;
+    var now = previous;
+    var s: State = undefined;
+    s.prefix = &previous;
+    s.checkpoint = 0;
+    try expect(0, s.restorePoint(&now));
+    try expect(0, s.restorePoint(&.{}));
+    const base = 2 * c.chunk;
+    s.checkpoint = base;
+    try expect(0, s.restorePoint(now[0..base]));
+    try expect(base, s.restorePoint(&now));
+    s.checkpoint = base + 1635;
+    try expect(base + 1600, s.restorePoint(&now));
+    try expect(base + 1472, s.restorePoint(now[0 .. base + 1636]));
+    now[base + 440] = 15;
+    try expect(base + 384, s.restorePoint(&now));
+    now[base + 7] = 76;
+    try expect(base, s.restorePoint(&now));
+    now[base - 1] = 44;
+    try expect(0, s.restorePoint(&now));
+    now = previous;
+    try expect(base, s.restorePoint(now[0 .. base + 1025]));
+    s.checkpoint = base + 880;
+    try expect(base, s.restorePoint(&now));
+    try expect(base + 832, s.restorePoint(now[0 .. base + 1025]));
+    s.checkpoint = 1905;
+    try expect(1856, s.restorePoint(&now));
+    try expect(0, s.restorePoint(now[0..130]));
+    s.checkpoint = base + State.bank_rows;
+    try expect(base + 1856, s.restorePoint(&now));
+    s.checkpoint = base + 832;
+    try expect(base, s.restorePoint(now[0 .. base + 193]));
+    try expect(base + 64, s.restorePoint(now[0 .. base + 194]));
+    s.checkpoint = 0;
+    try expect(0, s.restorePoint(&now));
+}
+
+test "Glimmer tail checkpoint never aliases a live row or a speculative sibling" {
+    for (0..2 * c.window) |cursor| {
+        try std.testing.expect(cursor + c.proposals <= State.bank);
+    }
+    for (0..c.chunk) |tail| {
+        const stored: usize = @min(tail, State.bank_rows);
+        try std.testing.expect(State.bank + stored <= slots);
+        try std.testing.expect(c.window + stored <= State.bank);
+        try std.testing.expectEqual(tail / State.stride, stored / State.stride);
+        try std.testing.expectEqual(tail > 1024, stored > 1024);
+        for (0..c.chunk + 1) |want| {
+            const n = State.compatible(stored, want);
+            if (n == 0) continue;
+            try std.testing.expect(n <= tail and n % State.stride == 0);
+            try std.testing.expect(want >= n + 129 and tail > 128);
+            try std.testing.expectEqual(tail > 1024, want > 1024);
+            try std.testing.expect(c.window + n + (want - n) <= State.bank);
+        }
+    }
+}
+
+test "Glimmer checkpoint reuse on two agent sessions with unchanged prompt prefixes" {
+    // Observed lengths only. The previous prompt is a prefix of the
+    // next one in this test. The tokens in both sessions are synthetic.
+    const sessions = [_][]const usize{
+        &.{
+            6657,   7381,   8959,   13334,  17884,  22228, 26398, 27284, 31421,
+            35198,  36587,  40068,  42475,  43329,  44297, 47709, 51145, 57154,
+            58321,  58482,  61869,  62065,  65481,  67153, 69076, 72734, 73714,
+            75986,  77014,  77774,  79473,  79857,  80339, 80765, 81223, 83502,
+            83986,  85483,  86955,  87626,  88793,  89730, 90149, 91747, 92354,
+            92927,  94154,  96038,  96603,  97217,  97746, 98403, 98854, 99770,
+            100102, 100504, 100853, 101019, 101212,
+        },
+        &.{
+            6654,  7438,  11879, 15411, 16477, 20121, 20660, 24646, 25823,
+            27909, 32153, 36463, 36973, 40431, 45464, 48908, 54934, 55139,
+            55946, 57266, 57540, 59558, 60400, 63981, 66837, 69298, 70287,
+            71417, 73967, 75345, 76484, 76718, 77571, 77809, 78077, 78341,
+            78685, 78945, 79195, 79470, 80082, 81554, 82517, 83184, 83808,
+            84265, 84752, 86367, 88012, 88144, 88615, 88911, 89830, 90010,
+            90648, 93819, 94267, 94896, 95103, 95764, 95923, 96074,
+        },
+    };
+    const ids = try std.testing.allocator.alloc(u32, 114688);
+    defer std.testing.allocator.free(ids);
+    @memset(ids, 333);
+    var s: State = undefined;
+    s.limit = ids.len;
+    s.prefix = ids;
+    var full_chunks: usize = 0;
+    var computed: usize = 0;
+    var improved: usize = 0;
+    for (sessions) |lengths| {
+        for (lengths[0 .. lengths.len - 1], lengths[1..]) |previous, next| {
+            const base = s.savePoint(previous);
+            const tail = previous - 1 - base;
+            s.checkpoint = base + if (tail > 128) @min(State.bank_rows, tail) else 0;
+            const got = s.restorePoint(ids[0..next]);
+            try std.testing.expect(got >= base and got < previous);
+            full_chunks += next - base;
+            computed += next - got;
+            improved += @intFromBool(got > base);
+        }
+    }
+    try std.testing.expectEqual(312591, full_chunks);
+    try std.testing.expectEqual(208911, computed);
+    try std.testing.expectEqual(77, improved);
 }
