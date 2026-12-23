@@ -305,6 +305,10 @@ pub const Generation = struct {
         const automatic = self.width == 0 and self.draft != null;
         const at = if (automatic and budget >= 4 and self.model.kernels.decode == .nax) self.lookup.match() else null;
         var n = if (at) |index| self.lookup.prompt.len - index + 1 else if (self.width == 0) self.policy.width else self.width;
+        // The stock Q8 dot can reuse each weight across six rows. Crossing
+        // that boundary streams the target again. Fixed-width tests and
+        // the matrix decoder select their own block sizes.
+        if (automatic and self.model.bits == .q8 and self.model.kernels.decode == .mlx) n = @min(n, 6);
         n = self.model.verifyWidth(self.state.pos.length, @min(n, budget, c.proposals, self.state.capacity - self.state.pos.length));
         if (n == 0) return error.ContextExceeded;
         if (self.draft == null or (self.width == 0 and ((at == null and self.policy.pause != 0) or n < 3))) n = 1;

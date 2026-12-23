@@ -43,6 +43,36 @@ template<int bits, int rows, int outputs>
     b += col * (K / 64) + lane * step / 64;
     x += first * K + lane * step;
     for (int i = 0; i < K; i += 32 * step) {
+        if (bits == 8) {
+            // A padded row reuses the last valid activation. This allows a
+            // straight-line dot product. Only valid rows are stored below.
+            float a[rows][step], sum[rows];
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < rows; ++m) {
+                const int row = min(m, M - first - 1);
+                sum[m] = load_vector<bfloat, float, step, bits>(x + i + row * K, a[m]);
+            }
+            #pragma clang loop unroll(full)
+            for (int n = 0; n < outputs; ++n) {
+                const int offset = n * K + i;
+                const float scale = float(s[offset / 64]);
+                const float bias = float(b[offset / 64]);
+                uchar bytes[8];
+                *((thread uint2 *)bytes) = *((device const uint2 *)(w + offset));
+                // Convert each weight once, accumulating independent rows
+                // in the same lane and K order as the one-token MLX dot.
+                float value[rows] = {};
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < step; ++j) {
+                    const float weight = float(bytes[j]);
+                    #pragma clang loop unroll(full)
+                    for (int m = 0; m < rows; ++m) value[m] += a[m][j] * weight;
+                }
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < rows; ++m) acc[m][n] += scale * value[m] + sum[m] * bias;
+            }
+            continue;
+        }
         uint2 words[outputs];
         float scales[outputs], biases[outputs];
         #pragma clang loop unroll(full)
@@ -59,20 +89,13 @@ template<int bits, int rows, int outputs>
             #pragma clang loop unroll(full)
             for (int n = 0; n < outputs; n++) {
                 float value = 0;
-                if (bits == 8) {
-                    uchar b8[8];
-                    *((thread uint2 *)b8) = words[n];
-                    #pragma clang loop unroll(full)
-                    for (int j = 0; j < 8; ++j) value += a[j] * float(b8[j]);
-                } else {
-                    const ushort4 packed = as_type<ushort4>(words[n]);
-                    #pragma clang loop unroll(full)
-                    for (int j = 0; j < 4; ++j) {
-                        value += (a[4*j] * float(half(packed[j] & 15)) +
-                                  a[4*j+1] * float(half(packed[j] & 240)) +
-                                  a[4*j+2] * float(half(packed[j] & 3840)) +
-                                  a[4*j+3] * float(half(packed[j] & 61440)));
-                    }
+                const ushort4 packed = as_type<ushort4>(words[n]);
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j) {
+                    value += (a[4*j] * float(half(packed[j] & 15)) +
+                              a[4*j+1] * float(half(packed[j] & 240)) +
+                              a[4*j+2] * float(half(packed[j] & 3840)) +
+                              a[4*j+3] * float(half(packed[j] & 61440)));
                 }
                 acc[m][n] += scales[n] * value + sum * biases[n];
             }
@@ -88,7 +111,7 @@ template<int bits, int rows, int outputs>
 #define GL_VERIFY(b, r, n) instantiate_kernel("glimmer_verify_" #b "_" #r, glimmer_verify, b, r, n)
 GL_VERIFY(8, 2, 4)
 GL_VERIFY(8, 4, 4)
-GL_VERIFY(8, 8, 2)
+GL_VERIFY(8, 6, 4)
 GL_VERIFY(4, 2, 4)
 GL_VERIFY(4, 4, 4)
 GL_VERIFY(4, 8, 2)

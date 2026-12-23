@@ -93,7 +93,7 @@ pub const Kernels = struct {
                 inline for (2..9) |n| {
                     p.wide[n - 2] = try k.add(device, lib, (if (q4) "qwen4_qmv_wide_" else "glimmer_wide_8_") ++ std.fmt.comptimePrint("{d}", .{n}));
                 }
-                inline for (.{ 2, 4, 8 }, 0..) |r, j| {
+                inline for (.{ 2, 4, if (q4) 8 else 6 }, 0..) |r, j| {
                     p.verify[j] = try k.add(device, lib, "glimmer_verify_" ++ num ++ "_" ++ std.fmt.comptimePrint("{d}", .{r}));
                 }
                 if (k.native) {
@@ -621,7 +621,13 @@ const Route = union(enum) { single, verify: usize, wide: usize, mma, matrix: str
 /// in the dispatch grid, never in the heuristic.
 fn route(nax: bool, path: Path, rows: usize, n: usize, k: usize, bits: c.Bits) Route {
     if (rows == 1) return .single;
-    if (path == .verify) return .{ .verify = if (rows <= 2) 2 else if (rows <= 4) 4 else 8 };
+    if (path == .verify) {
+        // On Q8 a six-row tile shares each byte conversion across rows.
+        // Prefer four if it covers the block in the same number of tiles.
+        if (rows <= 2) return .{ .verify = 2 };
+        const wide: usize = if (bits == .q8) 6 else 8;
+        return .{ .verify = if (div(rows, 4) == div(rows, wide)) 4 else wide };
+    }
     const packed_pair = switch (path) {
         .prefill => n == 2 * c.q or n == 2 * c.kv or n == 2 * c.mlp,
         .draft => n == 2 * c.draft_kv or n == 2 * c.mlp,
@@ -661,5 +667,13 @@ test "Glimmer packed projections take the original MLX split" {
     try std.testing.expectEqual(2, route(true, .prefill, 2048, 2 * c.kv, c.dim, .q8).matrix.parts);
     try std.testing.expectEqual(1, route(true, .prefill, 2048, 2 * c.q, c.dim, .q8).matrix.parts);
     try std.testing.expectEqual(4, route(true, .prefill, 31, 2 * c.q, c.dim, .q8).matrix.parts);
-    try std.testing.expectEqual(8, route(true, .verify, 13, 2 * c.q, c.dim, .q8).verify);
+}
+
+test "Glimmer stock verifier covers every block with the compiled tiles" {
+    const q8 = [_]usize{ 2, 4, 4, 6, 6, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6 };
+    for (q8, 2..) |expected, rows| {
+        try std.testing.expectEqual(expected, route(true, .verify, rows, 2 * c.q, c.dim, .q8).verify);
+        const q4: usize = if (rows == 2) 2 else if (rows <= 4) 4 else 8;
+        try std.testing.expectEqual(q4, route(false, .verify, rows, 2 * c.q, c.dim, .q4).verify);
+    }
 }
