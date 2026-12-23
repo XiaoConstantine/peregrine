@@ -52,7 +52,7 @@ def build_cases(prompts, args):
     # following cases start with an empty prefix cache too.
     for name in args.only or ["32k", *CODE, "8k", "60k", "108k"]:
         if name in CODE:
-            cases.append(dict(name=name, prompt_ids=prompts[name], steps=512))
+            cases.append(dict(name=name, prompt_ids=prompts[name], steps=args.code_tokens))
             continue
         size = LENGTHS[name]
         full = prompts["review"]
@@ -72,6 +72,30 @@ def build_cases(prompts, args):
     return cases
 
 
+def check_native(checkpoint, cases, traces):
+    """Run only after the benchmark process releases the GPU weights."""
+    import runpy
+    import mlx.core as mx
+    from mlx_lm.utils import load_model
+
+    reference = runpy.run_path(str(ROOT / "src/model/glimmer/testdata/golden.py"))["reference"]
+    model, _ = load_model(checkpoint.resolve())
+    mx.eval(model.parameters())
+    rows = 0
+    for case in cases:
+        name = case["name"]
+        ids, expected_next, expected_hash = traces[name]
+        greedy, next_id, digest = reference(model, case["prompt_ids"], len(ids), "nax", teacher=ids)
+        if digest != expected_hash:
+            raise SystemExit(f"Native matrix logit mismatch at {name}: {digest} != {expected_hash}")
+        if not case.get("sampling") and (greedy != ids or next_id != expected_next):
+            raise SystemExit(f"Native greedy token mismatch at {name}")
+        rows += len(ids) + 1
+        print(f"MLX {name}: {len(ids) + 1} logit rows match", file=sys.stderr)
+        mx.clear_cache()
+    print(f"Matched {rows:,} full BF16 rows with the native MLX matrix reference.", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
@@ -81,13 +105,23 @@ def main():
     parser.add_argument("--seeds", type=int, default=[7], nargs="+")
     parser.add_argument("--review-effort", choices=("none", "low", "medium", "high", "xhigh"),
                         default="high", help="effort at 8K and above, none for direct answers")
-    parser.add_argument("--review-tokens", type=int, default=700, help="fixed output steps per review")
+    parser.add_argument("--review-tokens", type=int, default=700, help="decode steps per review")
+    parser.add_argument("--code-tokens", type=int, default=512, help="decode steps per short code request")
+    parser.add_argument("--until-end", action="store_true", help="end decoding at the first terminal prediction")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--width", type=int, choices=range(17), default=0, help="0 auto, 1 scalar")
     parser.add_argument("--check", action="store_true", help="replay all cases without drafting and require the same IDs and logit hashes")
+    parser.add_argument("--check-native", action="store_true",
+                        help="also replay generated prefixes with the MLX matrix reference (requires mlx-lm)")
     parser.add_argument("--emit", type=Path, help="save inputs and exit without loading a model")
     args = parser.parse_args()
+    if args.check_native and not args.emit:
+        from importlib.util import find_spec
+        if any(find_spec(module) is None for module in ("mlx", "mlx_lm", "numpy")):
+            parser.error("--check-native requires Python with mlx, mlx-lm and numpy (see docs/glimmer.md)")
     longest = max((LENGTHS.get(k, 0) for k in (args.only or LENGTHS)), default=0)
+    if not 1 <= args.code_tokens <= 1048576:
+        parser.error("use a positive code length within the available context")
     if not 1 <= args.review_tokens <= 1048576 - longest:
         parser.error("review length exceeds the available context or is not positive")
     if args.repeat < 1 or any(not 0 <= s < 2**64 for s in args.seeds):
@@ -97,7 +131,13 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         directory = Path(td)
         base = build_cases(render(args.model.resolve(), directory, args.review_effort), args)
+        if args.until_end:
+            for case in base:
+                if case["steps"]:
+                    case["until_end"] = True
         capacity = max(len(c["prompt_ids"]) + c["steps"] for c in base)
+        if capacity > 1048576:
+            parser.error("requested prompt and reply exceed the model context")
         cases = [dict(c, name=f"{c['name']}.{i}", reset=True, draft_width=args.width)
                  for i in range(args.repeat) for c in base]
         if args.check:
@@ -121,26 +161,39 @@ def main():
                 r = json.loads(line)
                 name = c["name"].split(".")[0]
                 values = (r["ids"], r["next"], r["logits_sha256"])
-                if (r["name"] != c["name"] or r["decode"] != "nax" or
-                        r["prompt"] != len(c["prompt_ids"]) or len(r["ids"]) != c["steps"] or
+                stopped = c.get("until_end") and r["next"] in (200001, 200008)
+                valid_length = (r["steps"] == c["steps"] or (stopped and r["steps"] < c["steps"]))
+                width = c["draft_width"] if args.draft else 1
+                if (r["name"] != c["name"] or r["decode"] != "nax" or r["bits"] != 8 or
+                        r["seed"] != c.get("sampling", {}).get("seed") or r["draft_width"] != width or
+                        (width != 1 and r["steps"] >= 32 and not r["draft_rounds"]) or
+                        r["prompt"] != len(c["prompt_ids"]) or len(r["ids"]) != r["steps"] or not valid_length or
                         (c["reset"] and r["reused"] != 0) or values != expected.setdefault(name, values)):
                     raise SystemExit(f"Mismatch at {c['name']}")
                 if not c["reset"]:
                     continue
                 end = next((i + 1 for i, token in enumerate(r["ids"]) if token in (200001, 200008)), None)
+                if c.get("until_end") and end is not None:
+                    raise SystemExit(f"Decoded beyond the end at {c['name']}")
                 note = f"  first end token at {end}" if end is not None else ""
+                if c.get("until_end"):
+                    note = f"  finished in {r['steps'] + 1} tokens" if stopped else "  step limit reached"
                 if end is not None and end < c["steps"]:
                     note += " (fixed-step timing includes post-end tokens)"
                 print(f"{c['name']:16} {r['prompt']:7} input  {r['prefill_ms']/1000:7.3f} s  "
                       f"{r['decode_tps']:6.1f} tok/s  {r['steps']:4} steps{note}", file=sys.stderr)
-                if name in CODE and (end is None or end == c["steps"]):
+                include = stopped if args.until_end else end is None or end == c["steps"]
+                if name in CODE and include:
                     rates.append(r["decode_tps"])
             if proc.stdout.read() or proc.wait() != 0:
                 raise SystemExit("Benchmark failed or returned an unexpected number of cases.")
-        if args.check:
+        if args.check and any(c["steps"] for c in base):
             print("Scalar replay matched all token IDs and full-logit hashes.", file=sys.stderr)
         if rates:
-            print(f"Direct code median {statistics.median(rates):.1f} tok/s", file=sys.stderr)
+            group = f"Completed code ({len(rates)} runs)" if args.until_end else "Direct code"
+            print(f"{group} median {statistics.median(rates):.1f} tok/s", file=sys.stderr)
+        if args.check_native:
+            check_native(args.model, base, expected)
 
 
 if __name__ == "__main__":

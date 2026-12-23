@@ -3,6 +3,7 @@
 const std = @import("std");
 const gl = @import("model/glimmer/model.zig");
 const gen = @import("model/glimmer/generate.zig");
+const terminal = @import("model/glimmer/format.zig").terminal;
 const cfg = @import("model/glimmer/config.zig");
 const Repository = @import("model/safetensors.zig").Repository;
 const time = @import("runtime/time.zig");
@@ -15,6 +16,7 @@ const Case = struct {
     prompt_ids: []const u32,
     steps: usize = 8,
     reset: bool = true,
+    until_end: bool = false,
     draft_width: usize = 0,
     assistant_blocks: []const []const u32 = &.{},
     sampling: gl.sampling.Options = .{},
@@ -80,6 +82,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     if (case.prompt_ids.len == 0 or case.steps > state.capacity -| case.prompt_ids.len or
         case.verify == 0 or case.verify > cfg.proposals or
         (case.verify > 1 and case.greedy == null) or
+        (case.until_end and case.greedy != null) or
         (case.greedy != null and case.greedy.?.len != case.steps)) return error.InvalidTestCase;
     if (case.reset) state.checkpoint = 0;
     const pre = try model.prefill(state, case.prompt_ids);
@@ -90,8 +93,9 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     const ok_draft = case.assistant_blocks.len == 0 or try checkAssistant(model, state, draft orelse return error.MissingAssistant, first, case.assistant_blocks);
     var hash = Hash.init(.{});
     hash.update(std.mem.sliceAsBytes(state.row(0)));
-    const ids = try a.alloc(u32, case.steps);
-    defer a.free(ids);
+    const storage = try a.alloc(u32, case.steps);
+    defer a.free(storage);
+    var ids = storage;
     var next = first;
     var at: usize = 0;
     var calls: usize = 0;
@@ -100,7 +104,14 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     const gpu = model.gpu_ns;
     const start = time.monotonicNowNs();
     if (case.verify == 1) {
-        for (ids, 0..) |*id, i| {
+        for (storage, 0..) |*id, i| {
+            // The first prediction belongs to prefill. At a natural
+            // stop the final prediction ("next") is the end token.
+            // Keep its logits in the hash without asking for another.
+            if (case.until_end and terminal(next)) {
+                ids = storage[0..i];
+                break;
+            }
             id.* = next;
             next = try seq.next(case.steps - i, null);
             const t = time.monotonicNowNs();
@@ -141,7 +152,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .decode = @tagName(model.kernels.decode),
         .bits = @intFromEnum(model.bits),
         .prompt = case.prompt_ids.len,
-        .steps = case.steps,
+        .steps = ids.len,
         .reused = pre.reused,
         .saved = pre.saved,
         .prefill_ms = time.msFromNs(pre.elapsed_ns),
@@ -149,7 +160,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .prefill_tps = perSecond(case.prompt_ids.len - pre.reused, pre.elapsed_ns),
         .decode_ms = time.msFromNs(elapsed),
         .decode_gpu_ms = time.msFromNs(model.gpu_ns - gpu),
-        .decode_tps = perSecond(case.steps, elapsed),
+        .decode_tps = perSecond(ids.len, elapsed),
         .peak_bytes = model.device.memory.peak,
         .calls = calls,
         .draft_width = if (draft == null) 1 else case.draft_width,
@@ -197,7 +208,7 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
     for (runs, streams[0..runs.len], indices) |*run, *stream, index| {
         if (index >= suite.cases.len) return error.InvalidTestCase;
         const case = suite.cases[index];
-        if (case.verify != 1 or (case.sampling.stochastic() and case.sampling.seed == null)) return error.InvalidTestCase;
+        if (case.until_end or case.verify != 1 or (case.sampling.stochastic() and case.sampling.seed == null)) return error.InvalidTestCase;
         stream.state.checkpoint = 0;
         _ = try model.prefill(&stream.state, case.prompt_ids);
         run.* = .{ .ids = try a.alloc(u32, case.steps), .next = undefined, .seq = undefined, .sampler = null, .h = Hash.init(.{}) };

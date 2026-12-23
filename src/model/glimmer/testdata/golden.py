@@ -70,7 +70,14 @@ def matrix_logits(model, x, cache):
         layers.scaled_dot_product_attention = original
 
 
-def generate(model, ids, steps, decode):
+def reference(model, ids, steps, decode, *, teacher=None):
+    """Return greedy IDs, the next choice and the full BF16 row digest.
+
+    A recorded continuation holds the prefix fixed for every comparison.
+    In particular a sampled run does not require an MLX copy of our RNG.
+    """
+    if teacher is not None and len(teacher) != steps:
+        raise ValueError("one teacher token is required per step")
     import mlx.core as mx
     import numpy as np
     from mlx_lm.models.cache import make_prompt_cache
@@ -97,7 +104,14 @@ def generate(model, ids, steps, decode):
         sha.update(np.asarray(logits.view(mx.uint16), dtype="<u2").tobytes())
         if i < steps:
             greedy.append(token.item())
-    return dict(greedy=greedy, logits_sha256=sha.hexdigest())
+            if teacher is not None:
+                token = mx.array([teacher[i]])
+    return greedy, token.item(), sha.hexdigest()
+
+
+def generate(model, ids, steps, decode):
+    greedy, _, digest = reference(model, ids, steps, decode)
+    return dict(greedy=greedy, logits_sha256=digest)
 
 
 def main():
