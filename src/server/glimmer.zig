@@ -325,7 +325,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     metric.record.batch_size = 1;
     metric.record.sampled = params.sampling.stochastic();
     metric.setMode(if (metric.record.sampled) .sampled else .greedy);
-    var generation = slot.stream.generation(ctx.model, if (sampler) |*s| s else null);
+    var generation = slot.stream.generation(ctx.model, prompt, if (sampler) |*s| s else null);
     generation.driver = ctx.batch.beginDecode(slot);
     var turn = Turn{
         .ctx = ctx,

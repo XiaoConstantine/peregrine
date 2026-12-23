@@ -60,7 +60,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     const pre = try model.prefill(state, case.prompt_ids);
     var sampling = if (case.sampling.enabled()) try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids) else null;
     defer if (sampling) |*sampler| sampler.deinit(a);
-    var seq = gen.Generation{ .model = model, .state = state, .draft = draft, .sampler = if (sampling) |*sampler| sampler else null, .width = case.draft_width };
+    var seq = gen.Generation{ .model = model, .state = state, .draft = draft, .lookup = .{ .prompt = case.prompt_ids }, .sampler = if (sampling) |*sampler| sampler else null, .width = case.draft_width };
     const first = try seq.next(case.steps + 1, null);
     var hash = Hash.init(.{});
     hash.update(std.mem.sliceAsBytes(state.row(0)));
@@ -130,6 +130,8 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .drafted = seq.stats.drafted,
         .accepted = seq.stats.accepted,
         .draft_rounds = seq.stats.rounds,
+        .copy_rounds = seq.stats.copy_rounds,
+        .copied = seq.stats.copied,
         .rejected = rejected,
         .next = next,
         .ids = if (case.compact) @as(?[]const u32, null) else ids,
@@ -171,7 +173,7 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
         run.* = .{ .ids = try a.alloc(u32, case.steps), .next = undefined, .seq = undefined, .sampler = null, .h = Hash.init(.{}) };
         initialized += 1;
         if (case.sampling.enabled()) run.sampler = try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids);
-        run.seq = stream.generation(model, if (run.sampler) |*sampler| sampler else null);
+        run.seq = stream.generation(model, case.prompt_ids, if (run.sampler) |*sampler| sampler else null);
         run.seq.width = case.draft_width;
         run.next = try run.seq.next(case.steps + 1, null);
         run.h.update(std.mem.sliceAsBytes(stream.state.row(0)));

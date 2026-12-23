@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import random
 from pathlib import Path
 import runpy
 import subprocess
@@ -13,6 +14,16 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "src/model/glimmer/testdata"
 synthetic = runpy.run_path(str(DATA / "golden.py"))["synthetic"]
+
+
+def copy_prompt():
+    # Tokenized "Copy this text verbatim. No explanation." followed by
+    # random rows of the form a7,b3. Includes a complete cache chunk.
+    rng = random.Random(43)
+    prompt = [200000, 200022, 1556, 200023, 13555, 544, 2032, 8955, 70643, 26, 3318, 20966, 335]
+    for _ in range(410):
+        prompt.extend((77, rng.randrange(28, 38), 16107, rng.randrange(28, 38), 198))
+    return prompt + [200008, 200022, 140680, 328, 76976, 200023]
 
 
 def cases_for(ref, draft):
@@ -49,6 +60,14 @@ def cases_for(ref, draft):
             for width in (1, 0, 4, 8, 16):
                 cases.append(dict(name=f"seed-{n}-{width}", prompt_ids=ids, steps=35,
                                   draft_width=width, sampling=sample, reset=False))
+        if ref.get("decode") == "nax" and ref["cases"][0]["rows"] < 2048:
+            # Compare the same draws with the assistant and prompt lookup
+            # enabled, then mix the two streams in a packed verifier.
+            prompt = copy_prompt()
+            for mode, opts in (("direct", {}), ("sample", dict(temperature=1.0, top_k=64, top_p=0.95, seed=17))):
+                for width in (1, 0):
+                    cases.append(dict(name=f"copy-{mode}-{width}", prompt_ids=prompt, steps=192,
+                                      draft_width=width, sampling=opts, reset=width == 1))
     return cases
 
 
@@ -69,6 +88,9 @@ def run(args):
             raise SystemExit("Batch comparison needs at least one nonempty decode.")
         order = [cold[0], cold[-1]] if not seed else [seed[-1], cold[0], seed[1], cold[-1], seed[0]]
         batches = [[order[i % len(order)] for i in range(n)] for n in (2, 4, 8) if n <= args.batch]
+        lookup = [i for i, c in enumerate(cases) if c["name"].startswith("copy-") and c["draft_width"] == 0]
+        if lookup:
+            batches.append(lookup)
     suite = dict(bits=ref["bits"], decode=ref.get("decode","mlx"), capacity=capacity, cache_tokens=capacity, cases=cases, batches=batches)
     with tempfile.TemporaryDirectory() as tmp:
         fixture = Path(tmp) / "check.json"
@@ -93,18 +115,20 @@ def run(args):
             raise SystemExit(f"Missing result for {name}")
         if "greedy" in c and (r["ids_ok"] is not True or r["logits_ok"] is not True):
             raise SystemExit(f"Target mismatch at {name}")
-        if name.startswith(("restore-", "draft-", "seed-")):
+        if name.startswith(("restore-", "draft-", "seed-", "copy-")):
             expected = (r["prompt"] - 1) // 2048 * 2048
-            if name.startswith("seed-") and c["draft_width"] == 1:
+            if name.startswith(("seed-", "copy-")) and c["draft_width"] == 1:
                 expected = 0
             if r["reused"] != expected:
                 raise SystemExit(f"Wrong reuse at {name}, got {r['reused']}, expected {expected}")
-        if name.startswith("seed-"):
+        if name.startswith(("seed-", "copy-")):
             observation = r["ids"], r["next"], r["logits_sha256"]
-            if observation != baseline.setdefault(r["prompt"], observation):
-                raise SystemExit(f"Seed replay changed at {name}")
+            if observation != baseline.setdefault(name.rsplit("-", 1)[0], observation):
+                raise SystemExit(f"Scalar replay changed at {name}")
             if c["draft_width"] != 1 and not r["draft_rounds"]:
                 raise SystemExit(f"Draft never ran at {name}")
+            if name.startswith("copy-") and c["draft_width"] == 0 and not r["copied"]:
+                raise SystemExit(f"No prompt lookup candidates accepted at {name}")
         if name.startswith("rollback-") and c["steps"] >= 3 and not r["rejected"]:
             raise SystemExit(f"No rejected rows at {name}")
     for group, r in zip(batches, reports[len(cases):]):

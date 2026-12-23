@@ -22,8 +22,8 @@ pub const Stream = struct {
         self.state.deinit();
     }
 
-    pub fn generation(self: *Stream, model: *gl.Model, sampler: ?*Sampler) Generation {
-        return .{ .model = model, .state = &self.state, .draft = if (self.draft) |*d| d else null, .sampler = sampler };
+    pub fn generation(self: *Stream, model: *gl.Model, prompt: []const u32, sampler: ?*Sampler) Generation {
+        return .{ .model = model, .state = &self.state, .draft = if (self.draft) |*d| d else null, .sampler = sampler, .lookup = .{ .prompt = prompt } };
     }
 };
 
@@ -33,6 +33,8 @@ pub const Stats = struct {
     drafted: usize = 0,
     accepted: usize = 0,
     rounds: usize = 0,
+    copy_rounds: usize = 0,
+    copied: usize = 0,
 };
 
 /// Adapt to the actual run of tokens, not the task label. Fixed widths
@@ -98,6 +100,7 @@ const Policy = struct {
 const Block = struct {
     origin: gl.Position,
     ids: []const u32,
+    from_prompt: bool = false,
     at: usize = 0,
     row: usize = 0,
     depth: ?[]const u32 = null,
@@ -117,12 +120,50 @@ const Block = struct {
             }
         }
         if (self.row >= self.ids.len or self.ids[self.row] != id) return false;
+        stats.copied += @intFromBool(self.from_prompt);
         stats.accepted += 1;
         return true;
     }
 };
 
+/// Use a full block of matching output before skipping the assistant.
+/// Shorter matches are common in code and tables even when every line
+/// needs an edit. Prompt IDs are borrowed until generation finishes.
+const Lookup = struct {
+    const window = c.proposals;
+    prompt: []const u32 = &.{},
+    suffix: [window]u32 = @splat(0),
+    have: usize = 0,
+    cooldown: usize = 0,
+
+    fn push(self: *Lookup, id: u32) void {
+        if (self.prompt.len < window + 3) return;
+        @memmove(self.suffix[0 .. window - 1], self.suffix[1..]);
+        self.suffix[window - 1] = id;
+        self.have = @min(window, self.have + 1);
+        self.cooldown -|= 1;
+    }
+
+    fn match(self: *const Lookup) ?usize {
+        if (self.have < window or self.cooldown != 0) return null;
+        // High BPE IDs tend to be less frequent. Use one as a filter
+        // for a vectorized search, then compare the entire suffix. Keep
+        // at least three continuation tokens. Bound work on repeated text.
+        const key = std.mem.findScalar(u32, &self.suffix, std.mem.max(u32, &self.suffix)).?;
+        const candidates = self.prompt[key..][0 .. self.prompt.len - window - 2];
+        var offset: usize = 0;
+        var found: ?usize = null;
+        for (0..128) |_| {
+            const i = std.mem.findScalarPos(u32, candidates, offset, self.suffix[key]) orelse break;
+            if (std.mem.eql(u32, self.prompt[i..][0..window], &self.suffix)) found = i + window;
+            offset = i + 1;
+        }
+        return found;
+    }
+};
+
 pub const Step = struct {
+    prompt_at: ?usize = null,
     seq: *Generation,
     wanted: usize,
 };
@@ -163,6 +204,11 @@ pub fn batch(jobs: []const Step) !void {
         if (seq.model != model or seq.active != null or seq.anchor == null or seq.anchor.? >= c.vocab or
             job.wanted == 0 or job.wanted > seq.model.verifyWidth(seq.state.pos.length, c.proposals) or
             (job.wanted > 1 and seq.draft == null)) return error.InvalidBlock;
+        if (job.prompt_at) |at| {
+            const prompt = seq.lookup.prompt;
+            if (at >= prompt.len or job.wanted - 1 > prompt.len - at) return error.InvalidBlock;
+            for (prompt[at..][0 .. job.wanted - 1]) |id| if (id >= c.vocab) return error.InvalidToken;
+        }
         for (jobs[0..i]) |prev| if (prev.seq.state == seq.state) return error.InvalidBlock;
         requested[i] = job.wanted;
     }
@@ -178,8 +224,19 @@ pub fn batch(jobs: []const Step) !void {
         const pos = try seq.state.prepare(&model.kernels, &ws, n);
         // Siblings use a split attention tile with one query per
         // logical position. Steps sharing fewer than six rows stay linear.
-        const tree = model.kernels.decode == .nax and pos.length + 1 >= 128 and n >= 6;
+        const tree = job.prompt_at == null and model.kernels.decode == .nax and pos.length + 1 >= 128 and n >= 6;
         const ids = if (n > 1) blk: {
+            if (job.prompt_at) |at| {
+                // Propose the continuation in the same input buffer.
+                // Draft context catches up from committed features on
+                // its next use. Every token still has a target draw.
+                const proposal_ids = seq.draft.?.ids;
+                const input = proposal_ids.slice(u32);
+                input[0] = seq.anchor.?;
+                @memcpy(input[1..n], seq.lookup.prompt[at..][0 .. n - 1]);
+                next[i] = seq.draft.?.context;
+                break :blk proposal_ids;
+            }
             next[i] = try seq.draft.?.encode(model, seq.state, &ws, pos, seq.anchor.?, n, tree);
             break :blk seq.draft.?.ids;
         } else try ws.u32buf(seq.anchor.?);
@@ -196,6 +253,8 @@ pub fn batch(jobs: []const Step) !void {
         } else {
             seq.draft.?.context = next[i];
             seq.active = .{ .origin = p.pos, .ids = p.ids.slice(u32)[0..p.rows], .depth = if (p.depth) |b| b.slice(u32)[0..p.rows] else null };
+            seq.active.?.from_prompt = job.prompt_at != null;
+            seq.stats.copy_rounds += @intFromBool(seq.active.?.from_prompt);
             seq.stats.drafted += p.rows - 1;
             seq.stats.rounds += 1;
         }
@@ -213,6 +272,7 @@ pub const Generation = struct {
     // Zero adapts to observed acceptance. One is ordinary decode.
     width: usize = 0,
     policy: Policy = .{},
+    lookup: Lookup = .{},
     stats: Stats = .{},
     anchor: ?u32 = null,
     active: ?Block = null,
@@ -226,11 +286,13 @@ pub const Generation = struct {
     }
 
     pub fn requestStep(self: *Generation, budget: usize) !Step {
-        var n = if (self.width == 0) self.policy.width else self.width;
+        const automatic = self.width == 0 and self.draft != null;
+        const at = if (automatic and budget >= 4 and self.model.kernels.decode == .nax) self.lookup.match() else null;
+        var n = if (at) |index| self.lookup.prompt.len - index + 1 else if (self.width == 0) self.policy.width else self.width;
         n = self.model.verifyWidth(self.state.pos.length, @min(n, budget, c.proposals, self.state.capacity - self.state.pos.length));
         if (n == 0) return error.ContextExceeded;
-        if (self.draft == null or (self.width == 0 and (self.policy.pause != 0 or n < 3))) n = 1;
-        return .{ .seq = self, .wanted = n };
+        if (self.draft == null or (self.width == 0 and ((at == null and self.policy.pause != 0) or n < 3))) n = 1;
+        return .{ .seq = self, .wanted = n, .prompt_at = if (n > 1) at else null };
     }
 
     fn start(self: *Generation, budget: usize) !void {
@@ -249,6 +311,7 @@ pub const Generation = struct {
             if (self.model.kernels.decode == .nax) self.policy.width = Policy.matrixDefault(self.state.pos.length);
             const sampled = self.pick(0);
             self.anchor = override orelse sampled;
+            self.lookup.push(self.anchor.?);
             return self.anchor.?;
         }
         if (self.active == null) try self.start(if (override == null) budget else 1);
@@ -256,17 +319,52 @@ pub const Generation = struct {
         const sampled = self.pick(block.row);
         const token = override orelse sampled;
         if (!block.consume(token, self.state, &self.stats)) {
-            if (self.width == 0) {
+            if (block.from_prompt) {
+                // Frequent short matches can underperform an ordinary draft.
+                if (block.at < 5 and block.at < block.ids.len) self.lookup.cooldown = 4 * c.proposals;
+            } else if (self.width == 0) {
                 if (self.model.kernels.decode == .nax) {
                     self.policy.recordMatrix(block.ids.len, block.at, self.state.pos.length);
                 } else self.policy.record(block.ids.len, block.at);
             }
             self.active = null;
         }
+        self.lookup.push(token);
         self.anchor = token;
         return token;
     }
 };
+
+test "Glimmer lookup matches a full block, prefers the last continuation and never crosses the prompt" {
+    const phrase = [_]u32{ 313, 3, 4, 63, 1019, 8, 31, 7, 208, 22, 97, 49, 312, 78, 32, 1 };
+    const prompt = phrase ++ .{ 51, 52, 53, 54 } ++ phrase ++ .{ 91, 92, 93 };
+    var lookup = Lookup{ .prompt = &prompt };
+    for (phrase[0..15]) |id| lookup.push(id);
+    try std.testing.expectEqual(null, lookup.match());
+    lookup.push(phrase[15]);
+    const at = lookup.match().?;
+    try std.testing.expectEqualSlices(u32, &.{ 91, 92, 93 }, prompt[at..]);
+    lookup.cooldown = 1;
+    try std.testing.expectEqual(null, lookup.match());
+    lookup.push(71);
+    try std.testing.expectEqual(null, lookup.match());
+    for (phrase, 0..) |id, i| lookup.push(if (i == 6) id + 1 else id);
+    try std.testing.expectEqual(null, lookup.match());
+    var short = Lookup{ .prompt = prompt[0..18] };
+    for (phrase) |id| short.push(id);
+    try std.testing.expectEqual(null, short.match());
+}
+
+test "Glimmer copied tokens consume target draws, excluding the first mismatch" {
+    var state: gl.State = undefined;
+    var stats: Stats = .{};
+    var block = Block{ .origin = .{ .length = 127, .cursor = 127 }, .ids = &.{ 11, 12, 13, 14 }, .from_prompt = true };
+    try std.testing.expect(block.consume(12, &state, &stats));
+    try std.testing.expect(!block.consume(99, &state, &stats));
+    try std.testing.expectEqual(1, stats.copied);
+    try std.testing.expectEqual(1, stats.accepted);
+    try std.testing.expectEqual(129, state.pos.length);
+}
 
 test "Glimmer proposal rejection commits only the anchor and the matching prefix" {
     const ids = [_]u32{ 1, 2, 3, 4 };
