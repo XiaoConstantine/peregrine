@@ -99,13 +99,26 @@ const Block = struct {
     origin: gl.Position,
     ids: []const u32,
     at: usize = 0,
+    row: usize = 0,
+    depth: ?[]const u32 = null,
 
     fn consume(self: *Block, id: u32, state: *gl.State, stats: *Stats) bool {
+        const leaf = self.row != self.at;
+        if (leaf) state.pending_leaf = self.row - self.at;
         self.at += 1;
         state.pos = self.origin.advanced(self.at, .verify);
-        const match = self.at < self.ids.len and self.ids[self.at] == id;
-        stats.accepted += @intFromBool(match);
-        return match;
+        // A leaf has verified one more target row but has no children.
+        // Its logits are consumed once, just like a full linear block.
+        if (leaf) return false;
+        self.row = self.at;
+        if (self.depth) |depth| {
+            while (self.row < self.ids.len) : (self.row += 1) {
+                if (depth[self.row] == self.at and self.ids[self.row] == id) break;
+            }
+        }
+        if (self.row >= self.ids.len or self.ids[self.row] != id) return false;
+        stats.accepted += 1;
+        return true;
     }
 };
 
@@ -163,11 +176,14 @@ pub fn batch(jobs: []const Step) !void {
         const seq = job.seq;
         const n = if (granted[i] < 3 and seq.width == 0) 1 else granted[i];
         const pos = try seq.state.prepare(&model.kernels, &ws, n);
+        // Siblings use a split attention tile with one query per
+        // logical position. Steps sharing fewer than six rows stay linear.
+        const tree = model.kernels.decode == .nax and pos.length + 1 >= 128 and n >= 6;
         const ids = if (n > 1) blk: {
-            next[i] = try seq.draft.?.encode(model, seq.state, &ws, pos, seq.anchor.?, n);
+            next[i] = try seq.draft.?.encode(model, seq.state, &ws, pos, seq.anchor.?, n, tree);
             break :blk seq.draft.?.ids;
         } else try ws.u32buf(seq.anchor.?);
-        pieces[i] = .{ .s = seq.state, .pos = pos, .ids = ids, .rows = n };
+        pieces[i] = .{ .s = seq.state, .pos = pos, .ids = ids, .rows = n, .depth = if (tree) seq.draft.?.depth else null };
     }
     try model.forwardPieces(&ws, pieces[0..jobs.len], .verify);
     submitted = true;
@@ -179,7 +195,7 @@ pub fn batch(jobs: []const Step) !void {
             seq.active = .{ .origin = p.pos, .ids = &seq.scalar };
         } else {
             seq.draft.?.context = next[i];
-            seq.active = .{ .origin = p.pos, .ids = p.ids.slice(u32)[0..p.rows] };
+            seq.active = .{ .origin = p.pos, .ids = p.ids.slice(u32)[0..p.rows], .depth = if (p.depth) |b| b.slice(u32)[0..p.rows] else null };
             seq.stats.drafted += p.rows - 1;
             seq.stats.rounds += 1;
         }
@@ -237,7 +253,7 @@ pub const Generation = struct {
         }
         if (self.active == null) try self.start(if (override == null) budget else 1);
         const block = &self.active.?;
-        const sampled = self.pick(block.at);
+        const sampled = self.pick(block.row);
         const token = override orelse sampled;
         if (!block.consume(token, self.state, &self.stats)) {
             if (self.width == 0) {
@@ -263,6 +279,30 @@ test "Glimmer proposal rejection commits only the anchor and the matching prefix
     try std.testing.expectEqual(2503, state.pos.length);
     try std.testing.expectEqual(2503, state.pos.cursor);
     try std.testing.expectEqual(2, stats.accepted);
+}
+
+test "Glimmer sibling verification commits one KV row, no rejected siblings" {
+    const ids = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const depth = [_]u32{ 0, 1, 2, 3, 4, 2, 2, 1 };
+    var state: gl.State = undefined;
+    const origin: gl.Position = .{ .length = 8190, .cursor = 4095 };
+    for ([_]u32{ 3, 6, 7, 99 }, [_]usize{ 2, 5, 6, 8 }) |id, row| {
+        state.pending_leaf = 0;
+        var stats: Stats = .{};
+        var b = Block{ .origin = origin, .ids = &ids, .depth = &depth };
+        try std.testing.expect(b.consume(2, &state, &stats));
+        try std.testing.expectEqual(row < ids.len, b.consume(id, &state, &stats));
+        try std.testing.expectEqual(row, b.row);
+        try std.testing.expectEqual(0, state.pending_leaf);
+        try std.testing.expectEqual(8192, state.pos.length);
+        if (row >= ids.len) continue;
+        // 4 is a child of row 2 only. A leaf must start a new block.
+        try std.testing.expectEqual(row == 2, b.consume(4, &state, &stats));
+        try std.testing.expectEqual(row - 2, state.pending_leaf);
+        try std.testing.expectEqual(8193, state.pos.length);
+        try std.testing.expectEqual(4098, state.pos.cursor);
+        try std.testing.expectEqual(if (row == 2) @as(usize, 3) else 2, stats.accepted);
+    }
 }
 
 test "Glimmer speculation can re-probe after low acceptance" {

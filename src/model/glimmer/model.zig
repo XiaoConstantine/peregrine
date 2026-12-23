@@ -232,7 +232,7 @@ pub const Model = struct {
         }, rows * c.dim);
     }
 
-    pub const Piece = struct { s: *State, pos: Position, ids: B, rows: usize };
+    pub const Piece = struct { s: *State, pos: Position, ids: B, rows: usize, depth: ?B = null };
     const Segment = struct {
         piece: Piece,
         start: usize,
@@ -261,8 +261,8 @@ pub const Model = struct {
             const pos = piece.pos;
             seg.* = .{ .piece = piece, .start = rows, .absolute = try gpu.val(ws, pos.length) };
             if (vector) {
-                seg.full = try gpu.Attention.init(k, ws, path, rows, piece.rows, blocks, pos.length, null);
-                seg.local = try gpu.Attention.init(k, ws, path, rows, piece.rows, blocks, @min(pos.length, c.window - 1), pos.rotation);
+                seg.full = try gpu.Attention.init(k, ws, path, rows, piece.rows, blocks, pos.length, null, piece.depth);
+                seg.local = try gpu.Attention.init(k, ws, path, rows, piece.rows, blocks, @min(pos.length, c.window - 1), pos.rotation, piece.depth);
                 blocks += piece.rows * @max(seg.full.vectorBlocks(), seg.local.vectorBlocks());
             }
             rows += piece.rows;
@@ -296,6 +296,7 @@ pub const Model = struct {
             std.debug.assert(std.mem.indexOfScalar(u32, &c.taps, c.layers - 1) == null);
         }
         const kv_only = try ws.u32buf(2);
+        const mapped = try ws.u32buf(3);
         const mlp_layout = if (gu == null) try ws.u32buf(2) else no;
         for (&self.target.layers, 0..) |*l, i| {
             const local = c.local(i);
@@ -308,7 +309,8 @@ pub const Model = struct {
                 const pos = seg.piece.pos;
                 const write = seg.piece.s.kv(i).skip(if (local) pos.cursor else pos.length, c.kv);
                 const off = seg.start * 2;
-                try gpu.dispatch(ws, k.get(.qk), &.{ qg, kv, q, write.keys, write.values, seg.absolute, if (finish) kv_only else if (local) yes else no }, &.{
+                const mode = if (finish) kv_only else if (!local) no else if (seg.piece.depth != null) mapped else yes;
+                try gpu.dispatch(ws, k.get(.qk), &.{ qg, kv, q, write.keys, write.values, seg.absolute, mode, seg.piece.depth orelse no }, &.{
                     off * (2 * c.q), off * (2 * c.kv), off * c.q, write.k, write.v,
                 }, .{ seg.piece.rows * (if (finish) @as(usize, c.nk) else c.nq + c.nk), 1, 1 }, .{ 32, 1, 1 });
             }

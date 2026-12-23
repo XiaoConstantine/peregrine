@@ -1085,12 +1085,38 @@ template <
 ///////////////////////////////////////////////////////////////////////////////
 
 // clang-format off
+// A leaf shares its parent's history and substitutes only the
+// final key and value. All MMA and reduction indices stay unchanged.
+template <typename T, int TM, int TN>
+METAL_FUNC void glimmer_load_leaf(thread NAXTile<T, TM, TN>& tile, const device T *src,
+                                 int stride, int last, int delta) {
+  const short2 sc = BaseNAXFrag::get_coord();
+  STEEL_PRAGMA_UNROLL
+  for (short m = 0; m < TM; ++m) {
+    STEEL_PRAGMA_UNROLL
+    for (short n = 0; n < TN; ++n) {
+      STEEL_PRAGMA_UNROLL
+      for (short r = 0; r < 2; ++r) {
+        const int row = m * 16 + r * 8 + sc.y;
+        const int mapped = row == last ? row + delta : row;
+        const vec<T, 4> v = row <= last
+            ? *(const device vec<T, 4>*)(src + mapped * stride + sc.x + n * 16)
+            : vec<T, 4>(0);
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; ++j) {
+          tile.frag_at(m, n)[r * 4 + j] = v[j];
+        }
+      }
+    }
+  }
+}
+
 template <
     typename T,
     int BK,
     int BD,
     int WN,
-    typename AccumType = float>
+    typename AccumType = float, bool Tree = false>
 [[kernel, max_total_threads_per_threadgroup(WN * 32)]] void attention_split_nax(
     const device T* Q [[buffer(0)]],
     const device T* K [[buffer(1)]],
@@ -1100,6 +1126,7 @@ template <
     device float* maxs [[buffer(5)]],
     const constant AttnParams* params [[buffer(6)]],
     const constant int& split_blocks [[buffer(7)]],
+    const device uint* depth [[buffer(8)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -1124,6 +1151,12 @@ template <
   const int tm = kU * (tid.x % row_groups);
   const int kv_head = tid.y;
   const int batch = tid.z;
+  // With Q length one, the batch number is the physical proposal
+  // index. A zero batch stride shares the unrotated prefix. Otherwise
+  // the rolling local window starts one key later for each depth.
+  const int kv_row = Tree ? int(depth[batch]) : batch;
+  const int delta = batch - kv_row;
+  const int last = params->qL_off + (Tree && params->K_strides[0]==0 ? kv_row : 0);
   const short d_group = simd_group_id;
 
   using otile_t = NAXTile<AccumType, 1, TDh>;
@@ -1141,7 +1174,7 @@ template <
   for (short i = 0; i < kRowsPT; i++) {
     const int row = tm + i * otile_t::kFragRowsJump + sm;
     const int r = row % qL;
-    q_pos[i] = params->qL_off + r;
+    q_pos[i] = last + r;
     if (row < n_rows) {
       const device T* q = Q + batch * params->Q_strides[0] +
           (kv_head * gqa + row / qL) * params->Q_strides[1] +
@@ -1167,9 +1200,9 @@ template <
   const int kb_start = split * split_blocks;
   const int kb_end = min(kb_start + split_blocks, params->NK);
 
-  K += batch * params->K_strides[0] + kv_head * params->K_strides[1] +
+  K += kv_row * params->K_strides[0] + kv_head * params->K_strides[1] +
       int64_t(kb_start) * BK * params->K_strides[2] + d_group * BDh;
-  V += batch * params->V_strides[0] + kv_head * params->V_strides[1] +
+  V += kv_row * params->V_strides[0] + kv_head * params->V_strides[1] +
       int64_t(kb_start) * BK * params->V_strides[2] + d_group * BDh;
 
   const metal::uniform<float> scale2 =
@@ -1203,7 +1236,10 @@ template <
         NAXTile<T, 2, 1> Ktile;
         const int K_load_off = ik * kU * int(params->K_strides[2]) + id * kU;
 
-        if (!align_K && is_last_k) {
+        if (Tree && delta && kb == last/BK) {
+          glimmer_load_leaf<T,2,1>(Ktile, K + K_load_off,
+              int(params->K_strides[2]), last - kb * BK - ik * kU, delta);
+        } else if (!align_K && is_last_k) {
           Ktile.load_rows(
               K + K_load_off, int(params->K_strides[2]), lim_rows_k - ik * kU);
         } else {
@@ -1321,7 +1357,10 @@ template <
 
         const int V_load_off = ik * kU * int(params->V_strides[2]) + id * kU;
 
-        if (!align_K && is_last_k) {
+        if (Tree && delta && kb == last/BK) {
+          glimmer_load_leaf<T,1,2>(Vtile, V + V_load_off,
+              int(params->V_strides[2]), last - kb * BK - ik * kU, delta);
+        } else if (!align_K && is_last_k) {
           Vtile.load_rows(
               V + V_load_off, int(params->V_strides[2]), lim_rows_k - ik * kU);
         } else {

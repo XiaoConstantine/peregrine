@@ -21,7 +21,7 @@ pub const max_streams = 8;
 pub const rank = 256;
 pub const draft_kv = 1024;
 pub const draft_slots = window * 3 + proposals;
-pub const draft_bytes = 2 * taps.len * draft_slots * draft_kv * 2 + proposals * @sizeOf(u32);
+pub const draft_bytes = 2 * taps.len * draft_slots * draft_kv * 2 + 2 * proposals * @sizeOf(u32);
 pub const conv_dim = 4 * dim / 16;
 
 pub const Bits = enum(u8) { q4 = 4, q8 = 8 };

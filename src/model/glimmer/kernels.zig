@@ -65,6 +65,7 @@ pub const Kernels = struct {
     tail_pv: P = undefined,
     tail_softmax: P = undefined,
     split_attention: P = undefined,
+    tree_attention: P = undefined,
     split_groups: usize = 0,
     mlp8: ?P = null,
     half_mma: ?P = null,
@@ -138,6 +139,13 @@ pub const Kernels = struct {
             .{ .index = 201, .value = false }, .{ .index = 301, .value = true },
         });
         k.all.appendAssumeCapacity(k.split_attention);
+        if (k.native and draft and bits == .q8) {
+            try k.all.ensureUnusedCapacity(a, 1);
+            k.tree_attention = try device.createPipelineWithBoolConstants(lib, "glimmer_tree_attention_nax", &.{
+                .{ .index = 201, .value = false }, .{ .index = 301, .value = true },
+            });
+            k.all.appendAssumeCapacity(k.tree_attention);
+        }
         return k;
     }
 
@@ -340,6 +348,7 @@ pub const Kernels = struct {
 /// queries, without padding the sequence or letting the verifier see future KV.
 const Tile = struct {
     const keys_per_block = 32;
+    depth: ?B = null,
     queries: usize,
     batches: usize,
     groups: usize,
@@ -373,21 +382,27 @@ const Tile = struct {
     }
 
     fn encode(t: Tile, k: *const Kernels, ws: *W, q: B, kv: KV, out: B) !void {
-        try dispatch(ws, k.split_attention, &.{ q, kv.keys, kv.values, t.partials, t.sums, t.peaks, t.params, t.span_arg }, &.{ t.offset, kv.k, kv.v }, .{ t.blocks * t.groups, c.nk, t.batches }, .{ 32, if (k.native) 1 else 8, 1 });
+        const args = [_]B{ q, kv.keys, kv.values, t.partials, t.sums, t.peaks, t.params, t.span_arg, t.depth orelse t.span_arg };
+        const inputs: []const B = if (t.depth != null) &args else args[0..8];
+        try dispatch(ws, if (t.depth != null) k.tree_attention else k.split_attention, inputs, &.{ t.offset, kv.k, kv.v }, .{ t.blocks * t.groups, c.nk, t.batches }, .{ 32, if (k.native) 1 else 8, 1 });
         ws.barrier();
         return dispatch(ws, k.get(.split_reduce), &.{ t.partials, t.sums, t.peaks, out, t.blocks_arg }, &.{ 0, 0, 0, t.offset }, .{ t.queries, c.nq, t.batches }, .{ 32, 1, 1 });
     }
 
-    fn decode(ws: *W, start: usize, rows: usize, prev: usize, local: bool) !Tile {
+    fn decode(ws: *W, start: usize, rows: usize, prev: usize, local: bool, depth: ?B) !Tile {
         // After the local window fills, consecutive queries each start
         // one key later. Treat them as single-query batches with overlapping
         // 2048-row spans. No physical ring rearrangement or mask is needed.
         const rolling = local and prev == c.window - 1;
-        const queries = if (rolling) 1 else rows;
-        const keys = prev + queries;
+        // A branch has its own logical query position. All sixteen
+        // heads of each KV group can still share a single matrix tile.
+        const individual = rolling or depth != null;
+        const queries = if (individual) 1 else rows;
+        const keys = prev + if (rolling) @as(usize, 1) else rows;
+        const stride: i64 = if (rolling) c.kv else 0;
         const nk = div(keys, keys_per_block);
         const params = AttnParams{
-            .b = @intCast(if (rolling) rows else 1),
+            .b = @intCast(if (individual) rows else 1),
             .ql = @intCast(queries),
             .kl = @intCast(keys),
             .gqa_factor = c.nq / c.nk,
@@ -400,11 +415,13 @@ const Tile = struct {
             .ql_off = @intCast(prev),
             .q_strides = .{ c.q, c.h, c.q },
             .o_strides = .{ c.q, c.h, c.q },
-            .k_strides = .{ c.kv, c.h, c.kv },
-            .v_strides = .{ c.kv, c.h, c.kv },
+            .k_strides = .{ stride, c.h, c.kv },
+            .v_strides = .{ stride, c.h, c.kv },
         };
         const span = div(nk, if (local) local_blocks else global_blocks);
-        return init(ws, params, queries, span, start);
+        var tile = try init(ws, params, queries, span, start);
+        tile.depth = depth;
+        return tile;
     }
 
     const global_blocks = 40;
@@ -415,9 +432,9 @@ pub const Attention = union(enum) {
     tiled: Tile,
     single: Vector,
 
-    pub fn init(k: *const Kernels, ws: *W, path: Path, start: usize, rows: usize, first_block: usize, prev: usize, rotation: ?usize) !Attention {
+    pub fn init(k: *const Kernels, ws: *W, path: Path, start: usize, rows: usize, first_block: usize, prev: usize, rotation: ?usize, depth: ?B) !Attention {
         if (k.decode == .nax and path == .verify and prev + 1 >= 128) {
-            return .{ .tiled = try Tile.decode(ws, start, rows, prev, rotation != null) };
+            return .{ .tiled = try Tile.decode(ws, start, rows, prev, rotation != null, depth) };
         }
         return .{ .single = try Vector.init(ws, path, start, rows, first_block, prev, rotation) };
     }

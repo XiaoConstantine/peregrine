@@ -117,13 +117,15 @@ static inline bfloat gl_rope(float x, uint col, uint pos) {
 // projections, so only projections sharing a reduction are paired.
 kernel void glimmer_qk(
     device const bfloat *proj, device const bfloat *kv, device bfloat *q, device bfloat *k, device bfloat *v,
-    constant uint &offset, constant uint &mode,
+    constant uint &offset, constant uint &mode, device const uint *depth,
     uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     // 0 global, 1 sliding, 2 final global layer during prompt prefill.
+    // 3 sliding verification, where sibling rows use the same position.
     const bool kv_only = mode == 2;
     uint row = kv_only ? group / 2 : group / 34;
     uint head = kv_only ? 32 + group % 2 : group % 34;
     uint col = lane * 4;
+    const uint position = offset + (mode == 3 ? depth[row] : row);
     bool key = head >= 32;
     uint qidx = row * Q + head * H + col;
     uint kidx = row * KV + (head % 2) * H + col;
@@ -138,7 +140,7 @@ kernel void glimmer_qk(
     for (uint i = 0; i < 4; ++i) {
         bfloat x = bfloat(float(src[i]) * inv);
         if (!key) x *= bfloat(3.87f);
-        dst[i] = mode == 1 ? gl_rope(float(x), col + i, offset + row) : x;
+        dst[i] = (mode & 1) ? gl_rope(float(x), col + i, position) : x;
         if (key) v[kidx + i] = src[KV + i];
     }
 }

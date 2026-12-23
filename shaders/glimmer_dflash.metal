@@ -65,9 +65,9 @@ struct Candidate { float score; uint id; };
 kernel void glimmer_draft_select(
     device const Candidate *candidates, device const bfloat *proj,
     device const bfloat *pred, device const bfloat *succ,
-    device uint *ids, constant uint &n,
+    device uint *ids, constant uint &n, device uint *depth, constant uint &tree,
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float scores[16];
+    threadgroup float scores[16][16];
     uint prev = ids[0];
     for (uint row=0; row<n; ++row) {
         Candidate cand = candidates[row*16+sg];
@@ -78,14 +78,69 @@ kernel void glimmer_draft_select(
             edge += float(x * succ[id*rank+col]);
         }
         bfloat affinity = bfloat(simd_sum(edge));
-        if (lane==0) scores[sg] = float(bfloat(cand.score)+affinity);
+        if (lane==0) scores[row][sg] = float(bfloat(cand.score)+affinity);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float score = lane<16 ? scores[lane] : -INFINITY;
+        float score = lane<16 ? scores[row][lane] : -INFINITY;
         float peak = simd_max(score);
         uint best = min(simd_min(peak==score ? lane : 32u),15u);
         prev = candidates[row*16+best].id;
         if (prev>=vocab) prev = 0;
-        if (sg==0 && lane==0) ids[row+1]=prev;
+        if (!tree && sg==0 && lane==0) ids[row+1]=prev;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (!tree) return;
+    // A few uncertain early tokens can be worth more than a long tail.
+    // Score a prefix and up to three alternative leaves per position.
+    threadgroup float costs[64], step[16];
+    threadgroup uint choices[64];
+    if (sg<n) {
+        // Costs affect proposal order only. Keep them finite and
+        // monotonic even for a degenerate shortlist.
+        float s = lane<16 ? clamp(scores[sg][lane], -1e10f, 1e10f) : -INFINITY;
+        float best = simd_max(s);
+        float mass = 0;
+        for (uint i=0; i<4; ++i) {
+            const float z = simd_max(s);
+            const uint at = min(simd_min(s==z ? lane : 32u), 15u);
+            const float gap = min(80.0f, (best-z)*(1.0f/1.5f));
+            mass += fast::exp(-gap);
+            if (!lane) {
+                costs[sg*4+i] = gap + (i ? 0.2f : 0.0f);
+                choices[sg*4+i] = candidates[sg*16+at].id;
+            }
+            if (lane==at) s = -INFINITY;
+        }
+        // Negative log probability plus a small penalty for depth.
+        // A leaf costs at least as much as the main token at this depth.
+        if (!lane) step[sg] = fast::log(mass) + 0.08f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Keep the first three main tokens. Rank at most 60 candidates
+    // in parallel, breaking exact ties by earlier depth then logit rank.
+    const uint t = sg*32 + lane;
+    if (t<n*4) {
+        float z = costs[t];
+        for (uint j=0; j<=t/4; j++) z += step[j];
+        costs[t] = (t%4==0 && t/4<3) ? 0 : z;
+    }
+    if (!t) depth[0] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t<n*4) {
+        const float v = costs[t];
+        uint rank = 0, leaves = 0;
+        for (uint j=0; j<n*4; ++j) {
+            const bool before = (costs[j]<v) || (costs[j]==v && j<t);
+            rank += before;
+            leaves += before && (j%4!=0);
+        }
+        if (rank<n) {
+            const uint d = t/4+1;
+            // Main rows grow from the anchor and leaves from the end.
+            // Every selected leaf has a main parent at d-1.
+            const uint dst = t%4==0 ? d : n-leaves;
+            depth[dst]=d;
+            ids[dst]=choices[t]<vocab ? choices[t] : 0;
+        }
     }
 }

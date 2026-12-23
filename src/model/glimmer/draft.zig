@@ -72,6 +72,7 @@ pub const Draft = struct {
     context: Context = .{},
     kv: B,
     ids: B,
+    depth: B,
 
     pub fn init(target: *model.Model) !Draft {
         if (target.draft == null) return error.MissingDraft;
@@ -87,11 +88,14 @@ pub const Draft = struct {
     fn allocate(p: Pipelines, target: *model.Model) !Draft {
         var kv = try target.device.createPrivateBuffer(stride * planes);
         errdefer kv.destroy();
-        return .{ .p = p, .kv = kv, .ids = try target.device.createSharedBuffer(c.proposals * 4) };
+        var ids = try target.device.createSharedBuffer(c.proposals * 4);
+        errdefer ids.destroy();
+        return .{ .p = p, .kv = kv, .ids = ids, .depth = try target.device.createSharedBuffer(c.proposals * 4) };
     }
 
     pub fn deinit(self: *Draft) void {
         self.ids.destroy();
+        self.depth.destroy();
         self.kv.destroy();
         self.* = undefined;
     }
@@ -130,7 +134,7 @@ pub const Draft = struct {
         ws.barrier();
     }
 
-    fn project(self: *Draft, t: *model.Model, ws: *W, context: Context, rows: usize) !void {
+    fn project(self: *Draft, t: *model.Model, ws: *W, context: Context, rows: usize, tree: bool) !void {
         const d = &t.draft.?;
         const k = &t.kernels;
         const mark = ws.scratchMark();
@@ -204,21 +208,21 @@ pub const Draft = struct {
             scores = dest;
             size = tiles * 16;
         }
-        try ws.cmd.dispatch1DWithThreadgroup(self.p.select, &.{ scores, proj, d.pred, d.succ, self.ids, try gpu.val(ws, count) }, 512, 512);
+        try ws.cmd.dispatch1DWithThreadgroup(self.p.select, &.{ scores, proj, d.pred, d.succ, self.ids, try gpu.val(ws, count), self.depth, try gpu.val(ws, @intFromBool(tree)) }, 512, 512);
         ws.barrier();
     }
 
     // Append only accepted context, then generate proposal IDs in the
     // same submission as the other sequences and the shared target.
     // The caller commits the returned context after the GPU completes.
-    pub fn encode(self: *Draft, t: *model.Model, s: *State, ws: *W, pos: Position, anchor: u32, rows: usize) !Context {
+    pub fn encode(self: *Draft, t: *model.Model, s: *State, ws: *W, pos: Position, anchor: u32, rows: usize, tree: bool) !Context {
         std.debug.assert(rows >= 2 and rows <= c.proposals);
         const ids = self.ids.slice(u32)[0..rows];
         ids[0] = anchor;
         @memset(ids[1..], @import("format.zig").mask);
         const plan = self.context.plan(s.epoch, pos);
         try self.extend(t, ws, s.features.?, plan);
-        try self.project(t, ws, plan.next, rows);
+        try self.project(t, ws, plan.next, rows, tree);
         return plan.next;
     }
 };
