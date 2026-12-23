@@ -543,6 +543,7 @@ pub const Live = struct {
     stats: ?CumulativeCacheStats = null,
     config: BusyPrefixCacheConfig,
     qwen4: ?Qwen4 = null,
+    glimmer_draft: ?bool = null,
 
     const Qwen4 = struct {
         active_streams: u32,
@@ -571,14 +572,19 @@ pub fn renderMetricsSnapshot(
         try out.print(gpa, "\"systemone\":{{\"requests\":{d},\"questions\":{d},\"cached_questions\":{d}}},", .{ totals.decisions, totals.questions, totals.cached_questions });
     }
 
+    if (live.glimmer_draft) |enabled| {
+        try out.print(gpa, "\"batch\":{{\"active_streams\":{d},\"limit\":1}},\"dflash_enabled\":{},", .{ @intFromBool(live.busy), enabled });
+    }
+
     // recent
     try out.print(gpa, "\"recent\":{{\"window_capacity\":{d},\"window_count\":{d},", .{ recent_aggr.window_capacity, recent_aggr.window_count });
     try writeNullableF64(out, gpa, "decode_tok_s_avg", recent_aggr.decode_tok_s_avg, true);
     try writeNullableF64(out, gpa, "ttft_ms_avg", recent_aggr.ttft_ms_avg, true);
     try writeNullableF64(out, gpa, "prefix_hit_ratio_avg", recent_aggr.prefix_hit_ratio_avg, true);
     try writeNullableF64(out, gpa, "mtp_acceptance", recent_aggr.mtp_acceptance, true);
-    if (live.qwen4 != null) {
+    if (live.qwen4 != null or live.glimmer_draft != null)
         try writeNullableF64(out, gpa, "dflash_acceptance", recent_aggr.dflash_acceptance, true);
+    if (live.qwen4 != null) {
         try writeNullableF64(out, gpa, "systemone_ms_avg", recent_aggr.systemone_ms_avg, true);
     }
     try writeNullableF64(out, gpa, "tokens_per_step", recent_aggr.tokens_per_step, false);

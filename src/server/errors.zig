@@ -181,6 +181,11 @@ fn invalidSampling(message: []const u8) Response {
 
 fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
     return switch (err) {
+        error.GlimmerToolsRequireThinking => .{
+            .status = .bad_request,
+            .code = "unsupported_reasoning_effort",
+            .message = "Glimmer direct responses cannot select a tool. Use low, medium, high or xhigh effort with tools.",
+        },
         error.UnsupportedReasoningEffort => .{
             .status = .bad_request,
             .code = "unsupported_reasoning_effort",
@@ -310,7 +315,7 @@ fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
         error.ThinkingLimitRequiresQwen4 => .{
             .status = .bad_request,
             .code = "unsupported_max_thinking_tokens",
-            .message = "Use max_thinking_tokens with Qwen4 or yev3.",
+            .message = "Use max_thinking_tokens with Glimmer, Qwen4 or yev3.",
         },
         error.InvalidThinkingTransition => .{
             .status = .bad_request,
@@ -340,12 +345,12 @@ fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
         error.ReasoningHistoryRequiresQwen4 => .{
             .status = .bad_request,
             .code = "unsupported_reasoning_history",
-            .message = "Use drop_reasoning_history with Qwen4 or yev3.",
+            .message = "Use drop_reasoning_history with Glimmer, Qwen4 or yev3.",
         },
         error.SamplingRequiresQwen4 => .{
             .status = .bad_request,
             .code = "unsupported_sampling_parameter",
-            .message = "Qwen3.5 serves greedy requests. Use temperature 0 and top_p 1 without penalties, or use Qwen4 for sampling.",
+            .message = "Qwen3.5 serves greedy requests. Use temperature 0 and top_p 1 without penalties, or use Glimmer or Qwen4 for sampling.",
         },
         error.UnsupportedSamplingParameter => .{
             .status = .bad_request,

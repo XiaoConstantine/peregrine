@@ -97,7 +97,14 @@ pub fn feed(self: *Self, prompt: []const u32, ids: []const u32, piece: S) !void 
     const before = self.reader.state;
     const event = try self.reader.feed(id, piece);
     switch (event) {
-        .none => {},
+        .none => {
+            // A model may return to self after a capped thought. Do not
+            // spend another reasoning token, or force a second tool choice.
+            if (self.reader.state == .reasoning and self.reader.reasoning_tokens >= (self.thinking_limit orelse std.math.maxInt(usize))) {
+                self.close = true;
+                self.force_user = true;
+            }
+        },
         .body => {
             const thought = before == .reasoning;
             try self.pending.appendSlice(self.arena, piece);

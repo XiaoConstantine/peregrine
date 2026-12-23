@@ -315,7 +315,7 @@ pub fn render(gpa: A, root: *const Obj, template: *const Template, date_override
     const enabled = field(root.*, "enable_thinking");
     if (enabled != .bool and enabled != .null) return error.InvalidRequestJson;
     const direct = (enabled == .bool and !enabled.bool) or eq(effort, "off") or eq(effort, "none");
-    if (direct and tools.len != 0) return error.UnsupportedReasoningEffort;
+    if (direct and tools.len != 0) return error.GlimmerToolsRequireThinking;
     const strength: S = if (direct or eq(effort, "low") or eq(effort, "minimal")) "8" else if (eq(effort, "medium")) "32" else if (eq(effort, "high")) "256" else if (effort.len == 0 or eq(effort, "xhigh")) "512" else return error.UnsupportedReasoningEffort;
     try r.put("<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.");
     var date: [11]u8 = undefined;

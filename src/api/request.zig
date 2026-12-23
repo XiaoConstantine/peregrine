@@ -1282,3 +1282,35 @@ test "Glimmer honors explicit greedy settings and rejects media on the text serv
     ;
     try std.testing.expectError(error.UnsupportedMessageContent, parseGenerationWithDefaults(a, media, 128, 4096, .glimmer, .chat, defaults));
 }
+
+test "Glimmer keeps progress and private reasoning between two parallel calls" {
+    const template = glimmer_chat.Template{
+        .arena = undefined,
+        .tools_intro = "",
+        .tools_examples = "",
+        .recipients = "",
+        .tool_recipient = "",
+        .user_recipient = "",
+    };
+    const body =
+        \\{"input":[
+        \\{"role":"user","content":"Look at both paths."},
+        \\{"type":"function_call","call_id":"1","name":"read","arguments":{"path":"file-one"}},
+        \\{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Now the second."}]},
+        \\{"type":"reasoning","summary":[{"type":"summary_text","text":"Confirm it."}]},
+        \\{"type":"function_call","call_id":"2","name":"read","arguments":{"path":"file-two"}},
+        \\{"type":"function_call_output","call_id":"2","output":"second-result"},
+        \\{"type":"function_call_output","call_id":"1","output":"first-result"}]}
+    ;
+    const gpa = std.testing.allocator;
+    var result = try parseGenerationWithDefaults(gpa, body, 64, 4096, .glimmer, .responses, .{ .glimmer = &template, .date = "2026-12-22" });
+    defer result.deinit(gpa);
+    var from: usize = 0;
+    for ([_][]const u8{
+        "file-one", "to=commentary<|message|>Now the second.<|eom|>", "to=self<|message|>Confirm it.<|eom|>",
+        "file-two", "first-result",                                   "second-result",
+    }) |marker| {
+        const i = std.mem.indexOfPos(u8, result.prompt, from, marker) orelse return error.MissingSegment;
+        from = i + marker.len;
+    }
+}

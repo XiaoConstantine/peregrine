@@ -389,6 +389,61 @@ def check_messages(model):
     print("PASS Messages JSON, block events, counts, replay, custom stops, limits and errors")
 
 
+def check_glimmer(model, settings, engine):
+    """Test the pinned Glimmer template without assuming Qwen's output shape."""
+    plain = dict(model=model, input=GREETING, store=False, temperature=0,
+                 reasoning={"effort": "none"}, max_output_tokens=128)
+    direct = responses(plain)
+    assert direct["status"] == "completed" and direct["output"][-1]["type"] == "message"
+    assert direct["usage"]["output_tokens_details"]["reasoning_tokens"] == 0
+    assistant = request("/v1/chat/completions", dict(model=model, max_tokens=128, temperature=0,
+                        enable_thinking=False, messages=[dict(role="user", content=GREETING)]))
+    answer = assistant["choices"][0]["message"]["content"]
+    assert answer and answer == direct["output"][-1]["content"][0]["text"]
+    assert direct["usage"]["input_tokens"] == assistant["usage"]["prompt_tokens"]
+    short = responses(dict(plain, max_output_tokens=1))
+    assert short["incomplete_details"] == {"reason": "max_output_tokens"}
+    sample = dict(plain, seed="18446744073709551615")
+    del sample["temperature"]
+    replay = responses(sample)
+    assert int(replay["peregrine_seed"]) == int(sample["seed"])
+    tools = [dict(TOOL, type="function", parameters=SCHEMA)]
+    user = dict(role="user", content=USE_TOOL)
+    base = dict(plain, input=[user], tools=tools, reasoning={"effort": "low"}, max_output_tokens=512)
+    result = responses(base)
+    call, = [item for item in result["output"] if item["type"] == "function_call"]
+    assert result["status"] == "completed" and json.loads(call["arguments"]) == {"path": "notes.txt"}
+    history = [user, *result["output"], dict(type="function_call_output", call_id=call["call_id"],
+                                           output="A blue bird. No further tool calls are needed.")]
+    follow = responses(dict(base, input=history))
+    assert follow["status"] == "completed" and follow["output"][-1]["type"] == "message"
+    msg = messages(dict(model=model, messages=[user], max_tokens=512, temperature=0,
+                        tools=[dict(TOOL, input_schema=SCHEMA)]))
+    tool, = [item for item in msg["content"] if item["type"] == "tool_use"]
+    assert tool["name"] == "read" and tool["input"] == {"path": "notes.txt"}
+    assert msg["stop_reason"] == "tool_use"
+    for invalid in (dict(previous_response_id="unknown"), dict(store=True), dict(input=[history[-1]]),
+                    dict(input=[dict(role="user", content=[dict(type="input_image")])]),
+                    dict(temperature=-1), dict(model="unknown"), dict(tools=tools)):
+        assert request("/v1/responses", {**plain, **invalid}, 400)["error"]["message"]
+    print("PASS Glimmer Chat, Responses and Messages, JSON, SSE, counts, sampling, ATEM and tool replay")
+    if engine:
+        check_reasoning_history(model, settings["drop_reasoning_history"])
+        assert settings["max_total_tokens"] >= 4096 and settings["prefix_cache_tokens"] >= 2048
+        body = dict(plain, input="Unused notes\n" + ("tree " * 2340) + "\n" + GREETING,
+                    max_output_tokens=48)
+        cold, warm = (request("/v1/responses", body) for _ in range(2))
+        assert cold["usage"]["input_tokens_details"]["cached_tokens"] == 0
+        cached = warm["usage"]["input_tokens_details"]["cached_tokens"]
+        assert cached > 0 and cached % 2048 == 0
+        assert [(x["type"], x["content"]) for x in cold["output"]] == [
+            (x["type"], x["content"]) for x in warm["output"]]
+        record = request("/v1/metrics/history")["records"][-1]
+        assert record["reuse_tokens"] == cached and record["generated_tokens"] == warm["usage"]["output_tokens"]
+        assert request("/v1/metrics")["dflash_enabled"] == (settings["draft"] == "DFlash2")
+        print("PASS Glimmer cold and cached output, prompt reuse and telemetry")
+
+
 def check_engine(settings):
     # The same rendered prompt must cross the API boundary unchanged. No
     # content, tool arguments or call IDs belong in the dashboard history.
@@ -529,12 +584,17 @@ if __name__ == "__main__":
     parser.add_argument("--draft-reuse", action="store_true", help="also check a fresh 8K+ automatic Qwen4 DFlash2 server")
     args = parser.parse_args()
     PORT = args.port
-    if args.draft_reuse:
-        check_draft_reuse(request("/v1/models")["data"][0]["id"])
-    if args.engine:
-        check_engine(request("/status")["settings"])
     model = request("/v1/models")["data"][0]["id"]
     settings = request("/status")["settings"]
+    if model.startswith("muse-glimmer-"):
+        if args.draft_reuse:
+            parser.error("--draft-reuse applies only to Qwen4")
+        check_glimmer(model, settings, args.engine)
+        raise SystemExit
+    if args.draft_reuse:
+        check_draft_reuse(model)
+    if args.engine:
+        check_engine(settings)
     if "drop_reasoning_history" in settings and "qwen3.5" not in model.lower():
         check_reasoning_history(model, settings["drop_reasoning_history"])
         check_thinking_transition(model)

@@ -167,6 +167,7 @@ const Context = struct {
         defer self.publication.unlock(self.io);
         return .{
             .busy = self.status.active.load(.monotonic) != 0,
+            .glimmer_draft = self.draft != null,
             .cache = self.snapshot(),
             .stats = self.stats,
             .config = .{ .max_cache_tokens = @intCast(self.state.limit), .prefill_chunk_tokens = config.chunk, .prefill_chunk_group_size = 1 },

@@ -105,7 +105,10 @@ const History = struct {
     assistant_open: bool = false,
 
     fn add(self: *History, role: []const u8, content: []const u8) !void {
-        if (self.pending != 0) return error.UnmatchedToolCall;
+        // Glimmer can emit progress and reasoning *between* parallel
+        // calls. Keep their order until the first result starts the tool
+        // batch. Never accept another assistant item mid-result.
+        if (self.pending != 0 and !(self.glimmer and self.assistant_open and eq(role, "assistant"))) return error.UnmatchedToolCall;
         if (self.glimmer and self.assistant_open and eq(role, "assistant")) {
             // A progress message followed by another assistant segment
             // in the same turn is addressed to commentary.
@@ -189,7 +192,8 @@ fn responseItem(h: *History, o: Object) !void {
         const body = try parts(h.a, content, if (output) "output_text" else "input_text", "");
         if (assistant and h.assistant_open) {
             const last = try h.assistant();
-            if ((try text(get(last.*, "content"))).len == 0) return last.put(h.a, "content", string(body));
+            if ((try text(get(last.*, "content"))).len == 0 and !(h.glimmer and last.contains("tool_calls")))
+                return last.put(h.a, "content", string(body));
         }
         return h.add(role, body);
     }
