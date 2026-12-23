@@ -5,7 +5,7 @@
 #include "mlx/backend/metal/kernels/steel/gemm/gemm.h"
 #include "mlx/backend/metal/kernels/steel/gemm/nax.h"
 #include "mlx/backend/metal/kernels/quantized_nax.h"
-#include "qwen4.h"
+#include "swiglu_nax.h"
 
 // clang-format off
 instantiate_kernel("qwen4_qmv_nax", affine_qmv_nax, bfloat16_t, 64, 4, 8, 32)
@@ -41,23 +41,6 @@ kernel void qwen4_qmm_nax_tail64(
 // Schedule MLX's grouped product one expert at a time, but use the staged
 // 64x64 kernel within each tile. Four SIMD groups share two weight tiles,
 // prefetching the next 64 columns during the current matrix product.
-// The two halves of one 64-column tile hold 32 gate and 32 up
-// outputs. Round each projection to BF16 before the activation as usual.
-struct ExpertSwiGLU {
-    static inline void store(const thread NAXTile<float, 1, 4>& tile,
-                             device bfloat* out, int stride, int rows) {
-        NAXTile<bfloat, 1, 2> act;
-        for (int i = 0; i < 2; ++i) {
-            for (int j = 0; j < 8; ++j) {
-                const bfloat gate = bfloat(tile.val_frags[i][j]);
-                const bfloat up = bfloat(tile.val_frags[i + 2][j]);
-                act.val_frags[i][j] = qwen4_silu(gate) * up;
-            }
-        }
-        act.store_rows(out, stride, rows);
-    }
-};
-
 constant bool gather_tokens [[function_constant(203)]];
 
 // With only a few rows per expert, let each SIMD group own the whole
@@ -164,7 +147,7 @@ kernel void qwen4_experts_nax(
     threadgroup bfloat weights[2 * 64 * (64 + 8)];
     const size_t base = size_t(expert) * k * n;
     if (gather_tokens) {
-        qmm_t_nax_staged_impl<bfloat, 64, 4, bfloat, 64, 64, 64, 16, ExpertSwiGLU>(
+        qmm_t_nax_staged_impl<bfloat, 64, 4, bfloat, 64, 64, 64, 16, NaxSwiGLU>(
             (sg >= 2 ? up_w : w) + base / 8,
             (sg >= 2 ? up_s : scales) + base / 64,
             (sg >= 2 ? up_b : biases) + base / 64,

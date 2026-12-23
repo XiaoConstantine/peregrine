@@ -66,6 +66,7 @@ pub const Kernels = struct {
     tail_softmax: P = undefined,
     split_attention: P = undefined,
     split_groups: usize = 0,
+    mlp8: ?P = null,
 
     pub fn init(a: std.mem.Allocator, device: *m.Device, lib: m.Library, bits: c.Bits, draft: bool) !Kernels {
         const f = Family.of(device);
@@ -114,6 +115,7 @@ pub const Kernels = struct {
                 k.all.appendAssumeCapacity(p.*);
             }
         }
+        if (k.native and bits == .q8) k.mlp8 = try k.add(device, lib, "glimmer_mlp8");
         k.tail_softmax = try k.add(device, lib, "block_softmax_precise_bfloat16");
         if (k.native) {
             k.tail_pv = try k.add(device, lib, "glimmer_tail_pv_nax");
@@ -213,10 +215,20 @@ pub const Kernels = struct {
         try ws.cmd.dispatch1DWithThreadgroup(self.get(.norm), &.{ x, weight, y, try ws.u32buf(mode) }, rows * 1024, 1024);
     }
 
-    pub fn mlp(self: *const Kernels, ws: *W, l: @import("weights.zig").MLP, input: B, output: B, gate_up: B, act: B, rows: usize, path: Path) !void {
-        try self.linear(ws, l.gate_up, input, rows, gate_up, path);
-        ws.barrier();
-        try ws.cmd.dispatch1D(self.get(.swiglu), &.{ gate_up, act }, rows * c.mlp);
+    pub fn fusedMlp(self: *const Kernels, path: Path, rows: usize) bool {
+        return self.mlp8 != null and path == .prefill and rows >= 64;
+    }
+
+    pub fn mlp(self: *const Kernels, ws: *W, l: @import("weights.zig").MLP, input: B, output: B, gate_up: ?B, act: B, rows: usize, path: Path) !void {
+        if (self.fusedMlp(path, rows)) {
+            const g = l.gate_up;
+            std.debug.assert(g.bits == .q8 and g.k == c.dim and g.n == 2 * c.mlp);
+            try dispatch(ws, self.mlp8.?, &.{ g.weight, g.scales, g.biases, input, act, try val(ws, c.dim), try val(ws, c.mlp), try val(ws, rows) }, &.{}, .{ c.mlp / 32, div(rows, 64), 1 }, .{ 128, 1, 1 });
+        } else {
+            try self.linear(ws, l.gate_up, input, rows, gate_up.?, path);
+            ws.barrier();
+            try ws.cmd.dispatch1D(self.get(.swiglu), &.{ gate_up.?, act }, rows * c.mlp);
+        }
         ws.barrier();
         try self.linear(ws, l.down, act, rows, output, path);
     }

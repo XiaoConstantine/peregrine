@@ -5,6 +5,7 @@
 #include "mlx/backend/metal/kernels/steel/gemm/gemm.h"
 #include "mlx/backend/metal/kernels/steel/gemm/nax.h"
 #include "mlx/backend/metal/kernels/quantized_nax.h"
+#include "swiglu_nax.h"
 
 instantiate_kernel("glimmer_qmv_nax_8", affine_qmv_nax, bfloat16_t, 64, 8, 8, 32)
 instantiate_kernel("glimmer_qmm_nax_8", affine_qmm_t_nax, bfloat16_t, 64, 8, false, true, false, 64, 64, 64, 4, 1)
@@ -22,5 +23,20 @@ kernel void glimmer_tail_pv_nax(
         probs + head * rows * keys, v + (head / 16) * 128 + col,
         keys, 256, keys, keys / 512, short(rows), 32);
     d.store_rows(out + head * 128 + col, 4096, short(rows));
+}
+
+// Each tile combines the same 32 columns of gate and up. The first
+// two SIMD groups read gate rows, the other two read the up rows.
+kernel void glimmer_mlp8(
+    device const uint *w, device const bfloat *scales, device const bfloat *biases,
+    device const bfloat *x, device bfloat *out,
+    constant int &K, constant int &N, constant int &M,
+    uint3 tile [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup bfloat weights[2 * 64 * 72];
+    const int offset = sg >= 2 ? K * N : 0;
+    qmm_t_nax_staged_impl<bfloat, 64, 8, bfloat, 64, 64, 64, 16, NaxSwiGLU>(
+        w + offset / 4, scales + offset / 64, biases + offset / 64,
+        x, out, weights, K, N, M, K, tile, sg, lane);
 }
 #endif
