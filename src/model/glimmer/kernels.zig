@@ -43,6 +43,8 @@ const Plain = enum {
     copy_rows,
     sdpa_short,
     sdpa_partial,
+    draft_short,
+    draft_partial,
     sdpa_reduce,
     sdpa_gqa,
     tail_score,
@@ -248,6 +250,23 @@ pub const Kernels = struct {
     pub fn multiAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, rows: usize, prev: usize, kind: AttentionKind) !void {
         const keys = rows + prev;
         const split = tailKind(rows, prev, kind);
+        // Four query heads share each draft KV head. Up to eight rows
+        // therefore fit MLX's 32-row bidirectional vector path.
+        if (split == .vector) {
+            const blocks = blockCount(keys);
+            const v = Vector{
+                .draft = true,
+                .params = try ws.valueBuf(VectorArgs, .{ .previous = @intCast(keys), .rotation = 0, .sliding = 0, .blocks = @intCast(blocks) }),
+                .blocks = blocks,
+                .first_block = 0,
+                .start = 0,
+                .rows = rows,
+                .gqa = false,
+            };
+            const partials = if (blocks == 0) out else try ws.scratch(rows * c.q * blocks * 2);
+            const stats = if (blocks == 0) out else try ws.scratch(rows * c.nq * 8 * blocks);
+            return self.vectorAttention(ws, q, kv, out, v, partials, stats);
+        }
         if (split == .unfused) return self.tailAttention(ws, q, kv, out, rows, keys);
         const bq: usize = if (split == .split) 16 else if (self.native) 64 else 32;
         const bk = if (split == .split) 32 else bq / 2;
@@ -320,11 +339,11 @@ pub const Kernels = struct {
 
     pub fn vectorAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, v: Vector, partials: B, stats: B) !void {
         const offset = v.start * c.q * 2;
-        if (v.blocks == 0) return dispatch(ws, self.get(.sdpa_short), &.{ q, kv.keys, kv.values, out, v.params }, &.{ offset, kv.k, kv.v, offset }, .{ c.nq, v.rows, 1 }, .{ 1024, 1, 1 });
+        if (v.blocks == 0) return dispatch(ws, self.get(if (v.draft) .draft_short else .sdpa_short), &.{ q, kv.keys, kv.values, out, v.params }, &.{ offset, kv.k, kv.v, offset }, .{ c.nq, v.rows, 1 }, .{ 1024, 1, 1 });
         const po = v.first_block * c.q * 2;
         const so = v.first_block * c.nq * 8;
         std.debug.assert(partials.length >= po + v.rows * c.q * v.blocks * 2 and stats.length >= so + v.rows * c.nq * v.blocks * 8);
-        const first = self.get(if (v.gqa) .sdpa_gqa else .sdpa_partial);
+        const first = self.get(if (v.draft) .draft_partial else if (v.gqa) .sdpa_gqa else .sdpa_partial);
         try dispatch(ws, first, &.{ q, kv.keys, kv.values, partials, stats, v.params }, &.{ offset, kv.k, kv.v, po, so }, .{ c.nk, v.rows, v.blocks }, .{ 32, 16, 1 });
         ws.barrier();
         try dispatch(ws, self.get(.sdpa_reduce), &.{ partials, stats, out, v.params }, &.{ po, so, offset }, .{ c.nq * v.rows, 1, 1 }, .{ 1024, 1, 1 });
@@ -489,10 +508,11 @@ pub const KV = struct {
     }
 };
 pub const AttentionKind = enum { full, sliding, draft };
-const TailKind = enum { fused, unfused, split };
+const TailKind = enum { fused, unfused, split, vector };
 
 fn tailKind(rows: usize, prev: usize, kind: AttentionKind) TailKind {
-    if (kind == .draft or rows > 8) return .fused;
+    if (rows > 8) return .fused;
+    if (kind == .draft) return .vector;
     std.debug.assert(rows >= 3);
     return if (kind == .full and prev + rows >= 128) .split else .unfused;
 }
@@ -502,8 +522,10 @@ test "Glimmer prefill tail distinguishes masked windows from full KV and proposa
         try std.testing.expectEqual(.unfused, tailKind(n, 0, .full));
         try std.testing.expectEqual(.unfused, tailKind(n, c.window - 1, .sliding));
         try std.testing.expectEqual(.split, tailKind(n, c.chunk, .full));
-        try std.testing.expectEqual(.fused, tailKind(n, c.chunk, .draft));
+        try std.testing.expectEqual(.vector, tailKind(n, c.chunk, .draft));
     }
+    try std.testing.expectEqual(.vector, tailKind(2, c.chunk, .draft));
+    try std.testing.expectEqual(.fused, tailKind(9, 0, .draft));
     try std.testing.expectEqual(.fused, tailKind(9, 0, .full));
 }
 
@@ -529,6 +551,7 @@ pub const Vector = struct {
     start: usize,
     rows: usize,
     gqa: bool,
+    draft: bool = false,
 
     pub fn init(ws: *W, path: Path, start: usize, rows: usize, first_block: usize, prev: usize, rotation: ?usize) !Vector {
         const pair = path == .prefill and rows == 2;
@@ -591,7 +614,12 @@ const Route = union(enum) { single, verify: usize, wide: usize, mma, matrix: str
 fn route(nax: bool, path: Path, rows: usize, n: usize, k: usize, bits: c.Bits) Route {
     if (rows == 1) return .single;
     if (path == .verify) return .{ .verify = if (rows <= 2) 2 else if (rows <= 4) 4 else 8 };
-    const width = if (path == .prefill and (n == 2 * c.q or n == 2 * c.kv or n == 2 * c.mlp)) n / 2 else n;
+    const packed_pair = switch (path) {
+        .prefill => n == 2 * c.q or n == 2 * c.kv or n == 2 * c.mlp,
+        .draft => n == 2 * c.draft_kv or n == 2 * c.mlp,
+        .verify => unreachable,
+    };
+    const width = if (packed_pair) n / 2 else n;
     if (nax and width >= 512 and rows <= 16 and rows >= @as(usize, if (bits == .q4) 4 else 6)) return .mma;
     if (rows < 12) return .{ .wide = div(rows, div(rows, 8)) };
     if (nax) {
@@ -620,6 +648,8 @@ test "Glimmer verifier never crosses a vector reduction threshold" {
 }
 
 test "Glimmer packed projections take the original MLX split" {
+    // Splitting by the stacked assistant KV width would use two parts.
+    try std.testing.expectEqual(4, route(true, .draft, 173, 2 * c.draft_kv, c.dim, .q8).matrix.parts);
     try std.testing.expectEqual(2, route(true, .prefill, 2048, 2 * c.kv, c.dim, .q8).matrix.parts);
     try std.testing.expectEqual(1, route(true, .prefill, 2048, 2 * c.q, c.dim, .q8).matrix.parts);
     try std.testing.expectEqual(4, route(true, .prefill, 31, 2 * c.q, c.dim, .q8).matrix.parts);

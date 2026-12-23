@@ -15,7 +15,11 @@ kernel void glimmer_draft_conv(
     base += post * 2 * D + col;
     dynamic += (row * 4 + post * 2) * groups + col / 16;
     bfloat value = (base[0] + dynamic[0]) * src[i];
-    if (row) value += (base[D] + dynamic[groups]) * src[i-D];
+    if (row) {
+        // Each tap is a BF16 product before MLX adds it to the accumulator.
+        bfloat tail = (base[D] + dynamic[groups]) * src[i-D];
+        value += tail;
+    }
     if (post) value += dst[i];
     dst[i] = value;
 }
@@ -72,17 +76,25 @@ kernel void glimmer_draft_select(
     for (uint row=0; row<n; ++row) {
         Candidate cand = candidates[row*16+sg];
         uint id = cand.id < vocab ? cand.id : 0;
-        float edge = 0;
-        for (uint col=lane; col<rank; col+=32) {
-            bfloat x = pred[prev*rank+col] * proj[row*rank+col];
-            edge += float(x * succ[id*rank+col]);
+        // Match the reference BF16 row reduction. Each lane accumulates
+        // two groups of four neighboring products, then the SIMD sum.
+        bfloat edge = 0;
+        for (uint base = 4*lane; base < rank; base += 128) {
+            for (uint j = 0; j < 4; ++j) {
+                const uint col = base + j;
+                const bfloat x = pred[prev*rank+col] * proj[row*rank+col];
+                const bfloat product = x * succ[id*rank+col];
+                edge += product;
+            }
         }
-        bfloat affinity = bfloat(simd_sum(edge));
+        bfloat affinity = bfloat(simd_sum(float(edge)));
         if (lane==0) scores[row][sg] = float(bfloat(cand.score)+affinity);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float score = lane<16 ? scores[row][lane] : -INFINITY;
         float peak = simd_max(score);
-        uint best = min(simd_min(peak==score ? lane : 32u),15u);
+        // We keep the shortlist in reverse MLX order, so the first
+        // maximum in the reference is the last tied lane here.
+        uint best = simd_max(lane < 16 && peak == score ? lane : 0u);
         prev = candidates[row*16+best].id;
         if (prev>=vocab) prev = 0;
         if (!tree && sg==0 && lane==0) ids[row+1]=prev;
@@ -102,7 +114,7 @@ kernel void glimmer_draft_select(
         float mass = 0;
         for (uint i=0; i<4; ++i) {
             const float z = simd_max(s);
-            const uint at = min(simd_min(s==z ? lane : 32u), 15u);
+            const uint at = simd_max(lane < 16 && s == z ? lane : 0u);
             const float gap = min(80.0f, (best-z)*(1.0f/1.5f));
             mass += fast::exp(-gap);
             if (!lane) {

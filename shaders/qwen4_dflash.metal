@@ -236,7 +236,10 @@ struct Candidate {
     uint id;
 };
 
-template <bool First>
+// Glimmer selects the last sixteen entries of MLX's stable ascending
+// sort. Retain the larger token IDs on a tie at the shortlist cutoff.
+// Keep Qwen's original per-lane tie order in its own specializations.
+template <bool First, bool StableSuffix = false>
 kernel void df_top(device const bfloat *input [[buffer(0)]],
                    device Candidate *out [[buffer(1)]],
                    constant uint &n [[buffer(2)]],
@@ -257,13 +260,17 @@ kernel void df_top(device const bfloat *input [[buffer(0)]],
     out += (tile.y * ((n + 255) / 256) + tile.x) * 16;
     for (uint j = 0; j < 16; ++j) {
         float hi = x[0].score;
-        uint slot = 0;
+        uint slot = 0, token = x[0].id;
         for (uint i = 1; i < 8; ++i) {
-            slot = x[i].score > hi ? i : slot;
+            const bool take = x[i].score > hi ||
+                (StableSuffix && x[i].score == hi && x[i].id > token);
+            slot = take ? i : slot;
+            token = take ? x[i].id : token;
             hi = max(hi, x[i].score);
         }
         const float top = simd_max(hi);
-        const uint from = min(simd_min(hi == top ? lane : 32u), 31u);
+        const uint last = StableSuffix ? simd_max(hi == top ? token : 0u) : 0u;
+        const uint from = min(simd_min(hi == top && (!StableSuffix || token == last) ? lane : 32u), 31u);
         uint id = UINT_MAX;
         for (uint i = 0; i < 8; ++i) {
             if (i == slot) id = x[i].id;
@@ -274,6 +281,8 @@ kernel void df_top(device const bfloat *input [[buffer(0)]],
 }
 template [[host_name("df_first")]] kernel decltype(df_top<true>) df_top<true>;
 template [[host_name("df_other")]] kernel decltype(df_top<false>) df_top<false>;
+template [[host_name("glimmer_df_first")]] kernel decltype(df_top<true, true>) df_top<true, true>;
+template [[host_name("glimmer_df_other")]] kernel decltype(df_top<false, true>) df_top<false, true>;
 
 // The first verifier layer may be enqueued before the CPU sees this
 // proposal. Use the same out-of-range substitution as Draft.output.

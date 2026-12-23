@@ -60,7 +60,7 @@ const Pipelines = struct {
     select: P,
     fn init(target: *model.Model) !Pipelines {
         var p: Pipelines = undefined;
-        inline for (std.meta.fields(Pipelines), .{ "glimmer_draft_conv", "glimmer_draft_query", "glimmer_draft_kv", "df_first", "df_other", "glimmer_draft_select" }) |field, name| {
+        inline for (std.meta.fields(Pipelines), .{ "glimmer_draft_conv", "glimmer_draft_query", "glimmer_draft_kv", "glimmer_df_first", "glimmer_df_other", "glimmer_draft_select" }) |field, name| {
             @field(p, field.name) = try target.kernels.add(&target.device, target.lib, name);
         }
         return p;

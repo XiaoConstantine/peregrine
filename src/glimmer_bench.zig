@@ -16,6 +16,7 @@ const Case = struct {
     steps: usize = 8,
     reset: bool = true,
     draft_width: usize = 0,
+    assistant_blocks: []const []const u32 = &.{},
     sampling: gl.sampling.Options = .{},
     greedy: ?[]const u32 = null,
     logits_sha256: ?S = null,
@@ -51,6 +52,30 @@ const Reference = struct {
     }
 };
 
+// A target-only digest cannot detect a broken draft. Probe the first
+// proposal block without the tree scheduler, starting from fresh KV on
+// each width. The target context is read-only and no sample is drawn.
+fn checkAssistant(model: *gl.Model, state: *gl.State, draft: *gen.Draft, anchor: u32, blocks: []const []const u32) !bool {
+    defer draft.context = .{};
+    var ok = true;
+    for (blocks) |expected| {
+        if (expected.len < 2 or expected.len > cfg.proposals) return error.InvalidTestCase;
+        draft.context = .{};
+        var ws = try model.begin();
+        _ = draft.encode(model, state, &ws, state.pos, anchor, expected.len, false) catch |err| {
+            ws.abort();
+            return err;
+        };
+        try model.wait(&ws);
+        const got = draft.ids.slice(u32)[0..expected.len];
+        if (!std.mem.eql(u32, got, expected)) {
+            std.debug.print("assistant mismatch at {d} tokens, width {d}: expected {any}, got {any}\n", .{ state.pos.length, expected.len, expected, got });
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.State, draft: ?*gen.Draft, case: Case, record: *Reference, w: *std.Io.Writer) !bool {
     if (case.prompt_ids.len == 0 or case.steps > state.capacity -| case.prompt_ids.len or
         case.verify == 0 or case.verify > cfg.proposals or
@@ -62,6 +87,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     defer if (sampling) |*sampler| sampler.deinit(a);
     var seq = gen.Generation{ .model = model, .state = state, .draft = draft, .lookup = .{ .prompt = case.prompt_ids }, .sampler = if (sampling) |*sampler| sampler else null, .width = case.draft_width };
     const first = try seq.next(case.steps + 1, null);
+    const ok_draft = case.assistant_blocks.len == 0 or try checkAssistant(model, state, draft orelse return error.MissingAssistant, first, case.assistant_blocks);
     var hash = Hash.init(.{});
     hash.update(std.mem.sliceAsBytes(state.row(0)));
     const ids = try a.alloc(u32, case.steps);
@@ -129,6 +155,8 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .draft_width = if (draft == null) 1 else case.draft_width,
         .drafted = seq.stats.drafted,
         .accepted = seq.stats.accepted,
+        .assistant_blocks = case.assistant_blocks.len,
+        .assistant_ok = if (case.assistant_blocks.len > 0) @as(?bool, ok_draft) else null,
         .draft_rounds = seq.stats.rounds,
         .copy_rounds = seq.stats.copy_rounds,
         .copied = seq.stats.copied,
@@ -142,7 +170,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     }, .{}, w);
     try w.writeByte('\n');
     try w.flush();
-    return ok_ids and ok_logits;
+    return ok_draft and ok_ids and ok_logits;
 }
 
 /// Decode one shared model step, consume each stream's accepted prefix,

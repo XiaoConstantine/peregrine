@@ -8,7 +8,7 @@ using namespace metal;
 #pragma METAL fp math_mode(safe)
 
 struct VectorArgs {
-    uint previous; // available contiguous keys preceding this batch
+    uint previous; // previous target keys, or all keys for the bidirectional draft
     uint rotation; // next physical slot in a full rotating cache
     uint sliding;
     uint blocks;
@@ -64,19 +64,22 @@ static inline void finish(device bfloat *dst, threadgroup float *transpose,
     if (lane == 0) write_row(dst + sg * 4, result);
 }
 
-kernel void glimmer_sdpa_short(
+template <bool Draft>
+kernel void glimmer_vector_short(
     device const bfloat *q, device const bfloat *k, device const bfloat *v,
     device bfloat *out, constant VectorArgs &a,
     uint2 g [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float transpose[1024], sums[32], peaks[32];
     uint row = g.y, head = g.x;
-    uint off = (head / 16) * 128 + lane * 4;
+    const uint end = Draft ? a.previous : a.previous + row + 1;
+    constexpr uint stride = Draft ? 1024 : kv_width;
+    uint off = (head / (Draft ? 4 : 16)) * 128 + lane * 4;
     float4 x = query(q, row, head, lane);
     Partial p;
     p.init();
-    for (uint i = sg; i < a.previous + row + 1; i += 32) {
-        uint j = off + i * kv_width;
+    for (uint i = sg; i < end; i += 32) {
+        uint j = off + i * stride;
         p.add(x, read_row(k+j), read_row(v+j));
     }
     if (lane == 0) { sums[sg] = p.sum; peaks[sg] = p.peak; }
@@ -86,32 +89,38 @@ kernel void glimmer_sdpa_short(
     float norm = simd_sum(sums[lane] * factor);
     finish(out + (row * 32 + head) * 128, transpose, p.out, factor, norm, sg, lane);
 }
+template [[host_name("glimmer_sdpa_short")]] kernel decltype(glimmer_vector_short<false>) glimmer_vector_short<false>;
+template [[host_name("glimmer_draft_short")]] kernel decltype(glimmer_vector_short<true>) glimmer_vector_short<true>;
 
-kernel void glimmer_sdpa_partial(
+template <bool Draft>
+kernel void glimmer_vector_partial(
     device const bfloat *q, device const bfloat *k, device const bfloat *v,
     device bfloat *partial, device float2 *stats, constant VectorArgs &a,
     uint3 g [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     uint row = g.y, head = g.x * 16 + sg;
-    uint end = a.previous + row + 1;
+    uint end = Draft ? a.previous : a.previous + row + 1;
     // Multi-row prefill sees a chronological concatenation, even in a
     // local layer. Only single-token decode rotates the physical slots.
     uint n = a.sliding == 1 ? min(end, 2048u) : end;
     uint rotation = a.sliding == 1 && n == 2048 ? a.rotation + row + 1 : 0;
-    uint off = (end - n) * kv_width + g.x * 128 + lane * 4;
+    constexpr uint stride = Draft ? 1024 : kv_width;
+    uint off = (end - n) * stride + (Draft ? head / 4 : g.x) * 128 + lane * 4;
     float4 x = query(q, row, head, lane);
     Partial p;
     p.init();
     for (uint i = g.z; i < n; i += a.blocks) {
         if (a.sliding == 2 && i + 2048 < end) continue;
         uint t = rotation ? ((i - rotation) & 2047) : i;
-        uint j = off + t * kv_width;
+        uint j = off + t * stride;
         p.add(x, read_row(k+j), read_row(v+j));
     }
     uint slot = (row * 32 + head) * a.blocks + g.z;
     if (lane == 0) stats[slot] = float2(p.sum, p.peak);
     write_row(partial + slot * 128 + lane * 4, p.out);
 }
+template [[host_name("glimmer_sdpa_partial")]] kernel decltype(glimmer_vector_partial<false>) glimmer_vector_partial<false>;
+template [[host_name("glimmer_draft_partial")]] kernel decltype(glimmer_vector_partial<true>) glimmer_vector_partial<true>;
 
 // Past 8K keys MLX pairs queries from the same KV head. Two SIMD groups
 // process adjacent halves of a block, sharing loads across each query pair.
