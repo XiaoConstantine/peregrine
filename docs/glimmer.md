@@ -153,8 +153,16 @@ For the code workloads and exactness checks, use the local target and assistant
 snapshot directories. These commands assume the default Hugging Face cache.
 Run them from the checkout with Zig 0.16.0 on `PATH`. If the launcher installed
 Zig, use `export PATH="$HOME/.cache/peregrine/zig-aarch64-macos-0.16.0:$PATH"`.
-Each check prints a summary on stderr. Save the per-request JSON output to
-a fresh directory for comparison.
+Each check prints a summary on stderr. Run one at a time. The examples
+use an external macOS memory guard and a fresh directory for the logs.
+The guard samples the command and its workers every 200 ms. It stops
+that command and exits with status 125 if its physical footprint exceeds
+48 GB or estimated system memory available falls below 20 GB. Estimates
+add the smaller of inactive and file-backed pages to free pages, excluding
+double-counted speculative pages. The CSV also records raw free memory and
+RSS. Use a new CSV name each time. The guard never changes system limits.
+To check it without loading weights, run `scripts/check-guard-memory`
+after installing the benchmark.
 
 ```sh
 results="$(mktemp -d)"
@@ -163,22 +171,28 @@ hub="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}"
 target="$hub/models--netprojects--Muse-Glimmer-1.5-30B-MLX-8bit/snapshots/2c96156d3f82580d20215edfe95f17806a34d151"
 draft="$hub/models--exa-quants--Muse-Glimmer-1.5-30B-assistant-MLX-8bit/snapshots/$(cat src/model/glimmer/dflash-revision.txt)"
 ref=src/model/glimmer/testdata
+guard=zig-out/bin/guard-memory
+(
+set -e
 zig build install-bench-glimmer -Doptimize=ReleaseFast
-scripts/bench-glimmer-code "$target" "$draft" --seeds 7 42 --check > "$results/fixed.jsonl"
-scripts/bench-glimmer-code "$target" "$draft" --only go python ts sql js \
+"$guard" "$results/fixed.csv" -- scripts/bench-glimmer-code "$target" "$draft" --seeds 7 42 --check > "$results/fixed.jsonl"
+"$guard" "$results/short.csv" -- scripts/bench-glimmer-code "$target" "$draft" --only go python ts sql js \
   --code-tokens 8192 --until-end --check > "$results/short.jsonl"
-scripts/bench-glimmer-code "$target" "$draft" --only 8k 60k 108k \
+"$guard" "$results/review.csv" -- scripts/bench-glimmer-code "$target" "$draft" --only 8k 60k 108k \
   --review-effort none --review-tokens 4096 --seeds 7 --until-end --check > "$results/review.jsonl"
-scripts/check-glimmer "$target" "$ref/m5u-8bit-nax.json" "$draft" --batch 8 \
+"$guard" "$results/native.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax.json" "$draft" --batch 8 \
   --assistant-reference "$ref/m5u-8bit-assistant.json" > "$results/native.jsonl"
-scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-long.json" "$draft" > "$results/long.jsonl"
+"$guard" "$results/long.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-long.json" "$draft" > "$results/long.jsonl"
+)
 ```
 
 With `--until-end` the first prediction belongs to prefill and the last
 prediction can be an end token. `steps` counts the predictions after prefill.
 A step-limit result means the model did not finish in the requested budget.
 The completed-code median excludes these runs. To measure longer high-effort
-reviews, repeat the review command with `--review-effort high --review-tokens 20480`.
+reviews, use `--review-effort high --review-tokens 20480` with a fresh
+CSV and JSONL per length, running `--only 8k`, `--only 60k` and
+`--only 108k` in separate processes.
 This benchmark stops only at the model’s end token or the step limit. It
 does not apply the server’s separate thinking limit.
 
@@ -193,13 +207,15 @@ The references use MLX 0.32.5, MLX-LM `9e1accb` and MLX-VLM 0.8.6 on M5 Ultra.
 
 With MLX and MLX-LM installed, add `--check-native` to verify the code
 prompts. It loads the reference only after Peregrine releases the weights.
-MLX reads the generated tokens and checks every BF16 logit and each greedy
+The native replay reserves global KV for the requested length, caps the
+idle MLX buffer pool at 2 GB and clears it every 128 steps. The external
+guard stays active across both phases. MLX reads the generated tokens and checks every BF16 logit and each greedy
 choice. For sampled replies, `--check` verifies the random draws against
 one-row decoding. To use stock single-row arithmetic in both Peregrine and
 the reference, run
 
 ```sh
-scripts/bench-glimmer-code "$target" "$draft" --glimmer-decode mlx \
+"$guard" "$results/stock.csv" -- scripts/bench-glimmer-code "$target" "$draft" --glimmer-decode mlx \
   --seeds 7 42 --check --check-native > "$results/stock.jsonl"
 ```
 

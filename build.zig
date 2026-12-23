@@ -65,7 +65,12 @@ pub fn build(b: *std.Build) void {
     const gl_run_bench = b.addRunArtifact(gl_bench);
     const gl_install_bench = b.addInstallArtifact(gl_bench, .{});
     gl_install_bench.step.dependOn(&install_metallib.step);
-    b.step("install-bench-glimmer", "Install the Glimmer benchmark").dependOn(&gl_install_bench.step);
+    const guard_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    guard_mod.addCSourceFile(.{ .file = b.path("src/guard_memory.c"), .flags = &.{ "-Wall", "-Wextra" } });
+    const guard = b.addExecutable(.{ .name = "guard-memory", .root_module = guard_mod });
+    const install_glimmer = b.step("install-bench-glimmer", "Install the Glimmer benchmark and memory guard");
+    install_glimmer.dependOn(&gl_install_bench.step);
+    install_glimmer.dependOn(&b.addInstallArtifact(guard, .{}).step);
     gl_run_bench.step.dependOn(&install_metallib.step);
     if (b.args) |args| gl_run_bench.addArgs(args);
     b.step("bench-glimmer", "Benchmark uncached Glimmer prefill and greedy decode").dependOn(&gl_run_bench.step);
@@ -132,6 +137,7 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&exe.step);
     check_step.dependOn(&bench.step);
     check_step.dependOn(&gl_bench.step);
+    check_step.dependOn(&guard.step);
     check_step.dependOn(&chain_bench.step);
     check_step.dependOn(&draft_bench.step);
     check_step.dependOn(&spec_bench.step);
@@ -188,6 +194,10 @@ pub fn build(b: *std.Build) void {
     const launcher = b.addSystemCommand(&.{ "python3", "-IB" });
     launcher.addFileArg(b.path("scripts/check-launcher"));
     script_check_step.dependOn(&launcher.step);
+    const guard_test = b.addSystemCommand(&.{ "python3", "-IB" });
+    guard_test.addFileArg(b.path("scripts/check-guard-memory"));
+    guard_test.addArtifactArg(guard);
+    script_check_step.dependOn(&guard_test.step);
     for ([_][]const u8{
         "scripts/bench-glimmer-code",
         "scripts/check-glimmer",
