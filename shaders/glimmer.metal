@@ -32,8 +32,6 @@ static inline float gl_inv(thread const bfloat *a, float eps,
     if (lane == 0) sums[sg] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = precise::rsqrt(simd_sum(sums[lane]) / float(D) + eps);
-    // The same space may be used for the following reduction.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     return inv;
 }
 
@@ -66,14 +64,18 @@ kernel void glimmer_norm(
 // consumes pre, the residual and optional hidden-state taps consume x.
 kernel void glimmer_residual(
     device bfloat *x, device const bfloat *branch, device const bfloat *post,
-    device const bfloat *next, device bfloat *pre, constant uint &last,
+    device const bfloat *next, device bfloat *pre, constant uint &layout,
+    uint rows [[threadgroups_per_grid]],
     uint row [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sums[32];
+    threadgroup float sums[32], next_sums[32];
     uint k = lid * 4;
     x += row * D;
     branch += row * D;
-    pre += row * D;
+    // 0 feeds the next layer, 1 the vocabulary head, 2 the tiled MLP.
+    // Independent scratch lets each reduction use a single barrier.
+    const bool striped = layout == 2;
+    pre += row * (striped ? 16 : D);
     bfloat v[8] = {};
     for (uint i = 0; i < 8; ++i) {
         uint j = k + (i / 4) * 4096 + (i % 4);
@@ -91,10 +93,13 @@ kernel void glimmer_residual(
             x[j] = v[i];
         }
     }
-    inv = gl_inv(v, 1e-5f, sums, lid, lane, sg);
+    inv = gl_inv(v, 1e-5f, next_sums, lid, lane, sg);
     for (uint i = 0; i < 8; ++i) {
         uint j = k + (i / 4) * 4096 + (i % 4);
-        if (j < D) pre[j] = (last ? next[j] : bfloat(1) + next[j]) * bfloat(v[i] * inv);
+        if (j < D) {
+            uint out = striped ? (j & ~15u) * rows + (j % 16) : j;
+            pre[out] = (layout == 1 ? next[j] : bfloat(1) + next[j]) * bfloat(v[i] * inv);
+        }
     }
 }
 

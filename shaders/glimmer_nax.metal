@@ -8,7 +8,7 @@
 #include "swiglu_nax.h"
 
 instantiate_kernel("glimmer_qmv_nax_8", affine_qmv_nax, bfloat16_t, 64, 8, 8, 32)
-instantiate_kernel("glimmer_qmm_nax_8", affine_qmm_t_nax, bfloat16_t, 64, 8, false, true, false, 64, 64, 64, 4, 1)
+instantiate_kernel("glimmer_qmm_nax_8", affine_qmm_t_nax, bfloat16_t, 64, 8, false, true, false, 64, 64, 64, 4, 1, true)
 instantiate_kernel("glimmer_split_nax_8", affine_qmm_t_nax_splitk, bfloat16_t, 64, 8, false, true, false, 64, 64, 64, 4, 1)
 
 #include "mlx/backend/metal/kernels/steel/gemm/gemm_nax.h"
@@ -35,7 +35,7 @@ kernel void glimmer_mlp8(
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup bfloat weights[2 * 64 * 72];
     const int offset = sg >= 2 ? K * N : 0;
-    qmm_t_nax_staged_impl<bfloat, 64, 8, bfloat, 64, 64, 64, 16, NaxSwiGLU>(
+    qmm_t_nax_staged_impl<bfloat, 64, 8, bfloat, 64, 64, 64, 16, NaxSwiGLU, true, true>(
         w + offset / 4, scales + offset / 64, biases + offset / 64,
         x, out, weights, K, N, M, K, tile, sg, lane);
 }

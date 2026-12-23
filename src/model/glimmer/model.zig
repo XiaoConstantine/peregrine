@@ -288,6 +288,7 @@ pub const Model = struct {
         const mark = ws.scratchMark();
         const yes = try ws.u32buf(1);
         const no = try ws.u32buf(0);
+        const mlp_layout = if (gu == null) try ws.u32buf(2) else no;
         for (&self.target.layers, 0..) |*l, i| {
             const local = c.local(i);
             try k.linear(ws, l.qg, norm, rows, qg, path);
@@ -318,7 +319,7 @@ pub const Model = struct {
             ws.barrier();
             try k.linear(ws, l.out, attn, rows, branch, path);
             ws.barrier();
-            try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post, l.pre_ff, norm, no }, rows * 1024, 1024);
+            try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post, l.pre_ff, norm, mlp_layout }, rows * 1024, 1024);
             ws.barrier();
             try k.mlp(ws, l.mlp, norm, branch, gu, act, rows, path);
             ws.barrier();

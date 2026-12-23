@@ -83,7 +83,8 @@ template <
     int WM,
     int WN,
     typename MaskType = float,
-    typename AccumType = float>
+    typename AccumType = float,
+    bool CacheQ = false>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void attention_nax(
     const device T* Q [[buffer(0)]],
     const device T* K [[buffer(1)]],
@@ -237,6 +238,20 @@ template <
   const short lim_rows_q = params->qL_rem - tm;
   const short lim_rows_k = params->kL_rem;
 
+  // Peregrine: a Glimmer SIMD group reuses one 16x128 query for every KV tile.
+  NAXTile<T, 1, 1> query[TD];
+  if constexpr (CacheQ) {
+    STEEL_PRAGMA_UNROLL
+    for (short d = 0; d < TD; d++) {
+      const device T* src = Q + d * kU;
+      if (!align_Q && is_last_q) {
+        query[d].load_rows(src, int(params->Q_strides[2]), lim_rows_q);
+      } else {
+        query[d].load(src, int(params->Q_strides[2]));
+      }
+    }
+  }
+
   // Loop over KV seq length
   for (int kb = kb_start; kb < kb_lim; kb++) {
     const int is_last_k = (kb == (params->NK_aligned));
@@ -255,7 +270,7 @@ template <
         // lets the compiler interleave the next K-tile loads with the running
         // mma chain instead of hoisting all TD loads up front and is faster
         // for head dim 128.
-#pragma clang loop unroll_count(4)
+#pragma clang loop unroll_count(CacheQ ? TD : 4)
         for (short id = 0; id < TD; id++) {
           NAXTile<T, 1, 1> Qtile;
           NAXTile<T, 2, 1> Ktile;
@@ -263,7 +278,9 @@ template <
           const int Q_load_off = iq * kU * int(params->Q_strides[2]) + id * kU;
           const int K_load_off = ik * kU * int(params->K_strides[2]) + id * kU;
 
-          if (!align_Q && is_last_q) {
+          if constexpr (CacheQ) {
+            Qtile = query[id];
+          } else if (!align_Q && is_last_q) {
             Qtile.load_rows(
                 Q + Q_load_off,
                 int(params->Q_strides[2]),

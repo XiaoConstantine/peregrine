@@ -1035,7 +1035,8 @@ template <
     short dst_ld,
     short tgp_size,
     short group_size,
-    short bits>
+    short bits,
+    bool fetch_pair = false>
 struct QuantizedBlockLoaderStaged {
   MLX_MTL_CONST short pack_factor = get_pack_factor<bits, 8>();
   MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack<bits>();
@@ -1060,6 +1061,10 @@ struct QuantizedBlockLoaderStaged {
   uint32_t raw[n_words];
   T scale;
   T bias;
+  // Peregrine: Glimmer has two aligned affine groups per 128 columns.
+  // The next group shares a 32-bit load with this one. All other formats
+  // keep the original scalar loads.
+  vec<T, 2> next_scales, next_biases;
 
   QuantizedBlockLoaderStaged(
       const device uint8_t* src_,
@@ -1086,8 +1091,20 @@ struct QuantizedBlockLoaderStaged {
       raw[i] = p[i];
     }
     const int g = (k + bj * pack_factor) / group_size;
-    scale = scales[g];
-    bias = biases[g];
+    if constexpr (fetch_pair) {
+      static_assert(group_size == 64 && bits == 8, "Glimmer affine groups");
+      if ((g & 1) == 0) {
+        next_scales = *(const device vec<T, 2>*)(scales + g);
+        next_biases = *(const device vec<T, 2>*)(biases + g);
+      }
+      scale = next_scales.x;
+      bias = next_biases.x;
+      next_scales.x = next_scales.y;
+      next_biases.x = next_biases.y;
+    } else {
+      scale = scales[g];
+      bias = biases[g];
+    }
   }
 
   // Dequantize into registers, then write 8 values per store
@@ -1125,7 +1142,9 @@ template <
     int BK = 64,
     int BN = 64,
     int SM = 16,
-    typename Epilogue = void>
+    typename Epilogue = void,
+    bool striped_input = false,
+    bool fetch_pair = false>
 METAL_FUNC void qmm_t_nax_staged_impl(
     const device uint32_t* w,
     const device T* scales,
@@ -1161,7 +1180,8 @@ METAL_FUNC void qmm_t_nax_staged_impl(
       BK_padded,
       (BM / SM) * SIMD_SIZE,
       group_size,
-      bits>;
+      bits,
+      fetch_pair>;
   using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
 
   const int K_w = K * bytes_per_pack / pack_factor;
@@ -1188,6 +1208,10 @@ METAL_FUNC void qmm_t_nax_staged_impl(
   const int sm = SM * int(simd_gid);
   const int rows = min(SM, tile_rows - sm);
   const short2 sc = BaseNAXFrag::get_coord();
+  // Glimmer's fused MLP may consume [K/16, M, 16] directly from
+  // residual normalization. Each MMA still consumes the same 16 columns.
+  const int row_pitch = striped_input ? 16 : K;
+  const int tile_pitch = striped_input ? M : 1;
   const device T* x0[TM];
   const device T* x1[TM];
   STEEL_PRAGMA_UNROLL
@@ -1196,8 +1220,8 @@ METAL_FUNC void qmm_t_nax_staged_impl(
     const int r1 = min(sm + m * 16 + int(sc.y) + 8, tile_rows - 1);
     const int i0 = row_ids ? int(row_ids[y_row + r0]) : y_row + r0;
     const int i1 = row_ids ? int(row_ids[y_row + r1]) : y_row + r1;
-    x0[m] = x + i0 * static_cast<int64_t>(K) + sc.x;
-    x1[m] = x + i1 * static_cast<int64_t>(K) + sc.x;
+    x0[m] = x + i0 * static_cast<int64_t>(row_pitch) + sc.x;
+    x1[m] = x + i1 * static_cast<int64_t>(row_pitch) + sc.x;
   }
 
   NAXTile<float, TM, BN / 16> Dtile;
@@ -1212,8 +1236,8 @@ METAL_FUNC void qmm_t_nax_staged_impl(
     for (short s = 0; s < BK / 16; s++) {
       STEEL_PRAGMA_UNROLL
       for (short m = 0; m < TM; m++) {
-        a_cur[s][m][0] = *(const device vec<T, 4>*)(x0[m] + s * 16);
-        a_cur[s][m][1] = *(const device vec<T, 4>*)(x1[m] + s * 16);
+        a_cur[s][m][0] = *(const device vec<T, 4>*)(x0[m] + s * 16 * tile_pitch);
+        a_cur[s][m][1] = *(const device vec<T, 4>*)(x1[m] + s * 16 * tile_pitch);
       }
     }
   }
@@ -1230,8 +1254,8 @@ METAL_FUNC void qmm_t_nax_staged_impl(
       for (short s = 0; s < BK / 16; s++) {
         STEEL_PRAGMA_UNROLL
         for (short m = 0; m < TM; m++) {
-          a_next[s][m][0] = *(const device vec<T, 4>*)(x0[m] + kn + s * 16);
-          a_next[s][m][1] = *(const device vec<T, 4>*)(x1[m] + kn + s * 16);
+          a_next[s][m][0] = *(const device vec<T, 4>*)(x0[m] + (kn + s * 16) * tile_pitch);
+          a_next[s][m][1] = *(const device vec<T, 4>*)(x1[m] + (kn + s * 16) * tile_pitch);
         }
       }
       const threadgroup T* ws =
@@ -1589,7 +1613,8 @@ template <
     int BK = 32,
     int BN = 64,
     int WM = 2,
-    int WN = 2>
+    int WN = 2,
+    bool fetch_pair = false>
 [[kernel]] void affine_qmm_t_nax(
     const device uint32_t* w [[buffer(0)]],
     const device T* scales [[buffer(1)]],
@@ -1638,7 +1663,7 @@ template <
   }
   if constexpr (WN == 1) {
     static_assert(aligned_N, "Aligned output columns");
-    qmm_t_nax_staged_impl<T, group_size, bits, T, BM, BK, BN, BM / WM>(
+    qmm_t_nax_staged_impl<T, group_size, bits, T, BM, BK, BN, BM / WM, void, false, fetch_pair>(
         w, scales, biases, x, y, Ws, K, N, M, K, tid, simd_gid, simd_lid);
   } else {
     qmm_t_nax_tgp_impl<T, group_size, bits, aligned_N, T, BM, BK, BN, WM, WN>(
