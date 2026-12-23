@@ -99,7 +99,7 @@ pub const Tokenizer = struct {
     special_start: [256]bool,
     /// tokenizer.json's normalizer is NFC (Qwen3.5) rather than none (Qwen4).
     nfc: bool,
-    glimmer: bool,
+    glimmer: bool = false,
     merges: std.AutoHashMapUnmanaged([2]u32, Merge),
     eos_id: u32,
 
