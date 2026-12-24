@@ -240,6 +240,9 @@ def run(args):
                  cache_tokens=capacity, cases=cases, batches=batches)
     if args.share_prefix:
         suite["prefill_order"] = ["interleaved", "shared", "interleaved"]
+        if args.tile_q8:
+            # Force mid-layer handoffs across four independent scratch users.
+            suite["prefill_order"].append("layered")
     if args.long_forks:
         suite["prefill_order"] = ["shared"]
     if args.cache_retries:
@@ -338,6 +341,11 @@ def run(args):
                     raise SystemExit(f"Did not exercise the short tree path for {group}")
             else:
                 want = [0, 6464, 960, 2048] if mode == "shared" else [0] * len(group)
+            # Each 6,657-token prompt has three full chunks (12 yields
+            # each), a 512-row tail (3 yields) and an ordinary final token.
+            yields = 39 * len(group) if mode == "layered" else 0
+            if r.get("prefill_yields", 0) != yields:
+                raise SystemExit(f"Unexpected layer handoff count for {mode} at {group}")
             prompt = sum(len(cases[i]["prompt_ids"]) for i in group)
             if (r["prefill_mode"] != mode or r["shared_by_stream"] != want or
                     r["shared"] != sum(want) or r["reused"] != sum(want) or

@@ -130,8 +130,8 @@ template <short Rows>
 instantiate_kernel("glimmer_tile_qmv", glimmer_tile_vector, 16)
 instantiate_kernel("glimmer_tile_half", glimmer_tile_vector, 8)
 
-// Only the 52 target layers use tiles. No assistant, embedding or
-// vocabulary input ever changes format. K partitions start on 128.
+// The embedding still indexes ordinary rows. All tiled matrix reads
+// use complete 128-column K partitions, including split projections.
 template <bool fused>
 [[kernel]] void glimmer_tile_mm(
     device const uint *w, device const bfloat *scales, device const bfloat *biases,

@@ -204,7 +204,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     return ok_draft and ok_ids and ok_logits;
 }
 
-const PrefillMode = enum { separate, interleaved, shared };
+const PrefillMode = enum { separate, interleaved, shared, layered };
 const GroupPrefill = struct {
     prompt: usize = 0,
     reused: usize = 0,
@@ -212,11 +212,13 @@ const GroupPrefill = struct {
     gpu_ns: u64 = 0,
     elapsed_ns: u64 = 0,
     by_stream: [cfg.max_streams]usize = @splat(0),
+    yields: usize = 0,
 };
 
 /// Start every slot cold. Interleave the same chunk tickets as the HTTP
 /// scheduler, or give each slot its whole prefill before the next.
 fn prefillGroup(model: *gl.Model, streams: []gen.Stream, suite: Suite, indices: []const usize) !GroupPrefill {
+    if (suite.prefill_mode == .layered and !suite.tile_q8) return error.InvalidTestCase;
     var result: GroupPrefill = .{};
     var peers: [cfg.max_streams]*const gl.State = undefined;
     for (streams, indices, 0..) |*stream, index, i| {
@@ -240,7 +242,8 @@ fn prefillGroup(model: *gl.Model, streams: []gen.Stream, suite: Suite, indices: 
             const p = &states[i];
             if (suite.prefill_mode == .separate) {
                 p.* = try model.prefill(&stream.state, ids);
-            } else if (!try model.prefillWithPeers(&stream.state, ids, first, p, available)) continue;
+            } else if (!try model.prefillTurn(&stream.state, ids, first, p, available, suite.prefill_mode == .layered)) continue;
+            result.yields += p.yields;
             if (p.shared > p.reused or p.reused >= ids.len) return error.InvalidCheckpoint;
             result.by_stream[i] = p.shared;
             result.shared += p.shared;
@@ -367,6 +370,7 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
         .cache_retries = model.cache_retries,
         .shared = pre.shared,
         .shared_by_stream = pre.by_stream[0..indices.len],
+        .prefill_yields = pre.yields,
         .computed = pre.prompt - pre.reused,
         .prefill_ms = time.msFromNs(pre.elapsed_ns),
         .prefill_gpu_ms = time.msFromNs(pre.gpu_ns),

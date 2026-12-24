@@ -101,6 +101,26 @@ pub const State = struct {
     limit: usize,
     owns: std.ArrayList(B),
     epoch: usize = 0,
+    // The two BF16 matrices read by the next layer must survive a
+    // competing decode that can overwrite every shared scratch slot.
+    activations: ?struct { x: B, norm: B } = null,
+
+    pub fn activationBytes(capacity: usize) usize {
+        const rows: usize = @min(c.chunk, capacity);
+        return rows * c.dim * 2 * @sizeOf(u16);
+    }
+
+    pub fn keepActivations(self: *State) !void {
+        std.debug.assert(self.activations == null);
+        try self.owns.ensureUnusedCapacity(self.a, 2);
+        const size = activationBytes(self.capacity) / 2;
+        var x = try self.device.createPrivateBuffer(size);
+        errdefer x.destroy();
+        const norm = try self.device.createPrivateBuffer(size);
+        self.owns.appendAssumeCapacity(x);
+        self.owns.appendAssumeCapacity(norm);
+        self.activations = .{ .x = x, .norm = norm };
+    }
 
     pub fn init(a: A, dev: *m.Device, capacity: usize, budget: usize, capture: bool, long_copy: bool, cache_retries: bool, mapping_queue: ?*m.Queue) !State {
         if (capacity == 0 or capacity > c.context) return error.InvalidContext;

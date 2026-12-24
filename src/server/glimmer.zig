@@ -201,10 +201,10 @@ const Context = struct {
         var result: gl.Prefill = .{};
         var first = true;
         while (true) {
-            self.batch.beginChunk();
+            const competing = self.batch.beginPrompt();
             defer self.batch.leave();
             if (!connected(socket)) return error.Canceled;
-            if (try self.model.prefillWithPeers(&slot.stream.state, prompt, first, &result, peers[0..n])) return result;
+            if (try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing)) return result;
             first = false;
         }
     }
@@ -440,6 +440,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     metric.setPromptStats(@intCast(prompt.len), cap, @intCast(pre.reused), @intCast(prompt.len - pre.reused));
     metric.record.prefill_ms = ms(pre.elapsed_ns);
     metric.record.shared_prefix_tokens = @intCast(pre.shared);
+    metric.record.prefill_yields = @intCast(pre.yields);
     metric.record.batch_size = 1;
     metric.record.sampled = params.sampling.stochastic();
     metric.setMode(if (metric.record.sampled) .sampled else .greedy);

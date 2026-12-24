@@ -29,12 +29,20 @@ pub const Config = struct {
     long_copy: bool = false,
     cache_retries: bool = false,
     draft_dir: ?S = null,
+
+    fn canYield(self: Config) bool {
+        return self.tile_q8 and self.streams > 1 and self.capacity > 256;
+    }
 };
 
 pub const Prefill = struct {
     reused: usize = 0,
     shared: usize = 0,
     saved: usize = 0,
+    // Never advance the token cursor or publish the partial chunk.
+    // This continuation belongs to the calling request, not the slot.
+    layer: usize = 0,
+    yields: usize = 0,
     gpu_ns: u64 = 0,
     elapsed_ns: u64 = 0,
 };
@@ -60,6 +68,7 @@ pub fn memory(target: usize, draft: usize, cfg: Config) Limits {
     const retries = cfg.cache_retries and @min(cfg.cache_tokens, cfg.capacity -| 1) >= c.chunk;
     const each = states.bytes(0, cfg.cache_tokens >= c.chunk, draft != 0) +
         (if (retries) states.retryBytes(draft != 0) else 0) +
+        (if (cfg.canYield()) State.activationBytes(cfg.capacity) else 0) +
         @as(usize, if (draft != 0) c.draft_bytes else 0) +
         @as(usize, if (cfg.long_copy) (c.wide_rows - c.proposals) * (c.vocab * 2 + 8) else 0);
     return .{
@@ -163,7 +172,10 @@ pub const Model = struct {
     }
 
     pub fn state(self: *Model, cfg: Config) !State {
-        return State.init(self.a, &self.device, cfg.capacity, cfg.cache_tokens, self.draft != null, self.long_copy, self.cache_retries, if (cfg.kv_pool_tokens != null) &self.queue else null);
+        var s = try State.init(self.a, &self.device, cfg.capacity, cfg.cache_tokens, self.draft != null, self.long_copy, self.cache_retries, if (cfg.kv_pool_tokens != null) &self.queue else null);
+        errdefer s.deinit();
+        if (cfg.canYield()) try s.keepActivations();
+        return s;
     }
 
     pub fn begin(self: *Model) !W {
@@ -198,7 +210,14 @@ pub const Model = struct {
     /// The caller owns the model queue until the command finishes.
     /// Returning after a transfer gives the producer its next chunk.
     pub fn prefillWithPeers(self: *Model, s: *State, ids: []const u32, first: bool, result: *Prefill, peers: []const *const State) !bool {
+        return self.prefillTurn(s, ids, first, result, peers, false);
+    }
+
+    /// With a live decoder, yield between groups of layers without
+    /// splitting a single projection or changing its reduction shape.
+    pub fn prefillTurn(self: *Model, s: *State, ids: []const u32, first: bool, result: *Prefill, peers: []const *const State, competing: bool) !bool {
         if (first) {
+            std.debug.assert(result.layer == 0);
             if (ids.len == 0 or ids.len > s.capacity) return error.ContextExceeded;
             for (ids) |id| if (id >= c.vocab) return error.InvalidToken;
         }
@@ -209,7 +228,9 @@ pub const Model = struct {
         var submitted = false;
         errdefer if (!submitted) ws.abort();
         const share = peers.len != 0 and self.bits == .q8 and self.kernels.native;
-        if (share) {
+        // Only borrow at a completed boundary. Partway through a
+        // forward, our first layers already own the next KV rows.
+        if (share and result.layer == 0) {
             if (s.bestPeer(ids, first, peers)) |loan| {
                 try s.importPrefix(&self.kernels, &ws, ids, loan);
                 submitted = true;
@@ -238,7 +259,22 @@ pub const Model = struct {
         const rows = if (last) 1 else @min(c.chunk - from % c.chunk, ids.len - 1 - from);
         const pos = try s.prepare(&self.kernels, &ws, rows);
         const path: gpu.Path = if (last) .verify else .prefill;
-        try self.forward(&ws, s, pos, try tokens(&ws, ids[from..][0..rows]), rows, path);
+        const span = LayerSpan.next(result.layer, rows, competing and s.activations != null);
+        const piece = Piece{ .s = s, .pos = pos, .ids = try tokens(&ws, ids[from..][0..rows]), .rows = rows };
+        try self.forwardPieces(&ws, &.{piece}, path, null, span);
+        if (span.end < c.layers) {
+            submitted = true;
+            try self.wait(&ws);
+            // Preserve a compaction. Repeating it would copy the new
+            // rows of the earlier layers over the old window on resume.
+            s.pos = pos;
+            result.layer = span.end;
+            result.yields += 1;
+            result.gpu_ns += self.gpu_ns - gpu_start;
+            result.elapsed_ns += clock.monotonicNowNs() - start;
+            return false;
+        }
+        result.layer = 0;
         const after = pos.advanced(rows, path);
         const offer = share and after.length % c.chunk == 0 and after.length <= s.savePoint(ids.len);
         const retain = last and s.retry != null and ids.len > 1 and ids.len <= s.limit;
@@ -309,6 +345,20 @@ pub const Model = struct {
         }, rows * c.dim);
     }
 
+    const LayerSpan = struct {
+        start: usize = 0,
+        end: usize = c.layers,
+
+        fn next(layer: usize, rows: usize, competing: bool) LayerSpan {
+            std.debug.assert(layer < c.layers and layer % 4 == 0 and rows != 0);
+            if (!competing or rows < 256) return .{ .start = layer };
+            // Four layers include one global attention pass. Aim for
+            // about 8,192 token-layers, with fewer fences on short tails.
+            const count = 4 * (c.chunk / rows);
+            return .{ .start = layer, .end = @min(layer + count, c.layers) };
+        }
+    };
+
     pub const Piece = struct { s: *State, pos: Position, ids: B, rows: usize, depth: ?B = null };
     const Segment = struct {
         piece: Piece,
@@ -324,7 +374,7 @@ pub const Model = struct {
     /// workspace so no CPU-written constant can be recycled mid-round.
     pub fn verifyBatch(self: *Model, ws: *W, pieces: []const Piece) !void {
         var head: ?m.PendingCommandBuffer = null;
-        self.forwardPieces(ws, pieces, .verify, &head) catch |err| {
+        self.forwardPieces(ws, pieces, .verify, &head, .{}) catch |err| {
             ws.abort();
             if (head) |*p| p.wait() catch {};
             return err;
@@ -335,13 +385,13 @@ pub const Model = struct {
     }
 
     pub fn forward(self: *Model, ws: *W, s: *State, pos: Position, ids: B, rows: usize, path: gpu.Path) !void {
-        return self.forwardPieces(ws, &.{.{ .s = s, .pos = pos, .ids = ids, .rows = rows }}, path, null);
+        return self.forwardPieces(ws, &.{.{ .s = s, .pos = pos, .ids = ids, .rows = rows }}, path, null, .{});
     }
 
     /// Projection weights dominate decode. Stream the weights once for
     /// several independent sequences without ever mixing their KV or
     /// making the reduction of a row depend on its neighbors.
-    fn forwardPieces(self: *Model, ws: *W, pieces: []const Piece, path: gpu.Path, head: ?*?m.PendingCommandBuffer) !void {
+    fn forwardPieces(self: *Model, ws: *W, pieces: []const Piece, path: gpu.Path, head: ?*?m.PendingCommandBuffer, span: LayerSpan) !void {
         std.debug.assert(pieces.len >= 1 and pieces.len <= c.max_streams);
         std.debug.assert(pieces.len == 1 or path == .verify);
         const k = &self.kernels;
@@ -363,8 +413,14 @@ pub const Model = struct {
         const wide = path == .verify and rows > c.proposals;
         if (wide and (k.wide == null or rows > c.wide_rows or (streams.len == 1 and !self.long_copy))) return error.InvalidBlock;
         const pitch = if (wide) c.wide_rows else rows;
-        const x = try ws.scratch(rows * c.dim * 2);
-        const norm = try ws.scratch(pitch * c.dim * 2);
+        const partial = span.start != 0 or span.end != c.layers;
+        std.debug.assert(!partial or (path == .prefill and streams.len == 1 and head == null));
+        // Use the same scratch slot order for every prefill. Switching
+        // order when a decoder joins can grow two full MLP temporaries.
+        const saved = if (path == .prefill) pieces[0].s.activations else null;
+        if (partial and saved == null) return error.InvalidBlock;
+        const x = if (saved) |b| b.x else try ws.scratch(rows * c.dim * 2);
+        const norm = if (saved) |b| b.norm else try ws.scratch(pitch * c.dim * 2);
         const branch = try ws.scratch(rows * c.dim * 2);
         const qg = try ws.scratch(rows * 2 * c.q * 2);
         const kv = try ws.scratch(rows * 2 * c.kv * 2);
@@ -374,12 +430,14 @@ pub const Model = struct {
         const act = try ws.scratch(pitch * c.mlp * 2);
         const partials = try ws.scratch(@max(16, c.q * blocks * 2));
         const stats = try ws.scratch(@max(16, c.nq * blocks * 8));
-        for (streams) |seg| try self.embedAt(ws, seg.piece.ids, x, seg.start, seg.piece.rows);
-        ws.barrier();
-        try k.norm(ws, x, self.target.norm, x, 0, rows);
-        ws.barrier();
-        try k.norm(ws, x, self.target.layers[0].pre, norm, if (wide) 3 else 1, rows);
-        ws.barrier();
+        if (span.start == 0) {
+            for (streams) |seg| try self.embedAt(ws, seg.piece.ids, x, seg.start, seg.piece.rows);
+            ws.barrier();
+            try k.norm(ws, x, self.target.norm, x, 0, rows);
+            ws.barrier();
+            try k.norm(ws, x, self.target.layers[0].pre, norm, if (wide) 3 else 1, rows);
+            ws.barrier();
+        }
         const mark = ws.scratchMark();
         const yes = try ws.u32buf(1);
         const no = try ws.u32buf(0);
@@ -398,7 +456,7 @@ pub const Model = struct {
         const next_layout = if (wide) mapped else no;
         const logit_layout = if (wide) try ws.u32buf(4) else yes;
         const mlp_layout = if (gu == null) try ws.u32buf(2) else next_layout;
-        for (&self.target.layers, 0..) |*l, i| {
+        for (self.target.layers[span.start..span.end], span.start..) |*l, i| {
             if (i == 4) if (head) |first| {
                 const tail = try self.queue.beginConcurrentCommandBuffer();
                 first.* = ws.cmd.commit();
@@ -548,6 +606,43 @@ test "Glimmer physical pool counts all private state and enough whole stripes fo
             }
         }
     }
+}
+
+test "layer yields never split the 52-layer prefill early or repeat a layer" {
+    const expect = std.testing.expect;
+    for (1..c.chunk + 1) |rows| {
+        var layer: usize = 0;
+        var yields: usize = 0;
+        while (layer < c.layers) {
+            const step = Model.LayerSpan.next(layer, rows, true);
+            try expect(step.start == layer and step.end > layer);
+            try expect(step.end <= c.layers and step.end % 4 == 0);
+            // A departing decoder removes every remaining pause.
+            const rest = Model.LayerSpan.next(layer, rows, false);
+            try expect(rest.start == layer and rest.end == c.layers);
+            if (step.end != c.layers) yields += 1;
+            layer = step.end;
+        }
+        if (rows < 256) try expect(yields == 0);
+        if (rows == 512) try expect(yields == 3);
+        if (rows == c.chunk) try expect(yields == 12);
+    }
+}
+
+test "only multi-stream tiled prefill reserves two private BF16 activation matrices" {
+    for ([_]usize{ 128, 256, 257, 513, 2048, 278528 }) |capacity| {
+        for (1..c.max_streams + 1) |streams| {
+            var cfg = Config{ .capacity = capacity, .cache_tokens = 0, .streams = streams };
+            const baseline = memory(123, 456, cfg).total();
+            cfg.tile_q8 = true;
+            const required = memory(123, 456, cfg);
+            const extra = if (streams == 1 or capacity <= 256) 0 else streams * @min(capacity, 2048) * 6656 * 4;
+            try std.testing.expectEqual(baseline + extra, required.total());
+            try std.testing.expect(!required.fits(required.total() - 1));
+            try std.testing.expect(required.fits(required.total()));
+        }
+    }
+    try std.testing.expectEqual(52 << 20, State.activationBytes(c.context));
 }
 
 test "Glimmer linear copy adds only readback and ID storage per slot" {

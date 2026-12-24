@@ -155,6 +155,7 @@ pub const RequestMetricsRecord = struct {
     verify_rounds: u32 = 0,
     combined_draft_rounds: u32 = 0,
     long_copy_rounds: u32 = 0,
+    prefill_yields: u32 = 0,
     draft_probes: u32 = 0,
     draft_paused_tokens: u32 = 0,
     draft_retired_tokens: u32 = 0,
@@ -715,6 +716,8 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
             reply.reasoning_tokens, std.json.fmt(reply.closed_thinking_reason, .{}), @tagName(reply.stop_reason),
         });
     }
+    if (r.prefill_yields > 0)
+        try out.print(gpa, "\"prefill_yields\":{d},", .{r.prefill_yields});
     if (r.long_copy_rounds > 0)
         try out.print(gpa, "\"long_copy_rounds\":{d},", .{r.long_copy_rounds});
     if (r.shared_prefix_tokens > 0)
@@ -987,6 +990,7 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
         req.setMode(.dflash);
         req.record.sampled = true;
         req.record.long_copy_rounds = 2;
+        req.record.prefill_yields = 12;
         req.record.tool_loop_turns = 7;
         req.record.tool_loop_collapsed_turns = 5;
         req.record.tool_loop_collapsed_tokens = 45;
@@ -1001,6 +1005,7 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
     // Spot-check key fields are present.
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"object\":\"metrics.history\"") != null);
     try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"long_copy_rounds\":2"));
+    try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"prefill_yields\":12"));
     try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"shared_prefix_tokens\":"));
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"shared_prefix_tokens\":64,\"reuse_tokens\":80,\"computed_tokens\":20") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"request_id\":1") != null);

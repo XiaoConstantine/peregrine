@@ -192,9 +192,16 @@ fn enter(self: *Self) void {
 }
 
 pub fn beginChunk(self: *Self) void {
+    _ = self.beginPrompt();
+}
+
+/// Recheck after obtaining the ticket. A decoder can finish or start
+/// while this prompt waits. Admission and standby also take tickets.
+pub fn beginPrompt(self: *Self) bool {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     self.enter();
+    return self.decoders != 0;
 }
 
 pub fn tryStandby(self: *Self) bool {
@@ -282,6 +289,27 @@ test "Glimmer scheduling finds the longest idle checkpoint, then the least recen
     q.release(next);
     q.release(fresh);
     try std.testing.expectEqual(0, q.activeStreams());
+}
+
+test "prefill only yields for peers that have entered decoding" {
+    var slots: [2]Slot = @splat(.{ .stream = undefined });
+    for (&slots) |*s| {
+        s.stream.state.retry = null;
+        s.stream.state.checkpoint = 0;
+    }
+    var q = Self{ .io = std.testing.io, .slots = &slots };
+    const prompt = q.acquire(&.{1});
+    defer q.release(prompt);
+    const peer = q.acquire(&.{2});
+    try std.testing.expect(!q.beginPrompt());
+    q.leave();
+    _ = q.beginDecode(peer);
+    try std.testing.expect(q.beginPrompt());
+    q.leave();
+    q.release(peer);
+    try std.testing.expect(!q.beginPrompt());
+    q.leave();
+    try std.testing.expectEqual(q.issued, q.serving);
 }
 
 test "Glimmer join wakes every peer on failure and can immediately submit another batch" {
