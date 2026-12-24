@@ -179,7 +179,7 @@ test "tiled Glimmer Q8 projects each BF16 row exactly like ordinary weights" {
     const tiled = Linear{ .weight = data, .scales = data, .biases = data, .k = k, .n = n, .bits = .q8, .tiled = true };
     var pool: m.ScratchPool = .{};
     defer pool.deinit();
-    for ([_]gpu.Path{ .prefill, .verify }) |path| {
+    for ([_]gpu.Path{ .prefill, .verify, .draft }) |path| {
         for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 63, 129, 273, height }) |count| {
             if (path == .verify and count > 16) continue;
             @memset(a1.slice(u16), 0x7abc);
@@ -189,8 +189,9 @@ test "tiled Glimmer Q8 projects each BF16 row exactly like ordinary weights" {
                 errdefer ws.abort();
                 var lhs = normal;
                 var rhs = tiled;
-                // Two stacked 256-wide projections take the vector path
-                // through eleven rows, including a truncated second group.
+                // At this width two stacked 256-wide target projections
+                // use the vector path through eleven rows. An assistant
+                // output of the same size switches to MMA at six.
                 if (count <= 11) {
                     lhs.n = 512;
                     rhs.n = 512;
@@ -227,11 +228,12 @@ test "tiled Glimmer Q8 projects each BF16 row exactly like ordinary weights" {
                 @memcpy(answer[start * width ..][0 .. length * width], a1.slice(u16)[0 .. length * width]);
             }
             // The assistant does not interleave its activation rows.
-            // Exercise its pipeline directly at this reduced test width.
-            {
+            // Exercise both layouts directly at this reduced test width.
+            for ([_]Linear{ lhs, rhs }) |l| {
                 @memset(a2.slice(u16), 0x7abc);
                 var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-                try gpu.dispatch(&ws, kernels.wide.?.draft, &.{ w, s, b, x, a2, try gpu.val(&ws, k), try gpu.val(&ws, width), try gpu.val(&ws, count) }, &.{}, .{ width / 32, 1, 1 }, .{ 32, 8, 1 });
+                const pipeline = if (l.tiled) kernels.wide.?.draft_tiled else kernels.wide.?.draft;
+                try gpu.dispatch(&ws, pipeline, &.{ l.weight, l.scales, l.biases, x, a2, try gpu.val(&ws, k), try gpu.val(&ws, width), try gpu.val(&ws, count) }, &.{}, .{ width / 32, 1, 1 }, .{ 32, 8, 1 });
                 try ws.commitAndWait();
                 try std.testing.expectEqualSlices(u16, answer[0 .. count * width], a2.slice(u16)[0 .. count * width]);
                 try std.testing.expect(std.mem.allEqual(u16, a2.slice(u16)[count * width ..], 0x7abc));

@@ -151,24 +151,29 @@ template <int rows>
     } else {
         const uint row = first + lane / 8;
         const uint begin = tid.x * rows;
-        const uint offset = stripe + (row % 8) * 16;
+        // A lane keeps the same half of a group pair for every 512
+        // columns. Resolve row addresses once, outside the inner dots.
+        const uint offset = stripe + (row % 8) * 16 + (lane % 2) * 8;
+        const uint meta = 1024 + (row % 32) * 2 + lane % 2;
+        const device bfloat *xv[rows];
+        for (uint r = 0; r < rows; ++r) xv[r] = x + min(begin + r, uint(M) - 1) * K;
         float result[rows] = {};
         for (uint g = lane % 8; g < uint(K) / 64; g += 8) {
             const device uint *tile = weights + (g / 2) * 1088;
-            const uint pair = tile[1024 + (row % 32) * 2 + g % 2];
+            const uint pair = tile[meta];
             const float s = float(as_type<bfloat>(ushort(pair)));
             const float b = float(as_type<bfloat>(ushort(pair >> 16)));
-            #pragma unroll
+            #pragma clang loop unroll_count(4)
             for (uint sc = 0; sc < 8; ++sc) {
                 const uint k = g * 64 + sc * 8;
-                const uint word = offset + (sc / 2 % 2) * 128 + (k / 32 % 4) * 4 + (sc & 1) * 2;
+                const uint word = offset + (sc / 2 % 2) * 128 + (sc / 4) * 4 + (sc & 1) * 2;
                 float v[8];
                 dequantize<float, 8, 8>((const device uchar*)(tile + word), s, b, v);
                 #pragma unroll
                 for (uint r = 0; r < rows; ++r) {
                     float sum = 0;
                     #pragma unroll
-                    for (uint j = 0; j < 8; ++j) sum += float(x[min(begin + r, uint(M) - 1) * K + k + j]) * v[j];
+                    for (uint j = 0; j < 8; ++j) sum += float(xv[r][k + j]) * v[j];
                     result[r] += sum;
                 }
             }

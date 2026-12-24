@@ -68,7 +68,7 @@ Spare storage keeps as much of the preceding sliding window as fits beside the c
 
 ### Experimental 8-bit layout
 
-Use `--glimmer-tiled` to try a different in-memory arrangement of the 8-bit target on M5. Peregrine repacks the existing integers, scales and biases during upload. Up to eight reads share a staging buffer of at most 512 rows (10.36 MiB). The checkpoint on disk stays untouched. This requires native NAX decode. With DFlash2 it also pairs queries on long global attention layers. The default layout is unchanged.
+Use `--glimmer-tiled` to try a different in-memory arrangement of the 8-bit target, shared vocabulary head and large DFlash2 output and feed-forward matrices on M5. Peregrine repacks the existing integers, scales and biases during upload. Up to eight reads share a staging buffer of at most 512 rows (10.36 MiB). The checkpoint on disk stays untouched. This requires native NAX decode. With DFlash2 it also pairs queries on long global attention layers. The default layout is unchanged.
 
 When the last 16 output tokens match a span of the input, a tiled server with DFlash2 can check up to 32 rows of the prompt continuation at once. Each accepted token still comes from the target, with the same sequence of sampler draws. This costs another 6.17 MiB per slot for logits and IDs. `long_copy_rounds` in `/v1/metrics/history` counts passes wider than 16 rows for a single copy and is omitted at zero.
 

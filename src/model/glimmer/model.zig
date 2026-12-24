@@ -140,7 +140,7 @@ pub const Model = struct {
             if (bits != .q8 or self.kernels.decode != .nax) return error.RequiresGlimmer8BitNax;
             try self.kernels.enableTiles(&self.device, self.lib);
         }
-        self.weights = .{ .a = a, .device = &self.device, .tile_target = cfg.tile_q8 };
+        self.weights = .{ .a = a, .device = &self.device, .tile_q8 = cfg.tile_q8 };
         errdefer self.weights.deinit();
         try self.weights.load(repo, bits, &self.target);
         self.draft = null;

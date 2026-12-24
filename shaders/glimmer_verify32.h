@@ -114,6 +114,7 @@ template <bool tiled, short planes, bool row_major = false>
 }
 
 instantiate_kernel("glimmer_draft32", glimmer_verify32, false, 2, true)
+instantiate_kernel("glimmer_draft32_tiled", glimmer_verify32, true, 2, true)
 instantiate_kernel("glimmer_verify32_linear", glimmer_verify32, false, 2)
 instantiate_kernel("glimmer_verify32_tiled", glimmer_verify32, true, 2)
 instantiate_kernel("glimmer_verify32_kv_linear", glimmer_verify32, false, 1)

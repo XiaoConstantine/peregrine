@@ -163,7 +163,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .name = case.name,
         .decode = @tagName(model.kernels.decode),
         .bits = @intFromEnum(model.bits),
-        .tile_q8 = model.weights.tile_target,
+        .tile_q8 = model.weights.tile_q8,
         .global_tree = model.kernels.global_tree != null,
         .prompt = case.prompt_ids.len,
         .steps = ids.len,

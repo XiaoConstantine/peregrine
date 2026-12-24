@@ -74,7 +74,7 @@ pub const Store = struct {
     a: A,
     device: *metal.Device,
     owned: std.ArrayList(Buffer) = .empty,
-    tile_target: bool = false,
+    tile_q8: bool = false,
 
     pub fn deinit(self: *Store) void {
         for (self.owned.items) |*b| b.destroy();
@@ -202,10 +202,11 @@ fn Loader(comptime upload: bool) type {
             if (target) {
                 self.prefix = "language_model.";
                 out.embed = try self.lin("model.embed_tokens", c.dim, c.vocab);
+                // The embedding indexes raw rows. Both readers of the
+                // shared vocabulary head use layout-aware projections.
+                if (upload) self.tiled = self.store.tile_q8;
                 out.head = try self.lin("lm_head", c.dim, c.vocab);
                 out.norm = try self.bf("model.norm.weight", &.{c.dim});
-                // The embedding and shared head keep their original format.
-                if (upload) self.tiled = self.store.tile_target;
             } else {
                 if (self.bits != .q8) return error.UnsupportedQuantization;
                 out.fc = try self.lin("fc", c.dim * c.taps.len, c.dim);
@@ -220,8 +221,12 @@ fn Loader(comptime upload: bool) type {
                 self.prefix = try std.fmt.bufPrint(&prefix, (if (target) "language_model.model." else "") ++ "layers.{d}.", .{i});
                 l.pre = try self.bf("input_layernorm.weight", &.{c.dim});
                 l.post = try self.bf("post_attention_layernorm.weight", &.{c.dim});
+                // Only the large output and feed-forward projections of
+                // each assistant layer pay for tiling across draft widths.
+                if (upload and !target) self.tiled = self.store.tile_q8;
                 l.out = try self.lin("self_attn.o_proj", c.q, c.dim);
                 l.mlp = try self.mlp();
+                if (!target) self.tiled = false;
                 if (target) {
                     l.pre_ff = try self.bf("pre_feedforward_layernorm.weight", &.{c.dim});
                     l.post_ff = try self.bf("post_feedforward_layernorm.weight", &.{c.dim});
