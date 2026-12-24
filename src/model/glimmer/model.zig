@@ -627,7 +627,9 @@ test "Glimmer pooled serving reserves all eight private decode and prefill worki
     const pooled = memory(target, draft, cfg);
     // 26 planes of 512 bytes per token. Only those planes can be pooled.
     // All eight slots retain private taps, logits and yield buffers.
-    try std.testing.expectEqual(46_269_185_024, pooled.total());
+    // A wide depth buffer adds 16 more u32 entries to each stream.
+    const extra_depths = 8 * 16 * @sizeOf(u32);
+    try std.testing.expectEqual(46_269_185_024 + extra_depths, pooled.total());
     try std.testing.expect(!pooled.fits(pooled.total() - 1));
     cfg.kv_pool_tokens = null;
     const dense = memory(target, draft, cfg);
