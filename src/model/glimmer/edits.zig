@@ -1,4 +1,4 @@
-//! Forecast a repeated edit from three completed records. Only proposed IDs
+//! Forecast a repeated edit from completed records. Only proposed IDs
 //! leave this module. The target verifies the entire span in the ordinary
 //! copy path, including punctuation and any inferred sequence numbers.
 const std = @import("std");
@@ -8,9 +8,10 @@ pub const Numbers = struct {
     // Use only canonical, single-token decimal numbers in this vocabulary.
     // IDs need not be consecutive. Missing numbers end a proposal.
     ids: [1000]u32 = @splat(std.math.maxInt(u32)),
+    newline: ?u32 = null,
 
     pub fn init(vocab: anytype) Numbers {
-        var result: Numbers = .{};
+        var result: Numbers = .{ .newline = vocab.get("\n") };
         var buf: [3]u8 = undefined;
         for (&result.ids, 0..) |*id, n| {
             const text = std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable;
@@ -61,6 +62,125 @@ const Rule = struct {
             id.* = column.predict(i / rule.width, prompt, rule.stride, numbers) orelse return i - skip;
         }
         return out.len;
+    }
+};
+
+// When lengths vary, a pair of complete lines can still establish the
+// same short insertion on two different verbatim source lines. Only a
+// single decimal counter may vary. The partial third line must agree.
+const LineEdit = struct {
+    const limit = 96;
+    const max_extra = 8;
+    const max_line = limit + max_extra;
+
+    source: usize,
+    prefix: bool,
+    extra: [max_extra]u32 = undefined,
+    len: usize,
+    counter: ?usize = null,
+    step: i32 = 0,
+    value: i32 = 0,
+    offset: usize = 0,
+
+    // The line cursor points just past the last forecast ID. Keep a
+    // partial line across verifier blocks, even in long repeated runs.
+    fn fill(self: *LineEdit, prompt: []const u32, numbers: *const Numbers, out: []u32) usize {
+        const newline = numbers.newline orelse return 0;
+        var done: usize = 0;
+        while (done < out.len and self.source < prompt.len) {
+            const rest = prompt[self.source..];
+            const n = std.mem.findScalar(u32, rest[0..@min(limit + 1, rest.len)], newline) orelse break;
+            if (n < 8) break;
+            if (self.counter) |col| {
+                if (self.value < 0 or self.value >= numbers.ids.len) break;
+                self.extra[col] = numbers.ids[@intCast(self.value)];
+                if (self.extra[col] == std.math.maxInt(u32)) break;
+            }
+            const line = rest[0..n];
+            const extra = self.extra[0..self.len];
+            const first = if (self.prefix) extra else line;
+            const last = if (self.prefix) line else extra;
+            const length = first.len + last.len + 1;
+            if (self.offset >= length) break;
+            const take = @min(length - self.offset, out.len - done);
+            for (out[done..][0..take], self.offset..) |*id, i| {
+                id.* = if (i < first.len) first[i] else if (i + 1 < length) last[i - first.len] else newline;
+            }
+            self.offset += take;
+            done += take;
+            if (self.offset == length) {
+                self.source += line.len + 1;
+                self.value += self.step;
+                self.offset = 0;
+            }
+        }
+        return done;
+    }
+
+    fn expand(self: *LineEdit, prompt: []const u32, tail: []const u32, before: []const u32, after: []const u32, numbers: *const Numbers, out: []u32) ?[]const u32 {
+        @memcpy(self.extra[0..after.len], after);
+        for (before, after, 0..) |x, y, col| {
+            if (x == y) continue;
+            if (self.counter != null) return null;
+            const first = numbers.value(x) orelse return null;
+            const second = numbers.value(y) orelse return null;
+            self.step = second - first;
+            if (@abs(self.step) != 1) return null;
+            self.counter = col;
+            self.value = second + self.step;
+        }
+        var check: [max_line]u32 = undefined;
+        if (self.fill(prompt, numbers, check[0..tail.len]) != tail.len or !std.mem.eql(u32, check[0..tail.len], tail)) return null;
+        const len = self.fill(prompt, numbers, out);
+        return if (len >= 8) out[0..len] else null;
+    }
+
+    fn match(self: *LineEdit, prompt: []const u32, emitted: []const u32, numbers: *const Numbers, out: []u32) ?[]const u32 {
+        const newline = numbers.newline orelse return null;
+        if (emitted.len < 20 or out.len < 8) return null;
+        const begin = emitted.len -| (3 * (max_line + 1));
+        const recent = emitted[begin..];
+        const end = std.mem.findScalarLast(u32, recent, newline) orelse return null;
+        const mid = std.mem.findScalarLast(u32, recent[0..end], newline) orelse return null;
+        const start = if (std.mem.findScalarLast(u32, recent[0..mid], newline)) |i| i + 1 else if (begin == 0) 0 else return null;
+        const a = recent[start..mid];
+        const b = recent[mid + 1 .. end];
+        const tail = recent[end + 1 ..];
+        if (@min(a.len, b.len) < 9 or @max(a.len, b.len, tail.len) > max_line) return null;
+
+        for ([_]bool{ false, true }) |prefix| {
+            // The unchanged end of the second line anchors a bounded search.
+            const off = if (prefix) b.len - 8 else 0;
+            const key = b[off..][0..8];
+            const pivot = std.mem.findScalar(u32, key, std.mem.max(u32, key)).?;
+            var pos: usize = 0;
+            for (0..32) |_| {
+                const hit = std.mem.findScalarPos(u32, prompt, pos, key[pivot]) orelse break;
+                pos = hit + 1;
+                if (hit < pivot or prompt.len - (hit - pivot) < key.len or !std.mem.eql(u32, prompt[hit - pivot ..][0..8], key)) continue;
+                const top = @min(max_extra, @min(a.len, b.len) - 8);
+                for (1..top + 1) |k| {
+                    const len_a = a.len - k;
+                    const len_b = b.len - k;
+                    if (@max(len_a, len_b) > limit) continue;
+                    const offset = if (prefix) len_b - 8 else 0;
+                    if (hit < pivot + offset + len_a + 1) continue;
+                    const second = hit - pivot - offset;
+                    const first = second - len_a - 1;
+                    const next = second + len_b + 1;
+                    if (next >= prompt.len or prompt[second - 1] != newline or prompt[next - 1] != newline) continue;
+                    const x = if (prefix) a[k..] else a[0..len_a];
+                    const y = if (prefix) b[k..] else b[0..len_b];
+                    if (std.mem.eql(u32, x, y) or !std.mem.eql(u32, prompt[first..][0..len_a], x) or
+                        !std.mem.eql(u32, prompt[second..][0..len_b], y)) continue;
+                    const extra_a = if (prefix) a[0..k] else a[len_a..];
+                    const extra_b = if (prefix) b[0..k] else b[len_b..];
+                    self.* = .{ .source = next, .prefix = prefix, .len = k };
+                    if (self.expand(prompt, tail, extra_a, extra_b, numbers, out)) |span| return span;
+                }
+            }
+        }
+        return null;
     }
 };
 
@@ -137,14 +257,19 @@ const Pattern = struct {
     }
 };
 
+const Forecast = union(enum) { columns: Rule, lines: LineEdit };
+
 /// Search only the emitted suffix. Bound source scans even on repetitive
 /// input, and fall back to the assistant on weak or ambiguous evidence.
 pub fn predict(prompt: []const u32, emitted: []const u32, numbers: *const Numbers, out: []u32) ?[]const u32 {
-    var rule: Rule = .{};
+    var rule: Forecast = undefined;
     return detect(prompt, emitted, numbers, out, &rule);
 }
 
-fn detect(prompt: []const u32, emitted: []const u32, numbers: *const Numbers, out: []u32, rule: *Rule) ?[]const u32 {
+fn detect(prompt: []const u32, emitted: []const u32, numbers: *const Numbers, out: []u32, rule: *Forecast) ?[]const u32 {
+    rule.* = .{ .lines = undefined };
+    if (rule.lines.match(prompt, emitted, numbers, out)) |span| return span;
+    rule.* = .{ .columns = .{} };
     if (emitted.len < 24 or prompt.len < 3 * run) return null;
     var searches: usize = 0;
     for (8..@min(max_period, emitted.len / 3) + 1) |width| {
@@ -157,7 +282,7 @@ fn detect(prompt: []const u32, emitted: []const u32, numbers: *const Numbers, ou
             if ((a == b) != (b == c)) break;
             fixed += @intFromBool(a == b);
         } else if (fixed >= 3 and fixed < width) {
-            if (rows.match(prompt, numbers, out, &searches, rule)) |span| return span;
+            if (rows.match(prompt, numbers, out, &searches, &rule.columns)) |span| return span;
             if (searches >= 12) return null;
         }
     }
@@ -173,7 +298,7 @@ pub const Cursor = struct {
     start: usize = 0,
     len: usize = 0,
     skip: usize = 0,
-    rule: Rule = .{},
+    rule: Forecast = undefined,
 
     pub fn continuation(self: *Cursor, prompt: []const u32, emitted: []const u32, numbers: *const Numbers) ?[]const u32 {
         if (self.len >= 8 and emitted.len >= self.start) {
@@ -183,10 +308,16 @@ pub const Cursor = struct {
                 // span. Allow for up to three ordinary tokens after a
                 // verifier block when an attention split clips the next
                 // step below editStep's minimum width.
-                if (self.len == self.forecast.len and self.len - n < block_rows + 3 and self.rule.width != 0) {
+                if (self.len == self.forecast.len and self.len - n < block_rows + 3) {
                     self.start = emitted.len;
                     self.skip += n;
-                    self.len = self.rule.fill(prompt, numbers, self.skip, &self.forecast);
+                    const keep = self.len - n;
+                    std.mem.copyForwards(u32, self.forecast[0..keep], self.forecast[n..self.len]);
+                    const more = self.forecast[keep..];
+                    self.len = keep + switch (self.rule) {
+                        .columns => |*cols| cols.fill(prompt, numbers, self.skip + keep, more),
+                        .lines => |*lines| lines.fill(prompt, numbers, more),
+                    };
                     if (self.len >= 8) return self.forecast[0..self.len];
                 } else if (self.len - n >= 8) return self.forecast[n..self.len];
             }
@@ -279,4 +410,69 @@ test "Glimmer edits roll verified columns across long runs and recheck the bonus
     answer[93] = 991;
     try std.testing.expectEqual(null, cur.continuation(&source, answer[0..94], &nums));
     try std.testing.expectEqual(0, cur.len);
+}
+
+test "Glimmer edits carry variable-length lines and an optional descending counter" {
+    const nl = 1;
+    var nums: Numbers = .{ .newline = nl };
+    for (nums.ids[0..41], 0..) |*id, i| id.* = @intCast(9700 - 13 * i);
+    for ([_]bool{ false, true }) |prefix| {
+        var source: [2000]u32 = undefined;
+        var output: [2000]u32 = undefined;
+        var p: usize = 0;
+        var n: usize = 0;
+        var first_pair: usize = 0;
+        for (0..36) |row| {
+            const len = 8 + (7 * row) % 34;
+            const line = source[p..][0..len];
+            for (line, p..) |*id, i| id.* = @intCast(100 + i);
+            const extra = [_]u32{ 51, nums.ids[40 - row] };
+            const head: []const u32 = if (prefix) &extra else line;
+            const tail: []const u32 = if (prefix) line else &extra;
+            @memcpy(output[n..][0..head.len], head);
+            n += head.len;
+            @memcpy(output[n..][0..tail.len], tail);
+            n += tail.len;
+            output[n] = nl;
+            n += 1;
+            p += len;
+            source[p] = nl;
+            p += 1;
+            if (row == 1) first_pair = n;
+        }
+        var cursor: Cursor = .{};
+        try std.testing.expectEqual(null, cursor.continuation(source[0..p], output[0 .. first_pair - 1], &nums));
+        // Begin partway through line three. More than 32 different
+        // positions must survive even if a fresh search would give up.
+        var at = first_pair + 4;
+        while (at + 8 <= n) {
+            const offer = cursor.continuation(source[0..p], output[0..at], &nums) orelse return error.LostLineEdit;
+            try std.testing.expectEqualSlices(u32, output[at..][0..offer.len], offer);
+            at += @min(offer.len, 29 + (at % 7));
+        }
+        try std.testing.expect(cursor.skip > 768);
+        // A changed token inside a partially emitted line invalidates the
+        // inferred operation, including on a fresh lookup.
+        cursor = .{};
+        _ = cursor.continuation(source[0..p], output[0..first_pair], &nums).?;
+        output[first_pair + 2] = 0;
+        try std.testing.expectEqual(null, cursor.continuation(source[0..p], output[0 .. first_pair + 4], &nums));
+    }
+}
+
+test "Glimmer edits require two distinct complete source lines and a bounded affix" {
+    const x = [_]u32{ 100, 101, 102, 103, 104, 105, 106, 107 };
+    const y = [_]u32{ 80, 81, 82, 83, 84, 85, 86, 87, 88 };
+    const nl = [_]u32{5};
+    const prompt = x ++ nl ++ y ++ nl ++ x ++ nl;
+    var nums: Numbers = .{ .newline = nl[0] };
+    nums.ids[1..4].* = .{ 20, 25, 21 };
+    var out: [31]u32 = undefined;
+    const with_tag = x ++ .{11} ++ nl ++ y ++ .{11} ++ nl;
+    try std.testing.expectEqualSlices(u32, &(x ++ .{11} ++ nl), predict(&prompt, &with_tag, &nums, &out).?);
+    try std.testing.expectEqual(null, predict(&prompt, &with_tag, &.{}, &out));
+    try std.testing.expectEqual(null, predict(&(x ++ nl ++ x ++ nl ++ y ++ nl), &((x ++ .{11} ++ nl) ** 2), &nums, &out));
+    try std.testing.expectEqual(null, predict(&prompt, &(x ++ .{20} ++ nl ++ y ++ .{21} ++ nl), &nums, &out));
+    try std.testing.expectEqual(null, predict(&prompt, &(x ++ .{25} ++ nl ++ y ++ .{21} ++ nl), &nums, &out));
+    try std.testing.expectEqual(null, predict(prompt[0 .. prompt.len - 1], &with_tag, &nums, &out));
 }
