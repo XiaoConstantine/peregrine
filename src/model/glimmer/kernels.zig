@@ -20,7 +20,20 @@ pub const Path = enum {
     verify,
 };
 
-const Wide = struct { normal: P, tiled: P, gate: P, swiglu: P };
+const Wide = struct {
+    normal: P,
+    tiled: P,
+    kv_normal: P,
+    kv_tiled: P,
+    gate: P,
+    swiglu: P,
+
+    fn shape(self: Wide, n: usize, use_tiles: bool) struct { pipeline: P, groups: usize } {
+        // Retain more independent groups for the small KV projection.
+        if (n == 2 * c.kv) return .{ .pipeline = if (use_tiles) self.kv_tiled else self.kv_normal, .groups = n / 16 };
+        return .{ .pipeline = if (use_tiles) self.tiled else self.normal, .groups = n / 32 };
+    }
+};
 
 const Tiles = struct {
     tail: [8]P,
@@ -185,6 +198,8 @@ pub const Kernels = struct {
         self.wide = .{
             .normal = try self.add(device, lib, "glimmer_verify32_linear"),
             .tiled = try self.add(device, lib, "glimmer_verify32_tiled"),
+            .kv_normal = try self.add(device, lib, "glimmer_verify32_kv_linear"),
+            .kv_tiled = try self.add(device, lib, "glimmer_verify32_kv_tiled"),
             .gate = try self.add(device, lib, "glimmer_gate32"),
             .swiglu = try self.add(device, lib, "glimmer_swiglu32"),
         };
@@ -258,7 +273,8 @@ pub const Kernels = struct {
         if (path == .verify and rows > c.proposals) {
             const wide = self.wide orelse return error.MissingGlimmerPipeline;
             if (rows > c.wide_rows or l.bits != .q8 or start != 0 or x.length < c.wide_rows * 2 * k) return error.InvalidBlock;
-            return dispatch(ws, if (l.tiled) wide.tiled else wide.normal, io, &offsets, .{ n / 16, 1, 1 }, .{ 32, 8, 1 });
+            const launch = wide.shape(n, l.tiled);
+            return dispatch(ws, launch.pipeline, io, &offsets, .{ launch.groups, 1, 1 }, .{ 32, 8, 1 });
         }
         if (l.tiled and self.tiles == null) return error.MissingGlimmerPipeline;
         const tiled: ?*const Tiles = if (l.tiled) &self.tiles.? else null;

@@ -174,21 +174,28 @@ test "tiled Glimmer Q8 projects each BF16 row exactly like ordinary weights" {
     for (x.slice(u16)[0 .. 32 * k], 0..) |v, i| rearranged.slice(u16)[wideOffset(i / k, i % k)] = v;
     const answer = try std.testing.allocator.alloc(u16, 32 * n);
     defer std.testing.allocator.free(answer);
-    for ([_]usize{ 17, 19, 23, 27, 31, 32 }) |count| {
-        for ([_]usize{ 0, 16 }) |start| {
-            const length: usize = @min(count - start, 16);
-            var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-            try kernels.linearAt(&ws, normal, x, start, length, a1, .verify);
-            try ws.commitAndWait();
-            @memcpy(answer[start * n ..][0 .. length * n], a1.slice(u16)[0 .. length * n]);
-        }
-        for ([_]Linear{ normal, tiled }) |l| {
-            @memset(a2.slice(u16), 0x7abc);
-            var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
-            try kernels.linear(&ws, l, rearranged, count, a2, .verify);
-            try ws.commitAndWait();
-            try std.testing.expectEqualSlices(u16, answer[0 .. count * n], a2.slice(u16)[0 .. count * n]);
-            try std.testing.expect(std.mem.allEqual(u16, a2.slice(u16)[count * n ..], 0x7abc));
+    // A 512-wide KV uses twice as many threadgroups per output.
+    for ([_]usize{ 512, n }) |width| {
+        var lhs = normal;
+        var rhs = tiled;
+        lhs.n = width;
+        rhs.n = width;
+        for (17..33) |count| {
+            for ([_]usize{ 0, 16 }) |start| {
+                const length: usize = @min(count - start, 16);
+                var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+                try kernels.linearAt(&ws, lhs, x, start, length, a1, .verify);
+                try ws.commitAndWait();
+                @memcpy(answer[start * width ..][0 .. length * width], a1.slice(u16)[0 .. length * width]);
+            }
+            for ([_]Linear{ lhs, rhs }) |l| {
+                @memset(a2.slice(u16), 0x7abc);
+                var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+                try kernels.linear(&ws, l, rearranged, count, a2, .verify);
+                try ws.commitAndWait();
+                try std.testing.expectEqualSlices(u16, answer[0 .. count * width], a2.slice(u16)[0 .. count * width]);
+                try std.testing.expect(std.mem.allEqual(u16, a2.slice(u16)[count * width ..], 0x7abc));
+            }
         }
     }
 }
