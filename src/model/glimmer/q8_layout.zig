@@ -180,7 +180,7 @@ test "tiled Glimmer Q8 projects each BF16 row exactly like ordinary weights" {
     var pool: m.ScratchPool = .{};
     defer pool.deinit();
     for ([_]gpu.Path{ .prefill, .verify }) |path| {
-        for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 63, 129, 273, height }) |count| {
+        for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 63, 129, 273, height }) |count| {
             if (path == .verify and count > 16) continue;
             @memset(a1.slice(u16), 0x7abc);
             @memset(a2.slice(u16), 0x7abc);

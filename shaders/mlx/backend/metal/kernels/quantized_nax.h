@@ -2198,7 +2198,7 @@ template <
 
 // Few rows of x times transposed weights, as fp_qmv_nax. Each thread reads 32
 // values of a weight row per K step, which lie in one quantization group.
-template <typename T, int group_size, int bits, int WK = 8, int BN = 32, int Rows = 16, bool tile_q8 = false>
+template <typename T, int group_size, int bits, int WK = 8, int BN = 32, int Rows = 16>
 [[kernel]] void affine_qmv_nax(
     const device uint32_t* w [[buffer(0)]],
     const device T* scales [[buffer(1)]],
@@ -2230,14 +2230,9 @@ template <typename T, int group_size, int bits, int WK = 8, int BN = 32, int Row
   const int row_groups = K / group_size;
 
   const int y_col = tid.x * BN;
-  if constexpr (tile_q8) {
-    static_assert(BN == 32 && bits == 8 && group_size == 64, "Q8 tile");
-    w += tid.x * (K / 128) * 1088;
-  } else {
-    w += (y_col + fm) * static_cast<int64_t>(row_words) + k_lane / 32 * bits;
-    scales += (y_col + fm) * static_cast<int64_t>(row_groups);
-    biases += (y_col + fm) * static_cast<int64_t>(row_groups);
-  }
+  w += (y_col + fm) * static_cast<int64_t>(row_words) + k_lane / 32 * bits;
+  scales += (y_col + fm) * static_cast<int64_t>(row_groups);
+  biases += (y_col + fm) * static_cast<int64_t>(row_groups);
   x += fm * static_cast<int64_t>(K) + k_lane;
   y += y_col;
   // The narrow Glimmer variant can drop the second load entirely.
@@ -2270,16 +2265,10 @@ template <typename T, int group_size, int bits, int WK = 8, int BN = 32, int Row
         const int row = 16 * t + 8 * r;
         const device uint32_t* wt =
             w + row * static_cast<int64_t>(row_words) + k / 32 * bits;
-        if constexpr (tile_q8) {
-          // Four 8-channel blocks per tile, each arranged as two
-          // contiguous 512-byte SIMD loads. See glimmer/q8_layout.zig.
-          const uint lane = fm * 4 + (k_lane / 32);
-          wt = w + (k / 128) * 1088 + row * 32 + lane * 4;
-        }
         if constexpr (words % 4 == 0) {
           STEEL_PRAGMA_UNROLL
           for (short l = 0; l < words; l += 4) {
-            const uint4 v = *(const device uint4*)(wt + (tile_q8 ? l * 32 : l));
+            const uint4 v = *(const device uint4*)(wt + l);
             ws[t][r][l] = v.x;
             ws[t][r][l + 1] = v.y;
             ws[t][r][l + 2] = v.z;
@@ -2291,15 +2280,9 @@ template <typename T, int group_size, int bits, int WK = 8, int BN = 32, int Row
             ws[t][r][l] = wt[l];
           }
         }
-        if constexpr (tile_q8) {
-          const uint pair = w[(k / 128) * 1088 + 1024 + (row + fm) * 2 + (k_lane / 64)];
-          ss[t][r] = float(as_type<T>(ushort(pair)));
-          bs[t][r] = float(as_type<T>(ushort(pair >> 16)));
-        } else {
-          const int64_t sg = row * static_cast<int64_t>(row_groups) + g;
-          ss[t][r] = float(scales[sg]);
-          bs[t][r] = float(biases[sg]);
-        }
+        const int64_t sg = row * static_cast<int64_t>(row_groups) + g;
+        ss[t][r] = float(scales[sg]);
+        bs[t][r] = float(biases[sg]);
       }
     }
 
