@@ -740,6 +740,23 @@ test "Glimmer tail checkpoint never aliases a live row or a speculative sibling"
     };
 }
 
+test "a cache cap one token short keeps the finer tile without terminal reuse" {
+    var ids = [_]u32{4} ** 2398;
+    var old = ids;
+    var s: State = undefined;
+    s.prefix = &old;
+    s.limit = ids.len - 1;
+    s.checkpoint = s.limit;
+    s.retry = .{};
+    // 349 stored prefill rows after the boundary. The next tile would
+    // run past the last valid 32-row boundary with nine rows remaining.
+    try std.testing.expectEqual(2048 + 320, s.reusable(&ids));
+    ids[2048 + 319] += 1;
+    try std.testing.expectEqual(2048 + 288, s.reusable(&ids));
+    s.retry = null;
+    try std.testing.expectEqual(2048 + 192, s.reusable(&ids));
+}
+
 test "a nine-row suffix retains a complete attention grid and refuses a different KV split" {
     var ids = [_]u32{31} ** (2 * c.chunk);
     var previous = ids;

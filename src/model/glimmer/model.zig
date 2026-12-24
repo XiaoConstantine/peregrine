@@ -609,6 +609,32 @@ test "Glimmer physical pool counts all private state and enough whole stripes fo
     }
 }
 
+test "Glimmer pooled serving reserves all eight private decode and prefill working sets" {
+    const target = 29_597_008_896;
+    const draft = 3_042_728_448;
+    const cap = 272 * 1024;
+    var cfg = Config{
+        .capacity = cap,
+        .cache_tokens = cap,
+        .streams = 8,
+        .kv_pool_tokens = cap,
+        .tile_q8 = true,
+        .wide_verifier = true,
+        .global_tree = true,
+        .long_copy = true,
+        .cache_retries = true,
+    };
+    const pooled = memory(target, draft, cfg);
+    // 26 planes of 512 bytes per token. Only those planes can be pooled.
+    // All eight slots retain private taps, logits and yield buffers.
+    try std.testing.expectEqual(46_269_185_024, pooled.total());
+    try std.testing.expect(!pooled.fits(pooled.total() - 1));
+    cfg.kv_pool_tokens = null;
+    const dense = memory(target, draft, cfg);
+    try std.testing.expectEqual(pooled.total() + 7 * cap * 26 * 512, dense.total());
+    try std.testing.expect(!dense.fits(pooled.total()));
+}
+
 test "layer yields never split the 52-layer prefill early or repeat a layer" {
     const expect = std.testing.expect;
     for (1..c.chunk + 1) |rows| {

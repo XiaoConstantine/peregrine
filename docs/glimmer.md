@@ -64,13 +64,13 @@ At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or
 
 On an 8-bit M5 server, `--glimmer-cache-retries` optionally keeps the prompt’s final unsampled logits and private KV state. The input must match every token and fit the slot’s cache limit. A retry can change the seed or sampling settings. It generates a fresh reply and reports zero computed prompt tokens on a full hit. An edited prompt always computes a new final row. In retry mode, compatible partial chunks can resume every 32 rows with at least nine left for prefill. Peregrine keeps the original projection widths for kernel selection, including the feed-forward layers. Slots keep this row private unless you also enable `--glimmer-share-prefix`.
 
-Spare storage keeps as much of the preceding sliding window as fits beside the current tail. Trimming 8,300 tokens to 8,192 can reuse 8,000 tokens. The remaining 192 use the normal cold schedule. An earlier edit falls back to a cold prefill if it needs missing window rows. The option defaults off and adds about 2.1 MiB per slot with DFlash2. Check `settings.glimmer_cache_retries` in `/status` and `computed_tokens` in `/v1/metrics/history`. It requires at least 2,048 prefix-cache tokens and a longer context.
+Spare storage keeps as much of the preceding sliding window as fits beside the current tail. Trimming 8,300 tokens to 8,192 can reuse 8,160 tokens. The remaining 32 use the normal cold schedule. An earlier edit falls back to a cold prefill if it needs missing window rows. The option defaults off and adds about 2.1 MiB per slot with DFlash2. Check `settings.glimmer_cache_retries` in `/status` and `computed_tokens` in `/v1/metrics/history`. It requires at least 2,048 prefix-cache tokens and a longer context.
 
 ### Experimental 8-bit layout
 
 Use `--glimmer-tiled` to try a different in-memory arrangement of the 8-bit target, shared vocabulary head and large DFlash2 output and feed-forward matrices on M5. Peregrine repacks the existing integers, scales and biases during upload. Up to eight reads share a staging buffer of at most 512 rows (10.36 MiB). The checkpoint on disk stays untouched. This requires native NAX decode. With DFlash2 it also pairs queries on long global attention layers. The default layout is unchanged.
 
-On M5 Ultra, the tiled path splits the 128 value columns across two groups for short prompt extensions of 9–160 rows after at least 512 tokens. DFlash2 uses four groups for 9–16 draft queries. Each group repeats the same attention scores and writes separate columns. This uses no extra KV or score buffers.
+On M5 Ultra, the tiled path splits the 128 value columns across two groups for short prompt extensions of 9–160 rows after at least 512 tokens. DFlash2 uses four groups for 9–16 draft queries. A single stream also splits value columns for individual target tokens and sliding-window trees. Each group repeats the same attention scores and writes separate columns. Short DFlash2 queries over a long window can share a key load across four heads. These changes use no extra KV or score buffers.
 
 With two or more slots, the tiled server gives a waiting decoder a turn between groups of complete prompt layers. A 2,048-token chunk can yield after every four layers. Shorter chunks yield less often. With no decoder active the prompt runs uninterrupted. This costs up to 52 MiB per slot for private activations. A new prompt may wait longer for its first token while another client is generating. `prefill_yields` in `/v1/metrics/history` counts the extra scheduling points and is omitted at zero.
 
@@ -81,7 +81,7 @@ When the last 16 output tokens match a span of the input, a tiled server with DF
   --glimmer-tiled --glimmer-combined-draft
 ```
 
-This combination raises the verification budget from 16 to 32 rows across all active streams. Each stream still has its own seed and target verification. An individual assistant tree stays within 16 rows. Check `settings.glimmer_tiled` and `settings.glimmer_batch_rows` in `/status`. The latter is present only with combined drafting. If the automatic assistant is unavailable, the server keeps the tiled target and disables combined drafting.
+This combination raises the verification budget from 16 to 32 rows across all active streams. Each stream still has its own seed and target verification. An individual assistant tree stays within 16 rows. Grouping can change the assistant’s proposals. The target still verifies each choice with the request’s own sampler. Check `settings.glimmer_tiled` and `settings.glimmer_batch_rows` in `/status`. The latter is present only with combined drafting. If the automatic assistant is unavailable, the server keeps the tiled target and disables combined drafting.
 
 ### Concurrent requests with the same prefix
 
@@ -104,9 +104,9 @@ For many short 8-bit sessions on hardware with placement-sparse Metal buffers (m
   --glimmer-kv-pool-tokens 272K --glimmer-combined-draft
 ```
 
-Each stream can reach 272K tokens when it has the pool to itself. The eight slots together reserve about 42.62 GiB with DFlash2, compared with 66.79 GiB with dedicated global KV. These are allocation budgets. Leave additional space for Metal, the host and other apps. Without `--glimmer-kv-pool-tokens`, each slot still has dedicated memory.
+Each stream can reach 272K tokens when it has the pool to itself. The eight slots together reserve about 42.62 GiB with DFlash2, compared with 66.79 GiB with dedicated global KV. With `--glimmer-tiled` and `--glimmer-cache-retries` as well, the budgets are 43.09 GiB pooled or 67.26 GiB dedicated. Leave additional space for Metal, the host and other apps. Without `--glimmer-kv-pool-tokens`, each slot still has dedicated memory.
 
-Set the pool in multiples of 2,048 tokens from one full context (rounded up) to the sum of the slot capacities. A request reserves its prompt plus its context-clamped output limit, rounded up to 2,048. Excess requests wait. Set realistic output limits to allow more concurrent requests. Each slot maps its own BF16 keys and values as needed, in 26 MiB increments. Under pressure the server discards idle checkpoints in least-recently-used order. Slots never share token data. The local windows and assistant state still have a fixed cost per slot.
+Set the pool in multiples of 2,048 tokens from one full context (rounded up) to the sum of the slot capacities. A request reserves its prompt plus its context-clamped output limit, rounded up to 2,048. Excess requests wait. Set realistic output limits to allow more concurrent requests. Each slot maps its own BF16 keys and values as needed, in 26 MiB increments. Under pressure the server discards idle checkpoints in least-recently-used order. Pooling alone never transfers tokens between slots. The local windows and assistant state still have a fixed cost per slot.
 
 Check `settings.glimmer_kv_pool_tokens` in `/status`. In `/v1/metrics`, `kv_pool.reserved_tokens` tracks active commitments and `kv_pool.mapped_tokens` includes idle backing until reclaimed. Both draw from `capacity_tokens` and can overlap.
 

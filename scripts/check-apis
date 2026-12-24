@@ -457,7 +457,10 @@ def check_glimmer(model, settings, engine):
         else:
             expected = base
             if stored > base:
-                expected += max(0, end - base - 129) // 64 * 64
+                # The limit can cover all prefill rows but exclude the
+                # last verifier input. Retry mode still uses finer tiles.
+                stride, keep = (32, 9) if retries else (64, 129)
+                expected += max(0, end - base - keep) // stride * stride
             assert 2048 <= cached == expected <= stored <= end, (cached, expected, stored, end)
         assert [(x["type"], x["content"]) for x in cold["output"]] == [
             (x["type"], x["content"]) for x in warm["output"]]
@@ -471,7 +474,8 @@ def check_glimmer(model, settings, engine):
         capacity = settings.get("glimmer_kv_pool_tokens") or 0
         if settings.get("glimmer_tiled"):
             assert settings["glimmer_decode"] == "nax"
-            assert settings.get("glimmer_batch_rows") == (32 if settings.get("glimmer_combined_draft") else None)
+        rows = 32 if settings.get("glimmer_tiled") else 16
+        assert settings.get("glimmer_batch_rows") == (rows if settings.get("glimmer_combined_draft") else None)
         if settings["batch_limit"] > 1:
             check_glimmer_batch(plain, settings["batch_limit"], settings.get("glimmer_combined_draft", False), capacity)
         if settings.get("glimmer_share_prefix") and (not capacity or capacity >= 8192):
