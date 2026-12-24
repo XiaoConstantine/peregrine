@@ -2,6 +2,7 @@
 //! leave this module. The target verifies the entire span in the ordinary
 //! copy path, including punctuation and any inferred sequence numbers.
 const std = @import("std");
+const block_rows = @import("config.zig").wide_rows;
 
 pub const Numbers = struct {
     // Use only canonical, single-token decimal numbers in this vocabulary.
@@ -48,6 +49,21 @@ const Column = union(enum) {
     }
 };
 
+// A fitted rule contains source offsets, never slices of mutable history.
+const Rule = struct {
+    width: usize = 0,
+    stride: usize = 0,
+    columns: [max_period]Column = undefined,
+
+    fn fill(rule: *const Rule, prompt: []const u32, numbers: *const Numbers, skip: usize, out: []u32) usize {
+        for (out, skip..) |*id, i| {
+            const column = rule.columns[i % rule.width];
+            id.* = column.predict(i / rule.width, prompt, rule.stride, numbers) orelse return i - skip;
+        }
+        return out.len;
+    }
+};
+
 const Pattern = struct {
     a: []const u32,
     b: []const u32,
@@ -76,7 +92,7 @@ const Pattern = struct {
         return .{ .counter = .{ .value = 2 * z - y, .step = z - y } };
     }
 
-    fn match(rows: Pattern, prompt: []const u32, numbers: *const Numbers, out: []u32, searches: *usize) ?[]const u32 {
+    fn match(rows: Pattern, prompt: []const u32, numbers: *const Numbers, out: []u32, searches: *usize, rule: *Rule) ?[]const u32 {
         const width = rows.a.len;
         for (0..width - run + 1) |off| {
             const a = rows.a[off..][0..run];
@@ -106,26 +122,29 @@ const Pattern = struct {
                     if (stride == width) continue;
                     const start = at - 2 * stride;
                     if (!std.mem.eql(u32, prompt[start..][0..run], a) or !std.mem.eql(u32, prompt[start + stride ..][0..run], b)) continue;
-                    const count = rows.fill(prompt, start, off, stride, numbers, out);
-                    if (count >= 8) return out[0..count];
+                    for (rule.columns[0..width], 0..) |*col, i| {
+                        col.* = rows.column(i, prompt, start, off, stride, numbers) orelse break;
+                    } else {
+                        rule.width = width;
+                        rule.stride = stride;
+                        const count = rule.fill(prompt, numbers, 0, out);
+                        if (count >= 8) return out[0..count];
+                    }
                 }
             }
         }
         return null;
-    }
-
-    fn fill(self: Pattern, prompt: []const u32, start: usize, offset: usize, stride: usize, numbers: *const Numbers, out: []u32) usize {
-        var cols: [max_period]Column = undefined;
-        const width = self.a.len;
-        for (cols[0..width], 0..) |*c, i| c.* = self.column(i, prompt, start, offset, stride, numbers) orelse return 0;
-        for (out, 0..) |*id, i| id.* = cols[i % width].predict(i / width, prompt, stride, numbers) orelse return i;
-        return out.len;
     }
 };
 
 /// Search only the emitted suffix. Bound source scans even on repetitive
 /// input, and fall back to the assistant on weak or ambiguous evidence.
 pub fn predict(prompt: []const u32, emitted: []const u32, numbers: *const Numbers, out: []u32) ?[]const u32 {
+    var rule: Rule = .{};
+    return detect(prompt, emitted, numbers, out, &rule);
+}
+
+fn detect(prompt: []const u32, emitted: []const u32, numbers: *const Numbers, out: []u32, rule: *Rule) ?[]const u32 {
     if (emitted.len < 24 or prompt.len < 3 * run) return null;
     var searches: usize = 0;
     for (8..@min(max_period, emitted.len / 3) + 1) |width| {
@@ -138,7 +157,7 @@ pub fn predict(prompt: []const u32, emitted: []const u32, numbers: *const Number
             if ((a == b) != (b == c)) break;
             fixed += @intFromBool(a == b);
         } else if (fixed >= 3 and fixed < width) {
-            if (rows.match(prompt, numbers, out, &searches)) |span| return span;
+            if (rows.match(prompt, numbers, out, &searches, rule)) |span| return span;
             if (searches >= 12) return null;
         }
     }
@@ -148,18 +167,33 @@ pub fn predict(prompt: []const u32, emitted: []const u32, numbers: *const Number
 /// One per reply. Reuse the operation through later blocks only while
 /// *every* accepted ID still agrees. No rejected ID is fed into detection.
 pub const Cursor = struct {
-    forecast: [256]u32 = undefined,
+    // Keep two verifier blocks. A full block consumes at most 32 IDs
+    // including the bonus target prediction, which must also agree.
+    forecast: [2 * block_rows]u32 = undefined,
     start: usize = 0,
     len: usize = 0,
+    skip: usize = 0,
+    rule: Rule = .{},
 
     pub fn continuation(self: *Cursor, prompt: []const u32, emitted: []const u32, numbers: *const Numbers) ?[]const u32 {
         if (self.len >= 8 and emitted.len >= self.start) {
             const n = emitted.len - self.start;
-            if (n <= self.len - 8 and std.mem.eql(u32, emitted[self.start..], self.forecast[0..n]))
-                return self.forecast[n..self.len];
+            if (n <= self.len and std.mem.eql(u32, emitted[self.start..], self.forecast[0..n])) {
+                // Roll the window only after verifying the whole intervening
+                // span. Allow for up to three ordinary tokens after a
+                // verifier block when an attention split clips the next
+                // step below editStep's minimum width.
+                if (self.len == self.forecast.len and self.len - n < block_rows + 3 and self.rule.width != 0) {
+                    self.start = emitted.len;
+                    self.skip += n;
+                    self.len = self.rule.fill(prompt, numbers, self.skip, &self.forecast);
+                    if (self.len >= 8) return self.forecast[0..self.len];
+                } else if (self.len - n >= 8) return self.forecast[n..self.len];
+            }
         }
         self.len = 0;
-        const hit = predict(prompt, emitted, numbers, &self.forecast) orelse return null;
+        self.skip = 0;
+        const hit = detect(prompt, emitted, numbers, &self.forecast, &self.rule) orelse return null;
         self.start = emitted.len;
         self.len = hit.len;
         return hit;
@@ -206,4 +240,43 @@ test "Glimmer edits remove a repeated field and stop at the prompt edge" {
     try std.testing.expectEqualSlices(u32, answer[27..], predict(&source, answer[0..27], &.{}, &out).?);
     try std.testing.expectEqual(null, predict(source[0..36], answer[0..27], &.{}, &out));
     try std.testing.expectEqual(null, predict(&source, &([_]u32{2} ** 200), &.{}, &out));
+}
+
+test "Glimmer edits roll verified columns across long runs and recheck the bonus ID" {
+    const count = 173;
+    var nums: Numbers = .{};
+    var source: [count * 8]u32 = undefined;
+    var answer: [count * 10]u32 = undefined;
+    for (0..count) |i| {
+        nums.ids[i] = @intCast(9_000 - 7 * i);
+        // Past the first few records the fields stop varying. The rule
+        // still applies, but a fresh search cannot establish an anchor.
+        const k: usize = @min(3, i);
+        source[i * 8 ..][0..8].* = .{ 2, 4, @intCast(210 + k), 1, 35, @intCast(250 - k), 31, 84 };
+        @memcpy(answer[i * 10 ..][0..8], source[i * 8 ..][0..8]);
+        answer[i * 10 + 8] = 123;
+        answer[i * 10 + 9] = nums.ids[i];
+    }
+    var cur: Cursor = .{};
+    var at: usize = 30;
+    while (at + 8 <= answer.len) {
+        const span = cur.continuation(&source, answer[0..at], &nums) orelse return error.LostRule;
+        try std.testing.expectEqualSlices(u32, answer[at..][0..span.len], span);
+        // Include truncated and full blocks, also crossing record edges.
+        at += @min(if (at % 3 == 0) @as(usize, 19) else 32, span.len);
+    }
+    try std.testing.expect(cur.skip > 1024);
+    try std.testing.expectEqual(null, cur.continuation(&source, &answer, &nums));
+
+    cur = .{};
+    _ = cur.continuation(&source, answer[0..30], &nums).?;
+    _ = cur.continuation(&source, answer[0..62], &nums).?;
+    // A full verifier block can be followed by a three-token tail at
+    // an attention split. Those tokens run without an edit submission.
+    var split = cur;
+    const after = split.continuation(&source, answer[0..97], &nums) orelse return error.LostRule;
+    try std.testing.expectEqualSlices(u32, answer[97..129], after[0..32]);
+    answer[93] = 991;
+    try std.testing.expectEqual(null, cur.continuation(&source, answer[0..94], &nums));
+    try std.testing.expectEqual(0, cur.len);
 }
