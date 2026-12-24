@@ -1036,7 +1036,8 @@ template <
     short tgp_size,
     short group_size,
     short bits,
-    bool fetch_pair = false>
+    bool fetch_pair = false,
+    bool tile_q8 = false>
 struct QuantizedBlockLoaderStaged {
   MLX_MTL_CONST short pack_factor = get_pack_factor<bits, 8>();
   MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack<bits>();
@@ -1078,13 +1079,31 @@ struct QuantizedBlockLoaderStaged {
       : thread_idx(simd_group_id * 32 + simd_lane_id),
         bi(n_reads* thread_idx / BCOLS_PACKED),
         bj((n_reads * thread_idx) % BCOLS_PACKED),
-        src(src_ + (bi % src_rows) * src_ld * bytes_per_pack / pack_factor +
-            bj * bytes_per_pack),
+        src(src_ + (tile_q8
+            ? ((bi % src_rows) / 32) * src_ld * 34
+            : (bi % src_rows) * src_ld * bytes_per_pack / pack_factor +
+                bj * bytes_per_pack)),
         scales(scales_ + (bi % src_rows) * src_ld / group_size),
         biases(biases_ + (bi % src_rows) * src_ld / group_size) {}
 
   // k: first column of the step
   void fetch(const int k) thread {
+    if constexpr (tile_q8) {
+      // Peregrine Q8 tiles. Pull a 32-byte group half in two coalesced
+      // loads. Quantization, MMA and all intermediate stores are unchanged.
+      static_assert(bits == 8 && group_size == 64 && n_words == 8, "Q8 tile");
+      const uint row = bi & 31;
+      const uint group = (k >> 6) & 1;
+      const device uint* block = (const device uint*)src + (k >> 7) * 1088;
+      const device uint* p = block + (row / 8) * 256 + (row & 7) * 16 +
+          group * 8 + bj / 8;
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < 8; ++i) raw[i] = p[(i & 3) + (i / 4) * 128];
+      const uint pair = block[1024 + row * 2 + group];
+      scale = as_type<T>(ushort(pair));
+      bias = as_type<T>(ushort(pair >> 16));
+      return;
+    }
     auto p = (const device uint32_t*)(src + k * bytes_per_pack / pack_factor);
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < n_words; i++) {
@@ -1144,7 +1163,8 @@ template <
     int SM = 16,
     typename Epilogue = void,
     bool striped_input = false,
-    bool fetch_pair = false>
+    bool fetch_pair = false,
+    bool tile_q8 = false>
 METAL_FUNC void qmm_t_nax_staged_impl(
     const device uint32_t* w,
     const device T* scales,
@@ -1181,7 +1201,8 @@ METAL_FUNC void qmm_t_nax_staged_impl(
       (BM / SM) * SIMD_SIZE,
       group_size,
       bits,
-      fetch_pair>;
+      fetch_pair,
+      tile_q8>;
   using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
 
   const int K_w = K * bytes_per_pack / pack_factor;
@@ -1194,7 +1215,7 @@ METAL_FUNC void qmm_t_nax_staged_impl(
   const int y_col = tid.x * weight_rows;
 
   loader_w_t loader_w(
-      (const device uint8_t*)w + y_col * K_w,
+      (const device uint8_t*)w + (tile_q8 ? y_col / 32 * (34 * K_w) : y_col * K_w),
       scales + y_col * K_g,
       biases + y_col * K_g,
       K,
@@ -2177,7 +2198,7 @@ template <
 
 // Few rows of x times transposed weights, as fp_qmv_nax. Each thread reads 32
 // values of a weight row per K step, which lie in one quantization group.
-template <typename T, int group_size, int bits, int WK = 8, int BN = 32, int Rows = 16>
+template <typename T, int group_size, int bits, int WK = 8, int BN = 32, int Rows = 16, bool tile_q8 = false>
 [[kernel]] void affine_qmv_nax(
     const device uint32_t* w [[buffer(0)]],
     const device T* scales [[buffer(1)]],
@@ -2209,9 +2230,14 @@ template <typename T, int group_size, int bits, int WK = 8, int BN = 32, int Row
   const int row_groups = K / group_size;
 
   const int y_col = tid.x * BN;
-  w += (y_col + fm) * static_cast<int64_t>(row_words) + k_lane / 32 * bits;
-  scales += (y_col + fm) * static_cast<int64_t>(row_groups);
-  biases += (y_col + fm) * static_cast<int64_t>(row_groups);
+  if constexpr (tile_q8) {
+    static_assert(BN == 32 && bits == 8 && group_size == 64, "Q8 tile");
+    w += tid.x * (K / 128) * 1088;
+  } else {
+    w += (y_col + fm) * static_cast<int64_t>(row_words) + k_lane / 32 * bits;
+    scales += (y_col + fm) * static_cast<int64_t>(row_groups);
+    biases += (y_col + fm) * static_cast<int64_t>(row_groups);
+  }
   x += fm * static_cast<int64_t>(K) + k_lane;
   y += y_col;
   // The narrow Glimmer variant can drop the second load entirely.
@@ -2244,10 +2270,16 @@ template <typename T, int group_size, int bits, int WK = 8, int BN = 32, int Row
         const int row = 16 * t + 8 * r;
         const device uint32_t* wt =
             w + row * static_cast<int64_t>(row_words) + k / 32 * bits;
+        if constexpr (tile_q8) {
+          // Four 8-channel blocks per tile, each arranged as two
+          // contiguous 512-byte SIMD loads. See glimmer/q8_layout.zig.
+          const uint lane = fm * 4 + (k_lane / 32);
+          wt = w + (k / 128) * 1088 + row * 32 + lane * 4;
+        }
         if constexpr (words % 4 == 0) {
           STEEL_PRAGMA_UNROLL
           for (short l = 0; l < words; l += 4) {
-            const uint4 v = *(const device uint4*)(wt + l);
+            const uint4 v = *(const device uint4*)(wt + (tile_q8 ? l * 32 : l));
             ws[t][r][l] = v.x;
             ws[t][r][l + 1] = v.y;
             ws[t][r][l + 2] = v.z;
@@ -2259,9 +2291,15 @@ template <typename T, int group_size, int bits, int WK = 8, int BN = 32, int Row
             ws[t][r][l] = wt[l];
           }
         }
-        const int64_t sg = row * static_cast<int64_t>(row_groups) + g;
-        ss[t][r] = float(scales[sg]);
-        bs[t][r] = float(biases[sg]);
+        if constexpr (tile_q8) {
+          const uint pair = w[(k / 128) * 1088 + 1024 + (row + fm) * 2 + (k_lane / 64)];
+          ss[t][r] = float(as_type<T>(ushort(pair)));
+          bs[t][r] = float(as_type<T>(ushort(pair >> 16)));
+        } else {
+          const int64_t sg = row * static_cast<int64_t>(row_groups) + g;
+          ss[t][r] = float(scales[sg]);
+          bs[t][r] = float(biases[sg]);
+        }
       }
     }
 

@@ -144,6 +144,10 @@ def run(args):
     capacity = max(len(c["prompt_ids"]) + c["steps"] for c in cases)
     suite = dict(bits=ref["bits"], decode=ref.get("decode", "mlx"), capacity=capacity,
                  cache_tokens=capacity, cases=cases, batches=batches)
+    if args.tile_q8:
+        if ref.get("bits") != 8 or ref.get("decode") != "nax":
+            raise SystemExit("Use Q8 tiles only with the 8-bit NAX reference.")
+        suite["tile_q8"] = True
     if args.sparse_kv:
         if ref["bits"] != 8:
             raise SystemExit("Only the Q8 target supports sparse KV.")
@@ -166,6 +170,8 @@ def run(args):
     if len(reports) != len(cases) + len(trials):
         raise SystemExit("Unexpected number of Glimmer reports.")
     baseline = {}
+    if args.tile_q8 and not all(r.get("tile_q8") for r in reports):
+        raise SystemExit("No tiled result.")
     for c, r in zip(cases, reports):
         name = c["name"]
         if r.get("decode") != suite["decode"]:
@@ -220,6 +226,7 @@ if __name__ == "__main__":
                         help="check the first DFlash2 block against assistant.py outputs")
     parser.add_argument("--batch", type=int, choices=(2, 4, 8),
                         help="also compare this many simultaneous streams to isolated runs")
+    parser.add_argument("--tile-q8", action="store_true", help="try losslessly tiled 8-bit target layers")
     parser.add_argument("--sparse-kv", action="store_true",
                         help="map private BF16 global KV in 2048-token increments")
     parser.add_argument("--compare-batches", type=int, choices=(64, 256, 1000),

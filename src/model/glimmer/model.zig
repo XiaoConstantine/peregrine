@@ -23,6 +23,7 @@ pub const Config = struct {
     cache_tokens: usize,
     streams: usize = 1,
     kv_pool_tokens: ?usize = null,
+    tile_q8: bool = false,
     draft_dir: ?S = null,
 };
 
@@ -117,7 +118,11 @@ pub const Model = struct {
         self.pool = try a.create(m.ScratchPool);
         errdefer a.destroy(self.pool);
         self.pool.* = .{};
-        self.weights = .{ .a = a, .device = &self.device };
+        if (cfg.tile_q8) {
+            if (bits != .q8 or self.kernels.decode != .nax) return error.RequiresGlimmer8BitNax;
+            try self.kernels.enableTiles(&self.device, self.lib);
+        }
+        self.weights = .{ .a = a, .device = &self.device, .tile_target = cfg.tile_q8 };
         errdefer self.weights.deinit();
         try self.weights.load(repo, bits, &self.target);
         self.draft = null;

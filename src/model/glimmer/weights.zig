@@ -1,6 +1,6 @@
 //! The same manifest checks the entire checkpoint and populates the device.
 //! Symmetric projections share a single matrix. Read their rows directly
-//! into the final unified-memory buffer without staging or dequantizing.
+//! into the final unified-memory buffer, with bounded staging for Q8 tiles.
 const std = @import("std");
 const st = @import("../safetensors.zig");
 const metal = @import("../../runtime/metal.zig");
@@ -16,6 +16,8 @@ pub const Linear = struct {
     k: usize,
     n: usize,
     bits: c.Bits,
+    // Tiled matrices use one allocation. All three bindings alias it.
+    tiled: bool = false,
 };
 
 pub const MLP = struct { gate_up: Linear, down: Linear };
@@ -72,6 +74,7 @@ pub const Store = struct {
     a: A,
     device: *metal.Device,
     owned: std.ArrayList(Buffer) = .empty,
+    tile_target: bool = false,
 
     pub fn deinit(self: *Store) void {
         for (self.owned.items) |*b| b.destroy();
@@ -105,6 +108,7 @@ fn Loader(comptime upload: bool) type {
         store: if (upload) *Store else void = if (upload) undefined else {},
         manifest: Manifest = .{},
         prefix: S = "",
+        tiled: bool = false,
 
         fn tensor(self: *Self, name: S, ty: st.DType, shape: []const u64) !st.TensorInfo {
             var key: [192]u8 = undefined;
@@ -149,6 +153,19 @@ fn Loader(comptime upload: bool) type {
                     tensors[j][i] = try self.tensor(name, if (j == 0) .u32 else .bf16, &.{ p.rows, cols });
                 }
             }
+            if (upload and self.tiled) {
+                if (self.bits != .q8) return error.InvalidTiledShape;
+                var buf = try self.store.device.createSharedBuffer(n * k / 16 * 17);
+                errdefer buf.destroy();
+                var dst = buf.slice(u8);
+                for (parts, 0..) |p, i| {
+                    const size = p.rows * k / 16 * 17;
+                    try @import("q8_layout.zig").load(self.store.a, self.repo, tensors[0][i], tensors[1][i], tensors[2][i], k, p.rows, dst[0..size]);
+                    dst = dst[size..];
+                }
+                self.store.owned.appendAssumeCapacity(buf);
+                return .{ .weight = buf, .scales = buf, .biases = buf, .k = k, .n = n, .bits = self.bits, .tiled = true };
+            }
             return .{
                 .weight = try self.pack(tensors[0][0..parts.len]),
                 .scales = try self.pack(tensors[1][0..parts.len]),
@@ -187,6 +204,8 @@ fn Loader(comptime upload: bool) type {
                 out.embed = try self.lin("model.embed_tokens", c.dim, c.vocab);
                 out.head = try self.lin("lm_head", c.dim, c.vocab);
                 out.norm = try self.bf("model.norm.weight", &.{c.dim});
+                // The embedding and shared head keep their original format.
+                if (upload) self.tiled = self.store.tile_target;
             } else {
                 if (self.bits != .q8) return error.UnsupportedQuantization;
                 out.fc = try self.lin("fc", c.dim * c.taps.len, c.dim);
@@ -241,6 +260,10 @@ fn Loader(comptime upload: bool) type {
             if (self.repo.tensorCount() != count) return error.UnexpectedTensor;
         }
     };
+}
+
+test {
+    _ = @import("q8_layout.zig");
 }
 
 test "Glimmer rejects mixed-width and truncated weight buffers before allocating" {

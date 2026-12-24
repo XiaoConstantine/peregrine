@@ -1,0 +1,205 @@
+//! Lossless arrangement of 8-bit, group-64 affine layers for the M5.
+//! A SIMD group consumes 32 output channels and 128 inputs at once.
+//! Give each of its eight uint4 loads a contiguous 512-byte range.
+//! The final 256 bytes hold the two BF16 scale/bias pairs per channel.
+//! The device has one copy. The original file is never rewritten.
+const std = @import("std");
+const st = @import("../safetensors.zig");
+
+const rows = 32;
+const cols = 128;
+const tile = rows * cols * 17 / 16;
+const batch = 512;
+
+fn arrange(dst: []u8, data: []const u8, scales: []const u8, biases: []const u8, k: usize) void {
+    std.debug.assert(data.len == rows * k and dst.len == data.len * 17 / 16);
+    std.debug.assert(scales.len == k and biases.len == k);
+    for (0..k / cols) |block| {
+        const packed_tile = dst[block * tile ..][0..tile];
+        for (0..rows) |i| {
+            const raw = data[i * k + block * cols ..][0..cols];
+            const lane = (i / 8) * 1024 + (i % 8) * 64;
+            inline for (0..4) |group| {
+                inline for (0..2) |half| {
+                    const to = lane + group * 16 + half * 512;
+                    const from = group * 32 + half * 16;
+                    @memcpy(packed_tile[to..][0..16], raw[from..][0..16]);
+                }
+            }
+            inline for (0..2) |g| {
+                const from = i * (k / 32) + block * 4 + g * 2;
+                const to = rows * cols + i * 8 + g * 4;
+                @memcpy(packed_tile[to..][0..2], scales[from..][0..2]);
+                @memcpy(packed_tile[to + 2 ..][0..2], biases[from..][0..2]);
+            }
+        }
+    }
+}
+
+fn read(repo: *const st.Repository, info: st.TensorInfo, skip: usize, dst: []u8) !void {
+    var part = info;
+    part.begin = try std.math.add(u64, info.begin, skip);
+    part.end = try std.math.add(u64, part.begin, dst.len);
+    if (part.end > info.end) return error.InvalidTensorBuffer;
+    try repo.readInto(part, dst);
+}
+
+/// Called after validating all three tensors. Bound the staging allocation
+/// to 512 input rows (10.36 MiB at K=19,968), regardless of model size.
+pub fn load(a: std.mem.Allocator, repo: *const st.Repository, w: st.TensorInfo, s: st.TensorInfo, b: st.TensorInfo, k: usize, n: usize, dst: []u8) !void {
+    if (k % cols != 0 or n % rows != 0 or dst.len != n * k / 16 * 17) return error.InvalidTiledShape;
+    const scratch = try a.alloc(u8, @min(batch, n) * k / 16 * 17);
+    defer a.free(scratch);
+    var at: usize = 0;
+    while (at < n) : (at += batch) {
+        const bytes = @min(batch, n - at) * k;
+        const data = scratch[0..bytes];
+        const scales = scratch[bytes..][0 .. bytes / 32];
+        const biases = scratch[bytes + scales.len ..][0 .. bytes / 32];
+        try read(repo, w, at * k, data);
+        try read(repo, s, at * k / 32, scales);
+        try read(repo, b, at * k / 32, biases);
+        var row: usize = 0;
+        while (row < bytes / k) : (row += rows) {
+            arrange(dst[(at + row) * k / 16 * 17 ..][0 .. k * 34], data[row * k ..][0 .. rows * k], scales[row * k / 32 ..][0..k], biases[row * k / 32 ..][0..k], k);
+        }
+    }
+}
+
+test "Q8 layout preserves every byte of each lane and both BF16 fields" {
+    const k = 512;
+    var prng = std.Random.DefaultPrng.init(0x7176);
+    var data: [rows * k]u8 = undefined;
+    var scales: [k]u8 = undefined;
+    var biases: [k]u8 = undefined;
+    var out: [34 * k]u8 = undefined;
+    prng.random().bytes(&data);
+    prng.random().bytes(&scales);
+    prng.random().bytes(&biases);
+    arrange(&out, &data, &scales, &biases, k);
+    for (0..rows) |r| {
+        for (0..k) |col| {
+            const base = col / 128 * 4352;
+            const lane = (r & 7) * 4 + ((col / 32) & 3);
+            const off = base + (r >> 3) * 1024 + ((col / 16) & 1) * 512 + lane * 16 + col % 16;
+            try std.testing.expectEqual(data[r * k + col], out[off]);
+            if (col % 64 == 0) {
+                const pair = base + 4096 + 4 * (2 * r + ((col / 64) & 1));
+                const i = (r * k + col) / 32;
+                try std.testing.expectEqualSlices(u8, scales[i..][0..2], out[pair..][0..2]);
+                try std.testing.expectEqualSlices(u8, biases[i..][0..2], out[pair + 2 ..][0..2]);
+            }
+        }
+    }
+}
+
+test "tiled Glimmer Q8 projects each BF16 row exactly like ordinary weights" {
+    const m = @import("../../runtime/metal.zig");
+    const gpu = @import("kernels.zig");
+    const Linear = @import("weights.zig").Linear;
+    var device = m.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    if (!@import("../qwen4/gpu.zig").Family.of(&device).nax()) return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var lib = try device.loadDefaultLibrary();
+    defer lib.destroy();
+    var kernels = try gpu.Kernels.init(std.testing.allocator, &device, lib, .q8, false, .nax);
+    defer kernels.deinit();
+    try kernels.enableTiles(&device, lib);
+    const k = 1536;
+    const n = 1024;
+    const height = 617;
+    var w = try device.createSharedBuffer(k * n);
+    defer w.destroy();
+    var s = try device.createSharedBuffer(k * n / 32);
+    defer s.destroy();
+    var b = try device.createSharedBuffer(k * n / 32);
+    defer b.destroy();
+    var data = try device.createSharedBuffer(k * n / 16 * 17);
+    defer data.destroy();
+    var x = try device.createSharedBuffer(height * k * 2);
+    defer x.destroy();
+    var a1 = try device.createSharedBuffer(height * n * 2);
+    defer a1.destroy();
+    var a2 = try device.createSharedBuffer(height * n * 2);
+    defer a2.destroy();
+    var prng = std.Random.DefaultPrng.init(287);
+    prng.random().bytes(w.slice(u8));
+    for ([_]m.Buffer{ s, b, x }, [_]u16{ 0x3a80, 0xbe00, 0x3e00 }) |v, exp| {
+        prng.random().bytes(v.slice(u8));
+        for (v.slice(u16)) |*val| val.* = exp | (val.* & 0x807f);
+    }
+    for (0..n / rows) |i| {
+        arrange(data.slice(u8)[i * k * 34 ..][0 .. k * 34], w.slice(u8)[i * k * rows ..][0 .. k * rows], s.slice(u8)[i * k ..][0..k], b.slice(u8)[i * k ..][0..k], k);
+    }
+    const normal = Linear{ .weight = w, .scales = s, .biases = b, .k = k, .n = n, .bits = .q8 };
+    const tiled = Linear{ .weight = data, .scales = data, .biases = data, .k = k, .n = n, .bits = .q8, .tiled = true };
+    var pool: m.ScratchPool = .{};
+    defer pool.deinit();
+    for ([_]gpu.Path{ .prefill, .verify }) |path| {
+        for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 63, 129, 273, height }) |count| {
+            if (path == .verify and count > 16) continue;
+            @memset(a1.slice(u16), 0x7abc);
+            @memset(a2.slice(u16), 0x7abc);
+            var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+            {
+                errdefer ws.abort();
+                var lhs = normal;
+                var rhs = tiled;
+                // Two stacked 256-wide projections take the vector path
+                // through eleven rows, including a truncated second group.
+                if (count <= 11 and count != 8) {
+                    lhs.n = 512;
+                    rhs.n = 512;
+                }
+                try kernels.linear(&ws, lhs, x, count, a1, path);
+                try kernels.linear(&ws, rhs, x, count, a2, path);
+            }
+            try ws.commitAndWait();
+            if (std.mem.findDiff(u16, a1.slice(u16), a2.slice(u16))) |i| {
+                std.debug.print("{s} at {d} rows, index {d}, expected {x} got {x}\n", .{ @tagName(path), count, i, a1.slice(u16)[i], a2.slice(u16)[i] });
+                return error.TiledOutputMismatch;
+            }
+        }
+    }
+}
+
+test "tiled upload crosses a 512-row staging boundary and rejects a short last group" {
+    const io = std.testing.io;
+    const k = 128;
+    const n = batch + rows;
+    const len = n * k;
+    const header =
+        \\{"b":{"dtype":"BF16","shape":[544,2],"data_offsets":[0,2176]},"w":{"dtype":"U32","shape":[544,32],"data_offsets":[2176,71808]},"s":{"dtype":"BF16","shape":[544,2],"data_offsets":[71808,73984]}}
+    ;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file: [8 + header.len + len / 16 * 17]u8 = undefined;
+    std.mem.writeInt(u64, file[0..8], header.len, .little);
+    @memcpy(file[8..][0..header.len], header);
+    const raw = file[8 + header.len ..];
+    var rng = std.Random.DefaultPrng.init(628);
+    rng.random().bytes(raw);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &file });
+    var buf: [4096]u8 = undefined;
+    var repo = try st.Repository.openSingle(std.testing.allocator, io, buf[0..try tmp.dir.realPath(io, &buf)]);
+    defer repo.deinit();
+    const w = repo.get("w").?;
+    var scale = repo.get("s").?;
+    const b = repo.get("b").?;
+    var output: [len / 16 * 17]u8 = undefined;
+    try load(std.testing.allocator, &repo, w, scale, b, k, n, &output);
+    var expected: [tile]u8 = undefined;
+    for (0..n / rows) |i| {
+        const mat = len / 32 + i * rows * k;
+        const off = i * k;
+        arrange(&expected, raw[mat..][0 .. rows * k], raw[len / 32 + len + off ..][0..k], raw[off..][0..k], k);
+        try std.testing.expectEqualSlices(u8, &expected, output[i * tile ..][0..tile]);
+    }
+    scale.end -= 2;
+    try std.testing.expectError(error.InvalidTensorBuffer, load(std.testing.allocator, &repo, w, scale, b, k, n, &output));
+}

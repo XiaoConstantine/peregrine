@@ -115,3 +115,79 @@ GL_VERIFY(8, 6, 4)
 GL_VERIFY(4, 2, 4)
 GL_VERIFY(4, 4, 4)
 GL_VERIFY(4, 8, 2)
+
+// A small final prefill fragment uses MLX's vector reductions,
+// not the NAX reduction used by target verification. Change only the
+// addresses, including the scalar route's 8-value affine dot product.
+template <int rows>
+[[kernel]] void glimmer_tile_tail(
+    device const uint *weights, device const bfloat *scales, device const bfloat *biases,
+    device const bfloat *x, device bfloat *y,
+    constant int &K, constant int &N, constant int &M,
+    uint3 tid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint first = tid.y * 8 + sg * 4;
+    weights += (first / 32) * (K / 128) * 1088;
+    const uint stripe = (first / 8 % 4) * 256;
+    if constexpr (rows == 1) {
+        float result[4] = {};
+        for (uint k = lane * 8; k < uint(K); k += 256) {
+            float v[8];
+            float sum = load_vector<bfloat, float, 8, 8>(x + k, v);
+            const device uint *tile = weights + (k / 128) * 1088;
+            const uint offset = stripe + (k / 16 % 2) * 128 + (k / 32 % 4) * 4 + (k % 16) / 4;
+            for (uint r = 0; r < 4; ++r) {
+                const uint row = first + r;
+                const uint pair = tile[1024 + (row % 32) * 2 + (k / 64 % 2)];
+                const device uchar *data = (const device uchar*)(tile + offset + (row % 8) * 16);
+                result[r] += qdot<float, 8, 8>(data, v, float(as_type<bfloat>(ushort(pair))),
+                                                float(as_type<bfloat>(ushort(pair >> 16))), sum);
+            }
+        }
+        for (uint r = 0; r < 4; ++r) {
+            const float total = simd_sum(result[r]);
+            if (lane == 0) y[first + r] = bfloat(total);
+        }
+    } else {
+        const uint row = first + lane / 8;
+        const uint begin = tid.x * rows;
+        const uint offset = stripe + (row % 8) * 16;
+        float result[rows] = {};
+        for (uint g = lane % 8; g < uint(K) / 64; g += 8) {
+            const device uint *tile = weights + (g / 2) * 1088;
+            const uint pair = tile[1024 + (row % 32) * 2 + g % 2];
+            const float s = float(as_type<bfloat>(ushort(pair)));
+            const float b = float(as_type<bfloat>(ushort(pair >> 16)));
+            #pragma unroll
+            for (uint sc = 0; sc < 8; ++sc) {
+                const uint k = g * 64 + sc * 8;
+                const uint word = offset + (sc / 2 % 2) * 128 + (k / 32 % 4) * 4 + (sc & 1) * 2;
+                float v[8];
+                dequantize<float, 8, 8>((const device uchar*)(tile + word), s, b, v);
+                #pragma unroll
+                for (uint r = 0; r < rows; ++r) {
+                    float sum = 0;
+                    #pragma unroll
+                    for (uint j = 0; j < 8; ++j) sum += float(x[min(begin + r, uint(M) - 1) * K + k + j]) * v[j];
+                    result[r] += sum;
+                }
+            }
+        }
+        for (uint r = 0; r < rows; ++r) {
+            float v = result[r];
+            v += simd_shuffle_down(v, 4);
+            v += simd_shuffle_down(v, 2);
+            v += simd_shuffle_down(v, 1);
+            if (lane % 8 == 0 && begin + r < uint(M)) y[(begin + r) * N + row] = bfloat(v);
+        }
+    }
+}
+#define GL_TILE_TAIL(n) instantiate_kernel("glimmer_tile_tail_" #n, glimmer_tile_tail, n)
+GL_TILE_TAIL(1)
+GL_TILE_TAIL(2)
+GL_TILE_TAIL(3)
+GL_TILE_TAIL(4)
+GL_TILE_TAIL(5)
+GL_TILE_TAIL(6)
+GL_TILE_TAIL(7)
+GL_TILE_TAIL(8)

@@ -20,6 +20,15 @@ pub const Path = enum {
     verify,
 };
 
+const Tiles = struct {
+    tail: [8]P,
+    half: P,
+    mma: P,
+    matrix: P,
+    split: P,
+    mlp: P,
+};
+
 const Matrices = struct {
     single: P,
     wide: [7]P,
@@ -71,6 +80,7 @@ pub const Kernels = struct {
     split_groups: usize = 0,
     mlp8: ?P = null,
     half_mma: ?P = null,
+    tiles: ?Tiles = null,
 
     pub fn init(a: std.mem.Allocator, device: *m.Device, lib: m.Library, bits: c.Bits, draft: bool, decode: c.Decode) !Kernels {
         const f = Family.of(device);
@@ -157,6 +167,15 @@ pub const Kernels = struct {
         return k;
     }
 
+    pub fn enableTiles(self: *Kernels, device: *m.Device, lib: m.Library) !void {
+        var t: Tiles = undefined;
+        inline for (&t.tail, 1..) |*p, n| p.* = try self.add(device, lib, std.fmt.comptimePrint("glimmer_tile_tail_{d}", .{n}));
+        inline for (.{ "half", "mma", "matrix", "split", "mlp" }, .{ "half", "qmv", "matrix", "split", "mlp" }) |field, name| {
+            @field(t, field) = try self.add(device, lib, "glimmer_tile_" ++ name);
+        }
+        self.tiles = t;
+    }
+
     pub fn add(self: *Kernels, device: *m.Device, lib: m.Library, name: S) !P {
         try self.all.ensureUnusedCapacity(self.a, 1);
         const p = try device.createPipeline(lib, name);
@@ -213,6 +232,18 @@ pub const Kernels = struct {
             route(self.native, path, logical, n, k, l.bits);
         var buffers = [_]B{ l.weight, l.scales, l.biases, x, out, try val(ws, k), try val(ws, n), try val(ws, rows), undefined, undefined };
         const io = buffers[0..8];
+        if (l.tiled and self.tiles == null) return error.MissingGlimmerPipeline;
+        const tiled: ?*const Tiles = if (l.tiled) &self.tiles.? else null;
+        if (tiled) |t| {
+            // Never dispatch a row-major reader on a tiled allocation.
+            switch (r) {
+                .single => return dispatch(ws, t.tail[0], io, &offsets, .{ 1, n / 8, 1 }, .{ 32, 2, 1 }),
+                .wide => |v| return dispatch(ws, t.tail[v - 1], io, &offsets, .{ div(rows, v), n / 8, 1 }, .{ 32, 2, 1 }),
+                .mma => {},
+                .matrix => |s| if (!s.native or k % (s.parts * 128) != 0) return error.InvalidTiledShape,
+                .verify => return error.InvalidTiledShape,
+            }
+        }
         switch (r) {
             .single => return dispatch(ws, mm.single, buffers[0..7], &offsets, .{ 1, n / 8, 1 }, .{ 32, 2, 1 }),
             .verify => |v| {
@@ -221,7 +252,9 @@ pub const Kernels = struct {
                 return dispatch(ws, mm.verify[i], io, &offsets, .{ div(rows, v), n / outputs, 1 }, .{ 32, 2, 1 });
             },
             .mma => {
-                const p = if (rows <= 8) self.half_mma orelse mm.mma else mm.mma;
+                const p = if (tiled) |t|
+                    (if (rows <= 8) t.half else t.mma)
+                else if (rows <= 8) self.half_mma orelse mm.mma else mm.mma;
                 return dispatch(ws, p orelse return error.MissingGlimmerPipeline, io, &offsets, .{ n / 32, 1, 1 }, .{ 32, 8, 1 });
             },
             .wide => |v| return dispatch(ws, mm.wide[v - 2], io, &offsets, .{ div(rows, v), n / 8, 1 }, .{ 32, 2, 1 }),
@@ -229,12 +262,12 @@ pub const Kernels = struct {
                 const tile: usize = if (s.native) 64 else 32;
                 const grid: Grid = .{ n / tile, div(rows, tile), s.parts };
                 const group: Grid = if (s.native) .{ 128, 1, 1 } else .{ 32, 2, 2 };
-                if (s.parts == 1) return dispatch(ws, mm.matrix, io, &offsets, grid, group);
+                if (s.parts == 1) return dispatch(ws, if (tiled) |t| t.matrix else mm.matrix, io, &offsets, grid, group);
                 const stride = rows * n;
                 buffers[4] = try ws.scratch(s.parts * stride * 4);
                 buffers[8] = try val(ws, k / s.parts);
                 buffers[9] = try val(ws, stride);
-                try dispatch(ws, if (s.native) mm.split else mm.portable_split, &buffers, &offsets, grid, group);
+                try dispatch(ws, if (tiled) |t| t.split else if (s.native) mm.split else mm.portable_split, &buffers, &offsets, grid, group);
                 ws.barrier();
                 try ws.cmd.dispatch1D(self.accum, &.{ buffers[4], out, try val(ws, s.parts), buffers[9], buffers[6] }, stride);
             },
@@ -253,7 +286,8 @@ pub const Kernels = struct {
         if (self.fusedMlp(path, rows)) {
             const g = l.gate_up;
             std.debug.assert(g.bits == .q8 and g.k == c.dim and g.n == 2 * c.mlp);
-            try dispatch(ws, self.mlp8.?, &.{ g.weight, g.scales, g.biases, input, act, try val(ws, c.dim), try val(ws, c.mlp), try val(ws, rows) }, &.{}, .{ c.mlp / 32, div(rows, 64), 1 }, .{ 128, 1, 1 });
+            const projection = if (g.tiled) self.tiles.?.mlp else self.mlp8.?;
+            try dispatch(ws, projection, &.{ g.weight, g.scales, g.biases, input, act, try val(ws, c.dim), try val(ws, c.mlp), try val(ws, rows) }, &.{}, .{ c.mlp / 32, div(rows, 64), 1 }, .{ 128, 1, 1 });
         } else {
             try self.linear(ws, l.gate_up, input, rows, gate_up.?, path);
             ws.barrier();
@@ -745,5 +779,26 @@ test "Glimmer tail checkpoint projection split matches actual Q8 dispatch for al
         try std.testing.expectEqual(1, route(true, .prefill, rows, 2 * c.mlp, c.dim, .q8).matrix.parts);
         try std.testing.expectEqual(TailKind.fused, tailKind(rows, c.window - 1, .sliding));
         try std.testing.expectEqual(TailKind.fused, tailKind(rows, 8192, .full));
+    }
+}
+
+test "all native Q8 layer shapes use a supported tile and split alignment" {
+    const Shape = struct { k: usize, n: usize };
+    for ([_]Shape{
+        .{ .k = c.dim, .n = 2 * c.q },
+        .{ .k = c.dim, .n = 2 * c.kv },
+        .{ .k = c.q, .n = c.dim },
+        .{ .k = c.dim, .n = 2 * c.mlp },
+        .{ .k = c.mlp, .n = c.dim },
+    }) |s| {
+        for (1..c.chunk + 1) |rows| {
+            switch (route(true, .prefill, rows, s.n, s.k, .q8)) {
+                .single => try std.testing.expectEqual(1, rows),
+                .wide => |v| try std.testing.expect(v > 1 and v <= 8 and rows < 12),
+                .mma => try std.testing.expect(rows <= c.proposals),
+                .matrix => |plan| try std.testing.expect(plan.native and s.k % (plan.parts * 128) == 0),
+                .verify => return error.InvalidTiledShape,
+            }
+        }
     }
 }

@@ -36,6 +36,7 @@ const Suite = struct {
     capacity: usize,
     cache_tokens: usize = 0,
     sparse_kv: bool = false,
+    tile_q8: bool = false,
     cases: []const Case,
     // Indices of isolated cases to replay concurrently, with the same seeds.
     batches: []const []const usize = &.{},
@@ -157,6 +158,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .name = case.name,
         .decode = @tagName(model.kernels.decode),
         .bits = @intFromEnum(model.bits),
+        .tile_q8 = model.weights.tile_target,
         .prompt = case.prompt_ids.len,
         .steps = ids.len,
         .reused = pre.reused,
@@ -291,6 +293,7 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
         .batch = indices,
         .batch_policy = @tagName(suite.batch_policy),
         .sparse_kv = suite.sparse_kv,
+        .tile_q8 = suite.tile_q8,
         .combined_calls = combined_calls,
         .max_batch = peak,
         .full_calls = full_calls,
@@ -444,7 +447,7 @@ pub fn main(init: std.process.Init) !void {
         if (group.len < 2 or group.len > cfg.max_streams) return error.InvalidTestCase;
         width = @max(width, group.len);
     }
-    const settings = gl.Config{ .decode = suite.decode, .draft_dir = inputs.draft, .capacity = suite.capacity, .cache_tokens = suite.cache_tokens, .streams = width, .kv_pool_tokens = if (suite.sparse_kv) cfg.stripes(suite.capacity) * cfg.chunk * width else null };
+    const settings = gl.Config{ .decode = suite.decode, .tile_q8 = suite.tile_q8, .draft_dir = inputs.draft, .capacity = suite.capacity, .cache_tokens = suite.cache_tokens, .streams = width, .kv_pool_tokens = if (suite.sparse_kv) cfg.stripes(suite.capacity) * cfg.chunk * width else null };
     const model = try gl.Model.open(std.heap.smp_allocator, init.io, &repo, bits, settings);
     defer model.close();
     const streams = try a.alloc(gen.Stream, width);
