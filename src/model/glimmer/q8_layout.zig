@@ -248,6 +248,31 @@ test "tiled Glimmer Q8 projects each BF16 row exactly like ordinary weights" {
             }
         }
     }
+
+    // Both compact dispatches share the original tiled allocation. Include
+    // partial panels on each side of 16 and check for excess stores.
+    try kernels.enableCompact(&device, lib);
+    var lhs = normal;
+    var rhs = tiled;
+    lhs.n = 512;
+    rhs.n = 512;
+    for (9..33) |count| {
+        for (0..2) |half| {
+            const start = half * 16;
+            if (start >= count) break;
+            const length = @min(count - start, 16);
+            var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+            try kernels.linearAt(&ws, lhs, x, start, length, a1, .verify);
+            try ws.commitAndWait();
+            @memcpy(answer[start * lhs.n ..][0 .. length * lhs.n], a1.slice(u16)[0 .. length * lhs.n]);
+        }
+        @memset(a2.slice(u16), 0x7abc);
+        var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        try kernels.linear(&ws, rhs, if (count > 16) rearranged else x, count, a2, .verify);
+        try ws.commitAndWait();
+        try std.testing.expectEqualSlices(u16, answer[0 .. count * lhs.n], a2.slice(u16)[0 .. count * lhs.n]);
+        try std.testing.expect(std.mem.allEqual(u16, a2.slice(u16)[count * lhs.n ..], 0x7abc));
+    }
 }
 
 fn wideOffset(row: usize, col: usize) usize {

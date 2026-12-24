@@ -104,6 +104,7 @@ pub const Kernels = struct {
     tree_attention: ?P = null,
     global_tree: ?P = null,
     fused_gate: ?struct { narrow: P, wide: P, one_tile: P } = null,
+    compact: ?struct { narrow: P, panels: P } = null,
     split_groups: usize = 0,
     mlp8: ?P = null,
     half_mma: ?P = null,
@@ -211,6 +212,16 @@ pub const Kernels = struct {
         };
     }
 
+    // The trial reuses the original 32 x 128 Q8 allocations. Changing the
+    // number of channels changes the launch grid as well as the pipeline.
+    pub fn enableCompact(self: *Kernels, device: *m.Device, lib: m.Library) !void {
+        if (self.tiles == null or self.decode != .nax) return error.RequiresTiledGlimmer;
+        self.compact = .{
+            .narrow = try self.add(device, lib, "glimmer_tile_narrow"),
+            .panels = try self.add(device, lib, "glimmer_tile_panels"),
+        };
+    }
+
     pub fn enableWide(self: *Kernels, device: *m.Device, lib: m.Library) !void {
         self.wide = .{
             .draft = try self.add(device, lib, "glimmer_draft32"),
@@ -308,6 +319,9 @@ pub const Kernels = struct {
         if (path == .verify and rows > c.proposals) {
             const wide = self.wide orelse return error.MissingGlimmerPipeline;
             if (rows > c.wide_rows or l.bits != .q8 or start != 0 or x.length < c.wide_rows * 2 * k) return error.InvalidBlock;
+            if (l.tiled and n == 2 * c.kv) {
+                if (self.compact) |alt| return dispatch(ws, alt.panels, io, &offsets, .{ n / 16, 1, 1 }, .{ 32, 8, 1 });
+            }
             const launch = wide.shape(n, l.tiled);
             return dispatch(ws, launch.pipeline, io, &offsets, .{ launch.groups, 1, 1 }, .{ 32, 8, 1 });
         }
@@ -338,6 +352,11 @@ pub const Kernels = struct {
                 return dispatch(ws, mm.verify[i], io, &offsets, .{ div(rows, v), n / outputs, 1 }, .{ 32, 2, 1 });
             },
             .mma => {
+                if (tiled != null and path != .prefill and rows > 8 and rows <= c.proposals and
+                    (n == 2 * c.kv or n == 2 * c.mlp or n == c.vocab))
+                {
+                    if (self.compact) |alt| return dispatch(ws, alt.narrow, io, &offsets, .{ n / 16, 1, 1 }, .{ 32, 8, 1 });
+                }
                 const p = if (tiled) |t|
                     (if (rows <= 8) t.half else t.mma)
                 else if (rows <= 8) self.half_mma orelse mm.mma else mm.mma;

@@ -42,14 +42,44 @@ kernel void glimmer_mlp8(
         x, out, weights, K, N, M, K, tile, sg, lane);
 }
 
+// A single 16x16x32 operation consumes the same pair of consecutive
+// K fragments as the 32-channel path. Save half the threadgroup memory.
+static inline void glimmer_mma16(
+    thread BaseNAXFrag::dtype_frag_t<float>& acc, const thread vec<bfloat, 8>* data,
+    const thread uint2* words, const thread float* scale, const thread float* bias) {
+    using namespace mpp::tensor_ops;
+    constexpr auto desc = matmul2d_descriptor(
+        16, 16, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto c = op.get_destination_cooperative_tensor<remove_addrspace_t<decltype(a)>,
+        remove_addrspace_t<decltype(b)>, float>();
+    STEEL_PRAGMA_UNROLL
+    for (short r = 0; r < 2; ++r) {
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 8; ++j) {
+            const short i = 8 * (j / 4) + 4 * r + j % 4;
+            a[i] = data[r][j];
+            const uint q = (words[r][j / 4] >> (8 * (j % 4))) & 255;
+            b[i] = bfloat(scale[r] * float(q) + bias[r]);
+        }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 8; ++i) c[i] = acc[i];
+    op.run(a, b, c);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 8; ++i) acc[i] = c[i];
+}
+
 // Up to 16 target rows. Each of eight simdgroups accumulates the same
 // K stripes as affine_qmv_nax. Load a quarter of each lane's 32 values
 // at a time so unpack and MMA can overlap without staging entire rows.
-template <short Rows>
+template <short Rows, short Cols = 32, bool Split = false>
 [[kernel]] void glimmer_tile_vector(
     device const uint *w, device const bfloat *scales, device const bfloat *biases,
     device const bfloat *x, device bfloat *y, constant int &K, constant int &N,
-    constant int &M, uint3 tile [[threadgroup_position_in_grid]],
+    constant int &rows, uint3 tile [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     using Frag = BaseNAXFrag;
     using Fragment = Frag::dtype_frag_t<bfloat>;
@@ -57,78 +87,95 @@ template <short Rows>
     const short fm = coord.y;
     const int sub = coord.x / 4;
     const int linear = 4 * fm + sub;
-    x += fm * K + sub * 32;
-    y += tile.x * 32;
-    w += tile.x * (K / 128) * 1088;
-    NAXTile<float, 1, 2> sums;
+    // For the interleaved wide KV input, one group takes rows 0..15,
+    // its neighbor rows 16..31, both computing the same 32 channels.
+    static_assert(Cols == 16 || Cols == 32);
+    static_assert(!Split || (Rows == 16 && Cols == 32));
+    constexpr short groups = Cols / 8;
+    const int block_id = Split ? tile.x / 2 : tile.x;
+    const int panel = Split ? tile.x % 2 : 0;
+    const int M = rows - panel * 16;
+    const int side = block_id * Cols % 32;
+    x += Split ? linear * 8 + panel * 512 : fm * K + sub * 32;
+    y += block_id * Cols + panel * 16 * N;
+    w += (block_id * Cols / 32) * (K / 128) * 1088;
+    NAXTile<float, 1, Cols / 16> sums;
     sums.clear();
     for (int k = sg * 128; k < K; k += 8 * 128) {
         // A 32 x 128 tile ends with 64 affine pairs, one per group of 64.
         const device uint *group = w + (k / 128) * 1088;
-        float scale[4], bias[4];
+        float scale[groups], bias[groups];
         STEEL_PRAGMA_UNROLL
-        for (short r = 0; r < 4; ++r) {
-            const uint pair = group[1024 + 16 * r + (linear >> 1)];
+        for (short r = 0; r < groups; ++r) {
+            const uint pair = group[1024 + 2 * side + 16 * r + (linear >> 1)];
             scale[r] = float(as_type<bfloat>(ushort(pair)));
             bias[r] = float(as_type<bfloat>(ushort(pair >> 16)));
         }
         STEEL_PRAGMA_UNROLL
         for (short phase = 0; phase < 4; ++phase) {
-            uint2 words[4];
+            uint2 words[groups];
             STEEL_PRAGMA_UNROLL
-            for (short r = 0; r < 4; ++r) {
-                const device uint *src = group + r * 256 + linear * 4 + (phase / 2) * 128;
+            for (short r = 0; r < groups; ++r) {
+                const device uint *src = group + side * 32 + r * 256 + linear * 4 + (phase / 2) * 128;
                 words[r] = *(const device uint2*)(src + 2 * (phase % 2));
             }
             vec<bfloat, 8> data[2];
             STEEL_PRAGMA_UNROLL
             for (short r = 0; r < 2; ++r) {
-                const int off = k + phase * 8 + r * 8 * K;
+                const int off = Split ? (k / 128) * 4096 + phase * 1024 + r * 256
+                                      : k + phase * 8 + r * 8 * K;
                 data[r] = (8 * r < Rows && fm + 8 * r < M)
                     ? *(const device vec<bfloat, 8>*)(x + off) : vec<bfloat, 8>(0);
             }
-            STEEL_PRAGMA_UNROLL
-            for (short f = 0; f < 2; ++f) {
-                Fragment a, b[2];
+            if constexpr (Cols == 16) {
+                glimmer_mma16(sums.frag_at(0, 0), data, words, scale, bias);
+            } else {
                 STEEL_PRAGMA_UNROLL
-                for (short r = 0; r < 2; ++r) {
-                    STEEL_PRAGMA_UNROLL
-                    for (short j = 0; j < 4; ++j) a[r * 4 + j] = data[r][4 * f + j];
-                }
-                STEEL_PRAGMA_UNROLL
-                for (short p = 0; p < 2; ++p) {
+                for (short f = 0; f < 2; ++f) {
+                    Fragment a, b[2];
                     STEEL_PRAGMA_UNROLL
                     for (short r = 0; r < 2; ++r) {
-                        const short i = 2 * p + r;
-                        const uint word = words[i][f];
                         STEEL_PRAGMA_UNROLL
-                        for (short j = 0; j < 4; ++j)
-                            b[p][4 * r + j] = bfloat(scale[i] * float((word >> (8 * j)) & 255) + bias[i]);
+                        for (short j = 0; j < 4; ++j) a[r * 4 + j] = data[r][4 * f + j];
                     }
+                    STEEL_PRAGMA_UNROLL
+                    for (short p = 0; p < 2; ++p) {
+                        STEEL_PRAGMA_UNROLL
+                        for (short r = 0; r < 2; ++r) {
+                            const short i = 2 * p + r;
+                            const uint word = words[i][f];
+                            STEEL_PRAGMA_UNROLL
+                            for (short j = 0; j < 4; ++j)
+                                b[p][4 * r + j] = bfloat(scale[i] * float((word >> (8 * j)) & 255) + bias[i]);
+                        }
+                    }
+                    Frag::mma(sums.frag_at(0, 0), sums.frag_at(0, 1),
+                        a, metal::bool_constant<false>{}, b[0], b[1], metal::bool_constant<true>{});
                 }
-                Frag::mma(sums.frag_at(0, 0), sums.frag_at(0, 1),
-                    a, metal::bool_constant<false>{}, b[0], b[1], metal::bool_constant<true>{});
             }
         }
     }
 
-    // Each simdgroup finishes two rows in parallel. Keep the 0..7 FP32
-    // addition order and the single final BF16 rounding of the standard path.
-    constexpr int block = 16 * 32;
-    threadgroup float2 parts[8 * block / 2];
-    sums.template store<float, 32, 1>((threadgroup float*)parts + sg * block);
+    // The same increasing K stripe order and one BF16 rounding.
+    constexpr int block = 16 * Cols;
+    using Result = conditional_t<Cols == 16, float, float2>;
+    using Out = conditional_t<Cols == 16, bfloat, bfloat2>;
+    threadgroup Result parts[8 * 256];
+    sums.template store<float, Cols, 1>((threadgroup float*)parts + sg * block);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int r = 2 * sg + lane / 16;
     if (r >= M) return;
-    const int col = (lane % 16) * 2;
-    const threadgroup float2 *pair = parts + (r * 32 + col) / 2;
-    float2 v = pair[0];
+    const int col = (lane % 16) * (Cols / 16);
+    const threadgroup Result *pair = parts + sg * 32 + lane;
+    Result v = pair[0];
     STEEL_PRAGMA_UNROLL
-    for (short p = 1; p < 8; ++p) v += pair[p * (block / 2)];
-    *(device bfloat2*)(y + r * N + col) = bfloat2(v);
+    for (short p = 1; p < 8; ++p) v += pair[p * 256];
+    *(device Out*)(y + r * N + col) = Out(v);
 }
 instantiate_kernel("glimmer_tile_qmv", glimmer_tile_vector, 16)
 instantiate_kernel("glimmer_tile_half", glimmer_tile_vector, 8)
+instantiate_kernel("glimmer_tile_narrow", glimmer_tile_vector, 16, 16)
+instantiate_kernel("glimmer_tile_panels", glimmer_tile_vector, 16, 32, true)
 
 // The embedding still indexes ordinary rows. All tiled matrix reads
 // use complete 128-column K partitions, including split projections.
