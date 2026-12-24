@@ -248,6 +248,8 @@ zig build install-bench-glimmer -Doptimize=ReleaseFast
   --batch 8 --compare-batches 64 > "$results/packed.jsonl"
 "$guard" "$results/pooled.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax.json" "$draft" \
   --sparse-kv --batch 8 --compare-batches 64 > "$results/pooled.jsonl"
+"$guard" "$results/long-forks.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax.json" "$draft" \
+  --long-forks --tile-q8 --global-tree --cache-retries > "$results/long-forks.jsonl"
 "$guard" "$results/long.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-long.json" "$draft" > "$results/long.jsonl"
 "$guard" "$results/272k.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-272k.json" "$draft" > "$results/272k.jsonl"
 )

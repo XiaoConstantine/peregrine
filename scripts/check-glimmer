@@ -101,6 +101,22 @@ def compare_batches(cases, width, steps):
     return groups
 
 
+def long_forks(cases):
+    # Four- and five-row trees start at 16K. Give each worker a cold,
+    # one-row oracle, then batch with a common prefix and staggered exits.
+    common = 16 * 1024
+    group = []
+    for i in range(8):
+        ids = synthetic(common + 16 + i * 9)
+        ids[common] = 512 + i
+        sample = {} if i in (1, 6) else dict(temperature=1, top_k=64, top_p=0.95,
+                                             repetition_penalty=1.03, seed=823 + 7 * i)
+        group.append(len(cases))
+        cases.append(dict(name=f"long-fork-{i}", prompt_ids=ids, steps=41 + i * 11,
+                          draft_width=1, batch_width=0, sampling=sample))
+    return [group[:6], list(reversed(group))]
+
+
 def run(args):
     ref = json.loads(args.reference.read_text())
     if not ref["cases"] or "rows" not in ref["cases"][0]:
@@ -176,7 +192,14 @@ def run(args):
     policies = None
     if args.wide and not args.compare_batches:
         raise SystemExit("--wide needs --compare-batches.")
-    if args.share_prefix:
+    if args.long_forks:
+        if (args.share_prefix or args.batch or args.compare_batches or not args.draft
+                or not args.global_tree or ref["bits"] != 8 or ref.get("decode") != "nax"
+                or max(c["rows"] for c in ref["cases"]) > 12288):
+            raise SystemExit("Run --long-forks --global-tree with the short Q8 NAX reference and assistant.")
+        batches = long_forks(cases)
+        policies = ["combined32"]
+    elif args.share_prefix:
         if (args.batch or args.compare_batches or not args.draft or ref.get("decode") != "nax"
                 or ref["bits"] != 8 or max(c["rows"] for c in ref["cases"]) > 12288):
             raise SystemExit("Run --share-prefix alone with the short Q8 NAX reference and assistant.")
@@ -217,6 +240,8 @@ def run(args):
                  cache_tokens=capacity, cases=cases, batches=batches)
     if args.share_prefix:
         suite["prefill_order"] = ["interleaved", "shared", "interleaved"]
+    if args.long_forks:
+        suite["prefill_order"] = ["shared"]
     if args.cache_retries:
         suite["cache_retries"] = True
     if args.tile_q8:
@@ -267,6 +292,9 @@ def run(args):
             raise SystemExit(f"Target mismatch at {name}")
         if args.cache_retries and not r.get("cache_retries"):
             raise SystemExit("The benchmark did not enable the retry cache.")
+        if name.startswith("long-fork-") and (r["reused"] or r["draft_rounds"] or
+                                                r["steps"] != c["steps"] or r["draft_width"] != 1):
+            raise SystemExit(f"Missing cold scalar reference at {name}")
         if name in retries:
             want, length, seed = retries[name]
             if r["reused"] != want or r["saved"] != length:
@@ -304,7 +332,12 @@ def run(args):
         raise SystemExit("No prompt spans longer than a normal verification block.")
     for (group, policy, mode), r in zip(trials, reports[len(cases):]):
         if mode:
-            want = [0, 6464, 960, 2048] if mode == "shared" else [0] * len(group)
+            if args.long_forks:
+                want = [0] + [16384] * (len(group) - 1)
+                if not r.get("short_trees") or not r["wide_calls"] or r["max_rows"] != 32:
+                    raise SystemExit(f"Did not exercise the short tree path for {group}")
+            else:
+                want = [0, 6464, 960, 2048] if mode == "shared" else [0] * len(group)
             prompt = sum(len(cases[i]["prompt_ids"]) for i in group)
             if (r["prefill_mode"] != mode or r["shared_by_stream"] != want or
                     r["shared"] != sum(want) or r["reused"] != sum(want) or
@@ -336,6 +369,8 @@ if __name__ == "__main__":
                         help="check exact retry, resampling and undo at complete prompt boundaries")
     parser.add_argument("--copy-modes", action="store_true",
                         help="verify early lookup and long copied spans against one-row target draws")
+    parser.add_argument("--long-forks", action="store_true",
+                        help="check six and eight simultaneous streams after a common 16K prefix")
     parser.add_argument("--share-prefix", action="store_true",
                         help="compare four interleaved prompt forks with cold isolated runs")
     parser.add_argument("--wide", action="store_true", help="compare 16 and 32 aggregate verifier rows")

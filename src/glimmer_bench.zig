@@ -296,6 +296,7 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
     var full_tokens: usize = 0;
     var combined_calls: usize = 0;
     var wide_calls: usize = 0;
+    var short_trees: usize = 0;
     var max_rows: usize = 0;
     var full_ns: u64 = 0;
     while (true) {
@@ -318,7 +319,9 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
         var rows: usize = 0;
         for (jobs[0..n]) |job| {
             shared += job.seq.stats.combined_rounds;
-            rows += job.seq.stats.last_rows;
+            const count = job.seq.stats.last_rows;
+            rows += count;
+            if (count < 6 and job.seq.active.?.depth != null) short_trees += 1;
         }
         wide_calls += @intFromBool(rows > cfg.proposals);
         max_rows = @max(max_rows, rows);
@@ -373,6 +376,7 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
         .global_tree = suite.global_tree,
         .combined_calls = combined_calls,
         .wide_calls = wide_calls,
+        .short_trees = short_trees,
         .max_rows = max_rows,
         .max_batch = peak,
         .full_calls = full_calls,
