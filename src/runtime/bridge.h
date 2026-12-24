@@ -17,6 +17,7 @@ typedef struct PrgResidency PrgResidency;
 typedef struct PrgQueue PrgQueue;
 typedef struct PrgBuffer PrgBuffer;
 typedef struct PrgHeap PrgHeap;
+typedef struct PrgSparse PrgSparse;
 typedef struct PrgFence PrgFence;
 typedef struct PrgLibrary PrgLibrary;
 typedef struct PrgPipeline PrgPipeline;
@@ -40,6 +41,15 @@ bool prg_residency_refresh(PrgQueue *queue, PrgResidency *set, PrgBuffer *scratc
 
 PrgQueue *prg_queue_create(PrgDevice *device);
 void prg_queue_destroy(PrgQueue *queue);
+
+// Placement-sparse planes share a logical size. Views are borrowed for the
+// group's lifetime. Resize only after the last compute submission completes.
+bool prg_sparse_supported(PrgDevice *device);
+PrgSparse *prg_sparse_create(PrgDevice *device, PrgQueue *queue, size_t width,
+                             size_t limit, size_t bytes);
+void prg_sparse_destroy(PrgSparse *s);
+PrgBuffer *prg_sparse_plane(PrgSparse *s, size_t index);
+int prg_sparse_resize(PrgSparse *s, size_t stripes);
 
 // Shared (CPU+GPU visible) buffer. Returns NULL on failure.
 PrgBuffer *prg_buffer_create_shared(PrgDevice *device, size_t length);

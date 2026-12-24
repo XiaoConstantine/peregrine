@@ -319,6 +319,68 @@ pub const Fence = struct {
     }
 };
 
+/// Contiguous private buffers with common stripe boundaries. The group owns
+/// its views. Never destroy a view or use bytes outside the mapped prefix.
+pub const SparseGroup = struct {
+    handle: *ffi.Sparse,
+    device: *Device,
+    stripe_bytes: usize,
+    limit: usize,
+    count: usize = 0,
+    poisoned: bool = false,
+
+    pub fn supported(dev: *Device) bool {
+        return ffi.prg_sparse_supported(dev.handle);
+    }
+
+    /// Both the device and compute queue outlive the group.
+    pub fn init(dev: *Device, queue: *Queue, planes: []Buffer, limit: usize, bytes_per_plane: usize) !SparseGroup {
+        if (!supported(dev)) return error.PlacementSparseUnavailable;
+        if (planes.len == 0 or bytes_per_plane == 0 or limit == 0) return error.InvalidSparseLayout;
+        const stripe = try std.math.mul(usize, planes.len, bytes_per_plane);
+        _ = try std.math.mul(usize, stripe, limit);
+        const handle = ffi.prg_sparse_create(dev.handle, queue.handle, planes.len, limit, bytes_per_plane) orelse return error.BufferCreateFailed;
+        errdefer ffi.prg_sparse_destroy(handle);
+        for (planes, 0..) |*plane, i| {
+            plane.* = .{
+                .handle = ffi.prg_sparse_plane(handle, i) orelse return error.BufferCreateFailed,
+                .length = bytes_per_plane * limit,
+                .accounted_length = 0,
+                .device = dev,
+                .storage = .private,
+            };
+        }
+        return .{ .handle = handle, .device = dev, .stripe_bytes = stripe, .limit = limit };
+    }
+
+    pub fn deinit(self: *SparseGroup) void {
+        ffi.prg_sparse_destroy(self.handle);
+        self.device.memory.sub(self.stripe_bytes * self.count);
+        self.* = undefined;
+    }
+
+    /// Serialized by the compute owner between completed submissions.
+    pub fn resize(self: *SparseGroup, stripes: usize) !void {
+        if (self.poisoned) return error.MappingTimeout;
+        if (stripes > self.limit) return error.InvalidSparseLayout;
+        if (stripes == self.count) return;
+        const result = ffi.prg_sparse_resize(self.handle, stripes);
+        const retained = switch (result) {
+            0 => stripes,
+            -2 => @max(self.count, stripes),
+            else => return error.HeapCreateFailed,
+        };
+        if (retained >= self.count) {
+            self.device.memory.add((retained - self.count) * self.stripe_bytes);
+        } else self.device.memory.sub((self.count - retained) * self.stripe_bytes);
+        self.count = retained;
+        if (result == -2) {
+            self.poisoned = true;
+            return error.MappingTimeout;
+        }
+    }
+};
+
 pub const Queue = struct {
     handle: *ffi.Queue,
 
@@ -1021,4 +1083,57 @@ test "blit copy moves bytes through a private buffer" {
     try queue.copyBuffer(source, 0, private, 0, 16);
     try queue.copyBuffer(private, 0, destination, 0, 16);
     try std.testing.expectEqualSlices(u8, source.slice(u8), destination.slice(u8));
+}
+
+test "sparse planes preserve independent boundary words while growing, trimming and remapping" {
+    var device = Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    if (!SparseGroup.supported(&device)) return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    const bytes = 128 * 1024;
+    var planes: [26]Buffer = undefined;
+    var staging = try device.createSharedBuffer(8);
+    defer staging.destroy();
+    const before = device.memory.current;
+    {
+        var g = try SparseGroup.init(&device, &queue, &planes, 3, bytes);
+        defer g.deinit();
+        try std.testing.expectEqual(before, device.memory.current);
+        try std.testing.expectError(error.InvalidSparseLayout, g.resize(4));
+        const pair = staging.slice(u32);
+        // The two words in a pair straddle a sparse heap boundary.
+        try g.resize(2);
+        for (planes, 1..) |plane, i| {
+            pair[0] = @intCast(i);
+            pair[1] = @intCast(i + 100);
+            try queue.copyBuffer(staging, 0, plane, bytes - 4, 8);
+        }
+        try g.resize(3);
+        try std.testing.expectEqual(before + 3 * bytes * planes.len, device.memory.current);
+        for (planes, 1..) |plane, i| {
+            @memset(pair, 0);
+            try queue.copyBuffer(plane, bytes - 4, staging, 0, 8);
+            try std.testing.expectEqual(i, pair[0]);
+            try std.testing.expectEqual(i + 100, pair[1]);
+        }
+        try g.resize(1);
+        try std.testing.expectEqual(before + bytes * planes.len, device.memory.current);
+        try g.resize(2);
+        for (planes, 1..) |plane, i| {
+            pair[1] = @intCast(300 + i);
+            try queue.copyBuffer(staging, 4, plane, bytes, 4);
+            @memset(pair, 0);
+            try queue.copyBuffer(plane, bytes - 4, staging, 0, 8);
+            try std.testing.expectEqual(i, pair[0]);
+            try std.testing.expectEqual(i + 300, pair[1]);
+        }
+        try g.resize(0);
+        try std.testing.expectEqual(before, device.memory.current);
+        try g.resize(1);
+    }
+    try std.testing.expectEqual(before, device.memory.current);
 }

@@ -7,6 +7,7 @@ pub const Residency = opaque {};
 pub const Queue = opaque {};
 pub const Buffer = opaque {};
 pub const Heap = opaque {};
+pub const Sparse = opaque {};
 pub const Fence = opaque {};
 pub const Library = opaque {};
 pub const Pipeline = opaque {};
@@ -23,6 +24,12 @@ pub extern fn prg_residency_refresh(queue: *Queue, set: *Residency, scratch: *Bu
 
 pub extern fn prg_queue_create(device: *Device) ?*Queue;
 pub extern fn prg_queue_destroy(queue: *Queue) void;
+
+pub extern fn prg_sparse_supported(device: *Device) bool;
+pub extern fn prg_sparse_create(device: *Device, queue: *Queue, width: usize, limit: usize, bytes: usize) ?*Sparse;
+pub extern fn prg_sparse_destroy(group: *Sparse) void;
+pub extern fn prg_sparse_plane(group: *Sparse, index: usize) ?*Buffer;
+pub extern fn prg_sparse_resize(group: *Sparse, stripes: usize) c_int;
 
 pub extern fn prg_buffer_create_shared(device: *Device, length: usize) ?*Buffer;
 pub extern fn prg_buffer_create_private(device: *Device, length: usize) ?*Buffer;
