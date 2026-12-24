@@ -6,6 +6,7 @@ const c = @import("config.zig");
 const proposal = @import("draft.zig");
 const Sampler = gl.sampling.Sampler;
 pub const Draft = proposal.Draft;
+pub const edits = @import("edits.zig");
 
 pub const Stream = struct {
     state: gl.State,
@@ -256,7 +257,9 @@ const Lookup = struct {
 };
 
 pub const Step = struct {
-    prompt_at: ?usize = null,
+    // Borrowed prompt span or an edited continuation. The caller keeps
+    // it alive through submission. The verifier owns its copy afterwards.
+    continuation: ?[]const u32 = null,
     seq: *Generation,
     wanted: usize,
 };
@@ -299,14 +302,13 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
     var granted: [c.max_streams]usize = undefined;
     for (jobs, 0..) |job, i| {
         const seq = job.seq;
-        const mode: Generation.Expansion = if (job.prompt_at != null) .copy else if (jobs.len == 1) .tree else .none;
+        const mode: Generation.Expansion = if (job.continuation != null) .copy else if (jobs.len == 1) .tree else .none;
         if (seq.model != model or seq.active != null or seq.anchor == null or seq.anchor.? >= c.vocab or
             job.wanted == 0 or job.wanted > seq.model.verifyWidth(seq.state.pos.length, seq.rowLimit(mode)) or
             (job.wanted > 1 and seq.draft == null)) return error.InvalidBlock;
-        if (job.prompt_at) |at| {
-            const prompt = seq.lookup.prompt;
-            if (at >= prompt.len or job.wanted - 1 > prompt.len - at) return error.InvalidBlock;
-            for (prompt[at..][0 .. job.wanted - 1]) |id| if (id >= c.vocab) return error.InvalidToken;
+        if (job.continuation) |ids| {
+            if (job.wanted < 2 or job.wanted - 1 > ids.len) return error.InvalidBlock;
+            for (ids[0 .. job.wanted - 1]) |id| if (id >= c.vocab) return error.InvalidToken;
         }
         for (jobs[0..i]) |prev| if (prev.seq.state == seq.state) return error.InvalidBlock;
         requested[i] = job.wanted;
@@ -334,17 +336,17 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
         // Short forks help when long contexts share 32 rows. Keep
         // short prompts and the ordinary assistant path unchanged.
         const short = policy == .combined32 and combine and model.kernels.global_tree != null and pos.length >= 16 * 1024;
-        const tree = job.prompt_at == null and model.kernels.decode == .nax and pos.length + 1 >= 128 and
+        const tree = job.continuation == null and model.kernels.decode == .nax and pos.length + 1 >= 128 and
             (n >= 6 or (short and n >= 4));
         const ids = if (n > 1) blk: {
-            if (job.prompt_at) |at| {
+            if (job.continuation) |span| {
                 // Propose the continuation in the same input buffer.
                 // Draft context catches up from committed features on
                 // its next use. Every token still has a target draw.
                 const proposal_ids = seq.draft.?.ids;
                 const input = proposal_ids.slice(u32);
                 input[0] = seq.anchor.?;
-                @memcpy(input[1..n], seq.lookup.prompt[at..][0 .. n - 1]);
+                @memcpy(input[1..n], span[0 .. n - 1]);
                 next[i] = seq.draft.?.context;
                 break :blk proposal_ids;
             }
@@ -378,8 +380,8 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
         } else {
             seq.draft.?.context = next[i];
             seq.active = .{ .origin = p.pos, .ids = p.ids.slice(u32)[0..p.rows], .depth = if (p.depth) |b| b.slice(u32)[0..p.rows] else null };
-            seq.active.?.from_prompt = job.prompt_at != null;
-            seq.stats.combined_rounds += @intFromBool(count > 1 and job.prompt_at == null);
+            seq.active.?.from_prompt = job.continuation != null;
+            seq.stats.combined_rounds += @intFromBool(count > 1 and job.continuation == null);
             if (seq.active.?.from_prompt) {
                 seq.stats.copy_rounds += 1;
                 seq.stats.long_copy_rounds += @intFromBool(p.rows > c.proposals);
@@ -453,7 +455,20 @@ pub const Generation = struct {
         n = self.model.verifyWidth(self.state.pos.length, @min(n, budget, limit, self.state.capacity - self.state.pos.length));
         if (n == 0) return error.ContextExceeded;
         if (self.draft == null or (self.width == 0 and ((at == null and self.policy.pause != 0) or n < 3))) n = 1;
-        return .{ .seq = self, .wanted = n, .prompt_at = if (n > 1) at else null };
+        const span = if (n > 1 and at != null) self.lookup.prompt[at.?..] else null;
+        return .{ .seq = self, .wanted = n, .continuation = span };
+    }
+
+    /// The single-stream benchmark may predict a repeated transformation
+    /// instead of an exact copy. The caller submits this step synchronously.
+    pub fn editStep(self: *Generation, budget: usize, emitted: []const u32, numbers: *const edits.Numbers, cursor: *edits.Cursor) ?Step {
+        if (self.driver != null or self.active != null or self.anchor == null or self.draft == null or
+            self.width != 0 or self.lookup.cooldown != 0 or budget < 4) return null;
+        const pos = self.state.pos.length;
+        const n = self.model.verifyWidth(pos, @min(self.rowLimit(.copy), budget, self.state.capacity -| pos));
+        if (n < 4) return null;
+        const span = cursor.continuation(self.lookup.prompt, emitted, numbers) orelse return null;
+        return .{ .seq = self, .wanted = @min(n, span.len + 1), .continuation = span };
     }
 
     fn start(self: *Generation, budget: usize) !void {
@@ -728,39 +743,39 @@ test "Glimmer agreement grants wide rows only when all short anchors support a l
     seq.policy.width = c.proposals;
     // Four needs two occurrences. Eight may use one, capped at 16.
     for (anchor[4..]) |id| seq.lookup.push(id);
-    try expect(null, (try seq.requestStep(64)).prompt_at);
+    try expect(null, (try seq.requestStep(64)).continuation);
     try expect(32, (try seq.requestStep(64)).wanted);
     seq.lookup.prompt = &ids;
     const four = try seq.requestStep(64);
-    try expect(@as(?usize, 88), four.prompt_at);
+    try std.testing.expectEqualSlices(u32, ids[88..], four.continuation.?);
     try expect(32, four.wanted);
     for (anchor) |id| seq.lookup.push(id);
     seq.lookup.prompt = &phrase;
     const unique = try seq.requestStep(64);
-    try expect(@as(?usize, 8), unique.prompt_at);
+    try std.testing.expectEqualSlices(u32, phrase[8..], unique.continuation.?);
     try expect(16, unique.wanted);
-    try expect(null, (try seq.requestStep(3)).prompt_at);
+    try expect(null, (try seq.requestStep(3)).continuation);
     try expect(1, (try seq.requestStep(1)).wanted);
     seq.lookup.prompt = &ids;
     try expect(32, (try seq.requestStep(64)).wanted);
     ids[8 + 15] += 1;
     try expect(16, (try seq.requestStep(64)).wanted);
     ids[8 + 7] += 1;
-    try expect(null, (try seq.requestStep(64)).prompt_at);
+    try expect(null, (try seq.requestStep(64)).continuation);
     ids[8 + 7] -= 1;
     ids[8 + 15] -= 1;
     try expect(5, (try seq.requestStep(5)).wanted);
     state.pos.length = 1279;
-    try expect(null, (try seq.requestStep(64)).prompt_at);
+    try expect(null, (try seq.requestStep(64)).continuation);
     state.pos.length = 400;
     seq.lookup.cooldown = 1;
-    try expect(null, (try seq.requestStep(64)).prompt_at);
+    try expect(null, (try seq.requestStep(64)).continuation);
     seq.lookup.cooldown = 0;
     seq.lookup.prompt = ids[0..96]; // Only eight positions remain after the last anchor.
     try expect(9, (try seq.requestStep(64)).wanted);
     seq.lookup.prompt = &([_]u32{9} ** 512);
     for (0..8) |_| seq.lookup.push(9);
-    try expect(null, (try seq.requestStep(64)).prompt_at);
+    try expect(null, (try seq.requestStep(64)).continuation);
 }
 
 test "Glimmer consensus can verify a long copy but cannot widen an assistant step" {
@@ -780,12 +795,12 @@ test "Glimmer consensus can verify a long copy but cannot widen an assistant ste
     var seq = Generation{ .model = &model, .state = &state, .draft = &draft, .lookup = .{ .prompt = &prompt, .mode = .consensus } };
     for (prompt[0..8]) |id| seq.lookup.push(id);
     const first = try seq.requestStep(64);
-    try std.testing.expectEqual(8, first.prompt_at.?);
+    try std.testing.expectEqualSlices(u32, prompt[8..], first.continuation.?);
     try std.testing.expectEqual(32, first.wanted);
     try std.testing.expectEqual(7, (try seq.requestStep(7)).wanted);
     seq.lookup.push(914);
     const next = try seq.requestStep(64);
-    try std.testing.expectEqual(null, next.prompt_at);
+    try std.testing.expectEqual(null, next.continuation);
     try std.testing.expect(next.wanted <= c.proposals);
 }
 
@@ -806,10 +821,10 @@ test "Glimmer service widens only a complete lookup and clips before a split" {
         stream.state.pos = .{ .length = 4900, .cursor = 2800 };
         var seq = stream.generation(&model, &prompt, null);
         for (prompt[0 .. c.proposals - 1]) |id| seq.lookup.push(id);
-        try std.testing.expectEqual(null, (try seq.requestStep(64)).prompt_at);
+        try std.testing.expectEqual(null, (try seq.requestStep(64)).continuation);
         seq.lookup.push(prompt[c.proposals - 1]);
         const block = try seq.requestStep(64);
-        try std.testing.expectEqual(@as(?usize, c.proposals), block.prompt_at);
+        try std.testing.expectEqualSlices(u32, prompt[c.proposals..], block.continuation.?);
         try std.testing.expectEqual(if (enabled) @as(usize, c.wide_rows) else c.proposals, block.wanted);
         stream.state.pos.length = 5111;
         try std.testing.expectEqual(9, (try seq.requestStep(64)).wanted);
@@ -843,7 +858,7 @@ test "Glimmer long prompt copies never widen an actual draft" {
     try std.testing.expectEqual(c.proposals, (try seq.requestStep(64)).wanted);
     seq.lookup.mode = .adaptive;
     seq.lookup.push(12);
-    try std.testing.expectEqual(null, (try seq.requestStep(64)).prompt_at);
+    try std.testing.expectEqual(null, (try seq.requestStep(64)).continuation);
     try std.testing.expect((try seq.requestStep(64)).wanted <= c.proposals);
 }
 
@@ -875,4 +890,33 @@ test "a wide direct tree clips at the turn budget, context, split and frozen KV 
     seq.policy.width = c.proposals;
     model.long_copy = false;
     try std.testing.expectEqual(16, (try seq.requestStep(128)).wanted);
+}
+
+test "Glimmer edited spans obey copy bounds and use the original verifier validation" {
+    var model: gl.Model = undefined;
+    model.bits = .q8;
+    model.kernels.decode = .nax;
+    model.long_copy = true;
+    var draft: Draft = undefined;
+    var s: gl.State = undefined;
+    s.pos = .{ .length = 400, .cursor = 400 };
+    s.capacity = 4100;
+    var seq = Generation{ .model = &model, .state = &s, .draft = &draft, .lookup = .{ .mode = .wide }, .anchor = 123 };
+    var cur: edits.Cursor = .{ .start = 0, .len = 64 };
+    for (cur.forecast[0..64], 0..) |*id, i| id.* = @intCast(i);
+    cur.forecast[0] = 123;
+    const answer = [_]u32{123};
+    try std.testing.expectEqual(32, seq.editStep(64, &answer, &.{}, &cur).?.wanted);
+    try std.testing.expectEqual(4, seq.editStep(4, &answer, &.{}, &cur).?.wanted);
+    try std.testing.expectEqual(null, seq.editStep(1, &answer, &.{}, &cur));
+    s.pos.length = 1278;
+    try std.testing.expectEqual(null, seq.editStep(64, &answer, &.{}, &cur));
+    s.pos.length = 4092;
+    try std.testing.expectEqual(8, seq.editStep(64, &answer, &.{}, &cur).?.wanted);
+    seq.lookup.cooldown = 1;
+    try std.testing.expectEqual(null, seq.editStep(64, &answer, &.{}, &cur));
+    // Invalid jobs fail before any Metal call or mutation of the stream.
+    try std.testing.expectError(error.InvalidBlock, batch(&.{.{ .seq = &seq, .wanted = 3, .continuation = &.{1} }}));
+    try std.testing.expectError(error.InvalidToken, batch(&.{.{ .seq = &seq, .wanted = 3, .continuation = &.{ 1, c.vocab } }}));
+    try std.testing.expectEqual(null, seq.active);
 }

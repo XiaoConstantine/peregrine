@@ -25,6 +25,7 @@ const Case = struct {
     reanchor_rows: u32 = 6,
     reanchor_overlap: u32 = 1,
     copy_mode: gen.CopyMode = .standard,
+    edit_records: bool = false,
     // Run a one-row oracle in isolation and a speculative batch on
     // exactly the same inputs, including each stream's own RNG seed.
     batch_width: ?usize = null,
@@ -97,7 +98,7 @@ fn checkAssistant(model: *gl.Model, state: *gl.State, draft: *gen.Draft, anchor:
     return ok;
 }
 
-fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.State, draft: ?*gen.Draft, case: Case, record: *Reference, w: *std.Io.Writer) !bool {
+fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.State, draft: ?*gen.Draft, case: Case, numbers: ?*const gen.edits.Numbers, record: *Reference, w: *std.Io.Writer) !bool {
     if (case.prompt_ids.len == 0 or case.steps > state.capacity -| case.prompt_ids.len or
         case.verify == 0 or case.verify > cfg.proposals or
         (case.verify > 1 and case.greedy == null) or
@@ -118,6 +119,11 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     const storage = try a.alloc(u32, case.steps);
     defer a.free(storage);
     var ids = storage;
+    var cursor: gen.edits.Cursor = .{};
+    var edit_rounds: usize = 0;
+    var edit_offered: usize = 0;
+    var edit_hits: usize = 0;
+    var editing = false;
     var next = first;
     var at: usize = 0;
     var calls: usize = 0;
@@ -135,7 +141,18 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
                 break;
             }
             id.* = next;
+            if (case.edit_records and seq.active == null) {
+                editing = false;
+                if (seq.editStep(case.steps - i, storage[0 .. i + 1], numbers.?, &cursor)) |job| {
+                    try gen.batch(&.{job});
+                    edit_rounds += 1;
+                    edit_offered += job.wanted - 1;
+                    editing = true;
+                }
+            }
+            const accepted = seq.stats.accepted;
             next = try seq.next(case.steps - i, null);
+            if (editing) edit_hits += seq.stats.accepted - accepted;
             const t = time.monotonicNowNs();
             hash.update(std.mem.sliceAsBytes(state.row(seq.last_row)));
             hash_ns += time.monotonicNowNs() - t;
@@ -207,6 +224,10 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .assistant_ok = if (case.assistant_blocks.len > 0) @as(?bool, ok_draft) else null,
         .draft_rounds = seq.stats.rounds,
         .copy_mode = @tagName(case.copy_mode),
+        .edit_records = case.edit_records,
+        .edit_rounds = edit_rounds,
+        .edit_offered = edit_offered,
+        .edit_hits = edit_hits,
         .copy_rounds = seq.stats.copy_rounds,
         .long_copy_rounds = seq.stats.long_copy_rounds,
         .copy_rows = seq.stats.copy_rows,
@@ -556,12 +577,22 @@ pub fn main(init: std.process.Init) !void {
         width = @max(width, group.len);
     }
     var long_copy = false;
+    var numbers: ?gen.edits.Numbers = null;
     for (suite.cases) |case| {
+        if (case.edit_records) {
+            if (!case.copy_mode.expands() or case.verify != 1 or case.reanchor != .off)
+                return error.InvalidEditCase;
+            if (numbers == null) {
+                var tok = try Inputs.Tokenizer.loadGlimmer(std.heap.smp_allocator, init.io, args[1]);
+                defer tok.deinit();
+                numbers = gen.edits.Numbers.init(tok.vocab);
+            }
+        }
         if (case.reanchor != .off and (case.verify != 1 or case.reanchor_rows == 0 or case.reanchor_rows >= cfg.proposals or case.reanchor_overlap == 0 or case.reanchor_overlap >= cfg.proposals)) return error.BadAnchorConfig;
         if (case.forecast_rows < cfg.proposals or case.forecast_rows > case.tree_rows or
             (case.forecast_rows > cfg.proposals and (case.reanchor != .off or case.verify != 1))) return error.InvalidForecast;
         if (case.tree_rows < cfg.proposals or case.tree_rows > cfg.wide_rows) return error.InvalidTreeWidth;
-        if ((case.tree_rows > cfg.proposals or case.reanchor != .off) and (case.draft_width != 0 or inputs.draft == null or suite.batches.len != 0 or bits != .q8 or suite.decode != .nax))
+        if ((case.tree_rows > cfg.proposals or case.reanchor != .off or case.edit_records) and (case.draft_width != 0 or inputs.draft == null or suite.batches.len != 0 or bits != .q8 or suite.decode != .nax))
             return error.RequiresSoloGlimmer8BitNaxDraft;
         long_copy = long_copy or case.reanchor != .off or case.copy_mode.expands() or case.tree_rows > cfg.proposals;
     }
@@ -593,7 +624,7 @@ pub fn main(init: std.process.Init) !void {
     var stdout = std.Io.File.stdout().writer(init.io, &storage);
     var matched: usize = 0;
     for (suite.cases, refs) |case, *ref| {
-        matched += @intFromBool(try checkCase(a, init.io, model, &streams[0].state, if (streams[0].draft) |*d| d else null, case, ref, &stdout.interface));
+        matched += @intFromBool(try checkCase(a, init.io, model, &streams[0].state, if (streams[0].draft) |*d| d else null, case, if (numbers) |*num| num else null, ref, &stdout.interface));
     }
     const policies = if (suite.batch_order.len == 0) @as([]const gen.BatchPolicy, &.{suite.batch_policy}) else suite.batch_order;
     const modes = if (suite.prefill_order.len == 0) @as([]const PrefillMode, &.{suite.prefill_mode}) else suite.prefill_order;
