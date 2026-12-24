@@ -68,7 +68,7 @@ For an input one token past a complete 2,048-token chunk, this option also keeps
 
 ### Experimental 8-bit layout
 
-Use `--glimmer-tiled` to try a different in-memory arrangement of the 8-bit target on M5. Peregrine repacks the existing integers, scales and biases during upload. The checkpoint on disk stays untouched. This requires native NAX decode. With DFlash2 it also selects a specialized global attention kernel for long draft trees. The default layout is unchanged.
+Use `--glimmer-tiled` to try a different in-memory arrangement of the 8-bit target on M5. Peregrine repacks the existing integers, scales and biases during upload. Up to eight reads share a staging buffer of at most 512 rows (10.36 MiB). The checkpoint on disk stays untouched. This requires native NAX decode. With DFlash2 it also pairs queries on long global attention layers. The default layout is unchanged.
 
 ```sh
 ./peregrine serve --model glimmer --glimmer-max-batch 4 \

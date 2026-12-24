@@ -44,26 +44,64 @@ fn read(repo: *const st.Repository, info: st.TensorInfo, skip: usize, dst: []u8)
     try repo.readInto(part, dst);
 }
 
-/// Called after validating all three tensors. Bound the staging allocation
-/// to 512 input rows (10.36 MiB at K=19,968), regardless of model size.
-pub fn load(a: std.mem.Allocator, repo: *const st.Repository, w: st.TensorInfo, s: st.TensorInfo, b: st.TensorInfo, k: usize, n: usize, dst: []u8) !void {
-    if (k % cols != 0 or n % rows != 0 or dst.len != n * k / 16 * 17) return error.InvalidTiledShape;
-    const scratch = try a.alloc(u8, @min(batch, n) * k / 16 * 17);
-    defer a.free(scratch);
-    var at: usize = 0;
-    while (at < n) : (at += batch) {
-        const bytes = @min(batch, n - at) * k;
-        const data = scratch[0..bytes];
-        const scales = scratch[bytes..][0 .. bytes / 32];
-        const biases = scratch[bytes + scales.len ..][0 .. bytes / 32];
-        try read(repo, w, at * k, data);
-        try read(repo, s, at * k / 32, scales);
-        try read(repo, b, at * k / 32, biases);
-        var row: usize = 0;
-        while (row < bytes / k) : (row += rows) {
-            arrange(dst[(at + row) * k / 16 * 17 ..][0 .. k * 34], data[row * k ..][0 .. rows * k], scales[row * k / 32 ..][0..k], biases[row * k / 32 ..][0..k], k);
+const Matrix = struct {
+    repo: *const st.Repository,
+    weights: st.TensorInfo,
+    scales: st.TensorInfo,
+    biases: st.TensorInfo,
+    k: usize,
+
+    // Workers use positional I/O. Neither file cursors nor temporary
+    // storage are shared, even when all three tensors are on one shard.
+    fn pack(m: Matrix, start: usize, scratch: []u8, dst: []u8) anyerror!void {
+        const k = m.k;
+        const pitch = k / 16 * 17;
+        const n = dst.len / pitch;
+        const step = scratch.len / pitch;
+        var at: usize = 0;
+        while (at < n) : (at += step) {
+            const count = @min(step, n - at);
+            const bytes = count * k;
+            const offset = (start + at) * k;
+            const data = scratch[0..bytes];
+            const scales = scratch[bytes..][0 .. bytes / 32];
+            const biases = scratch[bytes + scales.len ..][0 .. bytes / 32];
+            try read(m.repo, m.weights, offset, data);
+            try read(m.repo, m.scales, offset / 32, scales);
+            try read(m.repo, m.biases, offset / 32, biases);
+            for (0..count / rows) |i| {
+                const row = i * rows;
+                arrange(dst[(at + row) * pitch ..][0 .. rows * pitch], data[row * k ..][0 .. rows * k], scales[i * k ..][0..k], biases[i * k ..][0..k], k);
+            }
         }
     }
+};
+
+/// Use at most 512 rows of staging in total (10.36 MiB at K=19,968).
+/// Only full 32-row tiles are distributed. One worker suffices for KV.
+pub fn load(a: std.mem.Allocator, repo: *const st.Repository, w: st.TensorInfo, s: st.TensorInfo, b: st.TensorInfo, k: usize, n: usize, dst: []u8) !void {
+    const pitch = k / 16 * 17;
+    if (k == 0 or n == 0 or k % cols != 0 or n % rows != 0 or dst.len != n * pitch) return error.InvalidTiledShape;
+    const scratch = try a.alloc(u8, @min(batch, n) * pitch);
+    defer a.free(scratch);
+    const matrix = Matrix{ .repo = repo, .weights = w, .scales = s, .biases = b, .k = k };
+    if (n <= batch) return matrix.pack(0, scratch, dst);
+
+    const workers: usize = if (dst.len >= 64 << 20) 8 else 4;
+    const piece = scratch.len / workers;
+    const tiles = n / rows;
+    var pending: [8]std.Io.Future(anyerror!void) = undefined;
+    for (pending[0..workers], 0..) |*future, i| {
+        const first = i * tiles / workers * rows;
+        const end = (i + 1) * tiles / workers * rows;
+        future.* = repo.io.async(Matrix.pack, .{ matrix, first, scratch[i * piece ..][0..piece], dst[first * pitch .. end * pitch] });
+    }
+    // A failed stripe must not release the output or staging memory
+    // while the other reads are still in progress.
+    errdefer for (pending[0..workers]) |*future| {
+        future.cancel(repo.io) catch {};
+    };
+    for (pending[0..workers]) |*future| try future.await(repo.io);
 }
 
 test "Q8 layout preserves every byte of each lane and both BF16 fields" {
@@ -247,6 +285,14 @@ test "tiled upload crosses a 512-row staging boundary and rejects a short last g
         arrange(&expected, raw[mat..][0 .. rows * k], raw[len / 32 + len + off ..][0..k], raw[off..][0..k], k);
         try std.testing.expectEqualSlices(u8, &expected, output[i * tile ..][0..tile]);
     }
+    // The fast path and the first worker must see identical file offsets.
+    var one: [rows * k / 16 * 17]u8 = undefined;
+    try load(std.testing.allocator, &repo, w, scale, b, k, rows, &one);
+    try std.testing.expectEqualSlices(u8, &one, output[0..one.len]);
+    // Fail early in a parallel read, then in the final tile.
+    var short = w;
+    short.end = short.begin + k;
+    try std.testing.expectError(error.InvalidTensorBuffer, load(std.testing.allocator, &repo, short, scale, b, k, n, &output));
     scale.end -= 2;
     try std.testing.expectError(error.InvalidTensorBuffer, load(std.testing.allocator, &repo, w, scale, b, k, n, &output));
 }
