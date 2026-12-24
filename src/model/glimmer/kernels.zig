@@ -79,6 +79,7 @@ pub const Kernels = struct {
     tail_softmax: P = undefined,
     split_attention: P = undefined,
     tree_attention: ?P = null,
+    global_tree: ?P = null,
     split_groups: usize = 0,
     mlp8: ?P = null,
     half_mma: ?P = null,
@@ -168,6 +169,16 @@ pub const Kernels = struct {
             k.tree_attention = tree;
         }
         return k;
+    }
+
+    pub fn enableGlobalTree(self: *Kernels, device: *m.Device, lib: m.Library) !void {
+        if (self.tree_attention == null or self.decode != .nax) return error.RequiresGlimmer8BitNaxDraft;
+        try self.all.ensureUnusedCapacity(self.a, 1);
+        const p = try device.createPipelineWithBoolConstants(lib, "glimmer_global_tree_nax", &.{
+            .{ .index = 201, .value = false }, .{ .index = 301, .value = true },
+        });
+        self.all.appendAssumeCapacity(p);
+        self.global_tree = p;
     }
 
     pub fn enableWide(self: *Kernels, device: *m.Device, lib: m.Library) !void {
@@ -461,6 +472,7 @@ pub const Kernels = struct {
 const Tile = struct {
     const keys_per_block = 32;
     depth: ?B = null,
+    global_tree: bool = false,
     queries: usize,
     batches: usize,
     groups: usize,
@@ -501,7 +513,9 @@ const Tile = struct {
         const tree = t.depth != null;
         const width: usize = if (tree) 2 else if (k.native) 1 else 8;
         const z = if (tree) div(t.batches, 2) else t.batches;
-        try dispatch(ws, try k.tilePipeline(tree), inputs, &.{ t.offset, kv.k, kv.v }, .{ t.blocks * t.groups, c.nk, z }, .{ 32, width, 1 });
+        const ordinary = try k.tilePipeline(tree);
+        const pipeline = if (t.global_tree) k.global_tree orelse ordinary else ordinary;
+        try dispatch(ws, pipeline, inputs, &.{ t.offset, kv.k, kv.v }, .{ t.blocks * t.groups, c.nk, z }, .{ 32, width, 1 });
         ws.barrier();
         return dispatch(ws, k.get(.split_reduce), &.{ t.partials, t.sums, t.peaks, out, t.blocks_arg }, &.{ 0, 0, 0, t.offset }, .{ t.queries, c.nq, t.batches }, .{ 32, 1, 1 });
     }
@@ -538,6 +552,9 @@ const Tile = struct {
         const span = div(nk, if (local) local_blocks else global_blocks);
         var tile = try init(ws, params, queries, span, start);
         tile.depth = depth;
+        // Short queries benefit from a single loop. Never use the global
+        // layout on the sliding window, even while it is still growing.
+        tile.global_tree = depth != null and !local and prev >= 3072;
         return tile;
     }
 
@@ -882,4 +899,79 @@ test "linear Glimmer Q8 blocks reproduce isolated NAX attention including slidin
             }
         }
     }
+}
+
+test "Glimmer global tree interior matches every original FP32 partial and masked BF16 output" {
+    var dev = m.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.destroy();
+    if (!Family.of(&dev).nax()) return error.SkipZigTest;
+    var queue = try dev.createQueue();
+    defer queue.destroy();
+    var lib = try dev.loadDefaultLibrary();
+    defer lib.destroy();
+    var k = try Kernels.init(std.testing.allocator, &dev, lib, .q8, true, .nax);
+    defer k.deinit();
+    try k.enableGlobalTree(&dev, lib);
+    var pool: m.ScratchPool = .{};
+    defer pool.deinit();
+    const rows = c.proposals;
+    const cap = 61440 + 2 * rows;
+    var q = try dev.createSharedBuffer(rows * c.q * 2);
+    defer q.destroy();
+    var keys = try dev.createSharedBuffer(cap * c.kv * 2);
+    defer keys.destroy();
+    var values = try dev.createSharedBuffer(cap * c.kv * 2);
+    defer values.destroy();
+    var depth = try dev.createSharedBuffer(rows * 4);
+    defer depth.destroy();
+    var ref = try dev.createSharedBuffer(q.length);
+    defer ref.destroy();
+    var got = try dev.createSharedBuffer(q.length);
+    defer got.destroy();
+    const max_bytes = rows * c.nq * Tile.global_blocks * 4 * (c.h + 2);
+    var partial0 = try dev.createSharedBuffer(max_bytes);
+    defer partial0.destroy();
+    var partial1 = try dev.createSharedBuffer(max_bytes);
+    defer partial1.destroy();
+    var r = std.Random.DefaultPrng.init(1234);
+    for ([_]B{ q, keys, values }) |buf| {
+        r.random().bytes(buf.slice(u8));
+        for (buf.slice(u16)) |*word| word.* = 0x3e00 | (word.* & 0x81ff);
+    }
+    const v = KV{ .keys = keys, .values = values };
+    for ([_]usize{ 3071, 3072, 3824, 4088, 8191, 61424, 61440, 61455 }) |pos| {
+        for ([_]usize{ 6, 9, 16 }) |count| {
+            const first = count / 2 + 1;
+            for (depth.slice(u32), 0..) |*meta, i| {
+                meta.* = @intCast(if (i < first) i else (i - first + 2) | ((i - first) << 8));
+            }
+            const l = try matrixTreeProbe(&dev, &queue, &pool, &k, q, v, depth, ref, count, pos, false, partial0);
+            const g = try matrixTreeProbe(&dev, &queue, &pool, &k, q, v, depth, got, count, pos, true, partial1);
+            try std.testing.expectEqual(l, g);
+            try std.testing.expect(std.mem.eql(u8, partial0.slice(u8)[0..l], partial1.slice(u8)[0..g]));
+            try std.testing.expect(std.mem.eql(u16, ref.slice(u16)[0 .. count * c.q], got.slice(u16)[0 .. count * c.q]));
+        }
+    }
+}
+
+fn matrixTreeProbe(dev: *m.Device, queue: *m.Queue, pool: *m.ScratchPool, k: *const Kernels, q: B, kv: KV, depth: B, output: B, rows: usize, pos: usize, opt: bool, data: B) !usize {
+    var ws = try W.beginConcurrentWithScratchPool(dev, queue, pool);
+    var t = try Tile.decode(&ws, 0, rows, pos, false, depth);
+    try std.testing.expectEqual(pos >= 3072, t.global_tree);
+    if (!opt) t.global_tree = false;
+    try t.encode(k, &ws, q, kv, output);
+    const count = rows * c.nq * t.blocks;
+    // The attention temporaries are private GPU storage. Read back
+    // every byte through a shared buffer before recycling the pool.
+    const n = count * 4;
+    try std.testing.expect(n * (c.h + 2) <= data.length);
+    ws.barrier();
+    try k.copy(&ws, t.partials, data, 0, 0, n * c.h, 0, 0, 1);
+    try k.copy(&ws, t.sums, data, 0, n * c.h, n, 0, 0, 1);
+    try k.copy(&ws, t.peaks, data, 0, n * (c.h + 1), n, 0, 0, 1);
+    try ws.commitAndWait();
+    return n * (c.h + 2);
 }

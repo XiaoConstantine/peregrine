@@ -1123,7 +1123,7 @@ template <
     int BK,
     int BD,
     int WN,
-    typename AccumType = float, bool Tree = false>
+    typename AccumType = float, bool Tree = false, bool GlobalTree = false>
 [[kernel, max_total_threads_per_threadgroup((Tree ? 2 : WN) * 32)]] void attention_split_nax(
     const device T* Q [[buffer(0)]],
     const device T* K [[buffer(1)]],
@@ -1139,6 +1139,11 @@ template <
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 tpg [[threadgroups_per_grid]]) { // clang-format on
 
+  // Muse Glimmer global verification reads contiguous BF16 KV with
+  // two heads. Keep all other paths generic.
+  static_assert(!GlobalTree || (Tree && BK == 32 && BD == 128 && WN == 1));
+  const int stride_k = GlobalTree ? 256 : int(params->K_strides[2]);
+  const int stride_v = GlobalTree ? 256 : int(params->V_strides[2]);
   constexpr short kU = 16;
   constexpr int BDh = BD / WN;
   constexpr int TDh = BDh / kU;
@@ -1178,7 +1183,7 @@ template <
   const int kv_row = Tree ? (node & 255) : batch;
   const int tail = Tree ? (node >> 8) : 0;
   const int delta = batch - kv_row;
-  const int last = params->qL_off + (Tree && params->K_strides[0]==0 ? kv_row : 0);
+  const int last = params->qL_off + (Tree && (GlobalTree || params->K_strides[0] == 0) ? kv_row : 0);
   const short d_group = Tree ? 0 : simd_group_id;
 
   using otile_t = NAXTile<AccumType, 1, TDh>;
@@ -1198,8 +1203,8 @@ template <
     const int r = row % qL;
     q_pos[i] = last + r;
     if (row < n_rows) {
-      const device T* q = Q + batch * params->Q_strides[0] +
-          (kv_head * gqa + row / qL) * params->Q_strides[1] +
+      const device T* q = Q + batch * (GlobalTree ? 4096 : params->Q_strides[0]) +
+          (kv_head * gqa + row / qL) * (GlobalTree ? 128 : params->Q_strides[1]) +
           r * params->Q_strides[2] + d_group * BDh + sn;
       STEEL_PRAGMA_UNROLL
       for (short id = 0; id < TDh; id++) {
@@ -1222,10 +1227,12 @@ template <
   const int kb_start = split * split_blocks;
   const int kb_end = min(kb_start + split_blocks, params->NK);
 
-  K += kv_row * params->K_strides[0] + kv_head * params->K_strides[1] +
-      int64_t(kb_start) * BK * params->K_strides[2] + d_group * BDh;
-  V += kv_row * params->V_strides[0] + kv_head * params->V_strides[1] +
-      int64_t(kb_start) * BK * params->V_strides[2] + d_group * BDh;
+  K += kv_row * (GlobalTree ? 0 : params->K_strides[0]) +
+      kv_head * (GlobalTree ? 128 : params->K_strides[1]) +
+      int64_t(kb_start) * BK * stride_k + d_group * BDh;
+  V += kv_row * (GlobalTree ? 0 : params->V_strides[0]) +
+      kv_head * (GlobalTree ? 128 : params->V_strides[1]) +
+      int64_t(kb_start) * BK * stride_v + d_group * BDh;
 
   const metal::uniform<float> scale2 =
       make_uniform(params->scale) * make_uniform(1.44269504089f);
@@ -1245,171 +1252,183 @@ template <
 
   threadgroup AccumType s_xchg[kElemsPT * 32];
 
-  for (int kb = kb_start; kb < kb_end; kb++) {
-    const bool is_last_k = (kb == params->NK_aligned);
+  // Before the fork, every proposal reads the same complete blocks.
+  // Split the loop without splitting softmax. K and V and all running
+  // accumulators advance from the first range into the masked suffix.
+  const int border = GlobalTree
+      ? clamp(min(params->qL_off + 1, last - tail) / BK, kb_start, kb_end)
+      : kb_start;
+  STEEL_PRAGMA_UNROLL
+  for (short phase = 0; phase < (GlobalTree ? 2 : 1); ++phase) {
+    const bool check = !GlobalTree || phase != 0;
+    const int begin = check ? border : kb_start;
+    const int end = check ? kb_end : border;
+    for (int kb = begin; kb < end; ++kb) {
+      const bool is_last_k = (kb == params->NK_aligned);
 
-    stile_t Stile;
-    Stile.clear();
+      stile_t Stile;
+      Stile.clear();
 
-    STEEL_PRAGMA_UNROLL
-    for (short ik = 0; ik < TK; ik += 2) {
       STEEL_PRAGMA_UNROLL
-      for (short id = 0; id < TDh; id++) {
-        NAXTile<T, 2, 1> Ktile;
-        const int K_load_off = ik * kU * int(params->K_strides[2]) + id * kU;
-
-        if (Tree && delta && kb >= (last - tail) / BK) {
-          glimmer_load_path<T,2,1>(Ktile, K + K_load_off,
-              int(params->K_strides[2]), last - kb * BK - ik * kU, delta, tail);
-        } else if (!align_K && is_last_k) {
-          Ktile.load_rows(
-              K + K_load_off, int(params->K_strides[2]), lim_rows_k - ik * kU);
-        } else {
-          Ktile.load(K + K_load_off, int(params->K_strides[2]));
-        }
-
-        stile_t::NAXFrag_t::mma(
-            Stile.frag_at(0, ik),
-            Stile.frag_at(0, ik + 1),
-            Qtiles[id].frag_at(0, 0),
-            metal::false_type{},
-            Ktile.frag_at(0, 0),
-            Ktile.frag_at(1, 0),
-            metal::true_type{});
-      }
-    }
-
-    if constexpr (WN > 1) {
-      if (d_group == 1) {
+      for (short ik = 0; ik < TK; ik += 2) {
         STEEL_PRAGMA_UNROLL
-        for (short ii = 0; ii < kElemsPT; ii++) {
-          s_xchg[ii * 32 + simd_lane_id] = Stile.elems()[ii];
+        for (short id = 0; id < TDh; id++) {
+          NAXTile<T, 2, 1> Ktile;
+          const int K_load_off = ik * kU * stride_k + id * kU;
+
+          if (check && Tree && delta && kb >= (last - tail) / BK) {
+            glimmer_load_path<T,2,1>(Ktile, K + K_load_off,
+                stride_k, last - kb * BK - ik * kU, delta, tail);
+          } else if (check && !align_K && is_last_k) {
+            Ktile.load_rows(
+                K + K_load_off, stride_k, lim_rows_k - ik * kU);
+          } else {
+            Ktile.load(K + K_load_off, stride_k);
+          }
+
+          stile_t::NAXFrag_t::mma(
+              Stile.frag_at(0, ik),
+              Stile.frag_at(0, ik + 1),
+              Qtiles[id].frag_at(0, 0),
+              metal::false_type{},
+              Ktile.frag_at(0, 0),
+              Ktile.frag_at(1, 0),
+              metal::true_type{});
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (d_group == 0) {
-        STEEL_PRAGMA_UNROLL
-        for (short ii = 0; ii < kElemsPT; ii++) {
-          Stile.elems()[ii] += s_xchg[ii * 32 + simd_lane_id];
-          s_xchg[ii * 32 + simd_lane_id] = Stile.elems()[ii];
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (d_group == 1) {
-        STEEL_PRAGMA_UNROLL
-        for (short ii = 0; ii < kElemsPT; ii++) {
-          Stile.elems()[ii] = s_xchg[ii * 32 + simd_lane_id];
-        }
-      }
-    }
 
-    STEEL_PRAGMA_UNROLL
-    for (short ii = 0; ii < kElemsPT; ii++) {
-      Stile.elems()[ii] *= float(scale2);
-    }
-
-    constexpr auto neg_inf = Limits<AccumType>::finite_min;
-
-    if (!align_K && is_last_k) {
-      STEEL_PRAGMA_UNROLL
-      for (short ik = 0; ik < TK; ik++) {
-        const short col_pos = ik * kU + sn;
-        thread auto& fg = Stile.frag_at(0, ik);
-
-        STEEL_PRAGMA_UNROLL
-        for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
+      if constexpr (WN > 1) {
+        if (d_group == 1) {
           STEEL_PRAGMA_UNROLL
-          for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
-            const auto loc = ii * stile_t::kFragThrCols + jj;
-            fg[loc] = ((col_pos + jj) < lim_rows_k) ? fg[loc] : neg_inf;
+          for (short ii = 0; ii < kElemsPT; ii++) {
+            s_xchg[ii * 32 + simd_lane_id] = Stile.elems()[ii];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (d_group == 0) {
+          STEEL_PRAGMA_UNROLL
+          for (short ii = 0; ii < kElemsPT; ii++) {
+            Stile.elems()[ii] += s_xchg[ii * 32 + simd_lane_id];
+            s_xchg[ii * 32 + simd_lane_id] = Stile.elems()[ii];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (d_group == 1) {
+          STEEL_PRAGMA_UNROLL
+          for (short ii = 0; ii < kElemsPT; ii++) {
+            Stile.elems()[ii] = s_xchg[ii * 32 + simd_lane_id];
           }
         }
       }
-    }
 
-    if (do_causal && (kb + 1) * BK > params->qL_off + 1) {
       STEEL_PRAGMA_UNROLL
-      for (short ik = 0; ik < TK; ik++) {
-        const int col_pos = kb * BK + ik * kU + sn;
-        thread auto& fg = Stile.frag_at(0, ik);
+      for (short ii = 0; ii < kElemsPT; ii++) {
+        Stile.elems()[ii] *= float(scale2);
+      }
 
+      constexpr auto neg_inf = Limits<AccumType>::finite_min;
+
+      if (check && !align_K && is_last_k) {
         STEEL_PRAGMA_UNROLL
-        for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
+        for (short ik = 0; ik < TK; ik++) {
+          const short col_pos = ik * kU + sn;
+          thread auto& fg = Stile.frag_at(0, ik);
+
           STEEL_PRAGMA_UNROLL
-          for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
-            const auto loc = ii * stile_t::kFragThrCols + jj;
-            fg[loc] = (col_pos + jj > q_pos[ii]) ? neg_inf : fg[loc];
+          for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
+            STEEL_PRAGMA_UNROLL
+            for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
+              const auto loc = ii * stile_t::kFragThrCols + jj;
+              fg[loc] = ((col_pos + jj) < lim_rows_k) ? fg[loc] : neg_inf;
+            }
           }
         }
       }
-    }
 
-    // Issue value loads while the independent softmax is still ahead.
-    NAXTile<T, 1, 2> values[TDh / 2][TK];
-    STEEL_PRAGMA_UNROLL
-    for (short id = 0; id < TDh; id += 2) {
-      STEEL_PRAGMA_UNROLL
-      for (short ik = 0; ik < TK; ik++) {
-        thread auto& Vtile = values[id / 2][ik];
-        const int V_load_off = ik * kU * int(params->V_strides[2]) + id * kU;
+      if (check && do_causal && (kb + 1) * BK > params->qL_off + 1) {
+        STEEL_PRAGMA_UNROLL
+        for (short ik = 0; ik < TK; ik++) {
+          const int col_pos = kb * BK + ik * kU + sn;
+          thread auto& fg = Stile.frag_at(0, ik);
 
-        if (Tree && delta && kb >= (last - tail) / BK) {
-          glimmer_load_path<T,1,2>(Vtile, V + V_load_off,
-              int(params->V_strides[2]), last - kb * BK - ik * kU, delta, tail);
-        } else if (!align_K && is_last_k) {
-          Vtile.load_rows(
-              V + V_load_off, int(params->V_strides[2]), lim_rows_k - ik * kU);
-        } else {
-          Vtile.load(V + V_load_off, int(params->V_strides[2]));
+          STEEL_PRAGMA_UNROLL
+          for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
+            STEEL_PRAGMA_UNROLL
+            for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
+              const auto loc = ii * stile_t::kFragThrCols + jj;
+              fg[loc] = (col_pos + jj > q_pos[ii]) ? neg_inf : fg[loc];
+            }
+          }
         }
       }
-    }
 
-    metal::vec<AccumType, kRowsPT> new_max;
-    metal::vec<AccumType, kRowsPT> factor;
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kRowsPT; ++i) {
-      new_max[i] = max_score[i];
-    }
-
-    Stile.template row_reduce<MaxOp>(new_max);
-    Stile.template row_bin_op<ExpSubOp>(new_max);
-
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kRowsPT; ++i) {
-      factor[i] = fast::exp2(max_score[i] - new_max[i]);
-      max_score[i] = new_max[i];
-    }
-
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kRowsPT; ++i) {
-      sum_score[i] = sum_score[i] * factor[i];
-    }
-
-    Stile.template row_reduce<SumOp>(sum_score);
-
-    Otile.template row_bin_op<MulOp>(factor);
-
-    simdgroup_barrier(mem_flags::mem_none);
-
-    STEEL_PRAGMA_UNROLL
-    for (short id = 0; id < TDh; id += 2) {
+      // Issue value loads while the independent softmax is still ahead.
+      NAXTile<T, 1, 2> values[TDh / 2][TK];
       STEEL_PRAGMA_UNROLL
-      for (short ik = 0; ik < TK; ik++) {
-        thread auto& Vtile = values[id / 2][ik];
-        otile_t::NAXFrag_t::mma(
-            Otile.frag_at(0, id),
-            Otile.frag_at(0, id + 1),
-            Stile.frag_at(0, ik),
-            metal::false_type{},
-            Vtile.frag_at(0, 0),
-            Vtile.frag_at(0, 1),
-            metal::false_type{});
-      }
-    }
+      for (short id = 0; id < TDh; id += 2) {
+        STEEL_PRAGMA_UNROLL
+        for (short ik = 0; ik < TK; ik++) {
+          thread auto& Vtile = values[id / 2][ik];
+          const int V_load_off = ik * kU * stride_v + id * kU;
 
-    K += BK * int(params->K_strides[2]);
-    V += BK * int(params->V_strides[2]);
+          if (check && Tree && delta && kb >= (last - tail) / BK) {
+            glimmer_load_path<T,1,2>(Vtile, V + V_load_off,
+                stride_v, last - kb * BK - ik * kU, delta, tail);
+          } else if (check && !align_K && is_last_k) {
+            Vtile.load_rows(
+                V + V_load_off, stride_v, lim_rows_k - ik * kU);
+          } else {
+            Vtile.load(V + V_load_off, stride_v);
+          }
+        }
+      }
+
+      metal::vec<AccumType, kRowsPT> new_max;
+      metal::vec<AccumType, kRowsPT> factor;
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kRowsPT; ++i) {
+        new_max[i] = max_score[i];
+      }
+
+      Stile.template row_reduce<MaxOp>(new_max);
+      Stile.template row_bin_op<ExpSubOp>(new_max);
+
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kRowsPT; ++i) {
+        factor[i] = fast::exp2(max_score[i] - new_max[i]);
+        max_score[i] = new_max[i];
+      }
+
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kRowsPT; ++i) {
+        sum_score[i] = sum_score[i] * factor[i];
+      }
+
+      Stile.template row_reduce<SumOp>(sum_score);
+
+      Otile.template row_bin_op<MulOp>(factor);
+
+      simdgroup_barrier(mem_flags::mem_none);
+
+      STEEL_PRAGMA_UNROLL
+      for (short id = 0; id < TDh; id += 2) {
+        STEEL_PRAGMA_UNROLL
+        for (short ik = 0; ik < TK; ik++) {
+          thread auto& Vtile = values[id / 2][ik];
+          otile_t::NAXFrag_t::mma(
+              Otile.frag_at(0, id),
+              Otile.frag_at(0, id + 1),
+              Stile.frag_at(0, ik),
+              metal::false_type{},
+              Vtile.frag_at(0, 0),
+              Vtile.frag_at(0, 1),
+              metal::false_type{});
+        }
+      }
+
+      K += BK * stride_k;
+      V += BK * stride_v;
+    }
   }
 
   metal::vec<AccumType, kRowsPT> keep;
@@ -1420,7 +1439,7 @@ template <
   }
   Otile.template row_bin_op<MulOp>(keep);
 
-  const int64_t row0 = (int64_t(batch) * params->H + kv_head * gqa) * qL;
+  const int64_t row0 = (int64_t(batch) * (GlobalTree ? 32 : params->H) + kv_head * gqa) * qL;
   if (d_group == 0 && sn == 0) {
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < kRowsPT; ++i) {

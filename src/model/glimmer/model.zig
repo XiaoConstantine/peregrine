@@ -25,6 +25,7 @@ pub const Config = struct {
     kv_pool_tokens: ?usize = null,
     tile_q8: bool = false,
     wide_verifier: bool = false,
+    global_tree: bool = false,
     long_copy: bool = false,
     draft_dir: ?S = null,
 };
@@ -123,6 +124,7 @@ pub const Model = struct {
         self.pool = try a.create(m.ScratchPool);
         errdefer a.destroy(self.pool);
         self.pool.* = .{};
+        if (cfg.global_tree) try self.kernels.enableGlobalTree(&self.device, self.lib);
         if (cfg.wide_verifier or cfg.long_copy) {
             if (bits != .q8 or self.kernels.decode != .nax or assistant == null) return error.RequiresGlimmer8BitNaxDraft;
             try self.kernels.enableWide(&self.device, self.lib);
