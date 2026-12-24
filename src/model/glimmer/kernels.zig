@@ -94,6 +94,7 @@ pub const Kernels = struct {
     arg_merge: P = undefined,
     // full, sliding, bidirectional draft
     attn: [3]?[4]P = .{ null, null, null },
+    narrow_values: [3]?[4]P = .{ null, null, null },
     tail_pv: P = undefined,
     tail_softmax: P = undefined,
     split_attention: P = undefined,
@@ -145,17 +146,7 @@ pub const Kernels = struct {
         }
         for (k.attn[0..if (draft) @as(usize, 3) else 2], 0..) |*set, kind| {
             const name = if (!k.native) "glimmer_attn" else if (kind == @intFromEnum(AttentionKind.full)) "glimmer_global_nax" else "glimmer_attn_nax";
-            var group: [4]P = undefined;
-            for (&group, 0..) |*p, i| {
-                try k.all.ensureUnusedCapacity(a, 1);
-                p.* = try device.createPipelineWithConstants(lib, name, &.{
-                    .{ .index = 200, .value = i & 2 != 0 }, .{ .index = 201, .value = i & 1 != 0 },
-                    .{ .index = 300, .value = false },      .{ .index = 301, .value = kind != 2 },
-                    .{ .index = 302, .value = false },      .{ .index = 303, .value = false },
-                }, &.{.{ .index = 304, .value = if (kind == 1) c.window else 0 }});
-                k.all.appendAssumeCapacity(p.*);
-            }
-            set.* = group;
+            set.* = try k.attentionSet(device, lib, name, @enumFromInt(kind));
         }
         if (k.native and bits == .q8) {
             k.mlp8 = try k.add(device, lib, "glimmer_mlp8");
@@ -190,6 +181,20 @@ pub const Kernels = struct {
         return k;
     }
 
+    fn attentionSet(self: *Kernels, device: *m.Device, lib: m.Library, name: S, kind: AttentionKind) ![4]P {
+        var group: [4]P = undefined;
+        for (&group, 0..) |*p, i| {
+            try self.all.ensureUnusedCapacity(self.a, 1);
+            p.* = try device.createPipelineWithConstants(lib, name, &.{
+                .{ .index = 200, .value = i & 2 != 0 }, .{ .index = 201, .value = i & 1 != 0 },
+                .{ .index = 300, .value = false },      .{ .index = 301, .value = kind != .draft },
+                .{ .index = 302, .value = false },      .{ .index = 303, .value = false },
+            }, &.{.{ .index = 304, .value = if (kind == .sliding) c.window else 0 }});
+            self.all.appendAssumeCapacity(p.*);
+        }
+        return group;
+    }
+
     pub fn enableGlobalTree(self: *Kernels, device: *m.Device, lib: m.Library) !void {
         if (self.tree_attention == null or self.decode != .nax) return error.RequiresGlimmer8BitNaxDraft;
         try self.all.ensureUnusedCapacity(self.a, 1);
@@ -218,6 +223,14 @@ pub const Kernels = struct {
         inline for (&t.tail, 1..) |*p, n| p.* = try self.add(device, lib, std.fmt.comptimePrint("glimmer_tile_tail_{d}", .{n}));
         inline for (.{ "half", "mma", "matrix", "split", "mlp" }, .{ "half", "qmv", "matrix", "split", "mlp" }) |field, name| {
             @field(t, field) = try self.add(device, lib, "glimmer_tile_" ++ name);
+        }
+        if (Family.of(device).m5Ultra()) {
+            for (&self.narrow_values, 0..) |*set, i| {
+                if (self.attn[i] == null) continue;
+                const kind: AttentionKind = @enumFromInt(i);
+                const name = if (kind == .draft) "glimmer_draft_values_nax" else "glimmer_values_nax";
+                set.* = try self.attentionSet(device, lib, name, kind);
+            }
         }
         self.tiles = t;
     }
@@ -404,7 +417,7 @@ pub const Kernels = struct {
         const stride: i64 = if (kind == .draft) c.draft_kv else c.kv;
         const strides = [3]i64{ @as(i64, @intCast(keys)) * stride, c.h, stride };
         const alignment: usize = 2 * @as(usize, @intFromBool(rows % bq == 0)) + @intFromBool(keys % bk == 0);
-        const params = AttnParams{
+        var params = AttnParams{
             .ql = @intCast(rows),
             .kl = @intCast(keys),
             .gqa_factor = @intCast(c.q / @as(usize, @intCast(stride))),
@@ -430,9 +443,12 @@ pub const Kernels = struct {
             const tile = try Tile.init(ws, params, groups, span, 0);
             return tile.encode(self, ws, q, kv, out);
         }
-        const p = try self.attentionPipeline(kind, alignment);
+        const group = self.narrow_values[@intFromEnum(kind)];
+        const planes = if (group != null) valuePlanes(kind, rows, prev) else 1;
+        const p = if (planes > 1) group.?[alignment] else try self.attentionPipeline(kind, alignment);
+        if (planes > 1) params.sliceValues(planes);
         const offset = start * c.q * 2;
-        try dispatch(ws, p, &.{ q, kv.keys, kv.values, out, try ws.valueBuf(AttnParams, params) }, &.{ offset, kv.k, kv.v, offset }, .{ div(rows, bq), c.nq, 1 }, .{ 32, if (self.native) 2 else 4, 1 });
+        try dispatch(ws, p, &.{ q, kv.keys, kv.values, out, try ws.valueBuf(AttnParams, params) }, &.{ offset, kv.k, kv.v, offset }, .{ div(rows, bq), c.nq, planes }, .{ 32, if (self.native) 2 else 4, 1 });
     }
 
     // MLX falls back to two matrix products and precise softmax for
@@ -805,6 +821,15 @@ pub const Vector = struct {
     }
 };
 const VectorArgs = extern struct { previous: u32, rotation: u32, sliding: u32, blocks: u32 };
+// Short queries leave most M5 Ultra cores idle. Repeat QK and softmax
+// independently per value slice. Longer inputs already have enough tiles.
+// Up to eight rows use separate split, vector or unfused paths.
+fn valuePlanes(kind: AttentionKind, rows: usize, prev: usize) usize {
+    if (rows <= 8) return 1;
+    if (kind == .draft) return if (rows <= c.proposals) 4 else 1;
+    return if (prev >= 512 and rows <= 160) 2 else 1;
+}
+
 const AttnParams = extern struct {
     b: i32 = 1,
     h: i32 = c.nq,
@@ -824,7 +849,47 @@ const AttnParams = extern struct {
     k_strides: [3]i64,
     v_strides: [3]i64,
     o_strides: [3]i64,
+
+    // Use the batch axis for columns of one head. Each plane reads
+    // the same Q and K. Strides count BF16 elements.
+    fn sliceValues(self: *AttnParams, planes: usize) void {
+        std.debug.assert(self.b == 1 and (planes == 2 or planes == 4));
+        self.b = @intCast(planes);
+        self.q_strides[0] = 0;
+        self.k_strides[0] = 0;
+        self.v_strides[0] = @intCast(c.h / planes);
+        self.o_strides[0] = self.v_strides[0];
+    }
 };
+
+test "narrow attention partitions only value and output columns" {
+    const eq = std.testing.expectEqual;
+    inline for (.{ AttentionKind.full, AttentionKind.sliding }) |kind| {
+        try eq(@as(usize, 1), valuePlanes(kind, 8, 61440));
+        try eq(@as(usize, 1), valuePlanes(kind, 9, 511));
+        try eq(@as(usize, 2), valuePlanes(kind, 9, 512));
+        try eq(@as(usize, 2), valuePlanes(kind, 160, 110592));
+        try eq(@as(usize, 1), valuePlanes(kind, 161, 110592));
+    }
+    try eq(@as(usize, 1), valuePlanes(.draft, 8, 2047));
+    try eq(@as(usize, 4), valuePlanes(.draft, c.proposals, 2047));
+    try eq(@as(usize, 1), valuePlanes(.draft, c.proposals + 1, 2047));
+    inline for (.{ 2, 4 }) |n| {
+        const pitch = if (n == 2) c.kv else c.draft_kv;
+        var a = std.mem.zeroes(AttnParams);
+        a.b = 1;
+        a.q_strides = .{ 4096, c.h, c.q };
+        a.k_strides = .{ 2048, c.h, pitch };
+        a.v_strides = a.k_strides;
+        a.o_strides = a.q_strides;
+        a.sliceValues(n);
+        try eq(@as(i32, n), a.b);
+        try eq([3]i64{ 0, c.h, c.q }, a.q_strides);
+        try eq([3]i64{ 0, c.h, pitch }, a.k_strides);
+        try eq([3]i64{ c.h / n, c.h, pitch }, a.v_strides);
+        try eq([3]i64{ c.h / n, c.h, c.q }, a.o_strides);
+    }
+}
 
 pub fn val(ws: *W, n: usize) !B {
     return ws.u32buf(@intCast(n));
