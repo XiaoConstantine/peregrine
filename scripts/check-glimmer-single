@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Emit input-only Glimmer code suites and independently score one-stream runs."""
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import struct
+
+
+FIXTURE = Path(__file__).resolve().parents[1] / "src/model/glimmer/testdata/m5u-8bit-code12.json"
+# Verifier rows, conditional shortlist. All use one 16-row assistant forecast.
+PROFILES = {"control": (16, "standard"), "packed16": (16, "packed16"),
+            "wide16": (32, "packed16"), "wide32": (32, "packed32")}
+
+
+def digest(ids):
+    return hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest()
+
+
+def suite(ref, profile):
+    width, shortlist = PROFILES[profile]
+    result = dict(bits=8, decode="nax", capacity=131072, cache_tokens=131072,
+                  tile_q8=True, global_tree=True, cases=[])
+    if profile != "control":
+        result.update(compact_tiles=True, fused_gate=True, shortlist=shortlist)
+    for case in ref["cases"]:
+        ids = ref["prefix"] + case["tokens"] + ref["suffix"]
+        entry = dict(name=case["name"], prompt_ids=ids, steps=ref["steps"],
+                     draft_width=0, reset=True, until_end=False, verify=1)
+        if profile != "control":
+            entry.update(tree_rows=width, forecast_rows=16)
+        result["cases"].append(entry)
+    return result
+
+
+def score(ref, profile, rows):
+    if len(rows) != len(ref["cases"]):
+        raise ValueError(f"expected {len(ref['cases'])} results, got {len(rows)}")
+    width, shortlist = PROFILES[profile]
+    inputs = suite(ref, profile)["cases"]
+    times = []
+    passes = 0
+    for src, case, row in zip(inputs, ref["cases"], rows):
+        name, steps = src["name"], ref["steps"]
+        expected = dict(name=name, bits=8, decode="nax", tile_q8=True, global_tree=True,
+                        compact_tiles=profile != "control", fused_gate=profile != "control",
+                        tree_rows=width, forecast_rows=16, shortlist=shortlist, draft_width=0,
+                        steps=steps, prompt=len(src["prompt_ids"]), prompt_sha256=digest(src["prompt_ids"]),
+                        sampled=False, seed=None, reused=0, verify=1, reanchor="off",
+                        copy_mode="standard", edit_records=False, cache_retries=False,
+                        edit_rounds=0, assistant_blocks=0, reanchor_setup_ns=0,
+                        ids_ok=None, logits_ok=None, logits_sha256=case["logits_sha256"])
+        for key, value in expected.items():
+            if type(row[key]) is not type(value) or row[key] != value:
+                raise ValueError(f"{name}: unexpected {key}")
+        ids = row["ids"]
+        if len(ids) != steps or digest(ids + [row["next"]]) != case["ids_next_sha256"]:
+            raise ValueError(f"{name}: output token or next prediction mismatch")
+        ms, calls = row["decode_ms"], row["calls"]
+        if type(ms) not in (float, int) or not math.isfinite(ms) or ms <= 0:
+            raise ValueError(f"{name}: invalid decode time")
+        if (type(calls) is not int or not 1 <= calls <= steps or
+                type(row["accepted"]) is not int or calls + row["accepted"] != steps):
+            raise ValueError(f"{name}: invalid pass count")
+        times.append(ms)
+        passes += calls
+    tokens = len(times) * ref["steps"]
+    return dict(tokens=tokens, passes=passes, tokens_per_pass=tokens / passes,
+                ms_per_pass=sum(times) / passes, tok_s=1000 * tokens / sum(times)), times
+
+
+def read(ref, profile, path):
+    try:
+        with path.open() as stream:
+            return score(ref, profile, [json.loads(line) for line in stream])
+    except (KeyError, ValueError, TypeError, struct.error, OverflowError, OSError) as error:
+        raise SystemExit(f"{path}: {error}") from error
+
+
+def selftest(ref):
+    # Pin the inputs as well as the output checks. No weights or tokenizer needed.
+    for profile in PROFILES:
+        inputs = suite(ref, profile)["cases"]
+        if any("greedy" in case or "logits_sha256" in case for case in inputs):
+            raise AssertionError("a reference escaped into the timed suite")
+        if digest([i for c in inputs for i in c["prompt_ids"]]) != (
+                "31ffcc243bad7c9a63f005fbc4fb33fdfc35169e0e7e3c5590273b6dac90aaa6"):
+            raise AssertionError("code prompts changed")
+    tiny = dict(steps=2, prefix=[], suffix=[], cases=[
+        dict(name="test", tokens=[1], ids_next_sha256=digest([2, 3, 4]), logits_sha256="abc")])
+    row = dict(name="test", bits=8, decode="nax", tile_q8=True, global_tree=True,
+               compact_tiles=True, fused_gate=True, tree_rows=32, forecast_rows=16,
+               shortlist="packed32", draft_width=0, steps=2, prompt=1, prompt_sha256=digest([1]),
+               sampled=False, seed=None, reused=0, verify=1, reanchor="off", copy_mode="standard",
+               edit_records=False, cache_retries=False, edit_rounds=0, assistant_blocks=0,
+               reanchor_setup_ns=0, ids_ok=None, logits_ok=None, logits_sha256="abc",
+               ids=[2, 3], next=4, decode_ms=10, calls=1, accepted=1)
+    if score(tiny, "wide32", [row])[0]["tok_s"] != 200:
+        raise AssertionError("rate calculation failed")
+    for key, wrong in dict(ids=[2, 2], next=5, logits_sha256="abd", prompt_sha256=digest([2]),
+                           ids_ok=True, calls=2, seed=1, sampled=True, shortlist="packed16",
+                           decode_ms=math.nan, prompt=2, reused=1, tree_rows=16).items():
+        try:
+            score(tiny, "wide32", [dict(row, **{key: wrong})])
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted changed {key}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("selftest")
+    for command in ("emit", "check", "compare"):
+        p = sub.add_parser(command)
+        p.add_argument("profile", choices=PROFILES)
+        if command == "compare":
+            p.add_argument("before", type=Path)
+        if command != "emit":
+            p.add_argument("result", type=Path)
+        if command == "compare":
+            p.add_argument("after", type=Path)
+    args = parser.parse_args()
+    ref = json.loads(FIXTURE.read_text())
+    if args.command == "selftest":
+        selftest(ref)
+        return
+    if args.command == "emit":
+        print(json.dumps(suite(ref, args.profile)))
+        return
+    middle, times = read(ref, args.profile, args.result)
+    if args.command == "check":
+        print(json.dumps(middle))
+        return
+    if len({p.resolve() for p in (args.before, args.result, args.after)}) != 3:
+        parser.error("compare requires three separate runs")
+    a, left = read(ref, "control", args.before)
+    c, right = read(ref, "control", args.after)
+    # Equal token counts. Pool elapsed times, never average request rates.
+    reference_ms = [(x + y) / 2 for x, y in zip(left, right)]
+    print(json.dumps(dict(before=a, candidate=middle, after=c,
+                          speedup=sum(reference_ms) / sum(times),
+                          control_drift=c["tok_s"] / a["tok_s"] - 1,
+                          cases_faster=sum(t < baseline for t, baseline in zip(times, reference_ms))),
+                     indent=2))
+
+
+if __name__ == "__main__":
+    main()

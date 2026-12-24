@@ -188,6 +188,11 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     const elapsed = time.monotonicNowNs() - start - hash_ns;
     record.* = Reference.init(&hash, ids, next);
     const digest = std.fmt.bytesToHex(record.logits, .lower);
+    // Let an external scorer verify the exact prompt without putting the
+    // expected answer or the reference logits in the timed process.
+    var prompt_hash: [32]u8 = undefined;
+    Hash.hash(std.mem.sliceAsBytes(case.prompt_ids), &prompt_hash, .{});
+    const prompt_digest = std.fmt.bytesToHex(prompt_hash, .lower);
     const ok_ids = if (case.greedy) |expected| std.mem.eql(u32, ids, expected) else true;
     const ok_logits = if (case.logits_sha256) |expected| std.mem.eql(u8, &digest, expected) else true;
     try std.json.Stringify.value(.{
@@ -200,6 +205,9 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .compact_tiles = model.kernels.compact != null,
         .shortlist = if (draft) |d| @tagName(d.shortlist()) else "standard",
         .prompt = case.prompt_ids.len,
+        .prompt_sha256 = @as(S, &prompt_digest),
+        .sampled = case.sampling.enabled(),
+        .verify = case.verify,
         .steps = ids.len,
         .reused = pre.reused,
         .cache_retries = model.cache_retries,

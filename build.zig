@@ -194,6 +194,10 @@ pub fn build(b: *std.Build) void {
     const launcher = b.addSystemCommand(&.{ "python3", "-IB" });
     launcher.addFileArg(b.path("scripts/check-launcher"));
     script_check_step.dependOn(&launcher.step);
+    const single_check = b.addSystemCommand(&.{ "python3", "-IB" });
+    single_check.addFileArg(b.path("scripts/check-glimmer-single"));
+    single_check.addArg("selftest");
+    script_check_step.dependOn(&single_check.step);
     const guard_test = b.addSystemCommand(&.{ "python3", "-IB" });
     guard_test.addFileArg(b.path("scripts/check-guard-memory"));
     guard_test.addArtifactArg(guard);

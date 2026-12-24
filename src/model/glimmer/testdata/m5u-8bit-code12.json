@@ -1,0 +1,91 @@
+{
+  "steps": 512,
+  "prefix": [200000, 200022, 15651, 200023, 4662, 583, 315, 3224, 4263, 4625, 7475, 1565, 29328, 618, 24227, 101712, 17553, 71234, 368, 111198, 67059, 38, 220, 837, 34, 25, 2974, 25, 1675, 1574, 8048, 4282, 38, 220, 837, 34, 25, 738, 25, 1504, 1574, 34956, 300, 9762, 38, 220, 36, 1574, 7533, 290, 10116, 41712, 393, 1789, 3623, 4568, 25, 392, 2540, 1217, 1566, 35538, 341, 7935, 14479, 335, 25, 392, 13929, 811, 1217, 1941, 130639, 26001, 18870, 2467, 290, 43910, 917, 6639, 6050, 24, 4414, 12485, 4298, 328, 290, 1941, 3020, 537, 1867, 7935, 13915, 335, 25, 392, 1556, 1217, 12485, 511, 1352, 290, 43910, 4651, 24, 2203, 486, 262, 13544, 3495, 537, 113026, 4097, 511, 110118, 393, 290, 46103, 22383, 39, 641, 702, 1161, 393, 853, 55985, 18870, 537, 10453, 20276, 1574, 15, 14757, 73965, 38, 392, 2540, 706, 392, 13929, 811, 706, 392, 1556, 4205, 200008, 200022, 1556, 200023],
+  "suffix": [200008, 200022, 140680, 328, 76976, 200023],
+  "cases": [
+    {
+      "name": "zig.0",
+      "task": "Write a Zig 0.16 library function that stable-partitions a slice of records around a timestamp. No allocator in the fast path. Include example test cases and explain the space cost.",
+      "tokens": [10064, 262, 129826, 220, 28, 26, 923, 11851, 1023, 511, 16097, 38859, 2842, 262, 30743, 323, 13308, 4134, 262, 23964, 26, 3318, 106690, 310, 290, 7133, 2978, 26, 37442, 3234, 1600, 7140, 341, 11341, 290, 4311, 2508, 26],
+      "ids_next_sha256": "8f8aec2c45636a1956d03c68fcc0f113179f4acf092ee920cf71e992d870ac37",
+      "logits_sha256": "f481c05f9054923e375e26b432c6ff4fc38dcefa2ab8cf492004bfbe0467ab62"
+    },
+    {
+      "name": "py.0",
+      "task": "Write a Python CLI that merges two already-sorted, multiline CSV transaction exports into a single sorted file using bounded memory. Include a test for duplicate timestamps.",
+      "tokens": [10064, 262, 13940, 48654, 511, 165339, 1472, 5692, 1396, 27461, 24, 181963, 46489, 13169, 28179, 1629, 262, 4557, 21721, 2017, 1723, 25129, 7927, 26, 37442, 262, 1600, 393, 40572, 91480, 26],
+      "ids_next_sha256": "b6df241732122100a1e8aa23e6b8a0dc9d959d5dcae00e7591464e933a8228c2",
+      "logits_sha256": "35d28629f643cc36462a7cb0ac4843d6e72922c9c95787871bc7ba61317cd498"
+    },
+    {
+      "name": "rs.0",
+      "task": "How would you implement a Rust iterator that groups consecutive identical items while streaming? Show a full working implementation and tests. Avoid cloning the items.",
+      "tokens": [3612, 1808, 650, 4981, 262, 59527, 35125, 511, 7348, 30672, 22960, 5990, 2467, 32397, 43, 9615, 262, 4469, 6050, 10889, 341, 9144, 26, 54476, 143257, 290, 5990, 26],
+      "ids_next_sha256": "ca954f35dfec52c4903e9c6a3e52d6d04e8d1b3a802427e679dd7b2f9bb450ec",
+      "logits_sha256": "5901acac9616e64f7052edbac294b50d0fb8d8c13edec3925d670eeaaadd012f"
+    },
+    {
+      "name": "go.0",
+      "task": "Build a Go fan-in that receives timestamps and observations from five channels until the context is canceled. Show a deterministic test with a deadline. Handle channels ending early.",
+      "tokens": [10307, 262, 3403, 16505, 3717, 511, 31565, 91480, 341, 18148, 610, 5305, 18690, 6031, 290, 3885, 373, 84897, 26, 9615, 262, 60202, 1600, 517, 262, 48712, 26, 28078, 18690, 26478, 8201, 26],
+      "ids_next_sha256": "aa3bdaf19634ee7b700a3f66036564ab221abb6a01fa0098b9ba45a216436095",
+      "logits_sha256": "572e6c0b01daeecf796f81f66aba728f611fdb38a62b808002f071fb64ac3c5f"
+    },
+    {
+      "name": "tsx.0",
+      "task": "Create a compact React+TypeScript table with shift-click range selection, an accessible select-all checkbox and keyboard navigation. Include runnable tests.",
+      "tokens": [6001, 262, 19253, 6751, 23, 1295, 8639, 2898, 517, 11904, 47598, 3401, 10780, 24, 315, 24077, 4759, 32883, 60191, 341, 27501, 20222, 26, 37442, 167325, 9144, 26],
+      "ids_next_sha256": "f4b31fcf3100a00113737a863d77aa54961a8ff97827e0abfa60018db8532f87",
+      "logits_sha256": "00100cfca424aa0b7ba42cc7dd31d8ee10556112de6c901071f4bf3765271fea"
+    },
+    {
+      "name": "cpp.0",
+      "task": "C++20. Write a small repeating timer with pause and resume using a steady clock. How do I avoid drifting over time? Include tests that do not sleep.",
+      "tokens": [47, 1881, 451, 26, 10465, 262, 3437, 59558, 19219, 517, 38272, 341, 40855, 1723, 262, 25973, 16964, 26, 2403, 641, 372, 9412, 2111, 32858, 1278, 1232, 43, 37442, 9144, 511, 641, 702, 13251, 26],
+      "ids_next_sha256": "6a3efae4b96e7a6695dea69a514a9a9c050eba27bf3dbe02fa23bd256761ea9c",
+      "logits_sha256": "b0d902cb29aa6d84ca385d11ddb0411d1466d5bc27503078dda1e8e640d07d71"
+    },
+    {
+      "name": "sql.0",
+      "task": "I have SQLite tables trips(id, rider, start_utc, end_utc) and city(id, tz). Find pairs of overlapping trips for each rider. Give schema, query, recommended indexes, examples, results and explanation.",
+      "tokens": [53, 847, 64390, 9085, 46288, 7800, 24, 88440, 24, 1965, 75, 65959, 24, 1352, 75, 65959, 21, 341, 6996, 7800, 24, 94786, 678, 4737, 14683, 323, 63490, 46288, 393, 1789, 88440, 26, 22609, 17541, 24, 6167, 24, 17371, 47302, 24, 9759, 24, 3291, 341, 20966, 26],
+      "ids_next_sha256": "51949211d822aec97c4fcd092946e15f88d16135682868c493336d9a47965a63",
+      "logits_sha256": "a4ef82ab26cac20ed5e5ddcea824fef6cd48e348ec231668744a808d30eeefb6"
+    },
+    {
+      "name": "swift.0",
+      "task": "Show a SwiftUI sheet for adding a receipt, including a DatePicker, amount in cents and category picker. Supply the store, validation and a sample preview.",
+      "tokens": [9856, 262, 35414, 4733, 14686, 393, 12169, 262, 41592, 24, 4414, 262, 5185, 19541, 24, 3882, 310, 42181, 341, 9681, 79459, 26, 43690, 290, 6578, 24, 16902, 341, 262, 5196, 30993, 26],
+      "ids_next_sha256": "adb91be86d8d1dcae16c4f1f5eb1201727b3770cd2d37ae6396255ae30bc5849",
+      "logits_sha256": "e7c7334a1da4d75e4793432fef2c37be94aac56aa48fb3599f23493538992843"
+    },
+    {
+      "name": "js.0",
+      "task": "Implement a pure JavaScript function that maps a nested folder tree into a flat list of visible nodes given a set of expanded IDs. Add a second function to move selection by relative row. Give tests using node:test.",
+      "tokens": [35581, 262, 13813, 10240, 8639, 1023, 511, 19925, 262, 36924, 13899, 7970, 1629, 262, 14616, 1750, 323, 15269, 11887, 2617, 262, 910, 323, 29710, 57495, 26, 3878, 262, 2432, 1023, 328, 4314, 10780, 618, 8030, 4133, 26, 22609, 9144, 1723, 4550, 153923, 26],
+      "ids_next_sha256": "cfc239950116ab7c54986a03cf1699756ac3a19844cabf6be14961c92eed9962",
+      "logits_sha256": "cbfc90fe1da132dcea869b9d4e85b92208da2e9cac4713e67d57bfff2b97ddb5"
+    },
+    {
+      "name": "c.0",
+      "task": "In C11 implement a tiny piece table for editing plain text, with insert, erase, and emitting to FILE*. Include a demonstration and document ownership rules.",
+      "tokens": [592, 354, 825, 4981, 262, 30612, 12592, 2898, 393, 32285, 25985, 2032, 24, 517, 10221, 24, 86937, 24, 341, 114384, 328, 28496, 27677, 37442, 262, 60484, 341, 3286, 36739, 9464, 26],
+      "ids_next_sha256": "9e4a00058b63708e836bde9ceb12460cbeacd5b9493fa170275b9a7c57cd68fb",
+      "logits_sha256": "491d2fa5877644218b72f0e9f917263e7f2fc41ddbd05dc5141eac97d539afde"
+    },
+    {
+      "name": "kt.0",
+      "task": "Implement a Kotlin sequence that combines adjacent GPS readings within 10 metres of the first reading of a group. Compute the new centroid. Include three unit tests.",
+      "tokens": [35581, 262, 126513, 8636, 511, 47135, 27517, 28425, 59513, 4077, 220, 580, 55319, 323, 290, 1660, 10328, 323, 262, 2683, 26, 24539, 290, 736, 62434, 26, 37442, 2729, 4183, 9144, 26],
+      "ids_next_sha256": "a63a5047c0283e6e9c351401c5dd25f117574c3c23712f1ee73494ae9e782273",
+      "logits_sha256": "42bded9e73b0556c7555e7e7f00443a0880998a73b71a89d6fcb8e581b47f423"
+    },
+    {
+      "name": "java.0",
+      "task": "I need a Java 21 function to rank the ten most common words in a text stream with locale-neutral ordering and punctuation handling. Show type signatures, implementation, and JUnit tests.",
+      "tokens": [53, 1657, 262, 10240, 220, 1699, 1023, 328, 11340, 290, 4826, 2167, 4595, 6631, 310, 262, 2032, 8269, 517, 25987, 80758, 36046, 341, 115810, 19325, 26, 9615, 1390, 59165, 24, 10889, 24, 341, 605, 7690, 9144, 26],
+      "ids_next_sha256": "2e74a99dad88dd2acd62f9505be8785017d90cf8b326dc6220517205e74d6cbf",
+      "logits_sha256": "ebc391c189e73b915fa7aacc112a0f03b99b1c8e10a22041df3b978f05359b0c"
+    }
+  ]
+}

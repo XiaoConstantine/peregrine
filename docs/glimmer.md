@@ -301,3 +301,43 @@ the reference, run
 
 To compare rendered input with the checkpoint’s own chat template and tokenizer,
 run `scripts/check-glimmer-inputs "$target" "$draft"` with Jinja2 and Hugging Face `tokenizers` installed.
+
+### One-agent fresh-code comparison
+
+`scripts/check-glimmer-single` uses [twelve fixed exercises](../src/model/glimmer/testdata/m5u-8bit-code12.json)
+in twelve languages. Each greedy run starts with an empty prefix cache and
+generates exactly 512 tokens per exercise. The input file contains no answers.
+The separate scorer checks the rendered prompt, every output ID, the next
+prediction and a digest of all 513 BF16 logit vectors per exercise. The
+reference comes from three matching M5 Ultra runs with the 8-bit models
+above. This measures decode throughput on a fixed workload. It does not
+measure time to finish a task or aggregate concurrent streams.
+
+Use the build and paths above, a free GPU and a fresh log directory. Run the
+control on either side of the candidate and stop on the first failed check.
+
+```sh
+(
+set -e
+results="$(mktemp -d)"
+echo "$results"
+for run in before wide32 after; do
+  profile=control
+  if [ "$run" = wide32 ]; then profile=wide32; fi
+  scripts/check-glimmer-single emit "$profile" > "$results/$run.json"
+  "$guard" "$results/$run.csv" -- zig-out/bin/glimmer-bench \
+    "$target" "$results/$run.json" "$draft" > "$results/$run.jsonl"
+  scripts/check-glimmer-single check "$profile" "$results/$run.jsonl"
+done
+scripts/check-glimmer-single compare wide32 "$results/before.jsonl" \
+  "$results/wide32.jsonl" "$results/after.jsonl"
+)
+```
+
+`control` uses the standard 16-row verifier. `packed16` keeps 16 rows
+and enables compact tiles, a fused gate and packed selection. `wide16`
+uses those changes with 32 verifier rows. `wide32` also increases the
+shortlist to 32 candidates. All use a single 16-position draft. These
+profiles apply only to the benchmark. The scorer pools tokens over elapsed
+decode time, excludes prefill and logit hashing, and reports control drift.
+Run `scripts/check-glimmer-single selftest` to check the scorer without weights.
