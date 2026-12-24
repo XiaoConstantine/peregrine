@@ -272,6 +272,13 @@ pub const State = struct {
         through: usize,
         skip: usize,
         first_tile: bool,
+
+        // @min(base, c.window) infers u12. Widen before multiplying
+        // by either row size, including on a release build.
+        fn destination(self: Loan) struct { rows: usize, kv: usize, taps: usize } {
+            const rows: usize = if (self.through >= c.chunk) c.window else 0;
+            return .{ .rows = rows, .kv = rows * row_bytes, .taps = rows * feature_bytes };
+        }
     };
 
     fn transferable(self: *const State, ids: []const u32) usize {
@@ -306,7 +313,8 @@ pub const State = struct {
         const src = loan.source;
         const n = loan.through;
         const base = n / c.chunk * c.chunk;
-        const prior = @min(base, c.window);
+        const dest = loan.destination();
+        const prior = dest.rows;
         const extra = n - base;
         std.debug.assert(src != self and n < ids.len and n <= self.limit and n > loan.skip);
         std.debug.assert(std.mem.eql(u32, ids[0..n], src.prefix[0..n]));
@@ -322,8 +330,8 @@ pub const State = struct {
             try k.copy(ws, src.frozen.?, self.local, 0, 0, plane, plane, slot_bytes, planes);
             try k.copy(ws, src.frozen.?, self.frozen.?, 0, 0, plane, plane, plane, planes);
             if (self.features) |v| {
-                try k.copy(ws, src.frozen_features.?, v, 0, 0, prior * feature_bytes, 0, 0, 1);
-                try k.copy(ws, src.frozen_features.?, self.frozen_features.?, 0, 0, prior * feature_bytes, 0, 0, 1);
+                try k.copy(ws, src.frozen_features.?, v, 0, 0, dest.taps, 0, 0, 1);
+                try k.copy(ws, src.frozen_features.?, self.frozen_features.?, 0, 0, dest.taps, 0, 0, 1);
             }
             @memcpy(self.prefix[0..base], ids[0..base]);
         }
@@ -331,10 +339,10 @@ pub const State = struct {
             const from = if (loan.first_tile) src.frozen.? else src.local;
             const offset: usize = if (loan.first_tile) 0 else bank;
             const plane: usize = if (loan.first_tile) c.window * row_bytes else slot_bytes;
-            try k.copy(ws, from, self.local, offset * row_bytes, prior * row_bytes, extra * row_bytes, plane, slot_bytes, planes);
+            try k.copy(ws, from, self.local, offset * row_bytes, dest.kv, extra * row_bytes, plane, slot_bytes, planes);
             if (self.features) |v| {
                 const taps = if (loan.first_tile) src.frozen_features.? else src.features.?;
-                try k.copy(ws, taps, v, offset * feature_bytes, prior * feature_bytes, extra * feature_bytes, 0, 0, 1);
+                try k.copy(ws, taps, v, offset * feature_bytes, dest.taps, extra * feature_bytes, 0, 0, 1);
             }
         }
         self.pending_path = null;
@@ -519,6 +527,18 @@ test "Glimmer checkpoint reuse on two agent sessions with unchanged prompt prefi
     try std.testing.expectEqual(312591, full_chunks);
     try std.testing.expectEqual(208911, computed);
     try std.testing.expectEqual(77, improved);
+}
+
+test "Glimmer imported tail starts after the complete local window in both buffers" {
+    for ([_]usize{ 128, 2048, 3904, 8000, 278336 }) |n| {
+        const loan = State.Loan{ .source = undefined, .through = n, .first_tile = n < 2048, .skip = 0 };
+        const dest = loan.destination();
+        const full = n >= 2048;
+        try std.testing.expectEqual(@as(usize, if (full) 1048576 else 0), dest.kv);
+        try std.testing.expectEqual(@as(usize, if (full) 136314880 else 0), dest.taps);
+        try std.testing.expectEqual(dest.rows * row_bytes, dest.kv);
+        try std.testing.expectEqual(dest.rows * feature_bytes, dest.taps);
+    }
 }
 
 test "Glimmer cross-slot reuse stops at proven prompt rows and compatible NAX tiles" {
