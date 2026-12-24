@@ -98,6 +98,8 @@ pub const Kernels = struct {
     tail_pv: P = undefined,
     tail_softmax: P = undefined,
     split_attention: P = undefined,
+    one_values: ?P = null,
+    local_values: ?P = null,
     tree_attention: ?P = null,
     global_tree: ?P = null,
     split_groups: usize = 0,
@@ -165,20 +167,18 @@ pub const Kernels = struct {
         }
         k.split_groups = if (k.native) 320 else 160;
         if (f.class == 'g' or f.class == 'p') k.split_groups /= 2;
-        try k.all.ensureUnusedCapacity(a, 1);
-        k.split_attention = try device.createPipelineWithBoolConstants(lib, if (k.native) "glimmer_split_attention_nax" else "glimmer_split_attention", &.{
+        k.split_attention = try k.splitKernel(device, lib, if (k.native) "glimmer_split_attention_nax" else "glimmer_split_attention");
+        if (k.native and draft and bits == .q8) k.tree_attention = try k.splitKernel(device, lib, "glimmer_tree_attention_nax");
+        return k;
+    }
+
+    fn splitKernel(self: *Kernels, device: *m.Device, lib: m.Library, name: S) !P {
+        try self.all.ensureUnusedCapacity(self.a, 1);
+        const p = try device.createPipelineWithBoolConstants(lib, name, &.{
             .{ .index = 201, .value = false }, .{ .index = 301, .value = true },
         });
-        k.all.appendAssumeCapacity(k.split_attention);
-        if (k.native and draft and bits == .q8) {
-            try k.all.ensureUnusedCapacity(a, 1);
-            const tree = try device.createPipelineWithBoolConstants(lib, "glimmer_tree_attention_nax", &.{
-                .{ .index = 201, .value = false }, .{ .index = 301, .value = true },
-            });
-            k.all.appendAssumeCapacity(tree);
-            k.tree_attention = tree;
-        }
-        return k;
+        self.all.appendAssumeCapacity(p);
+        return p;
     }
 
     fn attentionSet(self: *Kernels, device: *m.Device, lib: m.Library, name: S, kind: AttentionKind) ![4]P {
@@ -197,12 +197,7 @@ pub const Kernels = struct {
 
     pub fn enableGlobalTree(self: *Kernels, device: *m.Device, lib: m.Library) !void {
         if (self.tree_attention == null or self.decode != .nax) return error.RequiresGlimmer8BitNaxDraft;
-        try self.all.ensureUnusedCapacity(self.a, 1);
-        const p = try device.createPipelineWithBoolConstants(lib, "glimmer_global_tree_nax", &.{
-            .{ .index = 201, .value = false }, .{ .index = 301, .value = true },
-        });
-        self.all.appendAssumeCapacity(p);
-        self.global_tree = p;
+        self.global_tree = try self.splitKernel(device, lib, "glimmer_global_tree_nax");
     }
 
     pub fn enableWide(self: *Kernels, device: *m.Device, lib: m.Library) !void {
@@ -225,6 +220,8 @@ pub const Kernels = struct {
             @field(t, field) = try self.add(device, lib, "glimmer_tile_" ++ name);
         }
         if (Family.of(device).m5Ultra()) {
+            self.one_values = try self.splitKernel(device, lib, "glimmer_one_values_nax");
+            if (self.tree_attention != null) self.local_values = try self.splitKernel(device, lib, "glimmer_local_values_nax");
             for (&self.narrow_values, 0..) |*set, i| {
                 if (self.attn[i] == null) continue;
                 const kind: AttentionKind = @enumFromInt(i);
@@ -527,6 +524,7 @@ const Tile = struct {
     const interior_start = 3072;
     depth: ?B = null,
     global_tree: bool = false,
+    rolling: bool = false,
     queries: usize,
     batches: usize,
     groups: usize,
@@ -560,12 +558,12 @@ const Tile = struct {
     }
 
     fn encode(t: Tile, k: *const Kernels, ws: *W, q: B, kv: KV, out: B) !void {
-        try t.partial(k, ws, q, kv);
+        try t.partial(k, ws, q, kv, true);
         ws.barrier();
         return t.reduce(k, ws, out);
     }
 
-    fn partial(t: Tile, k: *const Kernels, ws: *W, q: B, kv: KV) !void {
+    fn partial(t: Tile, k: *const Kernels, ws: *W, q: B, kv: KV, solo: bool) !void {
         const args = [_]B{ q, kv.keys, kv.values, t.partials, t.sums, t.peaks, t.params, t.span_arg, t.depth orelse t.span_arg };
         const inputs: []const B = if (t.depth != null) &args else args[0..8];
         // Neighboring tree rows visit the same prefix. Schedule each
@@ -574,8 +572,22 @@ const Tile = struct {
         const width: usize = if (tree) 2 else if (k.native) 1 else 8;
         const z = if (tree) div(t.batches, 2) else t.batches;
         const ordinary = try k.tilePipeline(tree);
-        const pipeline = if (t.global_tree) k.global_tree orelse ordinary else ordinary;
-        try dispatch(ws, pipeline, inputs, &.{ t.offset, kv.k, kv.v }, .{ t.blocks * t.groups, c.nk, z }, .{ 32, width, 1 });
+        var pipeline = if (t.global_tree) k.global_tree orelse ordinary else ordinary;
+        // Multiple streams and long global trees already supply enough
+        // parallelism. Keep their full-width loads and one writer per row.
+        var planes: usize = 1;
+        if (solo and !tree and t.queries == 1 and t.batches == 1) {
+            if (k.one_values) |p| {
+                pipeline = p;
+                planes = 4;
+            }
+        } else if (solo and tree and t.rolling and t.batches <= c.proposals) {
+            if (k.local_values) |p| {
+                pipeline = p;
+                planes = 2;
+            }
+        }
+        try dispatch(ws, pipeline, inputs, &.{ t.offset, kv.k, kv.v }, .{ t.blocks * t.groups, c.nk * planes, z }, .{ 32, width, 1 });
     }
 
     fn reduce(t: Tile, k: *const Kernels, ws: *W, out: B) !void {
@@ -614,6 +626,7 @@ const Tile = struct {
         const span = div(nk, if (local) local_blocks else global_blocks);
         var tile = try init(ws, params, queries, span, start);
         tile.depth = depth;
+        tile.rolling = rolling;
         // Short queries benefit from a single loop. Never use the global
         // layout on the sliding window, even while it is still growing.
         tile.global_tree = depth != null and !local and prev >= interior_start;
@@ -653,7 +666,7 @@ pub const AttentionBatch = struct {
         switch (plan.*) {
             .single => |v| try k.vectorAttention(ws, q, kv, out, v, partials, stats, batch),
             .tiled => |*t| {
-                try t.partial(k, ws, q, kv);
+                try t.partial(k, ws, q, kv, false);
                 batch.add(.{ .tile = t });
             },
         }
@@ -1090,7 +1103,7 @@ test "linear Glimmer Q8 blocks reproduce isolated NAX attention including slidin
     }
 }
 
-test "Glimmer global tree interior matches every original FP32 partial and masked BF16 output" {
+test "Glimmer narrow values and global trees preserve every FP32 partial and BF16 output" {
     var dev = m.Device.create() catch |err| switch (err) {
         error.DeviceUnavailable => return error.SkipZigTest,
         else => return err,
@@ -1131,8 +1144,12 @@ test "Glimmer global tree interior matches every original FP32 partial and maske
         for (buf.slice(u16)) |*word| word.* = 0x3e00 | (word.* & 0x81ff);
     }
     const v = KV{ .keys = keys, .values = values };
-    for ([_]usize{ 3071, 3072, 3824, 4088, 8191, 61424, 61440, 61455 }) |pos| {
-        for ([_]usize{ 6, 9, 16 }) |count| {
+    if (Family.of(&dev).m5Ultra()) {
+        try k.enableTiles(&dev, lib);
+        try std.testing.expect(k.one_values != null and k.local_values != null);
+    }
+    for ([_]usize{ 127, c.window - 1, 3071, 3072, 3824, 4088, 8191, 61424, 61440, 61455 }) |pos| {
+        for ([_]usize{ 1, 6, 9, 16 }) |count| {
             const first = count / 2 + 1;
             for (depth.slice(u32), 0..) |*meta, i| {
                 meta.* = @intCast(if (i < first) i else (i - first + 2) | ((i - first) << 8));
@@ -1148,10 +1165,14 @@ test "Glimmer global tree interior matches every original FP32 partial and maske
 
 fn matrixTreeProbe(dev: *m.Device, queue: *m.Queue, pool: *m.ScratchPool, k: *const Kernels, q: B, kv: KV, depth: B, output: B, rows: usize, pos: usize, opt: bool, data: B) !usize {
     var ws = try W.beginConcurrentWithScratchPool(dev, queue, pool);
-    var t = try Tile.decode(&ws, 0, rows, pos, false, depth);
-    try std.testing.expectEqual(pos >= 3072, t.global_tree);
-    if (!opt) t.global_tree = false;
-    try t.encode(k, &ws, q, kv, output);
+    const t = try Tile.decode(&ws, 0, rows, pos, pos == c.window - 1, if (rows == 1) null else depth);
+    try std.testing.expectEqual(rows > 1 and pos >= 3072, t.global_tree);
+    // Borrow the same handles for the ordinary full-width reference.
+    var base = k.*;
+    base.global_tree = null;
+    base.one_values = null;
+    base.local_values = null;
+    try t.encode(if (opt) k else &base, &ws, q, kv, output);
     const count = rows * c.nq * t.blocks;
     // The attention temporaries are private GPU storage. Read back
     // every byte through a shared buffer before recycling the pool.

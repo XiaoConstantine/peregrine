@@ -1123,7 +1123,8 @@ template <
     int BK,
     int BD,
     int WN,
-    typename AccumType = float, bool Tree = false, bool GlobalTree = false>
+    typename AccumType = float, bool Tree = false, bool GlobalTree = false,
+    int ValuePlanes = 1>
 [[kernel, max_total_threads_per_threadgroup((Tree ? 2 : WN) * 32)]] void attention_split_nax(
     const device T* Q [[buffer(0)]],
     const device T* K [[buffer(1)]],
@@ -1175,7 +1176,18 @@ template <
   const int split = x / row_groups;
   const int blocks = tpg.x / row_groups;
   const int tm = kU * (x % row_groups);
-  const int kv_head = tid.y;
+  // A narrow verification pass may not have enough independent splits
+  // to occupy the device. Divide only the value dimension. Each plane
+  // computes the original QK dot products in full, using the same keys,
+  // the same step boundaries and the same softmax recurrence.
+  static_assert(ValuePlanes == 1 ||
+                ((ValuePlanes == 2 || ValuePlanes == 4) && WN == 1 && BD == 128));
+  constexpr int TV = TDh / ValuePlanes;
+  static_assert(TV % 2 == 0);
+  const int kv_head = tid.y / ValuePlanes;
+  const int plane = tid.y % ValuePlanes;
+  V += plane * (BDh / ValuePlanes);
+  O += plane * (BDh / ValuePlanes);
   // With Q length one, the batch number is the physical proposal
   // index. A zero batch stride shares the unrotated prefix. Otherwise
   // the rolling local window starts one key later for each depth.
@@ -1186,7 +1198,7 @@ template <
   const int last = params->qL_off + (Tree && (GlobalTree || params->K_strides[0] == 0) ? kv_row : 0);
   const short d_group = Tree ? 0 : simd_group_id;
 
-  using otile_t = NAXTile<AccumType, 1, TDh>;
+  using otile_t = NAXTile<AccumType, 1, TV>;
   using stile_t = NAXTile<AccumType, 1, TK>;
   constexpr short kRowsPT = otile_t::kRowsPerThread;
   constexpr short kElemsPT = stile_t::kElemsPerTile;
@@ -1363,9 +1375,9 @@ template <
       }
 
       // Issue value loads while the independent softmax is still ahead.
-      NAXTile<T, 1, 2> values[TDh / 2][TK];
+      NAXTile<T, 1, 2> values[TV / 2][TK];
       STEEL_PRAGMA_UNROLL
-      for (short id = 0; id < TDh; id += 2) {
+      for (short id = 0; id < TV; id += 2) {
         STEEL_PRAGMA_UNROLL
         for (short ik = 0; ik < TK; ik++) {
           thread auto& Vtile = values[id / 2][ik];
@@ -1411,7 +1423,7 @@ template <
       simdgroup_barrier(mem_flags::mem_none);
 
       STEEL_PRAGMA_UNROLL
-      for (short id = 0; id < TDh; id += 2) {
+      for (short id = 0; id < TV; id += 2) {
         STEEL_PRAGMA_UNROLL
         for (short ik = 0; ik < TK; ik++) {
           thread auto& Vtile = values[id / 2][ik];
@@ -1440,7 +1452,7 @@ template <
   Otile.template row_bin_op<MulOp>(keep);
 
   const int64_t row0 = (int64_t(batch) * (GlobalTree ? 32 : params->H) + kv_head * gqa) * qL;
-  if (d_group == 0 && sn == 0) {
+  if (d_group == 0 && sn == 0 && plane == 0) {
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < kRowsPT; ++i) {
       const int row = tm + i * otile_t::kFragRowsJump + sm;

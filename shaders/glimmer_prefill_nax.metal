@@ -10,4 +10,6 @@ instantiate_kernel("glimmer_split_attention_nax", attention_split_nax, bfloat, 3
 
 instantiate_kernel("glimmer_tree_attention_nax", attention_split_nax, bfloat, 32, 128, 1, float, true)
 instantiate_kernel("glimmer_global_tree_nax", attention_split_nax, bfloat, 32, 128, 1, float, true, true)
+instantiate_kernel("glimmer_one_values_nax", attention_split_nax, bfloat, 32, 128, 1, float, false, false, 4)
+instantiate_kernel("glimmer_local_values_nax", attention_split_nax, bfloat, 32, 128, 1, float, true, false, 2)
 #endif
