@@ -240,6 +240,8 @@ kernel void glimmer_split_reduce(
         sum += fast::exp(peaks[base + i] - peak) * sums[base + i];
     sum = simd_sum(sum);
     float4 acc = 0;
+    // Overlap reads from adjacent splits. Preserve the sequential FP32 sum.
+    #pragma clang loop unroll_count(4)
     for (uint i = 0; i < blocks; ++i)
         acc += fast::exp(peaks[base + i] - peak) * partial[(base + i) * 32 + lane];
     out[((g.z * grid.x + g.x) * 32 + g.y) * 32 + lane] = bfloat4(acc * (sum == 0 ? 0 : 1 / sum));
