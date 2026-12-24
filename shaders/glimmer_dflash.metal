@@ -105,10 +105,55 @@ kernel void glimmer_draft_select(
 
 }
 
+// Partials contain disjoint contiguous source ranges. Within each range
+// the results are already best first. Reverse that lane index on ties
+// so that a single unsigned reduction preserves the stable ID order.
+template<bool First, uint K>
+kernel void glimmer_compact_top(
+    device const bfloat *source, device Candidate *dst, constant uint &n,
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint ranks[8];
+    for (uint i = 0; i < 8; ++i) {
+        const uint col = lane + 32 * i;
+        const uint index = tile.x * 256 + col;
+        const uint src = tile.y * n + index;
+        const ushort x = index >= n ? 0x7f80 : First ? as_type<ushort>(source[src])
+              : ushort(as_type<uint>(((device const Candidate *)source)[src].score) >> 16);
+        const ushort raw = x & 0x7fff;
+        // Sort finite BF16 words as unsigned integers. Both zeros
+        // compare equal. Invalid words and padding never beat a real ID.
+        const uint order = raw == 0 ? 0x8000 : (x & 0x8000) ? (uint(x) ^ 0xffff) : (uint(x) | 0x8000);
+        const uint tie = First ? col : col ^ (K - 1);
+        ranks[i] = (raw < 0x7f80 ? order << 8 : 0) | tie;
+    }
+    dst += (tile.y * ((n + 255) / 256) + tile.x) * K;
+    uint result = 0;
+    for (uint step = 0; step < K; ++step) {
+        uint hi = ranks[0];
+        for (uint i = 1; i < 8; ++i) hi = max(hi, ranks[i]);
+        const uint win = simd_max(hi);
+        if (lane == step) result = win;
+        for (uint i = 0; i < 8; ++i) if (ranks[i] == win) ranks[i] = 0;
+    }
+    if (lane < K) {
+        const uint col = (result & 255) ^ (First ? 0u : (K - 1));
+        const uint index = tile.x * 256 + col;
+        const uint src = tile.y * n + index;
+        dst[lane] = result < 256 ? Candidate{-INFINITY,0} :
+            First ? Candidate{float(source[src]), index} : ((device const Candidate *)source)[src];
+    }
+}
+template [[host_name("glimmer_rank16_first")]] kernel decltype(glimmer_compact_top<true,16>) glimmer_compact_top<true,16>;
+template [[host_name("glimmer_rank16_other")]] kernel decltype(glimmer_compact_top<false,16>) glimmer_compact_top<false,16>;
+template [[host_name("glimmer_rank32_first")]] kernel decltype(glimmer_compact_top<true,32>) glimmer_compact_top<true,32>;
+template [[host_name("glimmer_rank32_other")]] kernel decltype(glimmer_compact_top<false,32>) glimmer_compact_top<false,32>;
+
 struct GlimmerChoice { uint candidate; float cost; };
 
 // For each depth and predecessor, rank the possible next tokens using
 // the assistant's conditional selector. Scores affect proposal order only.
+template<uint K>
 kernel void glimmer_options(
     device const Candidate *candidates, device const bfloat *proj,
     device const bfloat *pred, device const bfloat *succ,
@@ -116,16 +161,18 @@ kernel void glimmer_options(
     uint group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-    const uint row = group / 16, parent = group % 16;
+    const uint row = group / K, parent = group % K;
     if (!row && parent) return;
-    const uint prev = row ? candidates[(row - 1) * 16 + parent].id : ids[0];
-    const Candidate c = candidates[row * 16 + sg];
-    threadgroup float scores[16];
-    const bfloat affinity = glimmer_edge(proj, pred, succ, row, prev, c.id, lane);
-    if (!lane) scores[sg] = float(bfloat(c.score) + affinity);
+    const uint prev = row ? candidates[(row - 1) * K + parent].id : ids[0];
+    threadgroup float scores[K];
+    for (uint i = sg; i < K; i += 16) {
+        const Candidate c = candidates[row * K + i];
+        const bfloat affinity = glimmer_edge(proj, pred, succ, row, prev, c.id, lane);
+        if (!lane) scores[i] = float(bfloat(c.score) + affinity);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg) return;
-    float s = lane < 16 ? clamp(scores[lane], -1e10f, 1e10f) : -INFINITY;
+    float s = lane < K ? clamp(scores[lane], -1e10f, 1e10f) : -INFINITY;
     const float best = simd_max(s);
     // A softened top-four distribution estimates branch utility. A
     // small depth cost favors shallow forks when confidences are close.
@@ -134,7 +181,7 @@ kernel void glimmer_options(
     float cost = 0;
     for (uint i = 0; i < 4; i++) {
         const float z = simd_max(s);
-        const uint at = simd_max(lane < 16 && s == z ? lane : 0u);
+        const uint at = simd_max(lane < K && s == z ? lane : 0u);
         const float gap = min(80.0f, (best - z) * (1.0f / 1.75f));
         mass += fast::exp(-gap);
         if (lane == i) {
@@ -148,6 +195,7 @@ kernel void glimmer_options(
 
 // Maintain one candidate per parent in a SIMD lane. Main-path nodes
 // may select siblings, each sibling may follow its own most likely path.
+template<uint K>
 kernel void glimmer_paths(
     device const Candidate *candidates, device const GlimmerChoice *choices,
     device uint *ids, constant uint &plan, device uint *meta,
@@ -163,7 +211,7 @@ kernel void glimmer_paths(
     bool active = !lane;
     for (uint i = 1; i <= n; ++i) {
         GlimmerChoice opt = {0, INFINITY};
-        if (active) opt = choices[(d * 16 + parent) * 4 + choice];
+        if (active) opt = choices[(d * K + parent) * 4 + choice];
         float trial = cost + opt.cost;
         const float key = active && d < trunk && !branch && !choice ? 0.0f : trial;
         const float low = simd_min(key);
@@ -196,11 +244,16 @@ kernel void glimmer_paths(
     uint dst = 0;
     for (ushort j = 0; j <= n; ++j) dst += simd_broadcast(order,j) < order;
     if (lane && lane <= n) {
-        ids[dst] = candidates[(d - 1) * 16 + parent].id;
+        ids[dst] = candidates[(d - 1) * K + parent].id;
         meta[dst] = d | ((max(span, 1u) - 1) << 8) | ((plan & 256u) ? lane << 16 : 0u);
     }
     if (!lane) meta[0] = 0;
 }
+
+template [[host_name("glimmer_options")]] kernel decltype(glimmer_options<16>) glimmer_options<16>;
+template [[host_name("glimmer_paths")]] kernel decltype(glimmer_paths<16>) glimmer_paths<16>;
+template [[host_name("glimmer_options32")]] kernel decltype(glimmer_options<32>) glimmer_options<32>;
+template [[host_name("glimmer_paths32")]] kernel decltype(glimmer_paths<32>) glimmer_paths<32>;
 
 // All sources of extra proposals use the same ancestry and priority rules.
 // t=32 disables insertion but still strips temporary priority bits before

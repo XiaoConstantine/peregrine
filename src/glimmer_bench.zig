@@ -48,6 +48,7 @@ const Suite = struct {
     global_tree: bool = false,
     fused_gate: bool = false,
     compact_tiles: bool = false,
+    shortlist: proposal.Shortlist = .standard,
     tile_q8: bool = false,
     cases: []const Case,
     // Indices of isolated cases to replay concurrently, with the same seeds.
@@ -197,6 +198,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .global_tree = model.kernels.global_tree != null,
         .fused_gate = model.kernels.fused_gate != null,
         .compact_tiles = model.kernels.compact != null,
+        .shortlist = if (draft) |d| @tagName(d.shortlist()) else "standard",
         .prompt = case.prompt_ids.len,
         .steps = ids.len,
         .reused = pre.reused,
@@ -583,6 +585,7 @@ pub fn main(init: std.process.Init) !void {
         if (group.len < 2 or group.len > cfg.max_streams) return error.InvalidTestCase;
         width = @max(width, group.len);
     }
+    if (suite.shortlist != .standard and (bits != .q8 or suite.decode != .nax or inputs.draft == null or suite.batches.len != 0)) return error.RequiresSoloGlimmer8BitNaxDraft;
     var long_copy = false;
     var numbers: ?gen.edits.Numbers = null;
     for (suite.cases) |case| {
@@ -627,6 +630,7 @@ pub fn main(init: std.process.Init) !void {
         s.* = try gen.Stream.init(model, settings, if (i == 0) null else &streams[0]);
         initialized += 1;
     }
+    if (streams[0].draft) |*d| try d.setShortlist(model, suite.shortlist);
     const refs = try a.alloc(Reference, suite.cases.len);
     var storage: [16384]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &storage);

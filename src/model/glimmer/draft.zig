@@ -69,8 +69,40 @@ const Pipelines = struct {
     }
 };
 
+// Optional single-tree benchmark. These kernels are compiled into the
+// library but no extra pipelines are created by an ordinary server.
+pub const Shortlist = enum {
+    standard,
+    packed16,
+    packed32,
+
+    fn count(self: Shortlist) usize {
+        return if (self == .packed32) 32 else 16;
+    }
+};
+
+const Rank = struct {
+    mode: Shortlist,
+    first: P,
+    other: P,
+    options: P,
+    paths: P,
+
+    fn load(t: *model.Model, comptime mode: Shortlist, original: Pipelines) !Rank {
+        const prefix = if (mode == .packed32) "glimmer_rank32_" else "glimmer_rank16_";
+        return .{
+            .mode = mode,
+            .first = try t.kernels.add(&t.device, t.lib, prefix ++ "first"),
+            .other = try t.kernels.add(&t.device, t.lib, prefix ++ "other"),
+            .options = if (mode == .packed32) try t.kernels.add(&t.device, t.lib, "glimmer_options32") else original.options,
+            .paths = if (mode == .packed32) try t.kernels.add(&t.device, t.lib, "glimmer_paths32") else original.paths,
+        };
+    }
+};
+
 pub const Draft = struct {
     p: Pipelines,
+    rank: ?Rank = null,
     context: Context = .{},
     kv: B,
     ids: B,
@@ -79,6 +111,17 @@ pub const Draft = struct {
     pub fn init(target: *model.Model) !Draft {
         if (target.draft == null) return error.MissingDraft;
         return allocate(try Pipelines.init(target), target);
+    }
+
+    pub fn setShortlist(self: *Draft, t: *model.Model, mode: Shortlist) !void {
+        self.rank = switch (mode) {
+            .standard => null,
+            inline else => |mde| try Rank.load(t, mde, self.p),
+        };
+    }
+
+    pub fn shortlist(self: *const Draft) Shortlist {
+        return if (self.rank) |r| r.mode else .standard;
     }
 
     /// A second stream needs private KV and proposal IDs. Pipelines and
@@ -252,7 +295,10 @@ pub const Draft = struct {
         std.debug.assert(segments.len > 0);
         try extendBatch(t, ws, segments);
         const rows = layout(segments);
-        const pipelines = segments[0].draft.p;
+        // A second proposal block or a linear forecast still needs the
+        // reference 16-wide layout. Never reinterpret its candidate arrays.
+        const primary = segments[0].draft;
+        const rank = if (segments.len == 1 and segments[0].tree) primary.rank else null;
         const d = &t.draft.?;
         const k = &t.kernels;
         const mark = ws.scratchMark();
@@ -325,20 +371,28 @@ pub const Draft = struct {
         try k.linear(ws, d.projection, norm, count, proj, .draft);
         try k.linear(ws, t.target.head, norm, count, scores, .draft);
         ws.barrier();
-        // Reuse Peregrine's generic top-16 reduction over 256 columns.
-        var size: usize = c.vocab;
-        while (size > 16) {
-            const tiles = gpu.div(size, 256);
-            const dest = try ws.scratch(count * tiles * 16 * 8);
-            try gpu.dispatch(ws, if (size == c.vocab) pipelines.first else pipelines.other, &.{ scores, dest, try gpu.val(ws, size) }, &.{}, .{ tiles, count, 1 }, .{ 32, 1, 1 });
-            ws.barrier();
-            scores = dest;
-            size = tiles * 16;
-        }
-        try choose(ws, segments, scores, proj, d.pred, d.succ);
+        const width = if (rank) |r| r.mode.count() else 16;
+        scores = try reduce(ws, scores, count, c.vocab, width, if (rank) |r| r.first else primary.p.first, if (rank) |r| r.other else primary.p.other);
+        try choose(ws, segments, scores, proj, d.pred, d.succ, rank);
     }
 
-    fn choose(ws: *W, segments: []const Segment, scores: B, proj: B, pred: B, succ: B) !void {
+    fn reduce(ws: *W, logits: B, rows: usize, cols: usize, width: usize, first: P, other: P) !B {
+        std.debug.assert(cols > width and (width == 16 or width == 32));
+        var scores = logits;
+        var size = cols;
+        while (size > width) {
+            const tiles = gpu.div(size, 256);
+            const dest = try ws.scratch(rows * tiles * width * 8);
+            try gpu.dispatch(ws, if (size == cols) first else other, &.{ scores, dest, try gpu.val(ws, size) }, &.{}, .{ tiles, rows, 1 }, .{ 32, 1, 1 });
+            ws.barrier();
+            scores = dest;
+            size = tiles * width;
+        }
+        return scores;
+    }
+
+    fn choose(ws: *W, segments: []const Segment, scores: B, proj: B, pred: B, succ: B, rank: ?Rank) !void {
+        const width = if (rank) |r| r.mode.count() else 16;
         // Candidate scores and options are disjoint across segments.
         // Fence once before choosing paths, even for eight short trees.
         const Pending = struct { draft: *const Draft, options: B, n: B, offset: usize };
@@ -352,11 +406,10 @@ pub const Draft = struct {
                 part;
             const n = try gpu.val(ws, plan);
             const draft = seg.draft;
-            // Each score row now contains 16 (f32, u32) candidates.
-            const off = [_]usize{ seg.score_start * 16 * 8, seg.score_start * c.rank * 2 };
+            const off = [_]usize{ seg.score_start * width * 8, seg.score_start * c.rank * 2 };
             if (seg.tree) {
-                const options = try ws.scratch(part * 16 * 4 * 8);
-                try gpu.dispatch(ws, draft.p.options, &.{ scores, proj, pred, succ, draft.ids, options }, &off, .{ 16 * part, 1, 1 }, .{ 512, 1, 1 });
+                const options = try ws.scratch(part * width * 4 * 8);
+                try gpu.dispatch(ws, if (rank) |r| r.options else draft.p.options, &.{ scores, proj, pred, succ, draft.ids, options }, &off, .{ width * part, 1, 1 }, .{ 512, 1, 1 });
                 paths[used] = .{ .draft = draft, .options = options, .n = n, .offset = off[0] };
                 used += 1;
             } else {
@@ -367,7 +420,7 @@ pub const Draft = struct {
             ws.barrier();
             for (paths[0..used]) |p| {
                 const draft = p.draft;
-                try gpu.dispatch(ws, draft.p.paths, &.{ scores, p.options, draft.ids, p.n, draft.depth }, &.{p.offset}, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+                try gpu.dispatch(ws, if (rank) |r| r.paths else draft.p.paths, &.{ scores, p.options, draft.ids, p.n, draft.depth }, &.{p.offset}, .{ 1, 1, 1 }, .{ 32, 1, 1 });
             }
         }
         ws.barrier();
@@ -828,6 +881,68 @@ test "packed Glimmer context uses committed counts, not new widths, and excludes
     try std.testing.expectEqual(5, segments[7].context_start.?);
 }
 
+test "packed Glimmer proposals preserve stable BF16 ties across partial tiles" {
+    var dev = m.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.destroy();
+    if (!@import("../qwen4/gpu.zig").Family.of(&dev).nax()) return error.SkipZigTest;
+    var queue = try dev.createQueue();
+    defer queue.destroy();
+    var lib = try dev.loadDefaultLibrary();
+    defer lib.destroy();
+    // The last tile is short. Equal scores straddle multiple levels of
+    // reduction, with opposite zero signs, non-finite and negative words.
+    const n = 4096 + 21;
+    const rows = 4;
+    const Candidate = extern struct { score: f32, id: u32 };
+    var logits = try dev.createSharedBuffer(rows * n * 2);
+    defer logits.destroy();
+    const raw = logits.slice(u16)[0 .. rows * n];
+    for (0..n) |i| {
+        raw[i] = 0xc120;
+        raw[n + i] = if (i % 2 == 0) 0x0000 else 0x8000;
+        raw[2 * n + i] = if (i % 73 == 0) 0x4050 else if (i % 29 == 0) 0x7fc0 else 0x4000;
+        raw[3 * n + i] = if (i % 173 == 0) 0x7f80 else if (i % 373 == 0) 0xff80 else @intCast(0xbf00 + (i * 29) % 160);
+    }
+    var pool: m.ScratchPool = .{};
+    defer pool.deinit();
+    inline for (.{ "glimmer_df_", "glimmer_rank16_", "glimmer_rank32_" }, .{ 16, 16, 32 }) |prefix, k| {
+        var first = try dev.createPipeline(lib, prefix ++ "first");
+        defer first.destroy();
+        var other = try dev.createPipeline(lib, prefix ++ "other");
+        defer other.destroy();
+        var readback = try dev.createSharedBuffer(rows * k * @sizeOf(Candidate));
+        defer readback.destroy();
+        var ws = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
+        const scores = Draft.reduce(&ws, logits, rows, n, k, first, other) catch |err| {
+            ws.abort();
+            return err;
+        };
+        try ws.commitAndWait();
+        // The scratch pool owns this buffer until reuse or deinit.
+        try queue.copyBuffer(scores, 0, readback, 0, rows * k * @sizeOf(Candidate));
+        for (0..rows) |i| {
+            var seen = std.StaticBitSet(n).initEmpty();
+            for (readback.slice(Candidate)[i * k ..][0..k]) |cand| {
+                var best: f32 = -std.math.inf(f32);
+                var id: usize = 0;
+                for (raw[i * n ..][0..n], 0..) |word, j| {
+                    const score: f32 = @bitCast(@as(u32, word) << 16);
+                    if (!seen.isSet(j) and std.math.isFinite(score) and score >= best) {
+                        best = score;
+                        id = j;
+                    }
+                }
+                try std.testing.expectEqual(id, cand.id);
+                try std.testing.expectEqual(best, cand.score);
+                seen.set(id);
+            }
+        }
+    }
+}
+
 test "packed Glimmer proposals let short uncertain paths fork without crossing into other streams" {
     var dev = m.Device.create() catch |err| switch (err) {
         error.DeviceUnavailable => return error.SkipZigTest,
@@ -886,7 +1001,7 @@ test "packed Glimmer proposals let short uncertain paths fork without crossing i
     var ws = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
     {
         errdefer ws.abort();
-        try Draft.choose(&ws, &segments, scores, zero, zero, zero);
+        try Draft.choose(&ws, &segments, scores, zero, zero, zero, null);
     }
     try ws.commitAndWait();
     const ids = [_][]const u32{ &.{ 0, 15, 14, 13 }, &.{ 1, 63 }, &.{ 2, 79, 95, 111, 127 }, &.{ 3, 143, 159, 175, 142, 141 } };
@@ -914,7 +1029,7 @@ test "packed Glimmer proposals let short uncertain paths fork without crossing i
         var cmd = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
         {
             errdefer cmd.abort();
-            try Draft.choose(&cmd, &single, scores, zero, zero, zero);
+            try Draft.choose(&cmd, &single, scores, zero, zero, zero, null);
         }
         try cmd.commitAndWait();
         for (1..n) |i| {
