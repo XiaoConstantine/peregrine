@@ -123,13 +123,15 @@ def run(args):
             cold[f"cold-{n}"]["assistant_blocks"] = blocks
     batches = []
     policies = None
+    if args.wide and not args.compare_batches:
+        raise SystemExit("--wide needs --compare-batches.")
     if args.compare_batches:
         if not args.batch or not args.draft or ref.get("decode") != "nax" or ref["bits"] != 8:
             raise SystemExit("Use --batch 2, 4 or 8 with the 8-bit NAX target and assistant.")
         if max(c["rows"] for c in ref["cases"]) > 12288:
             raise SystemExit("Compare batches with the short reference only.")
         batches = compare_batches(cases, args.batch, args.compare_batches)
-        policies = ["independent", "combined", "independent"]
+        policies = ["combined", "combined32", "combined"] if args.wide else ["independent", "combined", "independent"]
     elif args.batch:
         # Unequal contexts, decoders, seeds and acceptance lengths.
         cold = [i for i, c in enumerate(cases) if c["name"].startswith("cold-") and c["steps"]]
@@ -211,9 +213,13 @@ def run(args):
         if r["batch"] != group or r["max_batch"] != len(group) or not r["serial_match"]:
             raise SystemExit(f"Batch verification failed at {group}")
         if policy and (r["batch_policy"] != policy or not r["full_calls"] or
-                       bool(r["combined_calls"]) != (policy == "combined") or
+                       bool(r["combined_calls"]) != (policy != "independent") or
                        r["steps"] != sum(cases[i]["steps"] for i in group)):
             raise SystemExit(f"Incomplete {policy} comparison at {group}")
+        if args.wide:
+            bound = 32 if policy == "combined32" else 16
+            if r["max_rows"] > bound or (len(group) >= 3 and bool(r["wide_calls"]) != (bound == 32)):
+                raise SystemExit(f"Unexpected aggregate width in {group} at {policy}")
     return 0
 
 
@@ -226,6 +232,7 @@ if __name__ == "__main__":
                         help="check the first DFlash2 block against assistant.py outputs")
     parser.add_argument("--batch", type=int, choices=(2, 4, 8),
                         help="also compare this many simultaneous streams to isolated runs")
+    parser.add_argument("--wide", action="store_true", help="compare 16 and 32 aggregate verifier rows")
     parser.add_argument("--tile-q8", action="store_true", help="try losslessly tiled 8-bit target layers")
     parser.add_argument("--sparse-kv", action="store_true",
                         help="map private BF16 global KV in 2048-token increments")

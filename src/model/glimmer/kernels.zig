@@ -20,6 +20,8 @@ pub const Path = enum {
     verify,
 };
 
+const Wide = struct { normal: P, tiled: P, gate: P, swiglu: P };
+
 const Tiles = struct {
     tail: [8]P,
     half: P,
@@ -81,6 +83,7 @@ pub const Kernels = struct {
     mlp8: ?P = null,
     half_mma: ?P = null,
     tiles: ?Tiles = null,
+    wide: ?Wide = null,
 
     pub fn init(a: std.mem.Allocator, device: *m.Device, lib: m.Library, bits: c.Bits, draft: bool, decode: c.Decode) !Kernels {
         const f = Family.of(device);
@@ -167,6 +170,15 @@ pub const Kernels = struct {
         return k;
     }
 
+    pub fn enableWide(self: *Kernels, device: *m.Device, lib: m.Library) !void {
+        self.wide = .{
+            .normal = try self.add(device, lib, "glimmer_verify32_linear"),
+            .tiled = try self.add(device, lib, "glimmer_verify32_tiled"),
+            .gate = try self.add(device, lib, "glimmer_gate32"),
+            .swiglu = try self.add(device, lib, "glimmer_swiglu32"),
+        };
+    }
+
     pub fn enableTiles(self: *Kernels, device: *m.Device, lib: m.Library) !void {
         var t: Tiles = undefined;
         inline for (&t.tail, 1..) |*p, n| p.* = try self.add(device, lib, std.fmt.comptimePrint("glimmer_tile_tail_{d}", .{n}));
@@ -232,6 +244,11 @@ pub const Kernels = struct {
             route(self.native, path, logical, n, k, l.bits);
         var buffers = [_]B{ l.weight, l.scales, l.biases, x, out, try val(ws, k), try val(ws, n), try val(ws, rows), undefined, undefined };
         const io = buffers[0..8];
+        if (path == .verify and rows > c.proposals) {
+            const wide = self.wide orelse return error.MissingGlimmerPipeline;
+            if (rows > c.wide_rows or l.bits != .q8 or start != 0 or x.length < c.wide_rows * 2 * k) return error.InvalidBlock;
+            return dispatch(ws, if (l.tiled) wide.tiled else wide.normal, io, &offsets, .{ n / 16, 1, 1 }, .{ 32, 8, 1 });
+        }
         if (l.tiled and self.tiles == null) return error.MissingGlimmerPipeline;
         const tiled: ?*const Tiles = if (l.tiled) &self.tiles.? else null;
         if (tiled) |t| {
@@ -291,7 +308,8 @@ pub const Kernels = struct {
         } else {
             try self.linear(ws, l.gate_up, input, rows, gate_up.?, path);
             ws.barrier();
-            try ws.cmd.dispatch1D(self.get(.swiglu), &.{ gate_up.?, act }, rows * c.mlp);
+            const act_kernel = if (path == .verify and rows > c.proposals) self.wide.?.swiglu else self.get(.swiglu);
+            try ws.cmd.dispatch1D(act_kernel, &.{ gate_up.?, act }, rows * c.mlp);
         }
         ws.barrier();
         try self.linear(ws, l.down, act, rows, output, path);

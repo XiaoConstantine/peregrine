@@ -35,6 +35,15 @@ static inline float gl_inv(thread const bfloat *a, float eps,
     return inv;
 }
 
+// Wide verification consumes 32 rows at a time. Transpose 8-value
+// runs inside each 32x128 tile so all lanes read adjacent bytes. This
+// permutation is applied at the existing store, never in-place.
+static inline uint glimmer_wide_offset(uint row, uint col) {
+    return (col >> 7) * 4096 + (col >> 3 & 3) * 1024 + (row >> 3) * 256 +
+           (row & 7) * 32 + (col >> 5 & 3) * 8 + (col & 7);
+}
+
+// Mode 3 is mode 1 with a wide output layout.
 // mode 0: scaleless embedding. 1: zero-centered. 2: regular learned.
 kernel void glimmer_norm(
     device const bfloat *x, device const bfloat *w, device bfloat *out,
@@ -44,7 +53,7 @@ kernel void glimmer_norm(
     threadgroup float sums[32];
     uint k = lid * 4;
     x += row * D;
-    out += row * D;
+    out += mode == 3 ? 0 : row * D;
     bfloat vals[8] = {};
     for (uint i = 0; i < 8; ++i) {
         uint j = k + (i / 4) * 4096 + (i % 4);
@@ -55,7 +64,8 @@ kernel void glimmer_norm(
         uint j = k + (i / 4) * 4096 + (i % 4);
         if (j < D) {
             bfloat h = bfloat(vals[i] * inv);
-            out[j] = mode == 0 ? h : (mode == 1 ? bfloat(1) + w[j] : w[j]) * h;
+            const uint dst = mode == 3 ? glimmer_wide_offset(row, j) : j;
+            out[dst] = mode == 0 ? h : ((mode == 1 || mode == 3) ? bfloat(1) + w[j] : w[j]) * h;
         }
     }
 }
@@ -75,7 +85,8 @@ kernel void glimmer_residual(
     // 0 feeds the next layer, 1 the vocabulary head, 2 the tiled MLP.
     // Independent scratch lets each reduction use a single barrier.
     const bool striped = layout == 2;
-    pre += row * (striped ? 16 : D);
+    const bool wide = layout == 3 || layout == 4;
+    pre += wide ? 0 : row * (striped ? 16 : D);
     bfloat v[8] = {};
     for (uint i = 0; i < 8; ++i) {
         uint j = k + (i / 4) * 4096 + (i % 4);
@@ -98,7 +109,8 @@ kernel void glimmer_residual(
         uint j = k + (i / 4) * 4096 + (i % 4);
         if (j < D) {
             uint out = striped ? (j & ~15u) * rows + (j % 16) : j;
-            pre[out] = (layout == 1 ? next[j] : bfloat(1) + next[j]) * bfloat(v[i] * inv);
+            if (wide) out = glimmer_wide_offset(row, j);
+            pre[out] = ((layout == 1 || layout == 4) ? next[j] : bfloat(1) + next[j]) * bfloat(v[i] * inv);
         }
     }
 }
@@ -157,6 +169,20 @@ kernel void glimmer_swiglu(
     uint i [[thread_position_in_grid]]) {
     uint j = (i / F) * (2 * F) + i % F;
     act[i] = qwen4_silu(gu[j]) * gu[j + F];
+}
+
+kernel void glimmer_gate32(
+    device const bfloat *attn, device const bfloat *proj, device bfloat *out,
+    uint i [[thread_position_in_grid]]) {
+    const bfloat gate = proj[(i / Q) * G + Q + (i % Q)];
+    out[glimmer_wide_offset(i / Q, i % Q)] = attn[i] * qwen4_sigmoid(gate);
+}
+
+kernel void glimmer_swiglu32(
+    device const bfloat *gu, device bfloat *act,
+    uint i [[thread_position_in_grid]]) {
+    const uint j = (i / F) * (2 * F) + i % F;
+    act[glimmer_wide_offset(i / F, i % F)] = qwen4_silu(gu[j]) * gu[j + F];
 }
 
 // The hidden state captured after a layer is the unnormalized residual.

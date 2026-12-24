@@ -196,10 +196,10 @@ pub const Driver = struct {
 
 /// One anchor per stream is mandatory. Share the remaining verifier rows
 /// fairly. Every truncated block is still a prefix of independent draws.
-fn widths(wanted: []const usize, result: []usize) void {
+fn widths(wanted: []const usize, result: []usize, limit: usize) void {
     std.debug.assert(wanted.len > 0 and wanted.len <= c.max_streams and result.len == wanted.len);
     @memset(result, 1);
-    var free = c.proposals - result.len;
+    var free = limit - result.len;
     while (free > 0) {
         const before = free;
         for (wanted, result) |w, *n| {
@@ -214,7 +214,7 @@ fn widths(wanted: []const usize, result: []usize) void {
 
 /// Only the draft projections can be combined. Each stream always has
 /// its own target draws, draft history, KV state and pending proposals.
-pub const BatchPolicy = enum { independent, combined };
+pub const BatchPolicy = enum { independent, combined, combined32 };
 
 pub fn batch(jobs: []const Step) !void {
     return batchWithPolicy(jobs, .independent);
@@ -238,10 +238,12 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
         for (jobs[0..i]) |prev| if (prev.seq.state == seq.state) return error.InvalidBlock;
         requested[i] = job.wanted;
     }
-    widths(requested[0..jobs.len], granted[0..jobs.len]);
-    if (policy == .combined and (model.bits != .q8 or model.kernels.decode != .nax or model.draft == null))
+    const wide = policy == .combined32;
+    if (wide and model.kernels.wide == null) return error.MissingGlimmerPipeline;
+    widths(requested[0..jobs.len], granted[0..jobs.len], if (wide) c.wide_rows else c.proposals);
+    if (policy != .independent and (model.bits != .q8 or model.kernels.decode != .nax or model.draft == null))
         return error.RequiresGlimmer8BitNaxDraft;
-    const combine = policy == .combined and jobs.len > 1;
+    const combine = policy != .independent and jobs.len > 1;
     var pieces: [c.max_streams]gl.Model.Piece = undefined;
     var next: [c.max_streams]proposal.Context = undefined;
     var segments: [c.max_streams]Draft.Segment = undefined;
@@ -525,13 +527,14 @@ test "Glimmer packed decode grants an anchor to every stream without exceeding t
                 k.* = 1 + rng.random().uintLessThan(usize, c.proposals);
                 total += k.*;
             }
-            widths(requested[0..n], got[0..n]);
+            const limit: usize = if (rng.random().boolean()) c.wide_rows else c.proposals;
+            widths(requested[0..n], got[0..n], limit);
             var used: usize = 0;
             for (requested[0..n], got[0..n]) |r, k| {
                 try std.testing.expect(k >= 1 and k <= r);
                 used += k;
             }
-            try std.testing.expectEqual(@min(c.proposals, total), used);
+            try std.testing.expectEqual(@min(limit, total), used);
         }
     }
 }

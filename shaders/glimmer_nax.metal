@@ -6,6 +6,7 @@
 #include "mlx/backend/metal/kernels/steel/gemm/nax.h"
 #include "mlx/backend/metal/kernels/quantized_nax.h"
 #include "swiglu_nax.h"
+#include "glimmer_verify32.h"
 
 instantiate_kernel("glimmer_qmv_nax_8", affine_qmv_nax, bfloat16_t, 64, 8, 8, 32)
 instantiate_kernel("glimmer_half_mma", affine_qmv_nax, bfloat16_t, 64, 8, 8, 32, 8)

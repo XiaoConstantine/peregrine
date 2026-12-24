@@ -110,6 +110,7 @@ test "tiled Glimmer Q8 projects each BF16 row exactly like ordinary weights" {
     var kernels = try gpu.Kernels.init(std.testing.allocator, &device, lib, .q8, false, .nax);
     defer kernels.deinit();
     try kernels.enableTiles(&device, lib);
+    try kernels.enableWide(&device, lib);
     const k = 1536;
     const n = 1024;
     const height = 617;
@@ -152,7 +153,7 @@ test "tiled Glimmer Q8 projects each BF16 row exactly like ordinary weights" {
                 var rhs = tiled;
                 // Two stacked 256-wide projections take the vector path
                 // through eleven rows, including a truncated second group.
-                if (count <= 11 and count != 8) {
+                if (count <= 11) {
                     lhs.n = 512;
                     rhs.n = 512;
                 }
@@ -166,6 +167,35 @@ test "tiled Glimmer Q8 projects each BF16 row exactly like ordinary weights" {
             }
         }
     }
+    // Each wide projection must produce the two ordinary target
+    // tiles byte for byte, including a partially populated last tile.
+    var rearranged = try device.createSharedBuffer(32 * k * 2);
+    defer rearranged.destroy();
+    for (x.slice(u16)[0 .. 32 * k], 0..) |v, i| rearranged.slice(u16)[wideOffset(i / k, i % k)] = v;
+    const answer = try std.testing.allocator.alloc(u16, 32 * n);
+    defer std.testing.allocator.free(answer);
+    for ([_]usize{ 17, 19, 23, 27, 31, 32 }) |count| {
+        for ([_]usize{ 0, 16 }) |start| {
+            const length: usize = @min(count - start, 16);
+            var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+            try kernels.linearAt(&ws, normal, x, start, length, a1, .verify);
+            try ws.commitAndWait();
+            @memcpy(answer[start * n ..][0 .. length * n], a1.slice(u16)[0 .. length * n]);
+        }
+        for ([_]Linear{ normal, tiled }) |l| {
+            @memset(a2.slice(u16), 0x7abc);
+            var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+            try kernels.linear(&ws, l, rearranged, count, a2, .verify);
+            try ws.commitAndWait();
+            try std.testing.expectEqualSlices(u16, answer[0 .. count * n], a2.slice(u16)[0 .. count * n]);
+            try std.testing.expect(std.mem.allEqual(u16, a2.slice(u16)[count * n ..], 0x7abc));
+        }
+    }
+}
+
+fn wideOffset(row: usize, col: usize) usize {
+    return (col / 128) * 4096 + (col / 8 % 4) * 1024 + (row / 8) * 256 +
+        (row % 8) * 32 + (col / 32 % 4) * 8 + (col % 8);
 }
 
 test "tiled upload crosses a 512-row staging boundary and rejects a short last group" {
@@ -202,4 +232,88 @@ test "tiled upload crosses a 512-row staging boundary and rejects a short last g
     }
     scale.end -= 2;
     try std.testing.expectError(error.InvalidTensorBuffer, load(std.testing.allocator, &repo, w, scale, b, k, n, &output));
+}
+
+test "wide activation producers only permute BF16 words and leave missing streams alone" {
+    const m = @import("../../runtime/metal.zig");
+    const gpu = @import("kernels.zig");
+    const c = @import("config.zig");
+    var device = m.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer device.destroy();
+    if (!@import("../qwen4/gpu.zig").Family.of(&device).nax()) return error.SkipZigTest;
+    var queue = try device.createQueue();
+    defer queue.destroy();
+    var lib = try device.loadDefaultLibrary();
+    defer lib.destroy();
+    var kernels = try gpu.Kernels.init(std.testing.allocator, &device, lib, .q8, false, .nax);
+    defer kernels.deinit();
+    try kernels.enableTiles(&device, lib);
+    try kernels.enableWide(&device, lib);
+
+    var pool: m.ScratchPool = .{};
+    defer pool.deinit();
+    const height = 25;
+    const size = c.wide_rows * c.mlp * 2;
+    var gu = try device.createSharedBuffer(2 * size);
+    defer gu.destroy();
+    var branch = try device.createSharedBuffer(size);
+    defer branch.destroy();
+    var w = try device.createSharedBuffer(c.dim * 2);
+    defer w.destroy();
+    var x = try device.createSharedBuffer(size);
+    defer x.destroy();
+    var copy = try device.createSharedBuffer(size);
+    defer copy.destroy();
+    var ref = try device.createSharedBuffer(size);
+    defer ref.destroy();
+    var output = try device.createSharedBuffer(size);
+    defer output.destroy();
+
+    var prng = std.Random.DefaultPrng.init(687);
+    for ([_]m.Buffer{ gu, branch, w, x }) |v| {
+        prng.random().bytes(v.slice(u8));
+        for (v.slice(u16)) |*val| val.* = 0x3e00 | (val.* & 0x81ff);
+    }
+    const Kind = enum { norm, next, last, gate, act };
+    for (std.enums.values(Kind)) |kind| {
+        const width: usize = switch (kind) {
+            .act => c.mlp,
+            .gate => c.q,
+            else => c.dim,
+        };
+        @memset(output.slice(u16), 0x7abc);
+        @memcpy(copy.slice(u8), x.slice(u8));
+        var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+        switch (kind) {
+            .norm => {
+                try kernels.norm(&ws, x, w, ref, 1, height);
+                try kernels.norm(&ws, x, w, output, 3, height);
+            },
+            .next, .last => {
+                const final: u32 = @intFromBool(kind == .last);
+                try ws.cmd.dispatch1DWithThreadgroup(kernels.get(.residual), &.{ x, branch, w, w, ref, try ws.u32buf(final) }, height * 1024, 1024);
+                try ws.cmd.dispatch1DWithThreadgroup(kernels.get(.residual), &.{ copy, branch, w, w, output, try ws.u32buf(final + 3) }, height * 1024, 1024);
+            },
+            .gate => {
+                @memcpy(ref.slice(u8), x.slice(u8));
+                try ws.cmd.dispatch1D(kernels.get(.gate), &.{ ref, gu }, height * width);
+                try ws.cmd.dispatch1D(kernels.wide.?.gate, &.{ x, gu, output }, height * width);
+            },
+            .act => {
+                try ws.cmd.dispatch1D(kernels.get(.swiglu), &.{ gu, ref }, height * width);
+                try ws.cmd.dispatch1D(kernels.wide.?.swiglu, &.{ gu, output }, height * width);
+            },
+        }
+        try ws.commitAndWait();
+        try std.testing.expect(std.mem.eql(u16, x.slice(u16), copy.slice(u16)));
+        for (0..c.wide_rows) |row| {
+            for (0..width) |j| {
+                const expected = if (row >= height) 0x7abc else ref.slice(u16)[row * width + j];
+                try std.testing.expectEqual(expected, output.slice(u16)[wideOffset(row, j)]);
+            }
+        }
+    }
 }

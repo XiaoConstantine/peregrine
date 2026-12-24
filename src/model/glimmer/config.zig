@@ -18,6 +18,9 @@ pub const vocab = @import("format.zig").vocab;
 pub const chunk = 2048;
 pub const taps = [_]u32{ 1, 13, 25, 37, 49 };
 pub const proposals = 16;
+// The aggregate limit across different streams. No individual stream
+// stores or scores more than 16 positions in a round.
+pub const wide_rows = 2 * proposals;
 pub const max_streams = 8;
 
 // One stripe spans all 13 global layers' private BF16 K and V planes.

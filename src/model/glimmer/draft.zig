@@ -216,7 +216,7 @@ pub const Draft = struct {
     fn layout(segments: []Segment) usize {
         var rows: usize = 0;
         for (segments, 0..) |*s, i| {
-            std.debug.assert(s.rows >= 2 and rows + s.rows <= c.proposals);
+            std.debug.assert(s.rows >= 2 and s.rows <= c.proposals and rows + s.rows <= c.wide_rows);
             s.start = rows;
             s.score_start = rows - i;
             rows += s.rows;
@@ -388,6 +388,9 @@ test "Glimmer packed drafts have separate anchors and contiguous mask scores" {
     const shapes = [_][]const usize{
         &.{16},
         &.{ 8, 8 },
+        &.{ 16, 16 },
+        &.{ 4, 4, 4, 4, 4, 4, 4, 4 },
+        &.{ 8, 8, 2, 3, 5, 2, 2, 2 },
         &.{ 3, 12 },
         &.{ 2, 7, 5, 2 },
         &.{ 2, 2, 2, 2, 2, 2, 2, 2 },

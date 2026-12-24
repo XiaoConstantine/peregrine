@@ -24,6 +24,7 @@ pub const Config = struct {
     streams: usize = 1,
     kv_pool_tokens: ?usize = null,
     tile_q8: bool = false,
+    wide_verifier: bool = false,
     draft_dir: ?S = null,
 };
 
@@ -118,6 +119,10 @@ pub const Model = struct {
         self.pool = try a.create(m.ScratchPool);
         errdefer a.destroy(self.pool);
         self.pool.* = .{};
+        if (cfg.wide_verifier) {
+            if (bits != .q8 or self.kernels.decode != .nax or assistant == null) return error.RequiresGlimmer8BitNaxDraft;
+            try self.kernels.enableWide(&self.device, self.lib);
+        }
         if (cfg.tile_q8) {
             if (bits != .q8 or self.kernels.decode != .nax) return error.RequiresGlimmer8BitNax;
             try self.kernels.enableTiles(&self.device, self.lib);
@@ -304,23 +309,25 @@ pub const Model = struct {
             }
             rows += piece.rows;
         }
-        if (path == .verify and rows > c.proposals) return error.InvalidBlock;
+        const wide = path == .verify and rows > c.proposals;
+        if (wide and (k.wide == null or streams.len == 1 or rows > c.wide_rows)) return error.InvalidBlock;
+        const pitch = if (wide) c.wide_rows else rows;
         const x = try ws.scratch(rows * c.dim * 2);
-        const norm = try ws.scratch(rows * c.dim * 2);
+        const norm = try ws.scratch(pitch * c.dim * 2);
         const branch = try ws.scratch(rows * c.dim * 2);
         const qg = try ws.scratch(rows * 2 * c.q * 2);
         const kv = try ws.scratch(rows * 2 * c.kv * 2);
-        const q = try ws.scratch(rows * c.q * 2);
+        const q = try ws.scratch(pitch * c.q * 2);
         const attn = try ws.scratch(rows * c.q * 2);
         const gu = if (k.fusedMlp(path, rows)) null else try ws.scratch(rows * 2 * c.mlp * 2);
-        const act = try ws.scratch(rows * c.mlp * 2);
+        const act = try ws.scratch(pitch * c.mlp * 2);
         const partials = try ws.scratch(@max(16, c.q * blocks * 2));
         const stats = try ws.scratch(@max(16, c.nq * blocks * 8));
         for (streams) |seg| try self.embedAt(ws, seg.piece.ids, x, seg.start, seg.piece.rows);
         ws.barrier();
         try k.norm(ws, x, self.target.norm, x, 0, rows);
         ws.barrier();
-        try k.norm(ws, x, self.target.layers[0].pre, norm, 1, rows);
+        try k.norm(ws, x, self.target.layers[0].pre, norm, if (wide) 3 else 1, rows);
         ws.barrier();
         const mark = ws.scratchMark();
         const yes = try ws.u32buf(1);
@@ -337,7 +344,9 @@ pub const Model = struct {
         // Only the narrow KV projection changes its K split between
         // eligible prefill widths. Preserve the original reduction.
         const kv_rows = if (path == .prefill) pieces[0].pos.length % c.chunk + rows else rows;
-        const mlp_layout = if (gu == null) try ws.u32buf(2) else no;
+        const next_layout = if (wide) mapped else no;
+        const logit_layout = if (wide) try ws.u32buf(4) else yes;
+        const mlp_layout = if (gu == null) try ws.u32buf(2) else next_layout;
         for (&self.target.layers, 0..) |*l, i| {
             if (i == 4) if (head) |first| {
                 const tail = try self.queue.beginConcurrentCommandBuffer();
@@ -373,16 +382,22 @@ pub const Model = struct {
                 }
             }
             ws.barrier();
-            try ws.cmd.dispatch1D(k.get(.gate), &.{ attn, qg }, rows * c.q);
+            // The attention barrier above makes q available as a
+            // disjoint destination for the permuted gated activations.
+            if (wide) {
+                try ws.cmd.dispatch1D(k.wide.?.gate, &.{ attn, qg, q }, rows * c.q);
+            } else {
+                try ws.cmd.dispatch1D(k.get(.gate), &.{ attn, qg }, rows * c.q);
+            }
             ws.barrier();
-            try k.linear(ws, l.out, attn, rows, branch, path);
+            try k.linear(ws, l.out, if (wide) q else attn, rows, branch, path);
             ws.barrier();
             try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post, l.pre_ff, norm, mlp_layout }, rows * 1024, 1024);
             ws.barrier();
             try k.mlp(ws, l.mlp, norm, branch, gu, act, rows, path);
             ws.barrier();
             const next = if (last) self.target.norm else self.target.layers[i + 1].pre;
-            try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post_ff, next, norm, if (last) yes else no }, rows * 1024, 1024);
+            try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post_ff, next, norm, if (last) logit_layout else next_layout }, rows * 1024, 1024);
             ws.barrier();
             if (std.mem.indexOfScalar(u32, &c.taps, @intCast(i))) |j| {
                 for (streams) |*seg| if (seg.piece.s.features) |f| {
@@ -399,15 +414,20 @@ pub const Model = struct {
         }
         if (path == .verify) {
             const s = pieces[0].s;
-            try k.linear(ws, self.target.head, norm, rows, s.logits, .verify);
+            // A slot only ever has 16 readback rows. Wider batches use
+            // temporary buffers and publish every slot, including zero.
+            const logits = if (wide) try ws.scratch(rows * c.vocab * 2) else s.logits;
+            const best = if (wide) try ws.scratch(rows * 4) else s.best;
+            try k.linear(ws, self.target.head, norm, rows, logits, .verify);
             ws.barrier();
-            try ws.cmd.dispatch1D(k.get(.logits), &.{s.logits}, rows * c.vocab);
-            try k.select(ws, s.logits, s.best, rows);
+            try ws.cmd.dispatch1D(k.get(.logits), &.{logits}, rows * c.vocab);
+            try k.select(ws, logits, best, rows);
             if (streams.len > 1) {
                 ws.barrier();
-                for (streams[1..]) |*seg| {
+                const first: usize = if (wide) 0 else 1;
+                for (streams[first..]) |*seg| {
                     const out = seg.piece.s;
-                    try ws.cmd.dispatch1D(k.get(.publish), &.{ s.logits, s.best, out.logits, out.best, try gpu.val(ws, seg.start), try gpu.val(ws, seg.piece.rows) }, seg.piece.rows * (c.vocab / 8));
+                    try ws.cmd.dispatch1D(k.get(.publish), &.{ logits, best, out.logits, out.best, try gpu.val(ws, seg.start), try gpu.val(ws, seg.piece.rows) }, seg.piece.rows * (c.vocab / 8));
                 }
             }
         }

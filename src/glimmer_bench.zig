@@ -236,6 +236,8 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
     var full_calls: usize = 0;
     var full_tokens: usize = 0;
     var combined_calls: usize = 0;
+    var wide_calls: usize = 0;
+    var max_rows: usize = 0;
     var full_ns: u64 = 0;
     while (true) {
         var jobs: [cfg.max_streams]gen.Step = undefined;
@@ -254,7 +256,13 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
         for (jobs[0..n]) |job| prior_shared += job.seq.stats.combined_rounds;
         try gen.batchWithPolicy(jobs[0..n], suite.batch_policy);
         var shared: usize = 0;
-        for (jobs[0..n]) |job| shared += job.seq.stats.combined_rounds;
+        var rows: usize = 0;
+        for (jobs[0..n]) |job| {
+            shared += job.seq.stats.combined_rounds;
+            rows += job.seq.stats.last_rows;
+        }
+        wide_calls += @intFromBool(rows > cfg.proposals);
+        max_rows = @max(max_rows, rows);
         combined_calls += @intFromBool(shared > prior_shared);
         calls += 1;
         peak = @max(peak, n);
@@ -295,6 +303,8 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
         .sparse_kv = suite.sparse_kv,
         .tile_q8 = suite.tile_q8,
         .combined_calls = combined_calls,
+        .wide_calls = wide_calls,
+        .max_rows = max_rows,
         .max_batch = peak,
         .full_calls = full_calls,
         .full_tokens = full_tokens,
@@ -447,7 +457,16 @@ pub fn main(init: std.process.Init) !void {
         if (group.len < 2 or group.len > cfg.max_streams) return error.InvalidTestCase;
         width = @max(width, group.len);
     }
-    const settings = gl.Config{ .decode = suite.decode, .tile_q8 = suite.tile_q8, .draft_dir = inputs.draft, .capacity = suite.capacity, .cache_tokens = suite.cache_tokens, .streams = width, .kv_pool_tokens = if (suite.sparse_kv) cfg.stripes(suite.capacity) * cfg.chunk * width else null };
+    const settings = gl.Config{
+        .decode = suite.decode,
+        .tile_q8 = suite.tile_q8,
+        .wide_verifier = suite.batch_policy == .combined32 or std.mem.indexOfScalar(gen.BatchPolicy, suite.batch_order, .combined32) != null,
+        .draft_dir = inputs.draft,
+        .capacity = suite.capacity,
+        .cache_tokens = suite.cache_tokens,
+        .streams = width,
+        .kv_pool_tokens = if (suite.sparse_kv) cfg.stripes(suite.capacity) * cfg.chunk * width else null,
+    };
     const model = try gl.Model.open(std.heap.smp_allocator, init.io, &repo, bits, settings);
     defer model.close();
     const streams = try a.alloc(gen.Stream, width);
