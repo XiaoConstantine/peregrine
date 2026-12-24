@@ -367,12 +367,12 @@ pub const Kernels = struct {
     }
 
     pub fn multiAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, rows: usize, prev: usize, kind: AttentionKind) !void {
-        return self.multiAttentionAt(ws, q, kv, out, 0, rows, prev, kind);
+        return self.multiAttentionAt(ws, q, kv, out, 0, rows, prev, kind, null);
     }
 
     // Only the draft packs independent query blocks in the same buffer.
     // Its attention is either vector or fused, never split or unfused.
-    pub fn multiAttentionAt(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, start: usize, rows: usize, prev: usize, kind: AttentionKind) !void {
+    pub fn multiAttentionAt(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, start: usize, rows: usize, prev: usize, kind: AttentionKind, batch: ?*AttentionBatch) !void {
         std.debug.assert(start == 0 or kind == .draft);
         const keys = rows + prev;
         const split = tailKind(rows, prev, kind);
@@ -391,7 +391,7 @@ pub const Kernels = struct {
             };
             const partials = if (blocks == 0) out else try ws.scratch(rows * c.q * blocks * 2);
             const stats = if (blocks == 0) out else try ws.scratch(rows * c.nq * 8 * blocks);
-            return self.vectorAttention(ws, q, kv, out, v, partials, stats);
+            return self.vectorAttention(ws, q, kv, out, v, partials, stats, batch);
         }
         if (split == .unfused) return self.tailAttention(ws, q, kv, out, rows, keys);
         // Native tiles share two 16-row query groups. Keep 32 keys per
@@ -466,7 +466,7 @@ pub const Kernels = struct {
         }, .{ .x = c.h / 64, .y = 1, .z = c.nq }, .{ .x = 32, .y = 2, .z = 2 });
     }
 
-    pub fn vectorAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, v: Vector, partials: B, stats: B) !void {
+    pub fn vectorAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, v: Vector, partials: B, stats: B, batch: ?*AttentionBatch) !void {
         const offset = v.start * c.q * 2;
         if (v.blocks == 0) return dispatch(ws, self.get(if (v.draft) .draft_short else .sdpa_short), &.{ q, kv.keys, kv.values, out, v.params }, &.{ offset, kv.k, kv.v, offset }, .{ c.nq, v.rows, 1 }, .{ 1024, 1, 1 });
         const po = v.first_block * c.q * 2;
@@ -477,8 +477,10 @@ pub const Kernels = struct {
         // each half of the key block. Other vector kernels use one head.
         const groups: usize = if (v.gqa) 8 else 16;
         try dispatch(ws, first, &.{ q, kv.keys, kv.values, partials, stats, v.params }, &.{ offset, kv.k, kv.v, po, so }, .{ c.nk, v.rows, v.blocks }, .{ 32, groups, 1 });
+        const reduction = VectorReduction{ .partials = partials, .stats = stats, .params = v.params, .offsets = .{ po, so, offset }, .rows = v.rows };
+        if (batch) |b| return b.add(.{ .vector = reduction });
         ws.barrier();
-        try dispatch(ws, self.get(.sdpa_reduce), &.{ partials, stats, out, v.params }, &.{ po, so, offset }, .{ c.nq * v.rows, 1, 1 }, .{ 1024, 1, 1 });
+        try reduction.reduce(self, ws, out);
     }
 
     pub fn copy(self: *const Kernels, ws: *W, src: B, dst: B, src_offset: usize, dst_offset: usize, span: usize, src_stride: usize, dst_stride: usize, count: usize) !void {
@@ -598,20 +600,37 @@ const Tile = struct {
     const local_blocks = 20;
 };
 
-/// Each tiled stream owns its own scratch buffers and output range.
-/// Run independent partials together. The caller must keep the plans
-/// alive through finish and fence the output before using it.
+const VectorReduction = struct {
+    partials: B,
+    stats: B,
+    params: B,
+    offsets: [3]usize,
+    rows: usize,
+
+    fn reduce(v: VectorReduction, k: *const Kernels, ws: *W, out: B) !void {
+        try dispatch(ws, k.get(.sdpa_reduce), &.{ v.partials, v.stats, out, v.params }, &v.offsets, .{ c.nq * v.rows, 1, 1 }, .{ 1024, 1, 1 });
+    }
+};
+
+/// Each stream owns its partials and output range. Run independent
+/// partials together, keeping tiled plans and draft scratch alive
+/// through finish. Fence the output before consuming it.
 pub const AttentionBatch = struct {
-    pending: [c.max_streams]*const Tile = undefined,
+    const Reduction = union(enum) { tile: *const Tile, vector: VectorReduction };
+    pending: [c.max_streams]Reduction = undefined,
     count: usize = 0,
+
+    fn add(batch: *AttentionBatch, reduction: Reduction) void {
+        batch.pending[batch.count] = reduction;
+        batch.count += 1;
+    }
 
     pub fn issue(batch: *AttentionBatch, plan: *const Attention, k: *const Kernels, ws: *W, q: B, kv: KV, out: B, partials: B, stats: B) !void {
         switch (plan.*) {
-            .single => try plan.encode(k, ws, q, kv, out, partials, stats),
+            .single => |v| try k.vectorAttention(ws, q, kv, out, v, partials, stats, batch),
             .tiled => |*t| {
                 try t.partial(k, ws, q, kv);
-                batch.pending[batch.count] = t;
-                batch.count += 1;
+                batch.add(.{ .tile = t });
             },
         }
     }
@@ -619,7 +638,9 @@ pub const AttentionBatch = struct {
     pub fn finish(batch: *AttentionBatch, k: *const Kernels, ws: *W, out: B) !void {
         if (batch.count == 0) return;
         ws.barrier();
-        for (batch.pending[0..batch.count]) |t| try t.reduce(k, ws, out);
+        for (batch.pending[0..batch.count]) |pending| switch (pending) {
+            inline else => |r| try r.reduce(k, ws, out),
+        };
         batch.count = 0;
     }
 };
@@ -644,7 +665,7 @@ pub const Attention = union(enum) {
 
     pub fn encode(self: *const Attention, k: *const Kernels, ws: *W, q: B, kv: KV, out: B, partials: B, stats: B) !void {
         switch (self.*) {
-            .single => |v| try k.vectorAttention(ws, q, kv, out, v, partials, stats),
+            .single => |v| try k.vectorAttention(ws, q, kv, out, v, partials, stats, null),
             .tiled => |t| try t.encode(k, ws, q, kv, out),
         }
     }
@@ -1119,6 +1140,47 @@ test "Glimmer multi-stream reductions isolate partials with unequal KV, tree and
             var batch: AttentionBatch = .{};
             for (&plans, src) |*plan, input| try batch.issue(plan, &k, &ws, q, input, together, dummy, dummy);
             try std.testing.expectEqual(6, batch.count);
+            try batch.finish(&k, &ws, together);
+            try std.testing.expectEqual(0, batch.count);
+        }
+        try ws.commitAndWait();
+        try std.testing.expectEqualSlices(u16, ref.slice(u16), together.slice(u16));
+    }
+
+    // The assistant mixes unsplit, split and fused attention in a
+    // single submission. Include both sides of the 1,024-key boundary.
+    const Case = struct { rows: []const usize, past: []const usize, deferred: usize };
+    for ([_]Case{
+        .{ .rows = &.{ 9, 4, 8, 2, 3, 6 }, .past = &.{ 2047, 1019, 1016, 2047, 3, 1800 }, .deferred = 3 },
+        .{ .rows = &([_]usize{4} ** c.max_streams), .past = &([_]usize{2047} ** c.max_streams), .deferred = c.max_streams },
+    }) |case| {
+        @memset(ref.slice(u16), 0);
+        @memset(together.slice(u16), 0x7abc);
+        var ws = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
+        {
+            errdefer ws.abort();
+            ws.reuse_scalars = true;
+            ws.grow_intermediates = true;
+            var batch: AttentionBatch = .{};
+            var start: usize = 0;
+            var offset: usize = 0;
+            for (case.rows, case.past) |n, prev| {
+                const read = kv.skip(offset, c.draft_kv);
+                offset += n + prev;
+                try std.testing.expect(offset * c.draft_kv * 2 <= keys.length);
+                try k.multiAttentionAt(&ws, q, read, ref, start, n, prev, .draft, null);
+                start += n;
+            }
+            try std.testing.expectEqual(c.wide_rows, start);
+            ws.barrier();
+            start = 0;
+            offset = 0;
+            for (case.rows, case.past) |n, prev| {
+                try k.multiAttentionAt(&ws, q, kv.skip(offset, c.draft_kv), together, start, n, prev, .draft, &batch);
+                start += n;
+                offset += n + prev;
+            }
+            try std.testing.expectEqual(case.deferred, batch.count);
             try batch.finish(&k, &ws, together);
             try std.testing.expectEqual(0, batch.count);
         }

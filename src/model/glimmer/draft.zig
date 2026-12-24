@@ -284,11 +284,13 @@ pub const Draft = struct {
                 try seg.draft.writeKV(ws, write, kv, l.knorm, context.length, seg.start, seg.rows);
             }
             ws.barrier();
+            var reductions: gpu.AttentionBatch = .{};
             for (segments) |seg| {
                 const previous = @min(keep, seg.extension.next.length);
                 const read = seg.draft.layer(i).skip(seg.extension.next.cursor - previous, c.draft_kv);
-                try k.multiAttentionAt(ws, q, read, attn, seg.start, seg.rows, previous, .draft);
+                try k.multiAttentionAt(ws, q, read, attn, seg.start, seg.rows, previous, .draft, &reductions);
             }
+            try reductions.finish(k, ws, attn);
             ws.barrier();
             try k.linear(ws, l.out, attn, rows, branch, .draft);
             ws.barrier();
