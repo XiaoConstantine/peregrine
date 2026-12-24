@@ -237,10 +237,10 @@ pub const Model = struct {
                 try self.wait(&ws);
                 result.shared += loan.through - loan.skip;
                 result.reused += if (first) loan.through else loan.through - loan.skip;
-                result.saved = s.checkpoint;
+                result.saved = s.resident();
                 result.gpu_ns += self.gpu_ns - gpu_start;
                 result.elapsed_ns += clock.monotonicNowNs() - start;
-                return false;
+                return loan.terminal;
             }
         }
         if (first) {

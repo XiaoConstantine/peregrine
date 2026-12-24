@@ -62,7 +62,7 @@ At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or
 
 ### Retrying the same input
 
-On an 8-bit M5 server, `--glimmer-cache-retries` optionally keeps the prompt’s final unsampled logits and private KV state. The input must match every token and fit the slot’s cache limit. A retry can change the seed or sampling settings. It generates a fresh reply and reports zero computed prompt tokens on a full hit. The final logit row never serves an edited prompt or another slot.
+On an 8-bit M5 server, `--glimmer-cache-retries` optionally keeps the prompt’s final unsampled logits and private KV state. The input must match every token and fit the slot’s cache limit. A retry can change the seed or sampling settings. It generates a fresh reply and reports zero computed prompt tokens on a full hit. An edited prompt always computes a new final row. Slots keep this row private unless you also enable `--glimmer-share-prefix`.
 
 Spare storage keeps as much of the preceding sliding window as fits beside the current tail. Trimming 8,300 tokens to 8,192 can reuse 8,000 tokens. The remaining 192 use the normal cold schedule. An earlier edit falls back to a cold prefill if it needs missing window rows. The option defaults off and adds about 2.1 MiB per slot with DFlash2. Check `settings.glimmer_cache_retries` in `/status` and `computed_tokens` in `/v1/metrics/history`. It requires at least 2,048 prefix-cache tokens and a longer context.
 
@@ -86,6 +86,8 @@ This combination raises the verification budget from 16 to 32 rows across all ac
 For trusted clients that often submit the same document or code together, try `--glimmer-share-prefix` on M5 with the 8-bit model and two or more slots. It is off by default. It works with or without DFlash2. `/status` reports `settings.glimmer_share_prefix`.
 
 Each slot can copy a matching completed prefill chunk from a busy peer between GPU turns. The copy includes the sliding window and assistant features. Compatible tiles at a fork can also transfer. The receiving request keeps its own KV storage, sampler, generated tokens and output budget. This saves computation at the cost of extra checkpoint writes during prefill. Each stream still needs enough room for its entire context.
+
+With `--glimmer-cache-retries` also enabled, a second slot can reuse the full prompt including the last unsampled row when every token matches. Once copied, both slots can sample independently and either checkpoint can be evicted. A shared partial hit still computes fresh logits.
 
 In `/v1/metrics/history`, `shared_prefix_tokens` is the part of `reuse_tokens` copied from other slots. The field is absent at zero. Timing and cache hits can reveal common input to other clients on the same server.
 

@@ -244,7 +244,8 @@ fn prefillGroup(model: *gl.Model, streams: []gen.Stream, suite: Suite, indices: 
                 p.* = try model.prefill(&stream.state, ids);
             } else if (!try model.prefillTurn(&stream.state, ids, first, p, available, suite.prefill_mode == .layered)) continue;
             result.yields += p.yields;
-            if (p.shared > p.reused or p.reused >= ids.len) return error.InvalidCheckpoint;
+            if (p.shared > p.reused or p.reused > ids.len) return error.InvalidCheckpoint;
+            if (p.reused == ids.len and (p.shared != ids.len or !suite.cache_retries)) return error.InvalidCheckpoint;
             result.by_stream[i] = p.shared;
             result.shared += p.shared;
             result.reused += p.reused;

@@ -206,7 +206,10 @@ def run(args):
         # Fork just before the final ID, inside the shared header, and
         # in the second chunk. No slot may read rejected verification rows.
         batches = [[]]
-        for i, edit in enumerate((None, 6656, 961, 3333)):
+        # A second seed for the unchanged prompt must use its own draw
+        # from the terminal row, even though the first slot is busy.
+        edits = (None, 6656, 961, 3333) + ((None,) if args.cache_retries else ())
+        for i, edit in enumerate(edits):
             ids = synthetic(6656)
             if edit is not None:
                 ids[edit] += 1
@@ -241,7 +244,7 @@ def run(args):
     if args.share_prefix:
         suite["prefill_order"] = ["interleaved", "shared", "interleaved"]
         if args.tile_q8:
-            # Force mid-layer handoffs across four independent scratch users.
+            # Force mid-layer handoffs across independent scratch users.
             suite["prefill_order"].append("layered")
     if args.long_forks:
         suite["prefill_order"] = ["shared"]
@@ -340,7 +343,8 @@ def run(args):
                 if not r.get("short_trees") or not r["wide_calls"] or r["max_rows"] != 32:
                     raise SystemExit(f"Did not exercise the short tree path for {group}")
             else:
-                want = [0, 6464, 960, 2048] if mode == "shared" else [0] * len(group)
+                forks = [0, 6464, 960, 2048] + ([6657] if args.cache_retries else [])
+                want = forks if mode == "shared" else [0] * len(group)
             # Each 6,657-token prompt has three full chunks (12 yields
             # each), a 512-row tail (3 yields) and an ordinary final token.
             yields = 39 * len(group) if mode == "layered" else 0

@@ -340,13 +340,17 @@ pub const State = struct {
         return base + n / stride * stride;
     }
 
-    /// The unsampled logit row is local to an exactly matching input.
-    /// A peer can lend ordinary prefill rows, never a terminal or undo.
+    fn matchesTerminal(self: *const State, ids: []const u32) bool {
+        const retry = self.retry orelse return false;
+        const t = retry.terminal orelse return false;
+        return ids.len == t.pos.length and std.mem.eql(u32, ids, self.prefix[0..ids.len]);
+    }
+
+    /// Only an exact input can reuse a terminal row. No accepted
+    /// decode tokens or sampler choices belong to a prompt checkpoint.
     pub fn reusable(self: *const State, ids: []const u32) usize {
         const r = self.retry orelse return self.restorePoint(ids);
-        if (r.terminal) |t| {
-            if (ids.len == t.pos.length and std.mem.eql(u32, ids, self.prefix[0..ids.len])) return ids.len;
-        }
+        if (self.matchesTerminal(ids)) return ids.len;
         const n = self.restorePoint(ids);
         // The next attention and the assistant start no further back
         // than cursor - window. Guard the same gap on every re-restore.
@@ -371,11 +375,18 @@ pub const State = struct {
         through: usize,
         skip: usize,
         first_tile: bool,
+        terminal: bool = false,
+
+        fn edge(self: Loan) usize {
+            // The final prompt token is one verifier row. Even at an
+            // exact boundary its window belongs to the preceding chunk.
+            return (self.through - @as(usize, @intFromBool(self.terminal))) / c.chunk * c.chunk;
+        }
 
         // @min(base, c.window) infers u12. Widen before multiplying
         // by either row size, including on a release build.
         fn destination(self: Loan) struct { rows: usize, kv: usize, taps: usize } {
-            const rows: usize = if (self.through >= c.chunk) c.window else 0;
+            const rows: usize = if (self.edge() != 0) c.window else 0;
             return .{ .rows = rows, .kv = rows * row_bytes, .taps = rows * feature_bytes };
         }
     };
@@ -398,7 +409,16 @@ pub const State = struct {
         var best = skip;
         var found: ?Loan = null;
         for (peers) |other| {
-            if (other == self or other.checkpoint <= best) continue;
+            if (other == self or other.resident() <= best) continue;
+            // An active peer can lend its immutable, pre-sampling logit
+            // row with the full prompt. The recipient must have its own
+            // protected bank. Never export a window with an undo gap.
+            if (self.retry != null and ids.len <= self.limit and
+                other.matchesTerminal(ids) and other.retry.?.gap == 0)
+            {
+                return .{ .source = other, .through = ids.len, .skip = skip, .first_tile = false, .terminal = true };
+            }
+            if (other.checkpoint <= best) continue;
             const n = other.transferable(ids);
             if (n <= best or n > self.limit) continue;
             // Never splice across an unverified prefix. This is either
@@ -412,11 +432,11 @@ pub const State = struct {
     pub fn importPrefix(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32, loan: Loan) !void {
         const src = loan.source;
         const n = loan.through;
-        const base = n / c.chunk * c.chunk;
+        const base = loan.edge();
         const dest = loan.destination();
         const prior = dest.rows;
         const extra = n - base;
-        std.debug.assert(src != self and n < ids.len and n <= self.limit and n > loan.skip);
+        std.debug.assert(src != self and (if (loan.terminal) n == ids.len else n < ids.len) and n <= self.limit and n > loan.skip);
         std.debug.assert(std.mem.eql(u32, ids[0..n], src.prefix[0..n]));
         // Map before the first write. Never alias another slot's backing
         // pages or reserve anything beyond this request's admission.
@@ -448,8 +468,24 @@ pub const State = struct {
         self.pending_path = null;
         self.epoch +%= 1;
         self.invalidate();
-        self.checkpoint = base;
-        self.pos = .{ .length = n, .cursor = prior + extra, .rotation = @min(n, c.window) % c.window };
+        if (loan.terminal) {
+            // Retain a second copy for later retries. Separate from the
+            // live rows, which decode can compact or replace immediately.
+            const terminal = src.retry.?.terminal.?;
+            std.debug.assert(extra > 0 and extra <= c.chunk and terminal.pos.cursor == prior + extra);
+            try k.copy(ws, src.local, self.local, bank * row_bytes, bank * row_bytes, extra * row_bytes, src.slotBytes(), self.slotBytes(), planes);
+            if (self.features) |v| try k.copy(ws, src.features.?, v, bank * feature_bytes, bank * feature_bytes, extra * feature_bytes, 0, 0, 1);
+            @memcpy(self.prefix[base..n], ids[base..n]);
+            @memcpy(self.row(0), src.terminalRow());
+            @memcpy(self.terminalRow(), self.row(0));
+            self.best.slice(u32)[0] = terminal.best;
+            self.pos = terminal.pos;
+            self.checkpoint = src.checkpoint;
+            self.retry.?.terminal = terminal;
+        } else {
+            self.checkpoint = base;
+            self.pos = .{ .length = n, .cursor = prior + extra, .rotation = @min(n, c.window) % c.window };
+        }
     }
 
     fn freeze(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, start: usize, gap: usize) !void {
@@ -463,10 +499,10 @@ pub const State = struct {
         if (self.frozen_features) |b| try k.copy(ws, b, self.features.?, gap * feature_bytes, dst * feature_bytes, count * feature_bytes, 0, 0, 1);
     }
 
-    fn terminalRow(self: *State) []u16 {
+    fn terminalRow(self: *const State) []u16 {
         // best has exactly one element per writable verifier row, even
         // for long copy rounds. The extra logit row has no live writer.
-        return self.row(self.best.length / @sizeOf(u32));
+        return self.logits.slice(u16)[self.best.length / @sizeOf(u32) * c.vocab ..][0..c.vocab];
     }
 
     pub fn saveTerminal(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32, pos: Position) !void {
@@ -789,6 +825,46 @@ test "Glimmer shared prefill extends a private hit once, from the longest compat
     try std.testing.expectEqual(6144, loan.through);
     owner.checkpoint = 6144;
     try std.testing.expectEqual(null, owner.bestPeer(&ids, true, &peers));
+}
+
+test "Glimmer peer retries copy only complete prompts with a protected terminal row" {
+    const expect = std.testing.expectEqual;
+    var prefix = [_]u32{71} ** 8193;
+    var request = prefix;
+    var owner: State = undefined;
+    owner.prefix = &prefix;
+    var other: State = undefined;
+    other.limit = request.len;
+    other.checkpoint = 0;
+    const peers = [_]*const State{&owner};
+
+    for ([_]usize{ 2, 129, 130, 1025, 2048, 2049, 6144, 6146, 6657, 8192, 8193 }) |n| {
+        const base = (n - 1) / c.chunk * c.chunk;
+        owner.checkpoint = if (n - base > 129) n - 1 else base;
+        owner.retry = .{ .terminal = .{ .pos = .{ .length = n }, .best = 33 } };
+        other.retry = .{};
+        const ids = request[0..n];
+        const loan = other.bestPeer(ids, true, &peers).?;
+        try std.testing.expect(loan.terminal and !loan.first_tile);
+        try expect(n, loan.through);
+        try expect(base, loan.edge());
+        try expect(@min(base, c.window), loan.destination().rows);
+        other.pos = .{ .length = n - 1 };
+        try expect(n - 1, other.bestPeer(ids, false, &peers).?.skip);
+        request[n - 1] += 1;
+        if (other.bestPeer(ids, true, &peers)) |partial| {
+            try std.testing.expect(!partial.terminal and partial.through < n);
+        }
+        request[n - 1] -= 1;
+        owner.retry.?.gap = 1;
+        try expect(null, other.bestPeer(ids, true, &peers));
+        owner.retry.?.gap = 0;
+        other.retry = null;
+        if (other.bestPeer(ids, true, &peers)) |partial| try std.testing.expect(!partial.terminal);
+        other.retry = .{};
+        owner.retry.?.terminal = null;
+        if (other.bestPeer(ids, true, &peers)) |partial| try std.testing.expect(!partial.terminal);
+    }
 }
 
 test "Glimmer terminal rows require identical IDs, live global KV and a separate verifier slot" {
