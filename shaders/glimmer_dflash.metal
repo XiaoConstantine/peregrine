@@ -283,7 +283,9 @@ kernel void glimmer_link(device uint *ids, device uint *meta, device const uint 
     const uint main = simd_max(active && depth == lane ? lane : 0u);
     // Punctuation and indentation often repeat within the main path.
     // Anchor at the occurrence nearest its predicted position.
-    const uint score = lane && lane <= main && id == hint[0]
+    // Zero means both drafts have the same confirmed anchor. Never
+    // realign it to a later copy of that token in the primary path.
+    const uint score = (aim ? lane > 0 : lane == 0) && lane <= main && id == hint[0]
         ? ((abs(int(aim) - int(lane)) << 6) | lane) : 0xffffu;
     const uint t = min(simd_min(score) & 63u, 32u);
     glimmer_attach(ids, meta, hint, rows, limit, cap, min_overlap, t, stats, lane);

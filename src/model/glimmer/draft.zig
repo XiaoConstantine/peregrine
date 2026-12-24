@@ -431,18 +431,26 @@ pub const AnchorMode = enum {
     far,
     stable,
     last,
+    // A second bidirectional forecast sharing the confirmed anchor. Keep
+    // the ordinary tree intact. Both alternatives have private inputs and KV.
+    short_block,
+    infill,
+
+    fn secondRows(mode: AnchorMode) usize {
+        return if (mode == .short_block) c.proposals / 2 else c.proposals;
+    }
 
     pub fn valid(mode: AnchorMode, cap: u32, min_match: u32) bool {
-        const rows: u32 = if (mode == .prompt) c.wide_rows else c.proposals;
+        const rows = if (mode == .prompt) c.wide_rows else mode.secondRows();
         const key: u32 = if (mode == .prompt) PromptIndex.key else 1;
-        return mode != .off and cap > 0 and cap < rows and min_match >= key and min_match < c.proposals;
+        return mode != .off and cap > 0 and cap < rows and min_match >= key and min_match < mode.secondRows();
     }
 
     fn offset(mode: AnchorMode, predictions: []const u32, rejected: []const u32) usize {
         const n = predictions.len;
         if (n == 0) return 0;
         return switch (mode) {
-            .off, .prompt => 0,
+            .off, .prompt, .short_block, .infill => 0,
             .jacobi => @intFromBool(n > 1),
             .next => 1,
             .second => @min(n, 2),
@@ -560,7 +568,7 @@ pub const Reanchor = struct {
         self.offset = 0;
         self.rejected = 0;
         self.linked = 0;
-        if (self.mode == .prompt) return;
+        if (self.mode == .prompt or self.mode == .short_block) return;
         const depth = block.depth orelse return;
         // Compaction and window rotation can overwrite discarded taps.
         // Only contiguous main-path rows carry a usable causal prefix.
@@ -569,6 +577,23 @@ pub const Reanchor = struct {
         const pred = self.predicted.slice(u32)[0..self.rejected];
         for (pred, block.at..) |*id, row| id.* = state.greedy(row);
         self.offset = self.mode.offset(pred, block.ids[block.at..]);
+    }
+
+    pub fn available(self: *const Reanchor) bool {
+        return switch (self.mode) {
+            .prompt, .short_block => true,
+            .infill => self.rejected >= 2,
+            else => self.offset > 0,
+        };
+    }
+
+    // The old target forecast for discarded row j is a guess at j+1.
+    // Leave the immediate successor masked and expose alternate later
+    // guesses to the second block only. Its selector still predicts every
+    // position, including the ones seeded here. Never advance a sampler.
+    fn infill(ids: []u32, predictions: []const u32) void {
+        var i: usize = 2;
+        while (i < ids.len and i <= predictions.len) : (i += 2) ids[i] = predictions[i - 1];
     }
 
     pub fn ready(self: *Reanchor) void {
@@ -598,15 +623,16 @@ pub const Reanchor = struct {
     }
 
     pub fn offer(self: *Reanchor, d: *Draft, t: *model.Model, state: *State, ws: *W, pos: Position, anchor: u32, width: usize, suffix: []const u32) !Context {
-        std.debug.assert(width >= c.proposals and width <= c.wide_rows and (self.mode == .prompt or self.offset > 0));
+        std.debug.assert(width >= c.proposals and width <= c.wide_rows and self.available());
         var main = d.stage(state, pos, anchor, width, true);
         main.priority = true;
         const valid = main.extension.next;
         var hint = self.predicted;
         var count = self.rejected;
         if (self.extra) |*aux| {
-            // Project true inputs plus the rejected tail just once.
-            // The tail gets overwritten at the next real extension.
+            // Project the confirmed context once. Shifted starts append
+            // a disposable tail overwritten at the next real extension.
+            // Same-anchor forecasts never append discarded features.
             var ext = main.extension;
             ext.count += self.offset;
             ext.next.cursor += self.offset;
@@ -618,7 +644,11 @@ pub const Reanchor = struct {
             try t.kernels.copy(ws, d.kv, aux.kv, first, first, n * row_bytes, stride, stride, planes);
             ws.barrier();
             self.mirror = valid;
-            var other = aux.stage(state, pos.advanced(self.offset, .verify), self.predicted.slice(u32)[self.offset - 1], c.proposals, false);
+            const predictions = self.predicted.slice(u32)[0..self.rejected];
+            const token = if (self.offset == 0) anchor else predictions[self.offset - 1];
+            const nrows = self.mode.secondRows();
+            var other = aux.stage(state, pos.advanced(self.offset, .verify), token, nrows, false);
+            if (self.mode == .infill) infill(aux.ids.slice(u32)[0..nrows], predictions);
             main.extension.count = 0;
             main.extension.copy = null;
             other.extension.count = 0;
@@ -627,7 +657,7 @@ pub const Reanchor = struct {
             var segments = [_]Draft.Segment{ main, other };
             try Draft.project(t, ws, &segments);
             hint = aux.ids;
-            count = c.proposals;
+            count = nrows;
         } else {
             var tmp = [_]Draft.Segment{main};
             try Draft.project(t, ws, &tmp);
@@ -670,6 +700,37 @@ test "Glimmer reanchor only sees consecutive rejected main rows" {
     try std.testing.expectEqual(4, AnchorMode.far.offset(&guess, &ids));
     try std.testing.expectEqual(5, AnchorMode.last.offset(&guess, &ids));
     try std.testing.expectEqual(0, AnchorMode.last.offset(&.{}, &.{}));
+}
+
+test "Glimmer infill leaves the anchor and immediate successor untouched" {
+    const expect = std.testing.expect;
+    try expect(AnchorMode.short_block.valid(7, 2));
+    try expect(!AnchorMode.short_block.valid(8, 2));
+    try expect(!AnchorMode.short_block.valid(3, 8));
+    try expect(AnchorMode.infill.valid(15, 2));
+
+    var probe: Reanchor = undefined;
+    probe.offset = 0;
+    probe.mode = .short_block;
+    probe.rejected = 0;
+    try expect(probe.available());
+    probe.mode = .infill;
+    try expect(!probe.available());
+    probe.rejected = 1;
+    try expect(!probe.available());
+    probe.rejected = 2;
+    try expect(probe.available());
+    probe.mode = .next;
+    try expect(!probe.available());
+    probe.offset = 2;
+    try expect(probe.available());
+
+    const guesses = [_]u32{ 12, 18, 22, 28, 32, 38, 42, 48 };
+    var ids = [_]u32{ 11, 0, 0, 0, 0, 0, 0, 0, 900 };
+    Reanchor.infill(ids[0..8], guesses[0..3]);
+    try std.testing.expectEqualSlices(u32, &.{ 11, 0, 18, 0, 0, 0, 0, 0, 900 }, &ids);
+    Reanchor.infill(ids[0..8], &guesses);
+    try std.testing.expectEqualSlices(u32, &.{ 11, 0, 18, 0, 28, 0, 38, 0, 900 }, &ids);
 }
 
 test "Glimmer reanchor private KV reuses only a proven common prefix" {
@@ -894,23 +955,23 @@ test "packed Glimmer proposals extend only a fully matching sibling path" {
     defer pool.deinit();
 
     for ([_]u32{ 16, 23, 32 }) |n| {
-        for (0..6) |kind| {
-            // Repeated 7 at depths 2 and 14. The only usable occurrence
-            // for extending this path is the later one.
+        for (0..8) |kind| {
+            // A shifted start should pick the closest 7. A shared anchor
+            // must use row zero or decline, even if another 7 is nearby.
             const last: u32 = if (kind == 0) 14 else 9;
-            const aim: u32 = if (kind == 0) 14 else 2;
+            const aim: u32 = if (kind >= 6) 0 else if (kind == 0) 14 else 2;
             const words = ids.slice(u32);
             const nodes = meta.slice(u32);
             @memset(words, 999);
             @memset(nodes, 999);
             for (0..n) |j| {
                 const i: u32 = @intCast(j);
-                words[j] = if (i == 2 or (i == 14 and kind == 0)) 7 else 100 + i;
+                words[j] = if (i == 2 or (i == 14 and kind == 0) or (i == 0 and kind == 6)) 7 else 100 + i;
                 nodes[j] = (i << 16) | if (i <= last) i else 3;
             }
             // The last, lowest-priority branch will be pruned unless
             // the extension also protects its existing two ancestors.
-            if (kind >= 4) {
+            if (kind == 4 or kind == 5) {
                 words[n - 2] = 42;
                 words[n - 1] = if (kind == 4) 43 else 88;
                 nodes[n - 1] = ((n - 1) << 16) | (1 << 8) | 4;
@@ -925,13 +986,14 @@ test "packed Glimmer proposals extend only a fully matching sibling path" {
             try ws.commitAndWait();
             const result = out.slice(u32);
             const count: u32 = switch (kind) {
-                0, 1 => @min(3, n - last - 1),
+                0, 1, 6 => @min(3, n - last - 1),
                 2 => 2,
                 4 => 1,
                 else => 0,
             };
             try std.testing.expectEqual(count, result[0]);
-            try std.testing.expectEqual(@as(u32, @intFromBool(kind == 2 or kind >= 4)), result[3]);
+            if (kind >= 6) try std.testing.expectEqual(@as(u32, if (kind == 6) 0 else 32), result[2]);
+            try std.testing.expectEqual(@as(u32, @intFromBool(kind == 2 or kind == 4 or kind == 5)), result[3]);
             if (kind == 2 or kind == 4) {
                 const start: u32 = if (kind == 2) 10 else n - 3;
                 try std.testing.expectEqual(start + 3 - count, result[1]);
