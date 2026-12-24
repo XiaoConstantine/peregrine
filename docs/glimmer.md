@@ -62,7 +62,7 @@ At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or
 
 ### Retrying the same input
 
-On an 8-bit M5 server, `--glimmer-cache-retries` optionally keeps the prompt’s final unsampled logits and private KV state. The input must match every token and fit the slot’s cache limit. A retry can change the seed or sampling settings. It generates a fresh reply and reports zero computed prompt tokens on a full hit. An edited prompt always computes a new final row. Slots keep this row private unless you also enable `--glimmer-share-prefix`.
+On an 8-bit M5 server, `--glimmer-cache-retries` optionally keeps the prompt’s final unsampled logits and private KV state. The input must match every token and fit the slot’s cache limit. A retry can change the seed or sampling settings. It generates a fresh reply and reports zero computed prompt tokens on a full hit. An edited prompt always computes a new final row. In retry mode, compatible partial chunks can resume every 32 rows with at least nine left for prefill. Peregrine keeps the original projection widths for kernel selection, including the feed-forward layers. Slots keep this row private unless you also enable `--glimmer-share-prefix`.
 
 Spare storage keeps as much of the preceding sliding window as fits beside the current tail. Trimming 8,300 tokens to 8,192 can reuse 8,000 tokens. The remaining 192 use the normal cold schedule. An earlier edit falls back to a cold prefill if it needs missing window rows. The option defaults off and adds about 2.1 MiB per slot with DFlash2. Check `settings.glimmer_cache_retries` in `/status` and `computed_tokens` in `/v1/metrics/history`. It requires at least 2,048 prefix-cache tokens and a longer context.
 

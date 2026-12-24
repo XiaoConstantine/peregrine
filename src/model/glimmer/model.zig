@@ -426,7 +426,11 @@ pub const Model = struct {
         const kv = try ws.scratch(rows * 2 * c.kv * 2);
         const q = try ws.scratch(pitch * c.q * 2);
         const attn = try ws.scratch(rows * c.q * 2);
-        const gu = if (k.fusedMlp(path, rows)) null else try ws.scratch(rows * 2 * c.mlp * 2);
+        // Restored prompts can leave as few as 9 physical rows. Every
+        // projection and the fused MLP must use the cold chunk's shape
+        // for pipeline selection and K partitions. Allocate actual rows.
+        const logical = if (path == .prefill) pieces[0].pos.length % c.chunk + rows else rows;
+        const gu = if (k.fusedMlp(path, logical)) null else try ws.scratch(rows * 2 * c.mlp * 2);
         const act = try ws.scratch(pitch * c.mlp * 2);
         const partials = try ws.scratch(@max(16, c.q * blocks * 2));
         const stats = try ws.scratch(@max(16, c.nq * blocks * 8));
@@ -450,9 +454,6 @@ pub const Model = struct {
         }
         const kv_only = try ws.u32buf(2);
         const mapped = try ws.u32buf(3);
-        // Only the narrow KV projection changes its K split between
-        // eligible prefill widths. Preserve the original reduction.
-        const kv_rows = if (path == .prefill) pieces[0].pos.length % c.chunk + rows else rows;
         const next_layout = if (wide) mapped else no;
         const logit_layout = if (wide) try ws.u32buf(4) else yes;
         const mlp_layout = if (gu == null) try ws.u32buf(2) else next_layout;
@@ -465,8 +466,8 @@ pub const Model = struct {
             const local = c.local(i);
             const last = i + 1 == c.layers;
             const finish = last and path == .prefill;
-            if (!finish) try k.linear(ws, l.qg, norm, rows, qg, path);
-            try k.linearShaped(ws, l.kv, norm, 0, rows, kv, path, kv_rows);
+            if (!finish) try k.linearShaped(ws, l.qg, norm, 0, rows, qg, path, logical);
+            try k.linearShaped(ws, l.kv, norm, 0, rows, kv, path, logical);
             ws.barrier();
             for (streams) |*seg| {
                 const pos = seg.piece.pos;
@@ -503,11 +504,11 @@ pub const Model = struct {
                 try ws.cmd.dispatch1D(k.get(.gate), &.{ attn, qg }, rows * c.q);
             }
             ws.barrier();
-            try k.linear(ws, l.out, if (wide) q else attn, rows, branch, path);
+            try k.linearShaped(ws, l.out, if (wide) q else attn, 0, rows, branch, path, logical);
             ws.barrier();
             try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post, l.pre_ff, norm, mlp_layout }, rows * 1024, 1024);
             ws.barrier();
-            try k.mlp(ws, l.mlp, norm, branch, gu, act, rows, path);
+            try k.mlpShaped(ws, l.mlp, norm, branch, gu, act, rows, path, logical);
             ws.barrier();
             const next = if (last) self.target.norm else self.target.layers[i + 1].pre;
             try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post_ff, next, norm, if (last) logit_layout else next_layout }, rows * 1024, 1024);

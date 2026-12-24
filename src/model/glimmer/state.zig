@@ -56,6 +56,28 @@ pub const Position = struct {
     }
 };
 
+// The ordinary path retains its existing 64-row restore schedule.
+// Retry mode resumes at complete 32-key and 32-query attention tiles.
+// Nine remaining rows keep fused attention. The projections still use
+// the original logical width, even for fragments below one matrix tile.
+const TailPlan = struct {
+    stride: usize = 64,
+    keep: usize = 129,
+
+    const fine = TailPlan{ .stride = 32, .keep = 9 };
+
+    fn aligned(self: TailPlan, n: usize) usize {
+        return n / self.stride * self.stride;
+    }
+
+    fn compatible(self: TailPlan, saved: usize, need: usize) usize {
+        // Above 128 rows the only remaining split threshold is the
+        // narrow KV projection, with four partitions through row 1024.
+        if (saved <= 128 or need <= 128 or (saved <= 1024) != (need <= 1024)) return 0;
+        return self.aligned(@min(saved, need - self.keep));
+    }
+};
+
 const Retry = struct {
     const Terminal = struct { pos: Position, best: u32 };
     terminal: ?Terminal = null,
@@ -72,7 +94,7 @@ const Retry = struct {
         if (length <= edge or length - edge > c.chunk) return null;
         if (edge == c.chunk) return 0; // No window before position zero.
         const skip = @max(missing, length - edge - 1);
-        return if (skip <= State.compatible(c.chunk, c.chunk)) skip else null;
+        return if (skip <= TailPlan.fine.compatible(c.chunk, c.chunk)) skip else null;
     }
 };
 
@@ -288,11 +310,12 @@ pub const State = struct {
         return @min(c.wide_rows, bank - pos.compacted().cursor);
     }
     const bank_rows = slots - bank;
-    // Resume only at a complete NAX tile. Moving the start of a
-    // sliding attention tile can change the BF16 result.
-    const stride = 64;
+    fn tailPlan(self: *const State) TailPlan {
+        return if (self.retry != null) TailPlan.fine else .{};
+    }
+
     comptime {
-        std.debug.assert(c.chunk == c.window and bank_rows >= c.chunk - stride and bank_rows > c.chunk / 2);
+        std.debug.assert(c.chunk == c.window and bank_rows >= c.chunk - TailPlan.fine.stride and bank_rows > c.chunk / 2);
     }
 
     fn copyTail(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, from: usize, to: usize, n: usize) !void {
@@ -321,23 +344,15 @@ pub const State = struct {
         self.checkpoint = base + stored;
     }
 
-    // Above 128 rows, the narrow projection takes four K partitions
-    // through row 1024 and two after that. Leave at least 129 rows for
-    // the remaining prefill and keep the logical, cold split for them.
-    fn compatible(saved: usize, need: usize) usize {
-        if (saved <= 128 or need <= 128 or (saved <= 1024) != (need <= 1024)) return 0;
-        return @min(saved, need - 129) / stride * stride;
-    }
-
     fn restorePoint(self: *const State, ids: []const u32) usize {
         if (self.checkpoint == 0) return 0;
         const r = self.checkpoint % c.chunk;
         const base = self.checkpoint - r;
         if (base >= ids.len or !std.mem.eql(u32, ids[0..base], self.prefix[0..base])) return 0;
         if (r == 0) return base;
-        const extra = compatible(r, @min(ids.len - 1 - base, c.chunk));
+        const extra = self.tailPlan().compatible(r, @min(ids.len - 1 - base, c.chunk));
         const n = std.mem.findDiff(u32, ids[base..][0..extra], self.prefix[base..][0..extra]) orelse extra;
-        return base + n / stride * stride;
+        return base + self.tailPlan().aligned(n);
     }
 
     fn matchesTerminal(self: *const State, ids: []const u32) bool {
@@ -360,9 +375,9 @@ pub const State = struct {
         std.debug.assert(self.checkpoint >= c.chunk and r.gap == 0);
         const base = self.checkpoint / c.chunk * c.chunk - c.chunk;
         if (ids.len <= base or !std.mem.eql(u32, ids[0..base], self.prefix[0..base])) return 0;
-        const end = base + compatible(c.chunk, @min(ids.len - 1 - base, c.chunk));
+        const end = base + TailPlan.fine.compatible(c.chunk, @min(ids.len - 1 - base, c.chunk));
         const common = std.mem.findDiff(u32, ids[base..end], self.prefix[base..end]) orelse end - base;
-        const extra = common / stride * stride;
+        const extra = TailPlan.fine.aligned(common);
         return if (extra >= skip) base + extra else 0;
     }
 
@@ -398,9 +413,9 @@ pub const State = struct {
         // frozen rows. For a later fork we would also need the preceding
         // window, which a one-checkpoint slot does not retain.
         if (n != 0 or self.checkpoint / c.chunk != 1) return n;
-        const limit = compatible(c.chunk, @min(ids.len - 1, c.chunk));
+        const limit = self.tailPlan().compatible(c.chunk, @min(ids.len - 1, c.chunk));
         const common = std.mem.findDiff(u32, ids[0..limit], self.prefix[0..limit]) orelse limit;
-        return common / stride * stride;
+        return self.tailPlan().aligned(common);
     }
 
     /// A hint for the scheduler, never permission to reuse KV. After
@@ -428,7 +443,7 @@ pub const State = struct {
         if (end == edge + c.chunk) return .{ .prefix = ids[0..end], .prompt_len = null };
         if (self.retry) |r| if (r.gap != 0) return null;
         const rows = end - edge;
-        const n = edge + compatible(@min(rows, bank_rows), rows);
+        const n = edge + self.tailPlan().compatible(@min(rows, bank_rows), rows);
         if (n <= self.pos.length) return null;
         return .{ .prefix = ids[0..n], .prompt_len = ids.len };
     }
@@ -667,6 +682,7 @@ test "Glimmer tail checkpoint resolves exact common prefix, rerender and width c
     var now = previous;
     var s: State = undefined;
     s.prefix = &previous;
+    s.retry = null;
     s.checkpoint = 0;
     try expect(0, s.restorePoint(&now));
     try expect(0, s.restorePoint(&.{}));
@@ -707,20 +723,42 @@ test "Glimmer tail checkpoint never aliases a live row or a speculative sibling"
         try std.testing.expect(n >= c.proposals and n <= c.wide_rows);
         try std.testing.expect(pos.compacted().cursor + n <= State.bank);
     }
-    for (0..c.chunk) |tail| {
+    for ([_]TailPlan{ .{}, TailPlan.fine }) |plan| for (0..c.chunk) |tail| {
         const stored: usize = @min(tail, State.bank_rows);
         try std.testing.expect(State.bank + stored <= slots);
         try std.testing.expect(c.window + stored <= State.bank);
-        try std.testing.expectEqual(tail / State.stride, stored / State.stride);
+        try std.testing.expectEqual(tail / plan.stride, stored / plan.stride);
         try std.testing.expectEqual(tail > 1024, stored > 1024);
         for (0..c.chunk + 1) |want| {
-            const n = State.compatible(stored, want);
+            const n = plan.compatible(stored, want);
             if (n == 0) continue;
-            try std.testing.expect(n <= tail and n % State.stride == 0);
-            try std.testing.expect(want >= n + 129 and tail > 128);
+            try std.testing.expect(n <= tail and n % plan.stride == 0);
+            try std.testing.expect(want >= n + plan.keep and tail > 128);
             try std.testing.expectEqual(tail > 1024, want > 1024);
             try std.testing.expect(c.window + n + (want - n) <= State.bank);
         }
+    };
+}
+
+test "a nine-row suffix retains a complete attention grid and refuses a different KV split" {
+    var ids = [_]u32{31} ** (2 * c.chunk);
+    var previous = ids;
+    var s: State = undefined;
+    s.prefix = &previous;
+    s.retry = .{};
+    const eq = std.testing.expectEqual;
+    for ([_]usize{ 0, c.chunk }) |edge| {
+        s.checkpoint = edge + 169;
+        try eq(edge + 160, s.reusable(ids[0 .. edge + 170]));
+        try eq(edge + 128, s.reusable(ids[0 .. edge + 169]));
+        ids[edge + 159] += 1;
+        try eq(edge + 128, s.reusable(ids[0 .. edge + 170]));
+        ids[edge + 159] -= 1;
+        try eq(edge, s.reusable(ids[0 .. edge + 1026]));
+        try eq(edge, s.reusable(ids[0 .. edge + 129]));
+        s.retry = null;
+        try eq(edge, s.reusable(ids[0 .. edge + 170]));
+        s.retry = .{};
     }
 }
 
@@ -753,8 +791,11 @@ test "Glimmer checkpoint reuse on two agent sessions with unchanged prompt prefi
     var s: State = undefined;
     s.limit = ids.len;
     s.prefix = ids;
+    s.retry = null;
     var full_chunks: usize = 0;
     var computed: usize = 0;
+    var fine_computed: usize = 0;
+    var fine_hits: usize = 0;
     var improved: usize = 0;
     for (sessions) |lengths| {
         for (lengths[0 .. lengths.len - 1], lengths[1..]) |previous, next| {
@@ -766,10 +807,22 @@ test "Glimmer checkpoint reuse on two agent sessions with unchanged prompt prefi
             full_chunks += next - base;
             computed += next - got;
             improved += @intFromBool(got > base);
+
+            // This run never reuses a full retry. Only vary the partial
+            // checkpoint, retaining the previous split-K restrictions.
+            s.retry = .{};
+            s.checkpoint = base + if (tail > 128) tail else 0;
+            const fine = s.reusable(ids[0..next]);
+            try std.testing.expect(fine >= got and fine < previous);
+            fine_computed += next - fine;
+            fine_hits += @intFromBool(fine > got);
+            s.retry = null;
         }
     }
     try std.testing.expectEqual(312591, full_chunks);
     try std.testing.expectEqual(208911, computed);
+    try std.testing.expectEqual(206703, fine_computed);
+    try std.testing.expectEqual(39, fine_hits);
     try std.testing.expectEqual(77, improved);
 }
 
@@ -940,7 +993,7 @@ test "Glimmer undo of a terminal token uses the previous window and only compati
         s.retry = .{ .previous_gap = 0, .terminal = .{ .pos = .{ .length = edge + 1 }, .best = 51 } };
         try expect(edge + 1, s.reusable(now[0 .. edge + 1]));
         try expect(edge, s.reusable(now[0 .. edge + 2]));
-        try expect(base + 1856, s.reusable(now[0..edge]));
+        try expect(base + 2016, s.reusable(now[0..edge]));
         try expect(base, s.reusable(now[0 .. base + 1025]));
         try expect(0, s.reusable(now[0..base]));
         now[base + 645] += 1;
@@ -963,7 +1016,7 @@ test "Glimmer partial undo fits behind the new tail and covers every row in the 
     var s: State = undefined;
     s.prefix = &prefix;
     s.limit = prefix.len;
-    const last = State.compatible(c.chunk, c.chunk - 1);
+    const last = TailPlan.fine.compatible(c.chunk, c.chunk - 1);
     for (1..c.chunk + 1) |tail| {
         const retained = Retry.fit(edge, edge + tail, 0);
         s.retry = .{ .previous_gap = retained };
@@ -1002,8 +1055,8 @@ test "Glimmer undo keeps the current frozen window on a partial trim and refuses
     s.retainStripes(4);
     try expect(8192, s.resident());
     try expect(null, s.retry.?.terminal);
-    try expect(8000, s.reusable(now[0..8192]));
-    try expect(7680, s.reusable(now[0..7830]));
+    try expect(8160, s.reusable(now[0..8192]));
+    try expect(7808, s.reusable(now[0..7830]));
     s.retainStripes(3);
     try expect(0, s.resident());
     try expect(null, s.retry.?.previous_gap);
@@ -1013,7 +1066,7 @@ test "Glimmer undo keeps the current frozen window on a partial trim and refuses
     s.checkpoint = 8191;
     s.retry = .{ .gap = 807, .terminal = .{ .pos = .{ .length = 8192 }, .best = 43 } };
     try expect(8192, s.reusable(now[0..8192]));
-    try expect(8000, s.reusable(now[0..8193]));
+    try expect(8160, s.reusable(now[0..8193]));
     try expect(0, s.transferable(now[0..8193]));
     try expect(0, s.reusable(now[0..6800]));
     now[6144 + 832] += 1;

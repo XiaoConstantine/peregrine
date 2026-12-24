@@ -278,7 +278,7 @@ pub const Kernels = struct {
     // Choose the K reduction from the full cold matrix but dispatch
     // and size every buffer for only the rows being computed.
     pub fn linearShaped(self: *const Kernels, ws: *W, l: Linear, x: B, start: usize, rows: usize, out: B, path: Path, logical: usize) !void {
-        std.debug.assert(logical == rows or (l.n == 2 * c.kv and l.bits == .q8 and path == .prefill and rows > 128 and logical > rows and logical <= c.chunk));
+        std.debug.assert(logical == rows or (l.bits == .q8 and path == .prefill and rows >= 9 and logical > 128 and logical > rows and logical <= c.chunk));
         const offsets = [_]usize{ 0, 0, 0, start * l.k * 2 };
         const n = l.n;
         const k = l.k;
@@ -355,7 +355,11 @@ pub const Kernels = struct {
     }
 
     pub fn mlp(self: *const Kernels, ws: *W, l: @import("weights.zig").MLP, input: B, output: B, gate_up: ?B, act: B, rows: usize, path: Path) !void {
-        if (self.fusedMlp(path, rows)) {
+        return self.mlpShaped(ws, l, input, output, gate_up, act, rows, path, rows);
+    }
+
+    pub fn mlpShaped(self: *const Kernels, ws: *W, l: @import("weights.zig").MLP, input: B, output: B, gate_up: ?B, act: B, rows: usize, path: Path, logical: usize) !void {
+        if (self.fusedMlp(path, logical)) {
             const g = l.gate_up;
             std.debug.assert(g.bits == .q8 and g.k == c.dim and g.n == 2 * c.mlp);
             const projection = if (g.tiled) self.tiles.?.mlp else self.mlp8.?;
@@ -367,7 +371,7 @@ pub const Kernels = struct {
             try ws.cmd.dispatch1D(act_kernel, &.{ gate_up.?, act }, rows * c.mlp);
         }
         ws.barrier();
-        try self.linear(ws, l.down, act, rows, output, path);
+        try self.linearShaped(ws, l.down, act, 0, rows, output, path, logical);
     }
 
     fn attentionPipeline(self: *const Kernels, kind: AttentionKind, alignment: usize) !P {

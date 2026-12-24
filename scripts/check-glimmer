@@ -160,9 +160,9 @@ def run(args):
                 ("cold", n, 53, True, 0),
                 ("prime", n + 1, 37, True, 0),
                 ("retry", n + 1, 41, False, n + 1),
-                ("undo", n, 53, False, n - 192),
+                ("undo", n, 53, False, n - 32),
                 ("exact", n, 53, False, n),
-                ("extend", n + 1, 37, False, n - 192),
+                ("extend", n + 1, 37, False, n - 32),
                 ("other-seed", n + 1, 41, True, 0),
             ):
                 name = f"retry-{n}-{suffix}"
@@ -177,7 +177,7 @@ def run(args):
         for suffix, length, reset, reused in (
             ("cold", 7830, True, 0),
             ("prime", 9000, True, 0),
-            ("cut", 7830, False, 7680),
+            ("cut", 7830, False, 7808),
             ("retry", 7830, False, 7830),
             ("extend", 8192, False, 7808),
             ("miss", 7077, False, 0),
@@ -188,6 +188,20 @@ def run(args):
             cases.append(dict(name=name, prompt_ids=ids[:length], steps=25,
                               draft_width=int(reset), reset=reset,
                               sampling=dict(seed=53, temperature=0.9, top_k=32, top_p=0.95)))
+        # Keep the original cold width even on a short edited suffix.
+        # Include the smallest fused suffix, a shifted query, both sides
+        # of the narrow KV split and an already populated sliding window.
+        for rows, shared in ((169, 160), (225, 128), (1065, 1024), (2185, 2176)):
+            ids = synthetic(rows)
+            prime = list(ids)
+            prime[shared] += 1
+            cases.append(dict(name=f"prime-fine-{rows}", prompt_ids=prime, reset=True, steps=0))
+            for reset in (False, True):
+                name = f"retry-fine-{rows}-{'cold' if reset else 'edit'}"
+                retries[name] = (0 if reset else shared, len(ids), 73)
+                cases.append(dict(name=name, prompt_ids=ids, reset=reset, steps=19,
+                                  draft_width=int(reset),
+                                  sampling=dict(seed=73, temperature=0.9, top_k=32, top_p=0.95)))
     batches = []
     policies = None
     if args.wide and not args.compare_batches:
@@ -313,7 +327,7 @@ def run(args):
             limit = (capacity - 1) // 2048 * 2048
             expected = end // 2048 * 2048
             if name.startswith("tail-"):
-                expected = {"tail-extend": 3520, "tail-edit": 2496, "tail-split": 2048}[name]
+                expected = {"tail-extend": 3552 if args.cache_retries else 3520, "tail-edit": 2496, "tail-split": 2048}[name]
             elif name.startswith(("seed-", "copy-")) and c["draft_width"] == 1:
                 expected = 0
             elif args.cache_retries and r["prompt"] > 1:
@@ -343,7 +357,7 @@ def run(args):
                 if not r.get("short_trees") or not r["wide_calls"] or r["max_rows"] != 32:
                     raise SystemExit(f"Did not exercise the short tree path for {group}")
             else:
-                forks = [0, 6464, 960, 2048] + ([6657] if args.cache_retries else [])
+                forks = [0, 6624 if args.cache_retries else 6464, 960, 2048] + ([6657] if args.cache_retries else [])
                 want = forks if mode == "shared" else [0] * len(group)
             # Each 6,657-token prompt has three full chunks (12 yields
             # each), a 512-row tail (3 yields) and an ordinary final token.
