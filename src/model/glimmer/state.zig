@@ -156,16 +156,20 @@ pub const State = struct {
         self.pending_path = null;
     }
 
-    pub fn prepare(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, n: usize) !Position {
-        if (n == 0 or n > c.chunk or n > self.capacity - self.pos.length) return error.ContextExceeded;
+    fn mapThrough(self: *State, length: usize) !void {
         if (self.sparse) |*g| {
-            const end = c.stripes(self.pos.length + n);
+            const end = c.stripes(length);
             if (end > self.reserved) return error.KvReservationExceeded;
             if (end > g.count or g.poisoned) {
                 try g.resize(end);
                 self.mapped.store(g.count, .monotonic);
             }
         }
+    }
+
+    pub fn prepare(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, n: usize) !Position {
+        if (n == 0 or n > c.chunk or n > self.capacity - self.pos.length) return error.ContextExceeded;
+        try self.mapThrough(self.pos.length + n);
         // An accepted alternate path is a contiguous run after the
         // main proposal. Move only its accepted rows. Copy forward in
         // steps no larger than the shift so a run may overlap itself.
@@ -259,6 +263,86 @@ pub const State = struct {
         return base + n / stride * stride;
     }
 
+    /// Peers are inspected only while holding the GPU turn. While a slot
+    /// decodes, the saved global rows, frozen window and tail bank never
+    /// change. Its sampler, active cursor, features after the checkpoint
+    /// and any speculative siblings are private.
+    pub const Loan = struct {
+        source: *const State,
+        through: usize,
+        skip: usize,
+        first_tile: bool,
+    };
+
+    fn transferable(self: *const State, ids: []const u32) usize {
+        const n = self.restorePoint(ids);
+        // A fork inside the first complete chunk can start from its
+        // frozen rows. For a later fork we would also need the preceding
+        // window, which a one-checkpoint slot does not retain.
+        if (n != 0 or self.checkpoint / c.chunk != 1) return n;
+        const limit = compatible(c.chunk, @min(ids.len - 1, c.chunk));
+        const common = std.mem.findDiff(u32, ids[0..limit], self.prefix[0..limit]) orelse limit;
+        return common / stride * stride;
+    }
+
+    pub fn bestPeer(self: *const State, ids: []const u32, first: bool, peers: []const *const State) ?Loan {
+        if (peers.len == 0 or self.limit == 0 or ids.len <= 1) return null;
+        const skip = if (first) self.restorePoint(ids) else self.pos.length;
+        var best = skip;
+        var found: ?Loan = null;
+        for (peers) |other| {
+            if (other == self or other.checkpoint <= best) continue;
+            const n = other.transferable(ids);
+            if (n <= best or n > self.limit) continue;
+            // Never splice across an unverified prefix. This is either
+            // the recipient's own proven restore or rows it just computed.
+            best = n;
+            found = .{ .source = other, .through = n, .skip = skip, .first_tile = n < c.chunk and other.checkpoint >= c.chunk };
+        }
+        return found;
+    }
+
+    pub fn importPrefix(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32, loan: Loan) !void {
+        const src = loan.source;
+        const n = loan.through;
+        const base = n / c.chunk * c.chunk;
+        const prior = @min(base, c.window);
+        const extra = n - base;
+        std.debug.assert(src != self and n < ids.len and n <= self.limit and n > loan.skip);
+        std.debug.assert(std.mem.eql(u32, ids[0..n], src.prefix[0..n]));
+        // Map before the first write. Never alias another slot's backing
+        // pages or reserve anything beyond this request's admission.
+        try self.mapThrough(n);
+        const off = loan.skip * row_bytes;
+        for (src.global, self.global) |from, to|
+            try k.copy(ws, from, to, off, off, (n - loan.skip) * row_bytes, 0, 0, 1);
+        if (prior != 0) {
+            // Keep our own complete checkpoint as well as the live copy.
+            const plane = c.window * row_bytes;
+            try k.copy(ws, src.frozen.?, self.local, 0, 0, plane, plane, slot_bytes, planes);
+            try k.copy(ws, src.frozen.?, self.frozen.?, 0, 0, plane, plane, plane, planes);
+            if (self.features) |v| {
+                try k.copy(ws, src.frozen_features.?, v, 0, 0, prior * feature_bytes, 0, 0, 1);
+                try k.copy(ws, src.frozen_features.?, self.frozen_features.?, 0, 0, prior * feature_bytes, 0, 0, 1);
+            }
+            @memcpy(self.prefix[0..base], ids[0..base]);
+        }
+        if (extra != 0) {
+            const from = if (loan.first_tile) src.frozen.? else src.local;
+            const offset: usize = if (loan.first_tile) 0 else bank;
+            const plane: usize = if (loan.first_tile) c.window * row_bytes else slot_bytes;
+            try k.copy(ws, from, self.local, offset * row_bytes, prior * row_bytes, extra * row_bytes, plane, slot_bytes, planes);
+            if (self.features) |v| {
+                const taps = if (loan.first_tile) src.frozen_features.? else src.features.?;
+                try k.copy(ws, taps, v, offset * feature_bytes, prior * feature_bytes, extra * feature_bytes, 0, 0, 1);
+            }
+        }
+        self.pending_path = null;
+        self.epoch +%= 1;
+        self.checkpoint = base;
+        self.pos = .{ .length = n, .cursor = prior + extra, .rotation = @min(n, c.window) % c.window };
+    }
+
     /// A full checkpoint stays valid while its global rows are unchanged.
     /// Invalidate the extension before appending to the same global KV.
     pub fn restore(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32) !usize {
@@ -283,7 +367,7 @@ pub const State = struct {
     }
 
     pub fn save(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32, pos: Position) !void {
-        std.debug.assert(pos.length > 0 and pos.length == self.savePoint(ids.len));
+        std.debug.assert(pos.length > 0 and pos.length % c.chunk == 0 and pos.length <= self.savePoint(ids.len));
         const start = pos.cursor - c.window;
         try k.copy(ws, self.local, self.frozen.?, start * row_bytes, 0, c.window * row_bytes, slots * row_bytes, c.window * row_bytes, planes);
         if (self.frozen_features) |b| try k.copy(ws, self.features.?, b, start * feature_bytes, 0, c.window * feature_bytes, 0, 0, 1);
@@ -435,4 +519,71 @@ test "Glimmer checkpoint reuse on two agent sessions with unchanged prompt prefi
     try std.testing.expectEqual(312591, full_chunks);
     try std.testing.expectEqual(208911, computed);
     try std.testing.expectEqual(77, improved);
+}
+
+test "Glimmer cross-slot reuse stops at proven prompt rows and compatible NAX tiles" {
+    const expect = std.testing.expectEqual;
+    var source_ids = [_]u32{17} ** 8192;
+    var ids = source_ids;
+    var src: State = undefined;
+    src.prefix = &source_ids;
+    src.checkpoint = c.chunk;
+    // Neither live cursor nor accepted speculative rows can extend the match.
+    src.pos = .{ .length = 7_999 };
+    var dst: State = undefined;
+    dst.limit = 8192;
+    dst.checkpoint = 0;
+    const peers = [_]*const State{ &src, &dst };
+    const loan = dst.bestPeer(&ids, true, &peers).?;
+    try expect(c.chunk, loan.through);
+    try expect(0, loan.skip);
+    try std.testing.expect(!loan.first_tile);
+    ids[961] = 1;
+    const tile = dst.bestPeer(&ids, true, &peers).?;
+    try expect(960, tile.through);
+    try std.testing.expect(tile.first_tile);
+    try expect(null, dst.bestPeer(ids[0..1025], true, &peers));
+    try expect(896, dst.bestPeer(ids[0..1026], true, &peers).?.through);
+    try expect(null, dst.bestPeer(&.{}, true, &peers));
+    try expect(null, dst.bestPeer(ids[0..1], true, &peers));
+    ids[39] = 0;
+    try expect(null, dst.bestPeer(&ids, true, &peers));
+    ids = source_ids;
+    src.checkpoint = 6144 + 512;
+    const tail = dst.bestPeer(ids[0..6657], true, &peers).?;
+    try expect(6464, tail.through);
+    try std.testing.expect(!tail.first_tile);
+    try expect(6144, dst.bestPeer(&ids, true, &peers).?.through);
+    ids[3333] = 1;
+    try expect(null, dst.bestPeer(&ids, true, &peers));
+    ids = source_ids;
+    dst.pos = .{ .length = 4096 };
+    try expect(4096, dst.bestPeer(&ids, false, &peers).?.skip);
+    dst.pos.length = 6144;
+    try expect(null, dst.bestPeer(&ids, false, &peers));
+    dst.limit = 2048;
+    try expect(null, dst.bestPeer(&ids, true, &peers));
+    dst.limit = 0;
+    try expect(null, dst.bestPeer(&ids, true, &peers));
+}
+
+test "Glimmer shared prefill extends a private hit once, from the longest compatible peer" {
+    var ids = [_]u32{75} ** 8193;
+    var owner: State = undefined;
+    owner.limit = 8192;
+    owner.prefix = &ids;
+    owner.checkpoint = 2048;
+    var farther: State = undefined;
+    farther.prefix = &ids;
+    farther.checkpoint = 6144;
+    var near: State = undefined;
+    near.prefix = &ids;
+    near.checkpoint = 4096;
+    const peers = [_]*const State{ &owner, &near, &farther };
+    const loan = owner.bestPeer(&ids, true, &peers).?;
+    try std.testing.expect(loan.source == &farther);
+    try std.testing.expectEqual(2048, loan.skip);
+    try std.testing.expectEqual(6144, loan.through);
+    owner.checkpoint = 6144;
+    try std.testing.expectEqual(null, owner.bestPeer(&ids, true, &peers));
 }

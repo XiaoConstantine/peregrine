@@ -135,7 +135,23 @@ def run(args):
     policies = None
     if args.wide and not args.compare_batches:
         raise SystemExit("--wide needs --compare-batches.")
-    if args.compare_batches:
+    if args.share_prefix:
+        if (args.batch or args.compare_batches or not args.draft or ref.get("decode") != "nax"
+                or ref["bits"] != 8 or max(c["rows"] for c in ref["cases"]) > 12288):
+            raise SystemExit("Run --share-prefix alone with the short Q8 NAX reference and assistant.")
+        # Fork just before the final ID, inside the shared header, and
+        # in the second chunk. No slot may read rejected verification rows.
+        batches = [[]]
+        for i, edit in enumerate((None, 6656, 961, 3333)):
+            ids = synthetic(6656)
+            if edit is not None:
+                ids[edit] += 1
+            sample = {} if i == 2 else dict(temperature=1, top_p=0.95, top_k=64, seed=1729 + i)
+            batches[0].append(len(cases))
+            cases.append(dict(name=f"fork-{i}", prompt_ids=ids, steps=33+i*3,
+                              draft_width=1, batch_width=0, sampling=sample))
+        policies = ["combined"]
+    elif args.compare_batches:
         if not args.batch or not args.draft or ref.get("decode") != "nax" or ref["bits"] != 8:
             raise SystemExit("Use --batch 2, 4 or 8 with the 8-bit NAX target and assistant.")
         if max(c["rows"] for c in ref["cases"]) > 12288:
@@ -154,8 +170,12 @@ def run(args):
         if lookup:
             batches.append(lookup)
     capacity = max(len(c["prompt_ids"]) + c["steps"] for c in cases)
+    if args.share_prefix:
+        capacity = max(capacity, 8193)
     suite = dict(bits=ref["bits"], decode=ref.get("decode", "mlx"), capacity=capacity,
                  cache_tokens=capacity, cases=cases, batches=batches)
+    if args.share_prefix:
+        suite["prefill_order"] = ["interleaved", "shared", "interleaved"]
     if args.tile_q8:
         if ref.get("bits") != 8 or ref.get("decode") != "nax":
             raise SystemExit("Use Q8 tiles only with the 8-bit NAX reference.")
@@ -182,7 +202,8 @@ def run(args):
                 reports.append(json.loads(line))
             if p.wait() != 0:
                 raise SystemExit("Model or parity failure. Check the cases above.")
-    trials = [(group, policy) for group in batches for policy in (policies or [None])]
+    trials = [(group, policy, mode) for group in batches for policy in (policies or [None])
+              for mode in suite.get("prefill_order", [None])]
     if len(reports) != len(cases) + len(trials):
         raise SystemExit("Unexpected number of Glimmer reports.")
     baseline = {}
@@ -227,7 +248,14 @@ def run(args):
             raise SystemExit(f"No rejected rows at {name}")
     if args.copy_modes and not any(r.get("long_copy_rounds") for r in reports):
         raise SystemExit("No prompt spans longer than a normal verification block.")
-    for (group, policy), r in zip(trials, reports[len(cases):]):
+    for (group, policy, mode), r in zip(trials, reports[len(cases):]):
+        if mode:
+            want = [0, 6464, 960, 2048] if mode == "shared" else [0] * len(group)
+            prompt = sum(len(cases[i]["prompt_ids"]) for i in group)
+            if (r["prefill_mode"] != mode or r["shared_by_stream"] != want or
+                    r["shared"] != sum(want) or r["reused"] != sum(want) or
+                    r["prompt"] != prompt or r["computed"] != prompt - sum(want)):
+                raise SystemExit(f"Unexpected prefix reuse for {mode} at {group}")
         if r["batch"] != group or r["max_batch"] != len(group) or not r["serial_match"]:
             raise SystemExit(f"Batch verification failed at {group}")
         if policy and (r["batch_policy"] != policy or not r["full_calls"] or
@@ -252,6 +280,8 @@ if __name__ == "__main__":
                         help="also compare this many simultaneous streams to isolated runs")
     parser.add_argument("--copy-modes", action="store_true",
                         help="verify early lookup and long copied spans against one-row target draws")
+    parser.add_argument("--share-prefix", action="store_true",
+                        help="compare four interleaved prompt forks with cold isolated runs")
     parser.add_argument("--wide", action="store_true", help="compare 16 and 32 aggregate verifier rows")
     parser.add_argument("--global-tree", action="store_true", help="specialize complete global KV blocks on long trees")
     parser.add_argument("--tile-q8", action="store_true", help="try losslessly tiled 8-bit target layers")

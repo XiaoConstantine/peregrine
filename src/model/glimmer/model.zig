@@ -32,6 +32,7 @@ pub const Config = struct {
 
 pub const Prefill = struct {
     reused: usize = 0,
+    shared: usize = 0,
     saved: usize = 0,
     gpu_ns: u64 = 0,
     elapsed_ns: u64 = 0,
@@ -185,6 +186,12 @@ pub const Model = struct {
     /// same stream, including the unfinished KV, across these submissions.
     /// The time charged to the prompt excludes other streams' GPU work.
     pub fn prefillChunk(self: *Model, s: *State, ids: []const u32, first: bool, result: *Prefill) !bool {
+        return self.prefillWithPeers(s, ids, first, result, &.{});
+    }
+
+    /// The caller owns the model queue until the command finishes.
+    /// Returning after a transfer gives the producer its next chunk.
+    pub fn prefillWithPeers(self: *Model, s: *State, ids: []const u32, first: bool, result: *Prefill, peers: []const *const State) !bool {
         if (first) {
             if (ids.len == 0 or ids.len > s.capacity) return error.ContextExceeded;
             for (ids) |id| if (id >= c.vocab) return error.InvalidToken;
@@ -195,6 +202,20 @@ pub const Model = struct {
         var ws = try self.begin();
         var submitted = false;
         errdefer if (!submitted) ws.abort();
+        const share = peers.len != 0 and self.bits == .q8 and self.kernels.native;
+        if (share) {
+            if (s.bestPeer(ids, first, peers)) |loan| {
+                try s.importPrefix(&self.kernels, &ws, ids, loan);
+                submitted = true;
+                try self.wait(&ws);
+                result.shared += loan.through - loan.skip;
+                result.reused += if (first) loan.through else loan.through - loan.skip;
+                result.saved = s.checkpoint;
+                result.gpu_ns += self.gpu_ns - gpu_start;
+                result.elapsed_ns += clock.monotonicNowNs() - start;
+                return false;
+            }
+        }
         if (first) result.reused = try s.restore(&self.kernels, &ws, ids);
         const from = s.pos.length;
         const last = from == ids.len - 1;
@@ -203,7 +224,8 @@ pub const Model = struct {
         const path: gpu.Path = if (last) .verify else .prefill;
         try self.forward(&ws, s, pos, try tokens(&ws, ids[from..][0..rows]), rows, path);
         const after = pos.advanced(rows, path);
-        if (!last and after.length == s.savePoint(ids.len)) {
+        const offer = share and after.length % c.chunk == 0 and after.length <= s.savePoint(ids.len);
+        if (!last and (after.length == s.savePoint(ids.len) or offer)) {
             ws.barrier();
             try s.save(&self.kernels, &ws, ids, after);
             result.saved = after.length;

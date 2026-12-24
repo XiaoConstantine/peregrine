@@ -44,6 +44,8 @@ const Suite = struct {
     batches: []const []const usize = &.{},
     batch_policy: gen.BatchPolicy = .independent,
     batch_order: []const gen.BatchPolicy = &.{},
+    prefill_mode: PrefillMode = .separate,
+    prefill_order: []const PrefillMode = &.{},
 };
 
 fn perSecond(tokens: usize, ns: u64) f64 {
@@ -200,6 +202,57 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     return ok_draft and ok_ids and ok_logits;
 }
 
+const PrefillMode = enum { separate, interleaved, shared };
+const GroupPrefill = struct {
+    prompt: usize = 0,
+    reused: usize = 0,
+    shared: usize = 0,
+    gpu_ns: u64 = 0,
+    elapsed_ns: u64 = 0,
+    by_stream: [cfg.max_streams]usize = @splat(0),
+};
+
+/// Start every slot cold. Interleave the same chunk tickets as the HTTP
+/// scheduler, or give each slot its whole prefill before the next.
+fn prefillGroup(model: *gl.Model, streams: []gen.Stream, suite: Suite, indices: []const usize) !GroupPrefill {
+    var result: GroupPrefill = .{};
+    var peers: [cfg.max_streams]*const gl.State = undefined;
+    for (streams, indices, 0..) |*stream, index, i| {
+        if (index >= suite.cases.len) return error.InvalidTestCase;
+        const case = suite.cases[index];
+        if (case.until_end or case.verify != 1 or (case.sampling.stochastic() and case.sampling.seed == null)) return error.InvalidTestCase;
+        stream.state.checkpoint = 0;
+        peers[i] = &stream.state;
+        result.prompt += case.prompt_ids.len;
+    }
+    const available = if (suite.prefill_mode == .shared) peers[0..streams.len] else &.{};
+    var first = true;
+    var done: [cfg.max_streams]bool = @splat(false);
+    var states: [cfg.max_streams]gl.Prefill = @splat(.{});
+    var pending = streams.len;
+    const start = time.monotonicNowNs();
+    while (pending != 0) {
+        for (streams, indices, 0..) |*stream, index, i| {
+            if (done[i]) continue;
+            const ids = suite.cases[index].prompt_ids;
+            const p = &states[i];
+            if (suite.prefill_mode == .separate) {
+                p.* = try model.prefill(&stream.state, ids);
+            } else if (!try model.prefillWithPeers(&stream.state, ids, first, p, available)) continue;
+            if (p.shared > p.reused or p.reused >= ids.len) return error.InvalidCheckpoint;
+            result.by_stream[i] = p.shared;
+            result.shared += p.shared;
+            result.reused += p.reused;
+            result.gpu_ns += p.gpu_ns;
+            done[i] = true;
+            pending -= 1;
+        }
+        first = false;
+    }
+    result.elapsed_ns = time.monotonicNowNs() - start;
+    return result;
+}
+
 /// Decode one shared model step, consume each stream's accepted prefix,
 /// and compare every sampled ID and BF16 logit to its isolated run above.
 fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen.Stream, suite: Suite, refs: []const Reference, indices: []const usize, w: *std.Io.Writer) !bool {
@@ -219,12 +272,9 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
         if (run.sampler) |*sampler| sampler.deinit(a);
         a.free(run.ids);
     };
+    const pre = try prefillGroup(model, streams[0..runs.len], suite, indices);
     for (runs, streams[0..runs.len], indices) |*run, *stream, index| {
-        if (index >= suite.cases.len) return error.InvalidTestCase;
         const case = suite.cases[index];
-        if (case.until_end or case.verify != 1 or (case.sampling.stochastic() and case.sampling.seed == null)) return error.InvalidTestCase;
-        stream.state.checkpoint = 0;
-        _ = try model.prefill(&stream.state, case.prompt_ids);
         run.* = .{ .ids = try a.alloc(u32, case.steps), .next = undefined, .seq = undefined, .sampler = null, .h = Hash.init(.{}) };
         initialized += 1;
         if (case.sampling.enabled()) run.sampler = try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids);
@@ -306,6 +356,14 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
     }
     try std.json.Stringify.value(.{
         .batch = indices,
+        .prefill_mode = @tagName(suite.prefill_mode),
+        .prompt = pre.prompt,
+        .reused = pre.reused,
+        .shared = pre.shared,
+        .shared_by_stream = pre.by_stream[0..indices.len],
+        .computed = pre.prompt - pre.reused,
+        .prefill_ms = time.msFromNs(pre.elapsed_ns),
+        .prefill_gpu_ms = time.msFromNs(pre.gpu_ns),
         .batch_policy = @tagName(suite.batch_policy),
         .sparse_kv = suite.sparse_kv,
         .tile_q8 = suite.tile_q8,
@@ -496,15 +554,17 @@ pub fn main(init: std.process.Init) !void {
         matched += @intFromBool(try checkCase(a, init.io, model, &streams[0].state, if (streams[0].draft) |*d| d else null, case, ref, &stdout.interface));
     }
     const policies = if (suite.batch_order.len == 0) @as([]const gen.BatchPolicy, &.{suite.batch_policy}) else suite.batch_order;
+    const modes = if (suite.prefill_order.len == 0) @as([]const PrefillMode, &.{suite.prefill_mode}) else suite.prefill_order;
     for (suite.batches) |indices| {
-        for (policies) |policy| {
+        for (policies) |policy| for (modes) |mode| {
             var trial = suite;
+            trial.prefill_mode = mode;
             trial.batch_policy = policy;
             if (!try checkBatch(a, init.io, model, streams, trial, refs, indices, &stdout.interface)) return error.ParityMismatch;
             matched += 1;
-        }
+        };
     }
-    const count = suite.cases.len + suite.batches.len * policies.len;
+    const count = suite.cases.len + suite.batches.len * policies.len * modes.len;
     if (!suite.cases[0].compact) std.debug.print("Glimmer {d}/{d} cases passed\n", .{ matched, count });
     if (matched != count) return error.ParityMismatch;
 }
