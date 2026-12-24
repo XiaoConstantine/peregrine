@@ -198,6 +198,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .reanchor_rows = if (shift) |sh| sh.rows else 0,
         .reanchor_hits = if (shift) |sh| sh.hits else 0,
         .reanchor_collisions = if (shift) |sh| sh.collisions else 0,
+        .reanchor_extended = if (shift) |sh| sh.extended else 0,
         .alternate_rows = seq.stats.alternate_rows,
         .alternate_continuations = seq.stats.alternate_continuations,
         .drafted = seq.stats.drafted,

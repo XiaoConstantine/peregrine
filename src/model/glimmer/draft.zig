@@ -467,6 +467,7 @@ pub const Reanchor = struct {
     rows: usize = 0,
     attachments: usize = 0,
     collisions: usize = 0,
+    extended: usize = 0,
 
     pub fn init(t: *model.Model, draft: *Draft, mode: AnchorMode, cap: u32, overlap: u32) !Reanchor {
         if (mode == .off or cap == 0 or cap >= c.proposals or overlap == 0 or overlap >= c.proposals or !t.long_copy) return error.BadAnchorConfig;
@@ -518,6 +519,7 @@ pub const Reanchor = struct {
         self.rows += self.linked;
         self.attachments += @intFromBool(self.linked > 0);
         self.collisions += info[3];
+        self.extended += @intFromBool(info[3] != 0 and self.linked != 0);
         self.offset = 0;
     }
 
@@ -804,7 +806,7 @@ test "packed Glimmer proposals let short uncertain paths fork without crossing i
 
 // Exercise repeats, compact alternate spans and logits beyond the
 // ordinary 15-token forecast with no model, weights or remote data.
-test "packed Glimmer proposals merge one continuation and reject existing siblings" {
+test "packed Glimmer proposals extend only a fully matching sibling path" {
     var dev = m.Device.create() catch |err| switch (err) {
         error.DeviceUnavailable => return error.SkipZigTest,
         else => return err,
@@ -829,7 +831,7 @@ test "packed Glimmer proposals merge one continuation and reject existing siblin
     defer pool.deinit();
 
     for ([_]u32{ 16, 23, 32 }) |n| {
-        for (0..4) |kind| {
+        for (0..6) |kind| {
             // Repeated 7 at depths 2 and 14. The only usable occurrence
             // for extending this path is the later one.
             const last: u32 = if (kind == 0) 14 else 9;
@@ -843,6 +845,13 @@ test "packed Glimmer proposals merge one continuation and reject existing siblin
                 words[j] = if (i == 2 or (i == 14 and kind == 0)) 7 else 100 + i;
                 nodes[j] = (i << 16) | if (i <= last) i else 3;
             }
+            // The last, lowest-priority branch will be pruned unless
+            // the extension also protects its existing two ancestors.
+            if (kind >= 4) {
+                words[n - 2] = 42;
+                words[n - 1] = if (kind == 4) 43 else 88;
+                nodes[n - 1] = ((n - 1) << 16) | (1 << 8) | 4;
+            }
             @memcpy(hint.slice(u32), &[_]u32{ if (kind == 3) 999 else 7, if (kind == 2) 110 else 42, 43, 44 });
             var ws = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
             {
@@ -852,10 +861,23 @@ test "packed Glimmer proposals merge one continuation and reject existing siblin
             }
             try ws.commitAndWait();
             const result = out.slice(u32);
-            const count: u32 = if (kind >= 2) 0 else @min(3, n - last - 1);
+            const count: u32 = switch (kind) {
+                0, 1 => @min(3, n - last - 1),
+                2 => 2,
+                4 => 1,
+                else => 0,
+            };
             try std.testing.expectEqual(count, result[0]);
-            try std.testing.expectEqual(@as(u32, @intFromBool(kind == 2)), result[3]);
-            if (count != 0) {
+            try std.testing.expectEqual(@as(u32, @intFromBool(kind == 2 or kind >= 4)), result[3]);
+            if (kind == 2 or kind == 4) {
+                const start: u32 = if (kind == 2) 10 else n - 3;
+                try std.testing.expectEqual(start + 3 - count, result[1]);
+                try std.testing.expectEqualSlices(u32, &.{ if (kind == 2) 110 else 42, 43, 44 }, words[start..][0..3]);
+                try std.testing.expectEqualSlices(u32, &.{ 3, 260, 517 }, nodes[start..][0..3]);
+            } else if (kind == 5) {
+                try std.testing.expectEqualSlices(u32, &.{ 42, 88 }, words[n - 2 .. n]);
+                try std.testing.expectEqualSlices(u32, &.{ 3, 260 }, nodes[n - 2 .. n]);
+            } else if (count != 0) {
                 const at = if (kind == 0) last + 1 else n - count;
                 try std.testing.expectEqual(at, result[1]);
                 for (0..count) |j| {

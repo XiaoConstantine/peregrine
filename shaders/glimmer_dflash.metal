@@ -227,22 +227,37 @@ kernel void glimmer_link(device uint *ids, device uint *meta, device const uint 
     const uint current = hint[off];
     const uint start = simd_min(lane > t && lane < t + limit && (lane > main || current != id) ? lane : 32u);
     const uint first = hint[min(start - t, limit - 1)];
-    const bool collision = simd_any(lane > main && active && depth == start && id == first);
-    // Shifted suffix may extend the main path or introduce one new fork.
-    const uint count = !collision && start < 32 && start - t >= min_overlap
-        ? min(min(cap, rows - main - 1), t + limit - start) : 0u;
-    const bool extend = start > main;
-    const uint insert = extend ? main + 1 : rows - count;
-    // Never drop a parent. A child was created later than every ancestor.
+    // An alternate already starts with this prediction. Continue it only
+    // if the entire path is supported. A second fork there would require
+    // different KV ancestry and a second pending-path compaction.
+    const uint fork = simd_min(lane > main && active && depth == start && id == first ? lane : 32u);
+    const bool collision = fork < rows;
+    const uint end = simd_min(lane > fork && active && depth < 256 ? lane : rows);
+    const bool overlap = lane >= fork && lane < end;
+    const uint shared = collision ? end - fork : 0;
+    const uint at = start - t;
+    const uint old = hint[min(at + lane - min(lane, fork), limit - 1)];
+    const bool diverged = simd_any(overlap && old != id);
+    const uint needed = at + shared;
+    const uint free = rows - main - 1 - shared;
+    const uint count = !diverged && start < 32 && needed >= min_overlap && needed < limit
+        ? min(min(cap, free), limit - needed) : 0u;
+
+    // The main path and the exact matched branch must both survive.
+    // For other branches a child always has lower priority than its parent.
+    const uint priority = overlap ? 0 : rank;
     uint preceding = 0;
     for (ushort p = 0; p < 32; ++p) {
-        const uint earlier = simd_broadcast(rank, p);
-        preceding += p > main && p < rows && earlier < rank;
+        const uint earlier = simd_broadcast(priority, p);
+        preceding += p > main && p < rows && earlier < priority;
     }
     const uint keep = rows - (main + 1) - count;
     const bool retain = active && (lane <= main || preceding < keep);
-    const uint dst = simd_prefix_exclusive_sum(uint(retain)) + (extend && lane > main ? count : 0u);
-    const uint shifted = hint[min(start - t + lane, limit - 1)];
+    const bool extend = start > main;
+    const uint cut = extend ? main + 1 : collision ? end : rows;
+    const uint insert = simd_sum(uint(retain && lane < cut));
+    const uint dst = simd_prefix_exclusive_sum(uint(retain)) + (lane >= cut ? count : 0u);
+    const uint shifted = hint[min(needed + lane, limit - 1)];
     simdgroup_barrier(mem_flags::mem_device);
     if (retain) {
         ids[dst] = id;
@@ -250,7 +265,7 @@ kernel void glimmer_link(device uint *ids, device uint *meta, device const uint 
     }
     if (lane < count) {
         ids[insert + lane] = shifted;
-        meta[insert + lane] = (start + lane) | ((extend ? 0 : lane) << 8);
+        meta[insert + lane] = (start + shared + lane) | ((extend ? 0 : shared + lane) << 8);
     }
     if (!lane) {
         stats[0] = count;
