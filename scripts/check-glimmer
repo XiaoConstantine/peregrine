@@ -129,7 +129,7 @@ def run(args):
         for case in cases:
             expanded.append(case)
             if case["name"].startswith("copy-") and case["draft_width"] == 0:
-                for mode in ("early", "wide", "adaptive"):
+                for mode in ("early", "wide", "adaptive", "consensus"):
                     expanded.append(dict(case, name=case["name"][:-1] + mode, copy_mode=mode))
         if len(expanded) == len(cases):
             raise SystemExit("--copy-modes needs the short Q8 NAX reference and assistant.")
