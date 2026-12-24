@@ -138,12 +138,78 @@ pub const Draft = struct {
 
     pub const Segment = struct {
         draft: *const Draft,
-        context: Context,
+        features: B,
+        extension: Plan,
+        context_start: ?usize = null,
         rows: usize,
         tree: bool,
         start: usize = 0,
         score_start: usize = 0,
     };
+
+    // Layout of the *previous* accepted rows. A new request can have a
+    // whole window to catch up. Keep those and rare rollover copies on
+    // their own path, even while the other streams stay packed.
+    fn contextLayout(segments: []Segment) usize {
+        var n: usize = 0;
+        var rows: usize = 0;
+        for (segments) |*seg| {
+            const p = seg.extension;
+            seg.context_start = null;
+            if (p.count == 0 or p.copy != null or p.count > c.proposals - rows) continue;
+            seg.context_start = rows;
+            rows += p.count;
+            n += 1;
+        }
+        if (n >= 2) return rows;
+        for (segments) |*seg| seg.context_start = null;
+        return 0;
+    }
+
+    // The context FC reads five full-width target taps. Project them
+    // together once, then scatter the five layers' K/V to private caches
+    // using each stream's absolute positions and ring cursor. The target
+    // never reads these buffers. A different assistant route can change
+    // proposals but does not consume a random draw.
+    fn extendBatch(t: *const model.Model, ws: *W, segments: []Segment) !void {
+        const rows = contextLayout(segments);
+        for (segments) |seg| {
+            if (seg.context_start == null) try seg.draft.extend(t, ws, seg.features, seg.extension);
+        }
+        if (rows == 0) return;
+        const d = &t.draft.?;
+        const k = &t.kernels;
+        const mark = ws.scratchMark();
+        defer ws.resetReusableScratchTo(mark);
+        const bytes = @import("state.zig").feature_bytes;
+        const features = try ws.scratch(rows * bytes);
+        for (segments) |seg| {
+            const start = seg.context_start orelse continue;
+            const p = seg.extension;
+            try k.copy(ws, seg.features, features, p.from * bytes, start * bytes, p.count * bytes, 0, 0, 1);
+        }
+        ws.barrier();
+        const context = try ws.scratch(rows * c.dim * 2);
+        try k.linear(ws, d.fc, features, rows, context, .draft);
+        ws.barrier();
+        try k.norm(ws, context, d.hidden_norm, context, 2, rows);
+        ws.barrier();
+        var kv: [c.taps.len]B = undefined;
+        for (&d.layers, &kv) |*l, *buf| {
+            buf.* = try ws.scratch(rows * 2 * row_bytes);
+            try k.linear(ws, l.kv, context, rows, buf.*, .draft);
+        }
+        ws.barrier();
+        for (segments) |seg| {
+            const start = seg.context_start orelse continue;
+            const p = seg.extension;
+            for (&d.layers, kv, 0..) |*l, buf, i| {
+                const target = seg.draft.layer(i).skip(p.write, c.draft_kv);
+                try seg.draft.writeKV(ws, target, buf, l.knorm, p.start, start, p.count);
+            }
+        }
+        ws.barrier();
+    }
 
     // Inputs include each anchor. The packed output omits every anchor,
     // so a projection row has a different index from its candidate row.
@@ -177,6 +243,7 @@ pub const Draft = struct {
     // All positional or sequence-dependent work sees only its own rows.
     pub fn project(t: *model.Model, ws: *W, segments: []Segment) !void {
         std.debug.assert(segments.len > 0);
+        try extendBatch(t, ws, segments);
         const rows = layout(segments);
         const pipelines = segments[0].draft.p;
         const d = &t.draft.?;
@@ -210,15 +277,15 @@ pub const Draft = struct {
             try k.linear(ws, l.kv, prepared, rows, kv, .draft);
             ws.barrier();
             for (segments) |seg| {
-                const context = seg.context;
+                const context = seg.extension.next;
                 const write = seg.draft.layer(i).skip(context.cursor, c.draft_kv);
                 try gpu.dispatch(ws, seg.draft.p.query, &.{ q, l.qnorm, try gpu.val(ws, context.length) }, &.{seg.start * c.q * 2}, .{ seg.rows * c.nq, 1, 1 }, .{ 32, 1, 1 });
                 try seg.draft.writeKV(ws, write, kv, l.knorm, context.length, seg.start, seg.rows);
             }
             ws.barrier();
             for (segments) |seg| {
-                const previous = @min(keep, seg.context.length);
-                const read = seg.draft.layer(i).skip(seg.context.cursor - previous, c.draft_kv);
+                const previous = @min(keep, seg.extension.next.length);
+                const read = seg.draft.layer(i).skip(seg.extension.next.cursor - previous, c.draft_kv);
                 try k.multiAttentionAt(ws, q, read, attn, seg.start, seg.rows, previous, .draft);
             }
             ws.barrier();
@@ -277,23 +344,22 @@ pub const Draft = struct {
         ws.barrier();
     }
 
-    // Append only accepted context, then generate proposal IDs on
-    // the same queue as the shared target.
+    // Save the accepted context range for the subsequent grouped
+    // projection. Each stream still supplies its own anchor and masks.
     // The caller commits the returned context after the GPU completes.
-    pub fn stage(self: *Draft, t: *model.Model, s: *State, ws: *W, pos: Position, anchor: u32, rows: usize, tree: bool) !Segment {
+    pub fn stage(self: *Draft, s: *State, pos: Position, anchor: u32, rows: usize, tree: bool) Segment {
         std.debug.assert(rows >= 2 and rows <= c.proposals);
         const ids = self.ids.slice(u32)[0..rows];
         ids[0] = anchor;
         @memset(ids[1..], @import("format.zig").mask);
         const plan = self.context.plan(s.epoch, pos);
-        try self.extend(t, ws, s.features.?, plan);
-        return .{ .draft = self, .context = plan.next, .rows = rows, .tree = tree };
+        return .{ .draft = self, .features = s.features.?, .extension = plan, .rows = rows, .tree = tree };
     }
 
     pub fn encode(self: *Draft, t: *model.Model, s: *State, ws: *W, pos: Position, anchor: u32, rows: usize, tree: bool) !Context {
-        var segments = [_]Segment{try self.stage(t, s, ws, pos, anchor, rows, tree)};
+        var segments = [_]Segment{self.stage(s, pos, anchor, rows, tree)};
         try project(t, ws, &segments);
-        return segments[0].context;
+        return segments[0].extension.next;
     }
 };
 
@@ -330,7 +396,7 @@ test "Glimmer packed drafts have separate anchors and contiguous mask scores" {
         var segments: [c.max_streams]Draft.Segment = undefined;
         const items = segments[0..shape.len];
         for (shape, items) |n, *seg| {
-            seg.* = .{ .draft = undefined, .context = .{}, .rows = n, .tree = n >= 6 };
+            seg.* = .{ .draft = undefined, .features = undefined, .extension = undefined, .rows = n, .tree = n >= 6 };
         }
         const rows = Draft.layout(items);
         var inputs: usize = 0;
@@ -348,4 +414,27 @@ test "Glimmer packed drafts have separate anchors and contiguous mask scores" {
         try std.testing.expectEqual(rows, inputs);
         try std.testing.expectEqual(rows - items.len, masks);
     }
+}
+
+test "packed Glimmer context uses committed counts, not new widths, and excludes rollover copies" {
+    var segments: [c.max_streams]Draft.Segment = undefined;
+    for (&segments, [_]usize{ keep, 2, 0, 3, 1, 13, 5, 8 }, 0..) |*s, n, i| {
+        const p = Position{ .length = 32768 + i, .cursor = 3000 + i };
+        const previous = Context{ .cursor = if (i == 3) 2 * c.window else 2500, .length = p.length - n };
+        s.* = .{ .features = undefined, .draft = undefined, .extension = previous.plan(0, p), .rows = 2, .tree = false };
+    }
+    const inputs = [_]?usize{ null, 0, null, null, 2, 3, null, null };
+    try std.testing.expectEqual(c.proposals, Draft.contextLayout(&segments));
+    for (segments, inputs, 0..) |s, at, i| {
+        try std.testing.expectEqual(at, s.context_start);
+        try std.testing.expectEqual(32768 + i, s.extension.start + s.extension.count);
+        try std.testing.expectEqual(3000 + i, s.extension.from + s.extension.count);
+        try std.testing.expectEqual(s.extension.write + s.extension.count, s.extension.next.cursor);
+    }
+    try std.testing.expect(segments[3].extension.copy != null);
+    try std.testing.expectEqual(0, Draft.contextLayout(segments[0..4]));
+    for (segments[0..4]) |s| try std.testing.expect(s.context_start == null);
+    try std.testing.expectEqual(13, Draft.contextLayout(segments[6..]));
+    try std.testing.expectEqual(0, segments[6].context_start.?);
+    try std.testing.expectEqual(5, segments[7].context_start.?);
 }

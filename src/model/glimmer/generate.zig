@@ -271,8 +271,8 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
                 break :blk proposal_ids;
             }
             if (combine) {
-                segments[count] = try seq.draft.?.stage(model, seq.state, &ws, pos, seq.anchor.?, n, tree);
-                next[i] = segments[count].context;
+                segments[count] = seq.draft.?.stage(seq.state, pos, seq.anchor.?, n, tree);
+                next[i] = segments[count].extension.next;
                 count += 1;
             } else {
                 next[i] = try seq.draft.?.encode(model, seq.state, &ws, pos, seq.anchor.?, n, tree);
