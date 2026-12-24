@@ -5,6 +5,7 @@ const std = @import("std");
 const Io = std.Io;
 const c = @import("../model/glimmer/config.zig");
 const gen = @import("../model/glimmer/generate.zig");
+const PendingPrefix = @import("../model/glimmer/state.zig").State.PendingPrefix;
 const Self = @This();
 
 pub const Slot = struct {
@@ -13,6 +14,10 @@ pub const Slot = struct {
     decoding: bool = false,
     reserved: usize = 0,
     last: u64 = 0,
+    // Borrowed only across layer yields, under the queue mutex. The
+    // owning connection withdraws it before releasing its prompt.
+    filling: ?PendingPrefix = null,
+    fill_ticket: u64 = 0,
     // Only updated under Context.publication, never read in choose().
     published: u32 = 0,
     published_logits: bool = false,
@@ -170,7 +175,7 @@ pub fn beginDecode(self: *Self, slot: *Slot) gen.Driver {
 pub fn release(self: *Self, slot: *Slot) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    std.debug.assert(slot.busy);
+    std.debug.assert(slot.busy and slot.filling == null);
     self.active -= 1;
     self.reserved -= slot.reserved;
     slot.reserved = 0;
@@ -204,6 +209,41 @@ pub fn beginPrompt(self: *Self) bool {
     return self.decoders != 0;
 }
 
+/// Take a ticket at a chunk boundary. A producer that has already
+/// advanced through some layers must never wait for another producer.
+/// A follower gives back the GPU *before* waiting, then reacquires its
+/// own ticket. Even a disconnect only causes a fresh checkpoint lookup.
+pub fn joinPrompt(self: *Self, slot: *Slot, ids: []const u32, first: bool) bool {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    self.enter();
+    std.debug.assert(slot.filling == null);
+    const state = &slot.stream.state;
+    var existing: ?usize = null;
+    for (self.slots) |*other| {
+        const pending = other.filling orelse continue;
+        if (existing == null) existing = if (first) state.reusable(ids) else state.pos.length;
+        if (!pending.helps(ids, existing.?, state.limit)) continue;
+        const ticket = other.fill_ticket;
+        self.advance();
+        while (other.filling != null and other.fill_ticket == ticket)
+            self.changed.waitUncancelable(self.io, &self.mutex);
+        self.enter();
+        break;
+    }
+    return self.decoders != 0;
+}
+
+/// Called on every exit from a prompt turn, including failed and
+/// canceled ones. A new chunk in the same slot has a different ticket.
+pub fn leavePrompt(self: *Self, slot: *Slot, pending: ?PendingPrefix) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    if (pending != null and slot.filling == null) slot.fill_ticket = self.serving;
+    slot.filling = pending;
+    self.advance();
+}
+
 pub fn tryStandby(self: *Self) bool {
     if (!self.mutex.tryLock()) return false;
     defer self.mutex.unlock(self.io);
@@ -215,6 +255,10 @@ pub fn tryStandby(self: *Self) bool {
 pub fn leave(self: *Self) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
+    self.advance();
+}
+
+fn advance(self: *Self) void {
     self.serving +%= 1;
     self.changed.broadcast(self.io);
 }
@@ -261,8 +305,7 @@ fn submitWith(self: *Self, step: gen.Step, comptime run: fn ([]const gen.Step, g
             t.err = err;
             t.done = true;
         }
-        self.serving +%= 1;
-        self.changed.broadcast(self.io);
+        self.advance();
     }
     if (item.err) |err| return err;
 }
@@ -521,4 +564,105 @@ test "mixed KV grants preserve active stripes and never exceed the pool" {
         }
         try std.testing.expect(use <= capacity);
     }
+}
+
+test "a matching Glimmer prefill surrenders its turn until a whole chunk is published or canceled" {
+    const Waiter = struct {
+        q: *Self,
+        slot: *Slot,
+        ids: []const u32,
+        result: ?usize = null,
+
+        fn run(self: *@This()) void {
+            _ = self.q.joinPrompt(self.slot, self.ids, true);
+            defer self.q.leavePrompt(self.slot, null);
+            // The same check as prefillTurn, after regaining the queue.
+            // No pending work is ever itself sufficient to restore.
+            const producer = &self.q.slots[0].stream.state;
+            self.result = if (self.slot.stream.state.bestPeer(self.ids, true, &.{producer})) |loan| loan.through else 0;
+        }
+
+        fn decodeHere(steps: []const gen.Step, _: gen.BatchPolicy) !void {
+            try std.testing.expectEqual(1, steps.len);
+        }
+    };
+
+    var ids = [_]u32{71} ** 2305;
+    for ([_]bool{ true, false }) |complete| {
+        var slots = [_]Slot{.{ .stream = undefined }} ** c.max_streams;
+        for (&slots) |*s| {
+            s.stream.state.pos = .{};
+            s.stream.state.prefix = &ids;
+            s.stream.state.checkpoint = 0;
+            s.stream.state.limit = ids.len;
+            s.stream.state.retry = null;
+        }
+        var q = Self{ .io = std.testing.io, .slots = &slots, .decoders = 1 };
+        const owner = &slots[0];
+        _ = q.joinPrompt(owner, &ids, true);
+        const offer = owner.stream.state.pendingPrefix(&ids).?;
+        q.leavePrompt(owner, offer);
+        var workers: [c.max_streams - 2]Waiter = undefined;
+        var threads: [workers.len]std.Thread = undefined;
+        var started: usize = 0;
+        {
+            defer {
+                _ = q.beginPrompt();
+                if (complete) owner.stream.state.checkpoint = c.chunk;
+                q.leavePrompt(owner, null);
+                for (threads[0..started]) |t| t.join();
+            }
+            for (&workers, &threads, 1..) |*w, *t, i| {
+                w.* = .{ .q = &q, .slot = &slots[i], .ids = &ids };
+                t.* = try std.Thread.spawn(.{}, Waiter.run, .{w});
+                started += 1;
+            }
+            {
+                q.mutex.lockUncancelable(q.io);
+                defer q.mutex.unlock(q.io);
+                while (q.serving < 1 + workers.len) q.changed.waitUncancelable(q.io, &q.mutex);
+            }
+            // The decoder can run between layers while all followers
+            // wait. No new ticket should be issued by a sleeping waiter.
+            try q.submitWith(.{ .seq = undefined, .wanted = 1 }, Waiter.decodeHere);
+            _ = q.beginPrompt();
+            q.leavePrompt(owner, offer);
+            q.mutex.lockUncancelable(q.io);
+            defer q.mutex.unlock(q.io);
+            try std.testing.expectEqual(1 + workers.len + 2, q.issued);
+            for (workers) |w| try std.testing.expectEqual(null, w.result);
+        }
+        for (workers) |w| try std.testing.expectEqual(if (complete) @as(usize, c.chunk) else 0, w.result.?);
+        try std.testing.expectEqual(q.issued, q.serving);
+    }
+}
+
+test "an unrelated prompt, a full private hit and a different tail shape never wait" {
+    const expect = std.testing.expect;
+    var source = [_]u32{11} ** 6657;
+    var ids = source;
+    var slots = [_]Slot{.{ .stream = undefined }} ** 2;
+    const state = &slots[0].stream.state;
+    state.pos = .{};
+    state.checkpoint = 0;
+    state.limit = ids.len;
+    state.retry = null;
+    const chunk = state.pendingPrefix(&source).?;
+    try expect(chunk.helps(&ids, 0, ids.len));
+    try expect(!chunk.helps(&ids, 2048, ids.len));
+    try expect(!chunk.helps(&ids, 0, 2047));
+    try expect(!chunk.helps(ids[0..2048], 0, ids.len));
+    ids[4] += 1;
+    try expect(!chunk.helps(&ids, 0, ids.len));
+    ids[4] -= 1;
+    state.pos = .{ .length = 6144 };
+    const tail = state.pendingPrefix(&source).?;
+    try std.testing.expectEqual(6464, tail.prefix.len);
+    try expect(tail.helps(&ids, 6144, ids.len));
+    try expect(!tail.helps(ids[0..6656], 6144, ids.len));
+    state.pos.length = 6464;
+    try expect(state.pendingPrefix(&source) == null);
+    state.pos.length = 6144;
+    state.limit = 6144;
+    try expect(state.pendingPrefix(&source) == null);
 }

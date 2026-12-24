@@ -201,10 +201,15 @@ const Context = struct {
         var result: gl.Prefill = .{};
         var first = true;
         while (true) {
-            const competing = self.batch.beginPrompt();
-            defer self.batch.leave();
+            const competing = if (n != 0 and result.layer == 0)
+                self.batch.joinPrompt(slot, prompt, first)
+            else
+                self.batch.beginPrompt();
+            var pending: ?gl.State.PendingPrefix = null;
+            defer self.batch.leavePrompt(slot, pending);
             if (!connected(socket)) return error.Canceled;
             if (try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing)) return result;
+            if (n != 0 and result.layer != 0) pending = slot.stream.state.pendingPrefix(prompt);
             first = false;
         }
     }

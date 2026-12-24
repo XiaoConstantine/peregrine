@@ -87,6 +87,8 @@ For trusted clients that often submit the same document or code together, try `-
 
 Each slot can copy a matching completed prefill chunk from a busy peer between GPU turns. The copy includes the sliding window and assistant features. Compatible tiles at a fork can also transfer. The receiving request keeps its own KV storage, sampler, generated tokens and output budget. This saves computation at the cost of extra checkpoint writes during prefill. Each stream still needs enough room for its entire context.
 
+When a prefill pauses between layers for an active decoder, another slot that needs the same chunk can wait for it without holding the GPU. If the first client disconnects, the waiting slot checks for a completed checkpoint and computes whatever it still needs.
+
 With `--glimmer-cache-retries` also enabled, a second slot can reuse the full prompt including the last unsampled row when every token matches. Once copied, both slots can sample independently and either checkpoint can be evicted. A shared partial hit still computes fresh logits.
 
 In `/v1/metrics/history`, `shared_prefix_tokens` is the part of `reuse_tokens` copied from other slots. The field is absent at zero. Timing and cache hits can reveal common input to other clients on the same server.

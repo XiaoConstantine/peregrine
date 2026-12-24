@@ -403,6 +403,36 @@ pub const State = struct {
         return common / stride * stride;
     }
 
+    /// A hint for the scheduler, never permission to reuse KV. After
+    /// the producer finishes, bestPeer still checks the actual checkpoint.
+    pub const PendingPrefix = struct {
+        prefix: []const u32,
+        // A tail must keep its cold matrix shape. Only wait for one of
+        // the same length. A complete chunk can precede any continuation.
+        prompt_len: ?usize,
+
+        pub fn helps(self: PendingPrefix, ids: []const u32, have: usize, limit: usize) bool {
+            const n = self.prefix.len;
+            if (n <= have or n > limit or n >= ids.len) return false;
+            if (self.prompt_len) |len| if (len != ids.len) return false;
+            return std.mem.eql(u32, self.prefix, ids[0..n]);
+        }
+    };
+
+    /// Call only on a partially completed prefill, with pos still at
+    /// the beginning of the pending rows. Never expose live KV or taps.
+    pub fn pendingPrefix(self: *const State, ids: []const u32) ?PendingPrefix {
+        const edge = self.pos.length / c.chunk * c.chunk;
+        const end = @min(edge + c.chunk, ids.len - 1);
+        if (end > self.limit) return null;
+        if (end == edge + c.chunk) return .{ .prefix = ids[0..end], .prompt_len = null };
+        if (self.retry) |r| if (r.gap != 0) return null;
+        const rows = end - edge;
+        const n = edge + compatible(@min(rows, bank_rows), rows);
+        if (n <= self.pos.length) return null;
+        return .{ .prefix = ids[0..n], .prompt_len = ids.len };
+    }
+
     pub fn bestPeer(self: *const State, ids: []const u32, first: bool, peers: []const *const State) ?Loan {
         if (peers.len == 0 or self.limit == 0 or ids.len <= 1) return null;
         const skip = if (first) self.reusable(ids) else self.pos.length;
