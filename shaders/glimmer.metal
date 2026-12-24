@@ -2,6 +2,7 @@
 // between norm, gate, activation and residual operations. Reduction order
 // follows MLX 0.32.5 (MIT, see LICENSE-MLX).
 #include "qwen4.h"
+#include "glimmer_layout.h"
 
 constant constexpr uint D = 6656;
 constant constexpr uint Q = 4096;
@@ -33,14 +34,6 @@ static inline float gl_inv(thread const bfloat *a, float eps,
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = precise::rsqrt(simd_sum(sums[lane]) / float(D) + eps);
     return inv;
-}
-
-// Wide verification consumes 32 rows at a time. Transpose 8-value
-// runs inside each 32x128 tile so all lanes read adjacent bytes. This
-// permutation is applied at the existing store, never in-place.
-static inline uint glimmer_wide_offset(uint row, uint col) {
-    return (col >> 7) * 4096 + (col >> 3 & 3) * 1024 + (row >> 3) * 256 +
-           (row & 7) * 32 + (col >> 5 & 3) * 8 + (col & 7);
 }
 
 // Mode 3 is mode 1 with a wide output layout.

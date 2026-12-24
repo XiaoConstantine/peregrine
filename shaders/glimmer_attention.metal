@@ -2,6 +2,8 @@
 // Every verifier row visits keys in exactly the order a one-token decode
 // would, even across a local-cache wrap. Different queries don't share
 // softmax reductions. The last old window stays intact until acceptance.
+#include "qwen4.h"
+#include "glimmer_layout.h"
 #include <metal_stdlib>
 #include <metal_simdgroup>
 using namespace metal;
@@ -283,11 +285,10 @@ kernel void glimmer_tail_score(
 }
 
 // MLX split SDPA reduces the per-block numerators in order and the
-// denominators across the SIMD group. The output is token-major.
-kernel void glimmer_split_reduce(
+// denominators across the SIMD group. Round once before any gating.
+static inline bfloat4 glimmer_merge_splits(
     device const float4 *partial, device const float *sums, device const float *peaks,
-    device bfloat4 *out, constant uint &blocks, uint3 g [[threadgroup_position_in_grid]],
-    uint3 grid [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint blocks, uint3 g, uint3 grid, uint lane) {
     uint base = ((g.z * grid.y + g.y) * grid.x + g.x) * blocks;
     float peak = -FLT_MAX;
     for (uint i = lane; i < blocks; i += 32) peak = max(peak, peaks[base + i]);
@@ -301,5 +302,32 @@ kernel void glimmer_split_reduce(
     #pragma clang loop unroll_count(4)
     for (uint i = 0; i < blocks; ++i)
         acc += fast::exp(peaks[base + i] - peak) * partial[(base + i) * 32 + lane];
-    out[((g.z * grid.x + g.x) * 32 + g.y) * 32 + lane] = bfloat4(acc * (sum == 0 ? 0 : 1 / sum));
+    return bfloat4(acc * (sum == 0 ? 0 : 1 / sum));
 }
+
+kernel void glimmer_split_reduce(
+    device const float4 *partial, device const float *sums, device const float *peaks,
+    device bfloat4 *out, constant uint &blocks, uint3 g [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    out[((g.z * grid.x + g.x) * 32 + g.y) * 32 + lane] =
+        glimmer_merge_splits(partial, sums, peaks, blocks, g, grid, lane);
+}
+
+// Single verification stream. The split barrier has released Q, so a
+// wide verifier can reuse it for the interleaved projection input.
+template <bool Wide>
+kernel void glimmer_gated_merge(
+    device const float4 *partial, device const float *sums, device const float *peaks,
+    device bfloat4 *out, constant uint &blocks, device const bfloat4 *qg,
+    uint3 g [[threadgroup_position_in_grid]], uint3 grid [[threadgroups_per_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = g.z * grid.x + g.x;
+    const uint col = g.y * 32 + lane;
+    const bfloat4 value = glimmer_merge_splits(partial, sums, peaks, blocks, g, grid, lane);
+    bfloat4 gate = qg[row * 2048 + 1024 + col];
+    for (uint j = 0; j < 4; ++j) gate[j] = qwen4_sigmoid(gate[j]);
+    out[Wide ? glimmer_wide_offset(row, col * 4) / 4 : row * 1024 + col] = value * gate;
+}
+
+template [[host_name("glimmer_gated_merge")]] kernel decltype(glimmer_gated_merge<false>) glimmer_gated_merge<false>;
+template [[host_name("glimmer_gated_merge32")]] kernel decltype(glimmer_gated_merge<true>) glimmer_gated_merge<true>;

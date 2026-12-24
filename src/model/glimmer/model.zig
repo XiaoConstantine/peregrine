@@ -481,6 +481,7 @@ pub const Model = struct {
             if (finish) return;
             ws.barrier();
             var attention: gpu.AttentionBatch = .{};
+            var gated = false;
             for (streams) |*seg| {
                 const pos = seg.piece.pos;
                 const previous = if (local) @min(pos.length, c.window - 1) else pos.length;
@@ -489,19 +490,23 @@ pub const Model = struct {
                     const plan = if (local) &seg.local else &seg.full;
                     if (streams.len > 1 and self.bits == .q8) {
                         try attention.issue(plan, k, ws, q, read, attn, partials, stats);
+                    } else if (path == .verify and streams.len == 1 and try plan.tryGated(k, ws, q, read, qg, attn, wide)) {
+                        gated = true;
                     } else try plan.encode(k, ws, q, read, attn, partials, stats);
                 } else {
                     try k.multiAttention(ws, q, read, attn, rows, previous, if (local) .sliding else .full);
                 }
             }
-            try attention.finish(k, ws, attn);
-            ws.barrier();
-            // The attention barrier above makes q available as a
-            // disjoint destination for the permuted gated activations.
-            if (wide) {
-                try ws.cmd.dispatch1D(k.wide.?.gate, &.{ attn, qg, q }, rows * c.q);
-            } else {
-                try ws.cmd.dispatch1D(k.get(.gate), &.{ attn, qg }, rows * c.q);
+            if (!gated) {
+                try attention.finish(k, ws, attn);
+                ws.barrier();
+                // The attention barrier above makes q available as a
+                // disjoint destination for the permuted gated activations.
+                if (wide) {
+                    try ws.cmd.dispatch1D(k.wide.?.gate, &.{ attn, qg, q }, rows * c.q);
+                } else {
+                    try ws.cmd.dispatch1D(k.get(.gate), &.{ attn, qg }, rows * c.q);
+                }
             }
             ws.barrier();
             try k.linearShaped(ws, l.out, if (wide) q else attn, 0, rows, branch, path, logical);

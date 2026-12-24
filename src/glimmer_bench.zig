@@ -45,6 +45,7 @@ const Suite = struct {
     sparse_kv: bool = false,
     cache_retries: bool = false,
     global_tree: bool = false,
+    fused_gate: bool = false,
     tile_q8: bool = false,
     cases: []const Case,
     // Indices of isolated cases to replay concurrently, with the same seeds.
@@ -174,6 +175,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .bits = @intFromEnum(model.bits),
         .tile_q8 = model.weights.tile_q8,
         .global_tree = model.kernels.global_tree != null,
+        .fused_gate = model.kernels.fused_gate != null,
         .prompt = case.prompt_ids.len,
         .steps = ids.len,
         .reused = pre.reused,
@@ -577,6 +579,7 @@ pub fn main(init: std.process.Init) !void {
     };
     const model = try gl.Model.open(std.heap.smp_allocator, init.io, &repo, bits, settings);
     defer model.close();
+    if (suite.fused_gate) try model.kernels.enableFusedGate(&model.device, model.lib);
     const streams = try a.alloc(gen.Stream, width);
     var initialized: usize = 0;
     defer for (streams[0..initialized]) |*s| s.deinit();

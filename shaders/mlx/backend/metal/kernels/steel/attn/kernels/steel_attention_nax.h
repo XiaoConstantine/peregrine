@@ -1124,7 +1124,7 @@ template <
     int BD,
     int WN,
     typename AccumType = float, bool Tree = false, bool GlobalTree = false,
-    int ValuePlanes = 1>
+    int ValuePlanes = 1, bool OneTile = false>
 [[kernel, max_total_threads_per_threadgroup((Tree ? 2 : WN) * 32)]] void attention_split_nax(
     const device T* Q [[buffer(0)]],
     const device T* K [[buffer(1)]],
@@ -1236,8 +1236,10 @@ template <
     }
   }
 
-  const int kb_start = split * split_blocks;
-  const int kb_end = min(kb_start + split_blocks, params->NK);
+  // Up to 640 sliding or 1,280 global keys, a verifier split has
+  // just one 32-key tile. The dispatch still has every original split.
+  const int kb_start = OneTile ? split : split * split_blocks;
+  const int kb_end = OneTile ? split + 1 : min(kb_start + split_blocks, params->NK);
 
   K += kv_row * (GlobalTree ? 0 : params->K_strides[0]) +
       kv_head * (GlobalTree ? 128 : params->K_strides[1]) +
@@ -1407,18 +1409,22 @@ template <
 
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kRowsPT; ++i) {
-        factor[i] = fast::exp2(max_score[i] - new_max[i]);
+        if constexpr (!OneTile) factor[i] = fast::exp2(max_score[i] - new_max[i]);
         max_score[i] = new_max[i];
       }
 
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kRowsPT; ++i) {
-        sum_score[i] = sum_score[i] * factor[i];
+      // Rescaling the previous numerator and denominator only matters
+      // across tiles. Both start at zero in the one-tile specialization.
+      if constexpr (!OneTile) {
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < kRowsPT; ++i) {
+          sum_score[i] = sum_score[i] * factor[i];
+        }
       }
 
       Stile.template row_reduce<SumOp>(sum_score);
 
-      Otile.template row_bin_op<MulOp>(factor);
+      if constexpr (!OneTile) Otile.template row_bin_op<MulOp>(factor);
 
       simdgroup_barrier(mem_flags::mem_none);
 

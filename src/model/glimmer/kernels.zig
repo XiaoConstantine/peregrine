@@ -103,6 +103,7 @@ pub const Kernels = struct {
     draft_heads: ?struct { partial: P, reduce: P } = null,
     tree_attention: ?P = null,
     global_tree: ?P = null,
+    fused_gate: ?struct { narrow: P, wide: P, one_tile: P } = null,
     split_groups: usize = 0,
     mlp8: ?P = null,
     half_mma: ?P = null,
@@ -199,6 +200,15 @@ pub const Kernels = struct {
     pub fn enableGlobalTree(self: *Kernels, device: *m.Device, lib: m.Library) !void {
         if (self.tree_attention == null or self.decode != .nax) return error.RequiresGlimmer8BitNaxDraft;
         self.global_tree = try self.splitKernel(device, lib, "glimmer_global_tree_nax");
+    }
+
+    pub fn enableFusedGate(self: *Kernels, device: *m.Device, lib: m.Library) !void {
+        if (self.tree_attention == null or self.decode != .nax) return error.RequiresGlimmer8BitNaxDraft;
+        self.fused_gate = .{
+            .narrow = try self.add(device, lib, "glimmer_gated_merge"),
+            .wide = try self.add(device, lib, "glimmer_gated_merge32"),
+            .one_tile = try self.splitKernel(device, lib, "glimmer_one_tile_nax"),
+        };
     }
 
     pub fn enableWide(self: *Kernels, device: *m.Device, lib: m.Library) !void {
@@ -551,6 +561,7 @@ const Tile = struct {
     offset: usize,
     params: B,
     span_arg: B,
+    one_tile: bool,
     blocks_arg: B,
     partials: B,
     sums: B,
@@ -569,6 +580,7 @@ const Tile = struct {
             .offset = start * c.q * 2,
             .params = try ws.valueBuf(AttnParams, params),
             .span_arg = try val(ws, span),
+            .one_tile = span == 1,
             .blocks_arg = try val(ws, blocks),
             .partials = try ws.scratch(count * c.h * 4),
             .sums = try ws.scratch(count * 4),
@@ -600,6 +612,8 @@ const Tile = struct {
                 pipeline = p;
                 planes = 4;
             }
+        } else if (solo and tree and t.one_tile) {
+            if (k.fused_gate) |f| pipeline = f.one_tile;
         } else if (solo and tree and t.rolling and t.batches <= c.proposals) {
             if (k.local_values) |p| {
                 pipeline = p;
@@ -723,6 +737,19 @@ pub const Attention = union(enum) {
             return .{ .tiled = try Tile.decode(ws, start, rows, prev, rotation != null, mask) };
         }
         return .{ .single = try Vector.init(ws, path, start, rows, first_block, prev, rotation) };
+    }
+
+    /// A single verifier owns all the Q rows. Its split fence therefore
+    /// releases Q for reuse as the wide, gated projection input.
+    pub fn tryGated(self: *const Attention, k: *const Kernels, ws: *W, q: B, kv: KV, qg: B, out: B, wide: bool) !bool {
+        const f = k.fused_gate orelse return false;
+        if (self.* != .tiled) return false;
+        const t = &self.tiled;
+        std.debug.assert(t.offset == 0);
+        try t.partial(k, ws, q, kv, true);
+        ws.barrier();
+        try dispatch(ws, if (wide) f.wide else f.narrow, &.{ t.partials, t.sums, t.peaks, if (wide) q else out, t.blocks_arg, qg }, &.{}, .{ t.queries, c.nq, t.batches }, .{ 32, 1, 1 });
+        return true;
     }
 
     pub fn vectorBlocks(self: Attention) usize {
@@ -1124,6 +1151,76 @@ test "linear Glimmer Q8 blocks reproduce isolated NAX attention including slidin
     }
 }
 
+test "Glimmer fused verifier gate matches separate attention and gate on both sides of each split" {
+    var dev = m.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.destroy();
+    if (!Family.of(&dev).nax()) return error.SkipZigTest;
+    var queue = try dev.createQueue();
+    defer queue.destroy();
+    var lib = try dev.loadDefaultLibrary();
+    defer lib.destroy();
+    var k = try Kernels.init(std.testing.allocator, &dev, lib, .q8, true, .nax);
+    defer k.deinit();
+    try k.enableGlobalTree(&dev, lib);
+    var pool: m.ScratchPool = .{};
+    defer pool.deinit();
+    try k.enableWide(&dev, lib);
+    try k.enableFusedGate(&dev, lib);
+    var reference = k;
+    reference.fused_gate = null;
+
+    const n = c.wide_rows * c.q;
+    var q = try dev.createSharedBuffer(n * 2);
+    defer q.destroy();
+    var proj = try dev.createSharedBuffer(n * 4);
+    defer proj.destroy();
+    var keys = try dev.createSharedBuffer(4096 * c.kv * 2);
+    defer keys.destroy();
+    var values = try dev.createSharedBuffer(keys.length);
+    defer values.destroy();
+    var mask = try dev.createSharedBuffer(c.wide_rows * 4);
+    defer mask.destroy();
+    var expected = try dev.createSharedBuffer(q.length);
+    defer expected.destroy();
+    var actual = try dev.createSharedBuffer(q.length);
+    defer actual.destroy();
+    var rng = std.Random.DefaultPrng.init(4816);
+    for ([_]B{ proj, keys, values }) |buf| {
+        rng.random().bytes(buf.slice(u8));
+        for (buf.slice(u16)) |*word| word.* = 0x3e00 | (word.* & 0x81ff);
+    }
+    const kv = KV{ .keys = keys, .values = values };
+    for (mask.slice(u32), 0..) |*d, i| d.* = @intCast(if (i < 9) i else (i - 8) | ((i - 9) << 8));
+
+    for ([_]usize{ 16, 17, 32 }) |rows| {
+        const wide = rows > c.proposals;
+        for ([_]bool{ true, false }) |local| {
+            const boundary = (if (local) @as(usize, Tile.local_blocks) else Tile.global_blocks) * Tile.keys_per_block;
+            for ([_]usize{ boundary - rows, boundary, if (local) c.window - 1 else 3083 }) |prev| {
+                @memcpy(q.slice(u16), proj.slice(u16)[0..n]);
+                @memcpy(expected.slice(u16), q.slice(u16));
+                var ws = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
+                const plan = try Attention.init(&k, &ws, .verify, 0, rows, 0, prev, if (local) 0 else null, mask);
+                try std.testing.expectEqual(prev < boundary, plan.tiled.one_tile);
+                const temp = try ws.scratch(q.length);
+                try plan.tiled.encode(&reference, &ws, q, kv, if (wide) temp else expected);
+                ws.barrier();
+                if (wide) {
+                    try ws.cmd.dispatch1D(k.wide.?.gate, &.{ temp, proj, expected }, rows * c.q);
+                } else try ws.cmd.dispatch1D(k.get(.gate), &.{ expected, proj }, rows * c.q);
+                ws.barrier();
+                try std.testing.expect(try plan.tryGated(&k, &ws, q, kv, proj, actual, wide));
+                try ws.commitAndWait();
+                const count = if (wide) n else rows * c.q;
+                try std.testing.expect(std.mem.eql(u16, expected.slice(u16)[0..count], (if (wide) q else actual).slice(u16)[0..count]));
+            }
+        }
+    }
+}
+
 test "Glimmer narrow values and global trees preserve every FP32 partial and BF16 output" {
     var dev = m.Device.create() catch |err| switch (err) {
         error.DeviceUnavailable => return error.SkipZigTest,
@@ -1169,6 +1266,7 @@ test "Glimmer narrow values and global trees preserve every FP32 partial and BF1
         try k.enableTiles(&dev, lib);
         try std.testing.expect(k.one_values != null and k.local_values != null);
     }
+    try k.enableFusedGate(&dev, lib);
     for ([_]usize{ 127, c.window - 1, 3071, 3072, 3824, 4088, 8191, 61424, 61440, 61455 }) |pos| {
         for ([_]usize{ 1, 6, 9, 16 }) |count| {
             const first = count / 2 + 1;
@@ -1191,6 +1289,7 @@ fn matrixTreeProbe(dev: *m.Device, queue: *m.Queue, pool: *m.ScratchPool, k: *co
     // Borrow the same handles for the ordinary full-width reference.
     var base = k.*;
     base.global_tree = null;
+    base.fused_gate = null;
     base.one_values = null;
     base.local_values = null;
     try t.encode(if (opt) k else &base, &ws, q, kv, output);
