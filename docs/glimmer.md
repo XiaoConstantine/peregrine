@@ -55,6 +55,8 @@ Both Glimmer checkpoints default to **272K (278,528 tokens)** per stream, includ
 At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or 32.11 GiB with `--no-dflash`, including scratch space. Before uploading weights, Peregrine compares the total for all streams with Metal’s recommended working set. If the automatic assistant won’t fit, Peregrine retries without it. If the target still won’t fit, reduce `--max-context` (try `128K`), lower `--glimmer-max-batch` or choose `glimmer-4bit`.
 
 - **For agents, start with `--glimmer-max-batch 2`.** The default of 1 keeps a single prompt checkpoint. Switching conversations can evict it and cost about 36 seconds to reread 60K tokens on the 96 GiB M5 Ultra. Use up to 8 slots as memory allows. Each slot owns its KV state, sampler, draft history and checkpoint. Concurrent requests share target verification.
+- `--glimmer-combined-draft` also shares the 8-bit assistant's matrix projections across active requests on `nax`. It defaults to off. Use `./peregrine serve --model glimmer --glimmer-max-batch 4 --glimmer-combined-draft`. The flag requires at least two slots and is incompatible with `--no-dflash` or `--glimmer-decode mlx`. If automatic DFlash2 or native decode is unavailable, the server continues with independent streams.
+- Check `settings.glimmer_combined_draft` in `/status`. In `/v1/metrics/history`, `combined_draft_rounds` counts rounds where this request shared assistant projections with another stream. It is absent at zero. Attention, convolutions and candidate selection stay per stream. An isolated request follows the existing path.
 - The 13 global layers use 13 KiB of KV per context token per stream. The other 39 layers keep a 2,048-token sliding window. One 272K stream uses 3.45 GiB of global KV, up from 1.625 GiB at 128K.
 - Each slot keeps one prompt checkpoint, limited by `--prefix-cache-tokens`. It can always reuse a matching 2,048-token chunk boundary. On M5 with 8-bit weights it can also reuse matching 64-token tiles of the last partial chunk if the original matrix reductions stay identical. Glimmer leaves at least 129 rows of that chunk for prefill and recomputes the final prompt token and previous replies. Reusing decode state there can change logits. The Qwen4 disk cache does not apply.
 
@@ -200,6 +202,8 @@ zig build install-bench-glimmer -Doptimize=ReleaseFast
   --review-effort none --review-tokens 4096 --seeds 7 --until-end --check > "$results/review.jsonl"
 "$guard" "$results/native.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax.json" "$draft" --batch 8 \
   --assistant-reference "$ref/m5u-8bit-assistant.json" > "$results/native.jsonl"
+"$guard" "$results/packed.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax.json" "$draft" \
+  --batch 8 --compare-batches 64 > "$results/packed.jsonl"
 "$guard" "$results/long.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-long.json" "$draft" > "$results/long.jsonl"
 "$guard" "$results/272k.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-272k.json" "$draft" > "$results/272k.jsonl"
 )

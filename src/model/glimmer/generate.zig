@@ -36,6 +36,7 @@ pub const Stats = struct {
     drafted: usize = 0,
     accepted: usize = 0,
     rounds: usize = 0,
+    combined_rounds: usize = 0,
     alternate_rows: usize = 0,
     alternate_continuations: usize = 0,
     copy_rounds: usize = 0,
@@ -211,10 +212,15 @@ fn widths(wanted: []const usize, result: []usize) void {
     }
 }
 
-/// Encode a group of model steps. Inputs and output rows stay valid until
-/// their own stream consumes or rejects the row. No other request can
-/// advance an RNG, commit KV, or discard a pending proposal on its behalf.
+/// Only the draft projections can be combined. Each stream always has
+/// its own target draws, draft history, KV state and pending proposals.
+pub const BatchPolicy = enum { independent, combined };
+
 pub fn batch(jobs: []const Step) !void {
+    return batchWithPolicy(jobs, .independent);
+}
+
+pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
     if (jobs.len == 0 or jobs.len > c.max_streams) return error.InvalidBlock;
     const model = jobs[0].seq.model;
     var requested: [c.max_streams]usize = undefined;
@@ -233,14 +239,21 @@ pub fn batch(jobs: []const Step) !void {
         requested[i] = job.wanted;
     }
     widths(requested[0..jobs.len], granted[0..jobs.len]);
+    if (policy == .combined and (model.bits != .q8 or model.kernels.decode != .nax or model.draft == null))
+        return error.RequiresGlimmer8BitNaxDraft;
+    const combine = policy == .combined and jobs.len > 1;
     var pieces: [c.max_streams]gl.Model.Piece = undefined;
     var next: [c.max_streams]proposal.Context = undefined;
+    var segments: [c.max_streams]Draft.Segment = undefined;
+    var count: usize = 0;
     var ws = try model.begin();
     var submitted = false;
     errdefer if (!submitted) ws.abort();
     for (jobs, 0..) |job, i| {
         const seq = job.seq;
-        const n = if (granted[i] < 3 and seq.width == 0) 1 else granted[i];
+        // A second row is cheap when the whole batch shares a draft
+        // pass. A two-row independent draft still pays the full cost.
+        const n = if (!combine and granted[i] < 3 and seq.width == 0) 1 else granted[i];
         const pos = try seq.state.prepare(&model.kernels, &ws, n);
         // Branches substitute a suffix in the same split attention
         // tiles as the main path. Small grants stay linear.
@@ -257,11 +270,18 @@ pub fn batch(jobs: []const Step) !void {
                 next[i] = seq.draft.?.context;
                 break :blk proposal_ids;
             }
-            next[i] = try seq.draft.?.encode(model, seq.state, &ws, pos, seq.anchor.?, n, tree);
+            if (combine) {
+                segments[count] = try seq.draft.?.stage(model, seq.state, &ws, pos, seq.anchor.?, n, tree);
+                next[i] = segments[count].context;
+                count += 1;
+            } else {
+                next[i] = try seq.draft.?.encode(model, seq.state, &ws, pos, seq.anchor.?, n, tree);
+            }
             break :blk seq.draft.?.ids;
         } else try ws.u32buf(seq.anchor.?);
         pieces[i] = .{ .s = seq.state, .pos = pos, .ids = ids, .rows = n, .depth = if (tree) seq.draft.?.depth else null };
     }
+    if (count > 0) try Draft.project(model, &ws, segments[0..count]);
     submitted = true;
     try model.verifyBatch(&ws, pieces[0..jobs.len]);
     for (jobs, pieces[0..jobs.len], 0..) |job, p, i| {
@@ -273,6 +293,7 @@ pub fn batch(jobs: []const Step) !void {
             seq.draft.?.context = next[i];
             seq.active = .{ .origin = p.pos, .ids = p.ids.slice(u32)[0..p.rows], .depth = if (p.depth) |b| b.slice(u32)[0..p.rows] else null };
             seq.active.?.from_prompt = job.prompt_at != null;
+            seq.stats.combined_rounds += @intFromBool(count > 1 and job.prompt_at == null);
             seq.stats.copy_rounds += @intFromBool(seq.active.?.from_prompt);
             seq.stats.drafted += p.rows - 1;
             seq.stats.rounds += 1;

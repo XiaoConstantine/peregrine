@@ -126,6 +126,15 @@ class Launcher(unittest.TestCase):
         self.assertFalse(evidence.exists())
         self.assertIn("expected a directory path", self.cli(*args, "--model", "glimmer", "--glimmer-reject-dir", "", fails=True))
         self.assertIn("does not apply", self.cli(*args, "--model", "qwen4", "--glimmer-reject-dir", "dir", fails=True))
+        combined = "--glimmer-combined-draft"
+        pack = ("--model", "glimmer", "--glimmer-max-batch", "4")
+        self.assertNotIn(combined, self.cli(*args, *pack))
+        self.assertIn(combined, self.cli(*args, *pack, combined, "--dflash"))
+        self.assertIn("2 or higher", self.cli(*args, "--model", "glimmer", combined, fails=True))
+        self.assertIn("8-bit", self.cli(*args, "--model", "glimmer-4bit", combined, fails=True))
+        self.assertIn("does not apply", self.cli(*args, "--model", "qwen4", combined, fails=True))
+        for extra in (("--glimmer-decode", "mlx"), ("--no-dflash",)):
+            self.assertIn("needs DFlash2", self.cli(*args, *pack, combined, *extra, fails=True))
         self.assertIn("--glimmer-max-batch 4", self.cli(*args, "--model", "glimmer", "--glimmer-max-batch", "4"))
         self.assertIn("--glimmer-max-batch", self.cli(*args, "--model", "glimmer", "--glimmer-max-batch", "9", fails=True))
         self.assertIn("does not apply", self.cli(*args, "--model", "qwen4", "--glimmer-max-batch", "2", fails=True))

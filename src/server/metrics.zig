@@ -151,6 +151,7 @@ pub const RequestMetricsRecord = struct {
     decode_steps: u32,
     /// Qwen4 phase counters. Continuation prefill is part of decode_ms.
     verify_rounds: u32 = 0,
+    combined_draft_rounds: u32 = 0,
     draft_probes: u32 = 0,
     draft_paused_tokens: u32 = 0,
     draft_retired_tokens: u32 = 0,
@@ -698,6 +699,8 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
     try out.print(gpa, "\"prompt_tokens\":{d},\"max_new_tokens\":{d},\"generated_tokens\":{d},", .{ r.prompt_tokens, r.max_new_tokens, r.generated_tokens });
     if (r.reply) |reply| {
         try out.print(gpa, "\"draft_paused_tokens\":{d},\"draft_retired_tokens\":{d},", .{ r.draft_paused_tokens, r.draft_retired_tokens });
+        if (r.combined_draft_rounds > 0)
+            try out.print(gpa, "\"combined_draft_rounds\":{d},", .{r.combined_draft_rounds});
         try out.print(gpa, "\"verify_rounds\":{d},\"draft_probes\":{d},\"continuation_prefill_ms\":{d:.3},\"continuation_computed_tokens\":{d},", .{
             r.verify_rounds, r.draft_probes, r.continuation_prefill_ms, r.continuation_computed_tokens,
         });

@@ -462,10 +462,10 @@ def check_glimmer(model, settings, engine):
         assert request("/v1/metrics")["dflash_enabled"] == (settings["draft"] == "DFlash2")
         print("PASS Glimmer cold and cached output, prompt reuse and telemetry")
         if settings["batch_limit"] > 1:
-            check_glimmer_batch(plain, settings["batch_limit"])
+            check_glimmer_batch(plain, settings["batch_limit"], settings.get("glimmer_combined_draft", False))
 
 
-def check_glimmer_batch(base, width):
+def check_glimmer_batch(base, width, combined):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
@@ -495,6 +495,9 @@ def check_glimmer_batch(base, width):
     rows = request("/v1/metrics/history")["records"][-width:]
     assert 1 < max(row["batch_size"] for row in rows) <= width
     assert request("/v1/metrics")["batch"]["limit"] == width
+    packed = [r.get("combined_draft_rounds", 0) for r in rows]
+    assert all(n <= r["verify_rounds"] for n, r in zip(packed, rows))
+    assert bool(sum(packed)) == combined, (combined, packed)
     print(f"PASS Glimmer {width} concurrent greedy and seeded clients reproduce serial responses")
 
 

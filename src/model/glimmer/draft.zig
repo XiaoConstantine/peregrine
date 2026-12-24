@@ -106,8 +106,8 @@ pub const Draft = struct {
         return .{ .keys = self.kv, .values = self.kv, .k = 2 * i * stride, .v = (2 * i + 1) * stride };
     }
 
-    fn writeKV(self: *const Draft, ws: *W, kv: gpu.KV, proj: B, norm: B, position: usize, rows: usize) !void {
-        try gpu.dispatch(ws, self.p.kv, &.{ proj, norm, kv.keys, kv.values, try gpu.val(ws, position) }, &.{ 0, 0, kv.k, kv.v }, .{ rows * 8, 1, 1 }, .{ 32, 1, 1 });
+    fn writeKV(self: *const Draft, ws: *W, kv: gpu.KV, proj: B, norm: B, position: usize, start: usize, rows: usize) !void {
+        try gpu.dispatch(ws, self.p.kv, &.{ proj, norm, kv.keys, kv.values, try gpu.val(ws, position) }, &.{ start * 2 * row_bytes, 0, kv.k, kv.v }, .{ rows * 8, 1, 1 }, .{ 32, 1, 1 });
     }
 
     fn extend(self: *const Draft, t: *const model.Model, ws: *W, features: B, plan: Plan) !void {
@@ -128,7 +128,7 @@ pub const Draft = struct {
             for (&d.layers, 0..) |*l, i| {
                 try k.linear(ws, l.kv, context, rows, kv, .draft);
                 ws.barrier();
-                try self.writeKV(ws, self.layer(i).skip(plan.write, c.draft_kv), kv, l.knorm, plan.start, rows);
+                try self.writeKV(ws, self.layer(i).skip(plan.write, c.draft_kv), kv, l.knorm, plan.start, 0, rows);
                 ws.barrier();
                 ws.resetReusableScratchTo(level);
             }
@@ -136,7 +136,49 @@ pub const Draft = struct {
         ws.barrier();
     }
 
-    fn project(self: *Draft, t: *model.Model, ws: *W, context: Context, rows: usize, tree: bool) !void {
+    pub const Segment = struct {
+        draft: *const Draft,
+        context: Context,
+        rows: usize,
+        tree: bool,
+        start: usize = 0,
+        score_start: usize = 0,
+    };
+
+    // Inputs include each anchor. The packed output omits every anchor,
+    // so a projection row has a different index from its candidate row.
+    fn layout(segments: []Segment) usize {
+        var rows: usize = 0;
+        for (segments, 0..) |*s, i| {
+            std.debug.assert(s.rows >= 2 and rows + s.rows <= c.proposals);
+            s.start = rows;
+            s.score_start = rows - i;
+            rows += s.rows;
+        }
+        return rows;
+    }
+
+    // Dynamic convolution reads row i-1. Restart the shader's row index
+    // for every segment so an anchor never reads the previous stream.
+    fn convolve(ws: *W, segments: []const Segment, src: B, base: B, delta: B, dst: B, post: B) !void {
+        for (segments) |seg| {
+            const off = seg.start * c.dim * 2;
+            try ws.cmd.dispatch1DWithBindings(seg.draft.p.conv, &.{
+                .{ .buffer = src, .offset = off },
+                .{ .buffer = base },
+                .{ .buffer = delta, .offset = seg.start * c.conv_dim * 2 },
+                .{ .buffer = dst, .offset = off },
+                .{ .buffer = post },
+            }, seg.rows * c.dim);
+        }
+    }
+
+    // Share the five layers' projections, MLPs and vocabulary read.
+    // All positional or sequence-dependent work sees only its own rows.
+    pub fn project(t: *model.Model, ws: *W, segments: []Segment) !void {
+        std.debug.assert(segments.len > 0);
+        const rows = layout(segments);
+        const pipelines = segments[0].draft.p;
         const d = &t.draft.?;
         const k = &t.kernels;
         const mark = ws.scratchMark();
@@ -153,47 +195,54 @@ pub const Draft = struct {
         const act = try ws.scratch(rows * c.mlp * 2);
         const pre = try ws.u32buf(0);
         const post = try ws.u32buf(1);
-        const previous = @min(keep, context.length);
         // No target embedding norm or target output scale is applied here.
-        try t.embed(ws, self.ids, x, rows);
+        for (segments) |seg| try t.embedAt(ws, seg.draft.ids, x, seg.start, seg.rows);
         ws.barrier();
         const level = ws.scratchMark();
         for (&d.layers, 0..) |*l, i| {
-            const cache = self.layer(i);
-            const write = cache.skip(context.cursor, c.draft_kv);
-            const read = cache.skip(context.cursor - previous, c.draft_kv);
             try k.norm(ws, x, l.pre, norm, 2, rows);
             ws.barrier();
             try k.linear(ws, l.attn_conv.proj, norm, rows, delta, .draft);
             ws.barrier();
-            try ws.cmd.dispatch1D(self.p.conv, &.{ norm, l.attn_conv.base, delta, prepared, pre }, rows * c.dim);
+            try convolve(ws, segments, norm, l.attn_conv.base, delta, prepared, pre);
             ws.barrier();
             try k.linear(ws, l.q, prepared, rows, q, .draft);
             try k.linear(ws, l.kv, prepared, rows, kv, .draft);
             ws.barrier();
-            try ws.cmd.dispatch1DWithThreadgroup(self.p.query, &.{ q, l.qnorm, try gpu.val(ws, context.length) }, rows * 32 * 32, 32);
-            try self.writeKV(ws, write, kv, l.knorm, context.length, rows);
+            for (segments) |seg| {
+                const context = seg.context;
+                const write = seg.draft.layer(i).skip(context.cursor, c.draft_kv);
+                try gpu.dispatch(ws, seg.draft.p.query, &.{ q, l.qnorm, try gpu.val(ws, context.length) }, &.{seg.start * c.q * 2}, .{ seg.rows * c.nq, 1, 1 }, .{ 32, 1, 1 });
+                try seg.draft.writeKV(ws, write, kv, l.knorm, context.length, seg.start, seg.rows);
+            }
             ws.barrier();
-            try k.multiAttention(ws, q, read, attn, rows, previous, .draft);
+            for (segments) |seg| {
+                const previous = @min(keep, seg.context.length);
+                const read = seg.draft.layer(i).skip(seg.context.cursor - previous, c.draft_kv);
+                try k.multiAttentionAt(ws, q, read, attn, seg.start, seg.rows, previous, .draft);
+            }
             ws.barrier();
             try k.linear(ws, l.out, attn, rows, branch, .draft);
             ws.barrier();
-            try ws.cmd.dispatch1D(self.p.conv, &.{ branch, l.attn_conv.base, delta, x, post }, rows * c.dim);
+            try convolve(ws, segments, branch, l.attn_conv.base, delta, x, post);
             ws.barrier();
             try k.norm(ws, x, l.post, norm, 2, rows);
             ws.barrier();
             try k.linear(ws, l.mlp_conv.proj, norm, rows, delta, .draft);
             ws.barrier();
-            try ws.cmd.dispatch1D(self.p.conv, &.{ norm, l.mlp_conv.base, delta, prepared, pre }, rows * c.dim);
+            try convolve(ws, segments, norm, l.mlp_conv.base, delta, prepared, pre);
             ws.barrier();
             try k.mlp(ws, l.mlp, prepared, branch, gu, act, rows, .draft);
             ws.barrier();
-            try ws.cmd.dispatch1D(self.p.conv, &.{ branch, l.mlp_conv.base, delta, x, post }, rows * c.dim);
+            try convolve(ws, segments, branch, l.mlp_conv.base, delta, x, post);
             ws.barrier();
             ws.resetReusableScratchTo(level);
         }
-        const count = rows - 1;
-        try gpu.dispatch(ws, k.get(.norm), &.{ x, d.norm, norm, try ws.u32buf(2) }, &.{c.dim * 2}, .{ count, 1, 1 }, .{ 1024, 1, 1 });
+        const count = rows - segments.len;
+        for (segments) |seg| {
+            const off = [_]usize{ (seg.start + 1) * c.dim * 2, 0, seg.score_start * c.dim * 2 };
+            try gpu.dispatch(ws, k.get(.norm), &.{ x, d.norm, norm, try ws.u32buf(2) }, &off, .{ seg.rows - 1, 1, 1 }, .{ 1024, 1, 1 });
+        }
         ws.barrier();
         const proj = try ws.scratch(count * c.rank * 2);
         var scores = try ws.scratch(count * c.vocab * 2);
@@ -205,19 +254,25 @@ pub const Draft = struct {
         while (size > 16) {
             const tiles = gpu.div(size, 256);
             const dest = try ws.scratch(count * tiles * 16 * 8);
-            try gpu.dispatch(ws, if (size == c.vocab) self.p.first else self.p.other, &.{ scores, dest, try gpu.val(ws, size) }, &.{}, .{ tiles, count, 1 }, .{ 32, 1, 1 });
+            try gpu.dispatch(ws, if (size == c.vocab) pipelines.first else pipelines.other, &.{ scores, dest, try gpu.val(ws, size) }, &.{}, .{ tiles, count, 1 }, .{ 32, 1, 1 });
             ws.barrier();
             scores = dest;
             size = tiles * 16;
         }
-        const n = try gpu.val(ws, count);
-        if (tree) {
-            const options = try ws.scratch(count * 16 * 4 * 8);
-            try ws.cmd.dispatch1DWithThreadgroup(self.p.options, &.{ scores, proj, d.pred, d.succ, self.ids, options }, 512 * 16 * count, 512);
-            ws.barrier();
-            try ws.cmd.dispatch1DWithThreadgroup(self.p.paths, &.{ scores, options, self.ids, n, self.depth }, 32, 32);
-        } else {
-            try ws.cmd.dispatch1DWithThreadgroup(self.p.select, &.{ scores, proj, d.pred, d.succ, self.ids, n }, 512, 512);
+        for (segments) |seg| {
+            const part = seg.rows - 1;
+            const n = try gpu.val(ws, part);
+            const draft = seg.draft;
+            // Each score row now contains 16 (f32, u32) candidates.
+            const off = [_]usize{ seg.score_start * 16 * 8, seg.score_start * c.rank * 2 };
+            if (seg.tree) {
+                const options = try ws.scratch(part * 16 * 4 * 8);
+                try gpu.dispatch(ws, draft.p.options, &.{ scores, proj, d.pred, d.succ, draft.ids, options }, &off, .{ 16 * part, 1, 1 }, .{ 512, 1, 1 });
+                ws.barrier();
+                try gpu.dispatch(ws, draft.p.paths, &.{ scores, options, draft.ids, n, draft.depth }, off[0..1], .{ 1, 1, 1 }, .{ 32, 1, 1 });
+            } else {
+                try gpu.dispatch(ws, draft.p.select, &.{ scores, proj, d.pred, d.succ, draft.ids, n }, &off, .{ 1, 1, 1 }, .{ 512, 1, 1 });
+            }
         }
         ws.barrier();
     }
@@ -225,15 +280,20 @@ pub const Draft = struct {
     // Append only accepted context, then generate proposal IDs on
     // the same queue as the shared target.
     // The caller commits the returned context after the GPU completes.
-    pub fn encode(self: *Draft, t: *model.Model, s: *State, ws: *W, pos: Position, anchor: u32, rows: usize, tree: bool) !Context {
+    pub fn stage(self: *Draft, t: *model.Model, s: *State, ws: *W, pos: Position, anchor: u32, rows: usize, tree: bool) !Segment {
         std.debug.assert(rows >= 2 and rows <= c.proposals);
         const ids = self.ids.slice(u32)[0..rows];
         ids[0] = anchor;
         @memset(ids[1..], @import("format.zig").mask);
         const plan = self.context.plan(s.epoch, pos);
         try self.extend(t, ws, s.features.?, plan);
-        try self.project(t, ws, plan.next, rows, tree);
-        return plan.next;
+        return .{ .draft = self, .context = plan.next, .rows = rows, .tree = tree };
+    }
+
+    pub fn encode(self: *Draft, t: *model.Model, s: *State, ws: *W, pos: Position, anchor: u32, rows: usize, tree: bool) !Context {
+        var segments = [_]Segment{try self.stage(t, s, ws, pos, anchor, rows, tree)};
+        try project(t, ws, &segments);
+        return segments[0].context;
     }
 };
 
@@ -256,4 +316,36 @@ test "Glimmer draft cache projects only accepted target positions and discards s
     }
     try std.testing.expectEqual(keep, d.plan(2, p).count);
     try std.testing.expectEqual(keep, d.plan(1, .{ .length = p.length + 4096, .cursor = 2112 }).count);
+}
+
+test "Glimmer packed drafts have separate anchors and contiguous mask scores" {
+    const shapes = [_][]const usize{
+        &.{16},
+        &.{ 8, 8 },
+        &.{ 3, 12 },
+        &.{ 2, 7, 5, 2 },
+        &.{ 2, 2, 2, 2, 2, 2, 2, 2 },
+    };
+    for (shapes) |shape| {
+        var segments: [c.max_streams]Draft.Segment = undefined;
+        const items = segments[0..shape.len];
+        for (shape, items) |n, *seg| {
+            seg.* = .{ .draft = undefined, .context = .{}, .rows = n, .tree = n >= 6 };
+        }
+        const rows = Draft.layout(items);
+        var inputs: usize = 0;
+        var masks: usize = 0;
+        for (items) |seg| {
+            try std.testing.expectEqual(inputs, seg.start);
+            try std.testing.expectEqual(masks, seg.score_start);
+            for (1..seg.rows) |j| {
+                try std.testing.expect(seg.start + j < rows);
+                try std.testing.expectEqual(masks, seg.score_start + j - 1);
+                masks += 1;
+            }
+            inputs += seg.rows;
+        }
+        try std.testing.expectEqual(rows, inputs);
+        try std.testing.expectEqual(rows - items.len, masks);
+    }
 }

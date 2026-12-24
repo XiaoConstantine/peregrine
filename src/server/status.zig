@@ -21,6 +21,7 @@ pub const Settings = struct {
     max_active_connections: usize,
     lookup: []const u8,
     glimmer_decode: ?[]const u8 = null,
+    glimmer_combined_draft: ?bool = null,
     max_thinking_tokens: ?u32 = null,
     sample_thinking: bool = false,
     drop_reasoning_history: bool = false,
@@ -101,6 +102,7 @@ pub fn start(server: *net.Server, s: Settings) !Status {
         std.debug.print("  Draft     {s}   Up to {d} stream{s}   Disable with --no-dflash\n", .{ s.draft, s.dflash_streams, if (s.dflash_streams == 1) "" else "s" });
     } else std.debug.print("  Draft     {s}\n", .{s.draft});
     if (s.max_thinking_tokens) |n| std.debug.print("  Thinking  Up to {d} tokens, subject to the output limit\n", .{n});
+    if (s.glimmer_combined_draft orelse false) std.debug.print("  Draft     Combined across active streams\n", .{});
     if (s.glimmer_decode != null) {
         std.debug.print("  Sampling  Model preset (temperature 1, top-k 64, top-p 0.95)\n", .{});
     } else if (s.sample_thinking) {

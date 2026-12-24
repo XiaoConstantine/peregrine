@@ -231,7 +231,7 @@ pub const Model = struct {
         return self.embedAt(ws, ids, x, 0, rows);
     }
 
-    fn embedAt(self: *const Model, ws: *W, ids: B, x: B, start: usize, rows: usize) !void {
+    pub fn embedAt(self: *const Model, ws: *W, ids: B, x: B, start: usize, rows: usize) !void {
         const e = self.target.embed;
         try ws.cmd.dispatch1DWithBindings(self.kernels.get(.embed), &.{
             .{ .buffer = e.weight }, .{ .buffer = e.scales },                       .{ .buffer = e.biases },

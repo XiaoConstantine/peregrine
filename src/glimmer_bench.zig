@@ -18,6 +18,9 @@ const Case = struct {
     reset: bool = true,
     until_end: bool = false,
     draft_width: usize = 0,
+    // Run a one-row oracle in isolation and a speculative batch on
+    // exactly the same inputs, including each stream's own RNG seed.
+    batch_width: ?usize = null,
     assistant_blocks: []const []const u32 = &.{},
     sampling: gl.sampling.Options = .{},
     greedy: ?[]const u32 = null,
@@ -35,6 +38,8 @@ const Suite = struct {
     cases: []const Case,
     // Indices of isolated cases to replay concurrently, with the same seeds.
     batches: []const []const usize = &.{},
+    batch_policy: gen.BatchPolicy = .independent,
+    batch_order: []const gen.BatchPolicy = &.{},
 };
 
 fn perSecond(tokens: usize, ns: u64) f64 {
@@ -215,7 +220,8 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
         initialized += 1;
         if (case.sampling.enabled()) run.sampler = try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids);
         run.seq = stream.generation(model, case.prompt_ids, if (run.sampler) |*sampler| sampler else null);
-        run.seq.width = case.draft_width;
+        run.seq.width = case.batch_width orelse case.draft_width;
+        if (run.seq.width > cfg.proposals) return error.InvalidTestCase;
         run.next = try run.seq.next(case.steps + 1, null);
         run.h.update(std.mem.sliceAsBytes(stream.state.row(0)));
         total += run.ids.len;
@@ -224,6 +230,10 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
     var overhead: u64 = 0;
     var calls: usize = 0;
     var peak: usize = 0;
+    var full_calls: usize = 0;
+    var full_tokens: usize = 0;
+    var combined_calls: usize = 0;
+    var full_ns: u64 = 0;
     while (true) {
         var jobs: [cfg.max_streams]gen.Step = undefined;
         var n: usize = 0;
@@ -234,7 +244,15 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
             }
         }
         if (n == 0) break;
-        try gen.batch(jobs[0..n]);
+        const round_start = time.monotonicNowNs();
+        const prior = overhead;
+        var committed: usize = 0;
+        var prior_shared: usize = 0;
+        for (jobs[0..n]) |job| prior_shared += job.seq.stats.combined_rounds;
+        try gen.batchWithPolicy(jobs[0..n], suite.batch_policy);
+        var shared: usize = 0;
+        for (jobs[0..n]) |job| shared += job.seq.stats.combined_rounds;
+        combined_calls += @intFromBool(shared > prior_shared);
         calls += 1;
         peak = @max(peak, n);
         for (runs) |*run| {
@@ -245,7 +263,13 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
                 run.h.update(std.mem.sliceAsBytes(run.seq.state.row(run.seq.last_row)));
                 overhead += time.monotonicNowNs() - t;
                 run.at += 1;
+                committed += 1;
             }
+        }
+        if (n == runs.len) {
+            full_calls += 1;
+            full_tokens += committed;
+            full_ns += time.monotonicNowNs() - round_start - (overhead - prior);
         }
     }
     const elapsed = time.monotonicNowNs() - start - overhead;
@@ -256,9 +280,23 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
             ok = false;
         }
     }
+    var drafted: usize = 0;
+    var accepted: usize = 0;
+    for (runs) |*run| {
+        drafted += run.seq.stats.drafted;
+        accepted += run.seq.stats.accepted;
+    }
     try std.json.Stringify.value(.{
         .batch = indices,
+        .batch_policy = @tagName(suite.batch_policy),
+        .combined_calls = combined_calls,
         .max_batch = peak,
+        .full_calls = full_calls,
+        .full_tokens = full_tokens,
+        .full_ms = time.msFromNs(full_ns),
+        .full_tps = perSecond(full_tokens, full_ns),
+        .drafted = drafted,
+        .accepted = accepted,
         .steps = total,
         .calls = calls,
         .decode_ms = time.msFromNs(elapsed),
@@ -421,10 +459,16 @@ pub fn main(init: std.process.Init) !void {
     for (suite.cases, refs) |case, *ref| {
         matched += @intFromBool(try checkCase(a, init.io, model, &streams[0].state, if (streams[0].draft) |*d| d else null, case, ref, &stdout.interface));
     }
+    const policies = if (suite.batch_order.len == 0) @as([]const gen.BatchPolicy, &.{suite.batch_policy}) else suite.batch_order;
     for (suite.batches) |indices| {
-        matched += @intFromBool(try checkBatch(a, init.io, model, streams, suite, refs, indices, &stdout.interface));
+        for (policies) |policy| {
+            var trial = suite;
+            trial.batch_policy = policy;
+            if (!try checkBatch(a, init.io, model, streams, trial, refs, indices, &stdout.interface)) return error.ParityMismatch;
+            matched += 1;
+        }
     }
-    const count = suite.cases.len + suite.batches.len;
+    const count = suite.cases.len + suite.batches.len * policies.len;
     if (!suite.cases[0].compact) std.debug.print("Glimmer {d}/{d} cases passed\n", .{ matched, count });
     if (matched != count) return error.ParityMismatch;
 }

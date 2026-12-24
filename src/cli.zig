@@ -45,6 +45,7 @@ pub const serve =
     \\Glimmer
     \\  --glimmer-decode MODE         auto (M5 8-bit uses nax), mlx (single-row reference), nax
     \\  --glimmer-max-batch N         Concurrent streams with independent KV (1 to 8, default 1)
+    \\  --glimmer-combined-draft      Share Q8 DFlash2 projections (off, nax with 2 to 8 streams)
     \\  --glimmer-reject-dir DIR      Save invalid model replies privately (off, 64 files / 64 MiB)
     \\
     \\Glimmer, Qwen4 and yev3

@@ -84,6 +84,23 @@ def cases_for(ref, draft):
     return cases
 
 
+def compare_batches(cases, width, steps):
+    # Each reference is target-only. Exercise asymmetric tree/linear
+    # layouts, different seeds, unequal wrap points and staggered exits.
+    group = []
+    for i, length in enumerate((1873, 1997, 2049, 2023, 2052, 1828, 2013, 2101)[:width]):
+        ids = synthetic(length - 1)
+        ids[1] = 3300 + i
+        sample = {} if i % 3 == 2 else dict(temperature=1.0, top_p=0.95, top_k=64,
+                                               seed=293 + 13 * i, repetition_penalty=1.03)
+        group.append(len(cases))
+        cases.append(dict(name=f"isolation-{i}", prompt_ids=ids, steps=steps + i * 7,
+                          draft_width=1, batch_width=0, sampling=sample))
+    groups = [group[:n] for n in (2, 3, 4, 6, 8) if n <= width]
+    groups.append(list(reversed(group)))
+    return groups
+
+
 def run(args):
     ref = json.loads(args.reference.read_text())
     if not ref["cases"] or "rows" not in ref["cases"][0]:
@@ -104,9 +121,16 @@ def run(args):
             if f"cold-{n}" not in cold or not blocks:
                 raise SystemExit(f"No matching cold target and assistant probes for row {n}.")
             cold[f"cold-{n}"]["assistant_blocks"] = blocks
-    capacity = max(len(c["prompt_ids"]) + c["steps"] for c in cases)
     batches = []
-    if args.batch:
+    policies = None
+    if args.compare_batches:
+        if not args.batch or not args.draft or ref.get("decode") != "nax" or ref["bits"] != 8:
+            raise SystemExit("Use --batch 2, 4 or 8 with the 8-bit NAX target and assistant.")
+        if max(c["rows"] for c in ref["cases"]) > 12288:
+            raise SystemExit("Compare batches with the short reference only.")
+        batches = compare_batches(cases, args.batch, args.compare_batches)
+        policies = ["independent", "combined", "independent"]
+    elif args.batch:
         # Unequal contexts, decoders, seeds and acceptance lengths.
         cold = [i for i, c in enumerate(cases) if c["name"].startswith("cold-") and c["steps"]]
         seed = [i for i, c in enumerate(cases) if c["name"].startswith("seed-") and c["draft_width"] == 0]
@@ -117,7 +141,11 @@ def run(args):
         lookup = [i for i, c in enumerate(cases) if c["name"].startswith("copy-") and c["draft_width"] == 0]
         if lookup:
             batches.append(lookup)
-    suite = dict(bits=ref["bits"], decode=ref.get("decode","mlx"), capacity=capacity, cache_tokens=capacity, cases=cases, batches=batches)
+    capacity = max(len(c["prompt_ids"]) + c["steps"] for c in cases)
+    suite = dict(bits=ref["bits"], decode=ref.get("decode", "mlx"), capacity=capacity,
+                 cache_tokens=capacity, cases=cases, batches=batches)
+    if policies:
+        suite["batch_order"] = policies
     with tempfile.TemporaryDirectory() as tmp:
         fixture = Path(tmp) / "check.json"
         fixture.write_text(json.dumps(suite, separators=(",", ":")))
@@ -130,7 +158,8 @@ def run(args):
                 reports.append(json.loads(line))
             if p.wait() != 0:
                 raise SystemExit("Model or parity failure. Check the cases above.")
-    if len(reports) != len(cases) + len(batches):
+    trials = [(group, policy) for group in batches for policy in (policies or [None])]
+    if len(reports) != len(cases) + len(trials):
         raise SystemExit("Unexpected number of Glimmer reports.")
     baseline = {}
     for c, r in zip(cases, reports):
@@ -168,9 +197,13 @@ def run(args):
                 raise SystemExit(f"No prompt lookup candidates accepted at {name}")
         if name.startswith("rollback-") and c["steps"] >= 3 and not r["rejected"]:
             raise SystemExit(f"No rejected rows at {name}")
-    for group, r in zip(batches, reports[len(cases):]):
+    for (group, policy), r in zip(trials, reports[len(cases):]):
         if r["batch"] != group or r["max_batch"] != len(group) or not r["serial_match"]:
             raise SystemExit(f"Batch verification failed at {group}")
+        if policy and (r["batch_policy"] != policy or not r["full_calls"] or
+                       bool(r["combined_calls"]) != (policy == "combined") or
+                       r["steps"] != sum(cases[i]["steps"] for i in group)):
+            raise SystemExit(f"Incomplete {policy} comparison at {group}")
     return 0
 
 
@@ -183,5 +216,7 @@ if __name__ == "__main__":
                         help="check the first DFlash2 block against assistant.py outputs")
     parser.add_argument("--batch", type=int, choices=(2, 4, 8),
                         help="also compare this many simultaneous streams to isolated runs")
+    parser.add_argument("--compare-batches", type=int, choices=(64, 256, 1000),
+                        help="compare independent and packed drafts to isolated one-row runs")
     parser.add_argument("--bench", type=Path, default=ROOT / "zig-out/bin/glimmer-bench")
     raise SystemExit(run(parser.parse_args()))

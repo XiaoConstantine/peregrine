@@ -167,6 +167,8 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
                     help="auto uses fixed NAX tiles for 8-bit Glimmer on M5. mlx follows single-row MLX.")
     g.add_argument("--glimmer-max-batch", type=number(1, 8), metavar="N",
                    help="concurrent streams with independent KV (1 to 8, default 1)")
+    g.add_argument("--glimmer-combined-draft", action="store_true",
+                   help="Share native 8-bit DFlash2 projections across 2 to 8 streams (default off).")
     g.add_argument("--glimmer-reject-dir", type=reject_dir, metavar="DIR",
                    help="save invalid model replies in a private directory (off, 64 files / 64 MiB)")
     g = serve.add_argument_group("Glimmer, Qwen4 and yev3")
@@ -372,6 +374,8 @@ def status(args):
     print(f"  Metal     {s['metal_bytes_at_start']/2**30:.2f} GiB at startup   {s['lookup']} lookup")
     n = s.get("dflash_streams")
     detail = f"   Up to {n} stream{'s' if n > 1 else ''}   Disable with --no-dflash" if n else ""
+    if s.get("glimmer_combined_draft"):
+        print("  Draft     Combined across active streams")
     if s.get("glimmer_decode") in ("mlx", "nax"):
         print(f"  Decode    {s['glimmer_decode']}")
     print(f"  Draft     {s['draft']}{detail}")
@@ -538,19 +542,26 @@ def serve_flags(name, args):
     agent = q35 if args.agent is None else args.agent
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
-    batching = ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
+    batching = ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_combined_draft", "qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
                 "max_thinking_tokens", "thinking_transition", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
                "prewarm_request_file", "prefix_state_file", "no_prefix_state")
     invalid = batching if q35 else prewarm
     if not q35 and name not in setup.GLIMMER_TARGETS:
-        invalid += ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir")
+        invalid += ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_combined_draft")
     if name in setup.GLIMMER_TARGETS:
         invalid += ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "thinking_transition",
                     "tool_loop_threshold", "loop_log")
     for key in invalid:
         if supplied(getattr(args, key)):
             raise setup.SetupError(f"{flag(key)} does not apply to {name}.")
+    if args.glimmer_combined_draft:
+        if name != "glimmer":
+            raise setup.SetupError("--glimmer-combined-draft requires 8-bit Glimmer.")
+        if (args.glimmer_max_batch or 1) < 2:
+            raise setup.SetupError("--glimmer-combined-draft needs --glimmer-max-batch 2 or higher.")
+        if args.no_dflash or args.glimmer_decode == "mlx":
+            raise setup.SetupError("--glimmer-combined-draft needs DFlash2 and native nax decode.")
     if args.prefix_cache_disk_gib and not args.prefix_cache_dir:
         raise setup.SetupError("--prefix-cache-disk-gib requires --prefix-cache-dir DIR.")
     if args.prefix_cache_dir:
@@ -717,6 +728,9 @@ def launch(args):
             # An explicit --dflash-dir would turn a bad cache into a hard error.
             os.environ["HF_HUB_CACHE"] = str(setup.hub())
         else:
+            if "--glimmer-combined-draft" in flags:
+                setup.note("No assistant available. Disabling combined drafting.")
+                flags.remove("--glimmer-combined-draft")
             flags.append("--no-dflash")
     cmd = (["zig", "build", "bench-glimmer" if glimmer else "bench-qwen4", "-Doptimize=ReleaseFast", "--", str(directory)]
            if bench else [str(setup.APP), "serve", str(directory)]) + flags

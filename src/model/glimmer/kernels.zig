@@ -276,6 +276,13 @@ pub const Kernels = struct {
     }
 
     pub fn multiAttention(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, rows: usize, prev: usize, kind: AttentionKind) !void {
+        return self.multiAttentionAt(ws, q, kv, out, 0, rows, prev, kind);
+    }
+
+    // Only the draft packs independent query blocks in the same buffer.
+    // Its attention is either vector or fused, never split or unfused.
+    pub fn multiAttentionAt(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, start: usize, rows: usize, prev: usize, kind: AttentionKind) !void {
+        std.debug.assert(start == 0 or kind == .draft);
         const keys = rows + prev;
         const split = tailKind(rows, prev, kind);
         // Four query heads share each draft KV head. Up to eight rows
@@ -287,7 +294,7 @@ pub const Kernels = struct {
                 .params = try ws.valueBuf(VectorArgs, .{ .previous = @intCast(keys), .rotation = 0, .sliding = 0, .blocks = @intCast(blocks) }),
                 .blocks = blocks,
                 .first_block = 0,
-                .start = 0,
+                .start = start,
                 .rows = rows,
                 .gqa = false,
             };
@@ -330,7 +337,8 @@ pub const Kernels = struct {
             return tile.encode(self, ws, q, kv, out);
         }
         const p = try self.attentionPipeline(kind, alignment);
-        try dispatch(ws, p, &.{ q, kv.keys, kv.values, out, try ws.valueBuf(AttnParams, params) }, &.{ 0, kv.k, kv.v }, .{ div(rows, bq), c.nq, 1 }, .{ 32, if (self.native) 2 else 4, 1 });
+        const offset = start * c.q * 2;
+        try dispatch(ws, p, &.{ q, kv.keys, kv.values, out, try ws.valueBuf(AttnParams, params) }, &.{ offset, kv.k, kv.v, offset }, .{ div(rows, bq), c.nq, 1 }, .{ 32, if (self.native) 2 else 4, 1 });
     }
 
     // MLX falls back to two matrix products and precise softmax for

@@ -111,6 +111,8 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
         } else if (cli.eq(argv[i], "--glimmer-decode")) {
             const raw = try nextArg(argv, &i, problem);
             out.options.glimmer_decode = std.meta.stringToEnum(@TypeOf(out.options.glimmer_decode.?), raw) orelse return problem.fail("--glimmer-decode expects auto, mlx or nax");
+        } else if (cli.eq(argv[i], "--glimmer-combined-draft")) {
+            out.options.glimmer_combined_draft = true;
         } else if (cli.eq(argv[i], "--glimmer-reject-dir")) {
             out.options.glimmer_reject_dir = try nextArg(argv, &i, problem);
         } else if (cli.eq(argv[i], "--glimmer-max-batch")) {
@@ -350,6 +352,13 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expect((try parseServe(reject[0..3])).options.glimmer_reject_dir == null);
     try std.testing.expectError(error.Usage, parseServe(&reject));
     try std.testing.expectEqualStrings("private evidence", (try parseServe(&(reject ++ .{"private evidence"}))).options.glimmer_reject_dir.?);
+    const combined = [_][]const u8{ "peregrine", "serve", "/tmp/glimmer", "--glimmer-combined-draft" };
+    try std.testing.expect(!(try parseServe(combined[0..3])).options.glimmer_combined_draft);
+    try std.testing.expectError(error.Usage, parseServe(&combined));
+    const pack = combined ++ .{ "--glimmer-max-batch", "4" };
+    try std.testing.expect((try parseServe(&pack)).options.glimmer_combined_draft);
+    try std.testing.expectError(error.Usage, parseServe(&(pack ++ .{"--no-dflash"})));
+    try std.testing.expectError(error.Usage, parseServe(&(pack ++ .{ "--glimmer-decode", "mlx" })));
     const glimmer_batch = [_][]const u8{ "peregrine", "serve", "/tmp/glimmer", "--glimmer-max-batch" };
     try std.testing.expectEqual(@as(usize, 8), (try parseServe(&(glimmer_batch ++ .{"8"}))).options.glimmer_max_batch);
     const batch = [_][]const u8{ "peregrine", "serve", "/tmp/qwen4", "--qwen4-max-batch" };

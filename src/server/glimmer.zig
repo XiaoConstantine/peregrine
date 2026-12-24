@@ -35,6 +35,7 @@ pub const Options = struct {
     decode: config.Decode = .auto,
     reject_dir: ?S = null,
     batch_limit: usize,
+    combined_draft: bool = false,
     webui: bool,
     max_total_tokens: usize,
     default_new_tokens: u32,
@@ -229,6 +230,9 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         break :blk try gl.Model.open(a, io, repo, options.bits, cfg);
     };
     defer model.close();
+    const combined = options.combined_draft and model.draft != null and model.kernels.decode == .nax;
+    if (options.combined_draft and !combined)
+        std.log.warn("Combined drafting needs native 8-bit DFlash2. Using independent streams.", .{});
     const slots = try a.alloc(Batch.Slot, cfg.streams);
     defer a.free(slots);
     var initialized: usize = 0;
@@ -262,7 +266,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         .tok = &tok,
         .prompt_template = &template,
         .model = model,
-        .batch = .{ .io = io, .slots = slots },
+        .batch = .{ .io = io, .slots = slots, .policy = if (combined) .combined else .independent },
         .cache_limit = @intCast(cache_limit),
         .closer = closer,
         .direct = direct,
@@ -284,6 +288,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .sample_thinking = true,
             .lookup = "GPU",
             .glimmer_decode = @tagName(model.kernels.decode),
+            .glimmer_combined_draft = combined,
             .draft = if (model.draft != null) "DFlash2" else "off",
             .dflash_streams = if (model.draft != null) cfg.streams else 0,
             .keep_warm_seconds = if (idle != null) options.keep_warm_seconds else 0,
@@ -469,6 +474,7 @@ const Turn = struct {
         r.decode_steps = @intCast(st.steps + @intFromBool(count > 0));
         if (r.decode_steps != 0) r.tokens_per_step = @as(f64, @floatFromInt(count)) / @as(f64, @floatFromInt(r.decode_steps));
         r.verify_rounds = @intCast(st.rounds);
+        r.combined_draft_rounds = @intCast(st.combined_rounds);
         if (st.drafted != 0) {
             t.metric.setMode(.dflash);
             r.accepted = @intCast(st.accepted);

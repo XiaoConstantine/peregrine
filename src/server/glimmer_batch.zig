@@ -24,6 +24,7 @@ const Ticket = struct {
 
 io: Io,
 slots: []Slot,
+policy: gen.BatchPolicy = .independent,
 mutex: Io.Mutex = .init,
 available: Io.Condition = .init,
 changed: Io.Condition = .init,
@@ -125,10 +126,10 @@ pub fn leave(self: *Self) void {
 
 fn submit(ptr: *anyopaque, step: gen.Step) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(ptr));
-    return self.submitWith(step, gen.batch);
+    return self.submitWith(step, gen.batchWithPolicy);
 }
 
-fn submitWith(self: *Self, step: gen.Step, comptime run: fn ([]const gen.Step) anyerror!void) !void {
+fn submitWith(self: *Self, step: gen.Step, comptime run: fn ([]const gen.Step, gen.BatchPolicy) anyerror!void) !void {
     var item = Ticket{ .step = step };
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
@@ -159,7 +160,7 @@ fn submitWith(self: *Self, step: gen.Step, comptime run: fn ([]const gen.Step) a
         self.count = 0;
         self.ready.reset();
         self.mutex.unlock(self.io);
-        const err: ?anyerror = if (run(work[0..n])) |_| null else |e| e;
+        const err: ?anyerror = if (run(work[0..n], self.policy)) |_| null else |e| e;
         self.mutex.lockUncancelable(self.io);
         for (group[0..n]) |t| {
             t.err = err;
@@ -200,7 +201,8 @@ test "Glimmer join wakes every peer on failure and can immediately submit anothe
         which: usize,
         result: ?anyerror = null,
 
-        fn check(steps: []const gen.Step) !void {
+        fn check(steps: []const gen.Step, policy: gen.BatchPolicy) !void {
+            try std.testing.expectEqual(gen.BatchPolicy.combined, policy);
             if (steps.len != c.max_streams) return error.WrongBatch;
             var seen = [_]bool{false} ** c.max_streams;
             for (steps) |s| {
@@ -214,11 +216,12 @@ test "Glimmer join wakes every peer on failure and can immediately submit anothe
                 self.result = e;
             };
         }
-        fn single(steps: []const gen.Step) !void {
+        fn single(steps: []const gen.Step, policy: gen.BatchPolicy) !void {
+            try std.testing.expectEqual(gen.BatchPolicy.combined, policy);
             try std.testing.expectEqual(1, steps.len);
         }
     };
-    var q = Self{ .io = std.testing.io, .slots = &.{}, .decoders = c.max_streams };
+    var q = Self{ .io = std.testing.io, .slots = &.{}, .decoders = c.max_streams, .policy = .combined };
     var threads: [c.max_streams]std.Thread = undefined;
     var workers: [c.max_streams]Worker = undefined;
     q.beginChunk();
