@@ -36,6 +36,7 @@ pub const Options = struct {
     reject_dir: ?S = null,
     batch_limit: usize,
     combined_draft: bool = false,
+    kv_pool_tokens: ?usize = null,
     webui: bool,
     max_total_tokens: usize,
     default_new_tokens: u32,
@@ -69,6 +70,7 @@ const Context = struct {
     closer: []const u32,
     direct: []const u32,
     publication: Io.Mutex = .init,
+    admission: Io.Mutex = .init,
     cached: u32 = 0,
     entries: u32 = 0,
     stats: metrics.CumulativeCacheStats = .{
@@ -157,6 +159,29 @@ const Context = struct {
         };
     }
 
+    fn claim(self: *Context, prompt: []const u32, cap: usize, metric: *metrics.Request) !*Batch.Slot {
+        if (self.batch.pool == 0) return self.batch.acquire(prompt);
+        // One waiter owns the next admission. It can wait for active streams
+        // to finish without blocking decode, publication or slot release.
+        self.admission.lockUncancelable(self.io);
+        defer self.admission.unlock(self.io);
+        const slot = try self.batch.reserve(prompt, cap);
+        errdefer self.batch.release(slot);
+        self.batch.beginChunk();
+        defer self.batch.leave();
+        const keep = try self.batch.plan(slot);
+        // No scheduler mutex during a mapping fence or metrics publication.
+        // Only this slot and idle slots can be trimmed.
+        for (self.batch.slots, 0..) |*s, i| {
+            const state = &s.stream.state;
+            if (keep[i] >= state.sparse.?.count) continue;
+            const prior = state.checkpoint;
+            try state.trim(keep[i]);
+            if (prior != 0 and state.checkpoint == 0) self.publish(s, null, 0, metric);
+        }
+        return slot;
+    }
+
     fn prefill(self: *Context, slot: *Batch.Slot, socket: Socket, prompt: []const u32) !gl.Prefill {
         var result: gl.Prefill = .{};
         var first = true;
@@ -193,7 +218,7 @@ const Context = struct {
         defer self.publication.unlock(self.io);
         return .{
             .busy = self.status.active.load(.monotonic) != 0,
-            .glimmer = .{ .active_streams = self.batch.activeStreams(), .limit = self.batch.slots.len, .draft = self.model.draft != null },
+            .glimmer = .{ .active_streams = self.batch.activeStreams(), .limit = self.batch.slots.len, .draft = self.model.draft != null, .pool = self.batch.poolUsage() },
             .cache = self.snapshot(),
             .stats = self.stats,
             .config = .{ .max_cache_tokens = self.cache_limit, .prefill_chunk_tokens = config.chunk, .prefill_chunk_group_size = 1 },
@@ -220,11 +245,11 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
     const snapshot = "models--exa-quants--Muse-Glimmer-1.5-30B-assistant-MLX-8bit/snapshots/" ++ pin;
     const cached = if (options.no_dflash or options.dflash_dir != null) null else @import("hf_snapshot.zig").path(a, io, snapshot) catch null;
     defer if (cached) |p| a.free(p);
-    var cfg = gl.Config{ .decode = options.decode, .capacity = options.max_total_tokens, .streams = options.batch_limit, .cache_tokens = options.prefix_cache_tokens, .draft_dir = options.dflash_dir orelse cached };
+    var cfg = gl.Config{ .decode = options.decode, .capacity = options.max_total_tokens, .streams = options.batch_limit, .kv_pool_tokens = options.kv_pool_tokens, .cache_tokens = options.prefix_cache_tokens, .draft_dir = options.dflash_dir orelse cached };
     const model = gl.Model.open(a, io, repo, options.bits, cfg) catch |err| blk: {
         // A bad or oversized automatic draft must not prevent target-only use.
         // An explicit directory is a requirement and its error reaches the CLI.
-        if (cached == null or err == error.RequiresM5Glimmer8Bit) return err;
+        if (cached == null or err == error.RequiresM5Glimmer8Bit or err == error.PlacementSparseUnavailable or err == error.InvalidGlimmerPool) return err;
         std.log.warn("Automatic Glimmer DFlash2 unavailable ({s}). Using ordinary decoding.", .{@errorName(err)});
         cfg.draft_dir = null;
         break :blk try gl.Model.open(a, io, repo, options.bits, cfg);
@@ -241,7 +266,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         slot.* = .{ .stream = try gen.Stream.init(model, cfg, if (i == 0) null else &slots[0].stream) };
         initialized += 1;
     }
-    const cache_limit = slots[0].stream.state.limit * cfg.streams;
+    const cache_limit = @min(slots[0].stream.state.limit * cfg.streams, cfg.kv_pool_tokens orelse std.math.maxInt(usize));
     const direct = try tok.encode(a, "<|eom|><|start|>assistant to=user<|message|>");
     defer a.free(direct);
     const closer = try tok.encode(a, "<|eom|><|start|>assistant");
@@ -266,7 +291,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         .tok = &tok,
         .prompt_template = &template,
         .model = model,
-        .batch = .{ .io = io, .slots = slots, .policy = if (combined) .combined else .independent },
+        .batch = .{ .io = io, .slots = slots, .policy = if (combined) .combined else .independent, .pool = (cfg.kv_pool_tokens orelse 0) / config.chunk },
         .cache_limit = @intCast(cache_limit),
         .closer = closer,
         .direct = direct,
@@ -289,6 +314,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .lookup = "GPU",
             .glimmer_decode = @tagName(model.kernels.decode),
             .glimmer_combined_draft = combined,
+            .glimmer_kv_pool_tokens = cfg.kv_pool_tokens,
             .draft = if (model.draft != null) "DFlash2" else "off",
             .dflash_streams = if (model.draft != null) cfg.streams else 0,
             .keep_warm_seconds = if (idle != null) options.keep_warm_seconds else 0,
@@ -334,7 +360,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     defer if (rejected) |entry| ctx.rejects.?.record(entry);
 
     const queued = now();
-    const slot = ctx.batch.acquire(prompt);
+    const slot = try ctx.claim(prompt, cap, metric);
     defer ctx.batch.release(slot);
     const started = now();
     metric.record.setup_ms = ms(queued -| metric.record.started_mono_ns);

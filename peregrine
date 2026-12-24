@@ -167,6 +167,8 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
                     help="auto uses fixed NAX tiles for 8-bit Glimmer on M5. mlx follows single-row MLX.")
     g.add_argument("--glimmer-max-batch", type=number(1, 8), metavar="N",
                    help="concurrent streams with independent KV (1 to 8, default 1)")
+    g.add_argument("--glimmer-kv-pool-tokens", type=number(2048, 8*1024*1024, {"k": 1024, "m": 1048576}), metavar="N",
+                   help="Share a global BF16 KV budget on 8-bit Glimmer (multiples of 2048, off by default).")
     g.add_argument("--glimmer-combined-draft", action="store_true",
                    help="Share native 8-bit DFlash2 projections across 2 to 8 streams (default off).")
     g.add_argument("--glimmer-reject-dir", type=reject_dir, metavar="DIR",
@@ -374,6 +376,8 @@ def status(args):
     print(f"  Metal     {s['metal_bytes_at_start']/2**30:.2f} GiB at startup   {s['lookup']} lookup")
     n = s.get("dflash_streams")
     detail = f"   Up to {n} stream{'s' if n > 1 else ''}   Disable with --no-dflash" if n else ""
+    if s.get("glimmer_kv_pool_tokens"):
+        print(f"  KV pool   {s['glimmer_kv_pool_tokens']} global BF16 positions")
     if s.get("glimmer_combined_draft"):
         print("  Draft     Combined across active streams")
     if s.get("glimmer_decode") in ("mlx", "nax"):
@@ -542,13 +546,13 @@ def serve_flags(name, args):
     agent = q35 if args.agent is None else args.agent
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
-    batching = ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_combined_draft", "qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
+    batching = ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_combined_draft", "glimmer_kv_pool_tokens", "qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
                 "max_thinking_tokens", "thinking_transition", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
                "prewarm_request_file", "prefix_state_file", "no_prefix_state")
     invalid = batching if q35 else prewarm
     if not q35 and name not in setup.GLIMMER_TARGETS:
-        invalid += ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_combined_draft")
+        invalid += ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_combined_draft", "glimmer_kv_pool_tokens")
     if name in setup.GLIMMER_TARGETS:
         invalid += ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "thinking_transition",
                     "tool_loop_threshold", "loop_log")
@@ -589,6 +593,13 @@ def serve_flags(name, args):
     else:
         default_total = 128 * 1024
     total = args.max_total_tokens or default_total
+    if args.glimmer_kv_pool_tokens is not None:
+        if name != "glimmer":
+            raise setup.SetupError("--glimmer-kv-pool-tokens requires 8-bit Glimmer.")
+        budget = args.glimmer_kv_pool_tokens
+        maximum = ((total + 2047) // 2048) * 2048 * (args.glimmer_max_batch or 1)
+        if budget % 2048 or not total <= budget <= maximum:
+            raise setup.SetupError(f"--glimmer-kv-pool-tokens must be a multiple of 2048 between {total} and {maximum}.")
     if q35 and total > 65536:
         raise setup.SetupError("Qwen3.5 supports --max-total-tokens up to 64K.")
     if not args.max_new_tokens:

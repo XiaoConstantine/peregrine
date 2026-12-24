@@ -144,6 +144,10 @@ def run(args):
     capacity = max(len(c["prompt_ids"]) + c["steps"] for c in cases)
     suite = dict(bits=ref["bits"], decode=ref.get("decode", "mlx"), capacity=capacity,
                  cache_tokens=capacity, cases=cases, batches=batches)
+    if args.sparse_kv:
+        if ref["bits"] != 8:
+            raise SystemExit("Only the Q8 target supports sparse KV.")
+        suite["sparse_kv"] = True
     if policies:
         suite["batch_order"] = policies
     with tempfile.TemporaryDirectory() as tmp:
@@ -216,6 +220,8 @@ if __name__ == "__main__":
                         help="check the first DFlash2 block against assistant.py outputs")
     parser.add_argument("--batch", type=int, choices=(2, 4, 8),
                         help="also compare this many simultaneous streams to isolated runs")
+    parser.add_argument("--sparse-kv", action="store_true",
+                        help="map private BF16 global KV in 2048-token increments")
     parser.add_argument("--compare-batches", type=int, choices=(64, 256, 1000),
                         help="compare independent and packed drafts to isolated one-row runs")
     parser.add_argument("--bench", type=Path, default=ROOT / "zig-out/bin/glimmer-bench")

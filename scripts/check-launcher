@@ -128,6 +128,13 @@ class Launcher(unittest.TestCase):
         self.assertIn("does not apply", self.cli(*args, "--model", "qwen4", "--glimmer-reject-dir", "dir", fails=True))
         combined = "--glimmer-combined-draft"
         pack = ("--model", "glimmer", "--glimmer-max-batch", "4")
+        pool = "--glimmer-kv-pool-tokens"
+        self.assertNotIn(pool, self.cli(*args, *pack))
+        self.assertIn(pool + " 278528", self.cli(*args, *pack, pool, "272K"))
+        for bad in ("128K", "273K", "2M"):
+            self.assertIn("multiple of 2048", self.cli(*args, *pack, pool, bad, fails=True))
+        self.assertIn("8-bit", self.cli(*args, "--model", "glimmer-4bit", pool, "272K", fails=True))
+        self.assertIn("does not apply", self.cli(*args, "--model", "qwen4", pool, "272K", fails=True))
         self.assertNotIn(combined, self.cli(*args, *pack))
         self.assertIn(combined, self.cli(*args, *pack, combined, "--dflash"))
         self.assertIn("2 or higher", self.cli(*args, "--model", "glimmer", combined, fails=True))

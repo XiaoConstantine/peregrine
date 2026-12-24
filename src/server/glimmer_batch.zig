@@ -11,6 +11,7 @@ pub const Slot = struct {
     stream: gen.Stream,
     busy: bool = false,
     decoding: bool = false,
+    reserved: usize = 0,
     last: u64 = 0,
     // Only updated under Context.publication, never read in choose().
     published: u32 = 0,
@@ -29,6 +30,9 @@ mutex: Io.Mutex = .init,
 available: Io.Condition = .init,
 changed: Io.Condition = .init,
 active: u32 = 0,
+// Measured in 2,048-token stripes. Zero keeps dense admission unchanged.
+pool: usize = 0,
+reserved: usize = 0,
 decoders: usize = 0,
 stamp: u64 = 0,
 serving: u64 = 0,
@@ -54,16 +58,97 @@ fn choose(slots: []Slot, ids: []const u32) ?*Slot {
 }
 
 pub fn acquire(self: *Self, ids: []const u32) *Slot {
+    std.debug.assert(self.pool == 0);
+    return self.take(ids, 0);
+}
+
+fn take(self: *Self, ids: []const u32, need: usize) *Slot {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
+    std.debug.assert(need <= self.pool);
     while (true) {
-        if (choose(self.slots, ids)) |s| {
-            s.busy = true;
-            self.active += 1;
-            return s;
+        if (self.reserved + need <= self.pool) {
+            if (choose(self.slots, ids)) |s| {
+                s.busy = true;
+                s.reserved = need;
+                self.reserved += need;
+                self.active += 1;
+                return s;
+            }
         }
         self.available.waitUncancelable(self.io, &self.mutex);
     }
+}
+
+const Charge = struct {
+    mapped: usize,
+    checkpoint: usize,
+    reserved: usize,
+    last: u64,
+};
+
+/// The caller just reserved a slot. Only it can have more physical backing
+/// than its reservation. Keep idle checkpoints whole, evict oldest first.
+/// The returned lengths never grow a mapping. Growth happens on first write.
+fn retained(charges: []const Charge, pool: usize) ![c.max_streams]usize {
+    var keep = [_]usize{0} ** c.max_streams;
+    var total: usize = 0;
+    for (charges, 0..) |slot, i| {
+        if (slot.checkpoint > slot.mapped) return error.InvalidKvCheckpoint;
+        if (slot.reserved > 0) {
+            keep[i] = @min(slot.reserved, slot.mapped);
+            total += slot.reserved;
+        } else {
+            keep[i] = slot.checkpoint;
+            total += slot.checkpoint;
+        }
+    }
+    while (total > pool) {
+        var victim: ?usize = null;
+        for (charges, 0..) |slot, i| {
+            if (slot.reserved != 0 or keep[i] == 0) continue;
+            if (victim == null or slot.last < charges[victim.?].last) victim = i;
+        }
+        const i = victim orelse return error.KvReservationExceeded;
+        total -= keep[i];
+        keep[i] = 0;
+    }
+    return keep;
+}
+
+/// Call under Context.admission. Wait without holding a GPU turn, so peers
+/// can finish and return their reservations even when the pool is full.
+pub fn reserve(self: *Self, ids: []const u32, cap: usize) !*Slot {
+    const need = c.stripes(try std.math.add(usize, ids.len, cap));
+    if (need == 0 or need > self.pool) return error.KvReservationExceeded;
+    const slot = self.take(ids, need);
+    slot.stream.state.reserved = need;
+    return slot;
+}
+
+/// Called on the GPU turn with new admissions excluded. Release can race
+/// after this snapshot. That only leaves an idle slot temporarily overpaid.
+pub fn plan(self: *Self, owner: *Slot) ![c.max_streams]usize {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    var charges: [c.max_streams]Charge = undefined;
+    for (self.slots, 0..) |*s, i| {
+        const state = &s.stream.state;
+        const g = state.sparse orelse return error.InvalidSparseLayout;
+        if (g.poisoned) return error.MappingTimeout;
+        if (s != owner and s.busy and g.count > s.reserved) return error.KvReservationExceeded;
+        charges[i] = .{ .mapped = g.count, .checkpoint = c.stripes(state.checkpoint), .reserved = s.reserved, .last = s.last };
+    }
+    return retained(charges[0..self.slots.len], self.pool);
+}
+
+pub fn poolUsage(self: *Self) ?@import("metrics.zig").Live.Pool {
+    if (self.pool == 0) return null;
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    var mapped: usize = 0;
+    for (self.slots) |*s| mapped += s.stream.state.mapped.load(.monotonic);
+    return .{ .capacity = self.pool * c.chunk, .reserved = self.reserved * c.chunk, .mapped = mapped * c.chunk };
 }
 
 pub fn activeStreams(self: *Self) u32 {
@@ -86,6 +171,8 @@ pub fn release(self: *Self, slot: *Slot) void {
     defer self.mutex.unlock(self.io);
     std.debug.assert(slot.busy);
     self.active -= 1;
+    self.reserved -= slot.reserved;
+    slot.reserved = 0;
     self.stamp +%= 1;
     slot.last = self.stamp;
     slot.busy = false;
@@ -280,4 +367,104 @@ test "Glimmer tail checkpoint two-worker affinity uses common IDs and excludes l
     try std.testing.expect(choose(&slots, &changed) == &slots[0]);
     try std.testing.expectEqual(0, slots[0].stream.state.restorePoint(&changed));
     try std.testing.expectEqual(0, slots[1].stream.state.restorePoint(&changed));
+}
+
+test "pooled KV trims work past the checkpoint then evicts only whole idle windows" {
+    var slots = [_]Charge{
+        .{ .mapped = 27, .checkpoint = 26, .reserved = 42, .last = 2 },
+        .{ .mapped = 45, .checkpoint = 44, .reserved = 0, .last = 3 },
+        .{ .mapped = 18, .checkpoint = 16, .reserved = 0, .last = 4 },
+        .{ .mapped = 7, .checkpoint = 5, .reserved = 2, .last = 1 },
+    };
+    var plan_all = try retained(&slots, 104);
+    try std.testing.expectEqualSlices(usize, &.{ 27, 44, 16, 2 }, plan_all[0..4]);
+    plan_all = try retained(&slots, 60);
+    try std.testing.expectEqualSlices(usize, &.{ 27, 0, 16, 2 }, plan_all[0..4]);
+    plan_all = try retained(&slots, 59);
+    try std.testing.expectEqualSlices(usize, &.{ 27, 0, 0, 2 }, plan_all[0..4]);
+    try std.testing.expectError(error.KvReservationExceeded, retained(&slots, 43));
+    slots[2].checkpoint = 19;
+    try std.testing.expectError(error.InvalidKvCheckpoint, retained(&slots, 200));
+}
+
+test "pooled KV reservations count output room and return it on release" {
+    var slots = [_]Slot{.{ .stream = undefined }} ** 2;
+    for (&slots) |*slot| slot.stream.state.checkpoint = 0;
+    var q = Self{ .io = std.testing.io, .slots = &slots, .pool = 3 };
+    const first = try q.reserve(&.{ 1, 2 }, 2047);
+    const second = try q.reserve(&.{1}, 2047);
+    try std.testing.expectEqual(3, q.reserved);
+    try std.testing.expectEqual(2, first.stream.state.reserved);
+    try std.testing.expectEqual(1, second.stream.state.reserved);
+    try std.testing.expectError(error.KvReservationExceeded, q.reserve(&.{1}, 6144));
+    q.release(first);
+    try std.testing.expectEqual(1, q.reserved);
+    q.release(second);
+    try std.testing.expectEqual(0, q.reserved);
+}
+
+test "KV pressure does not block existing decoders from finishing" {
+    const Waiter = struct {
+        scheduler: *Self,
+        entered: Io.Event = .unset,
+        result: ?*Slot = null,
+        fn run(self: *@This()) void {
+            self.entered.set(self.scheduler.io);
+            self.result = self.scheduler.reserve(&.{42}, 6143) catch return;
+        }
+    };
+    var slots = [_]Slot{.{ .stream = undefined }} ** 2;
+    for (&slots) |*slot| slot.stream.state.checkpoint = 0;
+    var q = Self{ .io = std.testing.io, .slots = &slots, .pool = 3 };
+    const first = try q.reserve(&.{1}, 2047);
+    var waiter = Waiter{ .scheduler = &q };
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    {
+        defer thread.join();
+        defer q.release(first);
+        waiter.entered.waitUncancelable(q.io);
+        q.beginChunk();
+        defer q.leave();
+        try std.testing.expectEqual(1, q.activeStreams());
+    }
+    const second = waiter.result orelse return error.MissingReservation;
+    try std.testing.expectEqual(3, q.reserved);
+    q.release(second);
+    try std.testing.expectEqual(0, q.reserved);
+}
+
+test "mixed KV grants preserve active stripes and never exceed the pool" {
+    var prng = std.Random.DefaultPrng.init(0x474c494d);
+    const rand = prng.random();
+    var slots: [c.max_streams]Charge = undefined;
+    for (0..8192) |trial| {
+        const n = 1 + trial % c.max_streams;
+        const capacity = rand.intRangeAtMost(usize, 1, 136 * n);
+        var remaining = capacity;
+        const owner = rand.uintLessThan(usize, n);
+        for (slots[0..n], 0..) |*slot, i| {
+            const active = i == owner or (remaining > 1 and rand.boolean());
+            const need = if (active) rand.intRangeAtMost(usize, 1, @min(136, remaining - @intFromBool(owner > i))) else 0;
+            remaining -= need;
+            const have = rand.intRangeAtMost(usize, 0, if (active and i != owner) need else 136);
+            slot.* = .{ .mapped = have, .checkpoint = rand.intRangeAtMost(usize, 0, have), .reserved = need, .last = i };
+        }
+        const keep = try retained(slots[0..n], capacity);
+        var use: usize = 0;
+        var retained_peer = false;
+        for (slots[0..n], keep[0..n]) |slot, k| {
+            try std.testing.expect(k <= slot.mapped);
+            if (slot.reserved > 0) {
+                try std.testing.expectEqual(@min(slot.mapped, slot.reserved), k);
+                use += slot.reserved;
+            } else if (slot.checkpoint > 0) {
+                // Last-use stamps increase monotonically here. An idle checkpoint
+                // can only be evicted if every older idle checkpoint also went.
+                try std.testing.expect(k == slot.checkpoint or (k == 0 and !retained_peer));
+                if (k != 0) retained_peer = true;
+                use += k;
+            }
+        }
+        try std.testing.expect(use <= capacity);
+    }
 }

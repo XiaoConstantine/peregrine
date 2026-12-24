@@ -58,6 +58,7 @@ pub const Options = struct {
     qwen4_max_batch: ?usize = null,
     glimmer_max_batch: ?usize = null,
     glimmer_combined_draft: bool = false,
+    glimmer_kv_pool_tokens: ?usize = null,
     glimmer_reject_dir: ?[]const u8 = null,
     glimmer_decode: ?@import("model/glimmer/config.zig").Decode = null,
     max_thinking_tokens: ?u32 = null,
@@ -122,6 +123,10 @@ pub const Options = struct {
         // actual checkpoint. An explicit context always takes precedence.
         if (tokenProblem(self.tokenCaps(.glimmer_q8))) |msg| return msg;
         const batch = self.qwen4_max_batch orelse qwen4_server.default_batch;
+        if (self.glimmer_kv_pool_tokens) |pool| {
+            if (!glimmer_config.validPool(pool, self.tokenCaps(.glimmer_q8).max_total, self.glimmer_max_batch orelse 1))
+                return "--glimmer-kv-pool-tokens must be a multiple of 2048 covering one context through all configured slots";
+        }
         if (self.glimmer_combined_draft) {
             if ((self.glimmer_max_batch orelse 1) < 2) return "--glimmer-combined-draft needs --glimmer-max-batch 2 or higher";
             if (self.no_dflash or self.glimmer_decode == .mlx) return "--glimmer-combined-draft needs DFlash2 and native nax decode";
@@ -239,6 +244,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
             return error.IncompatibleMtp;
         };
     }
+    if (options.glimmer_kv_pool_tokens != null and kind != .glimmer_q8) {
+        log.err("--glimmer-kv-pool-tokens requires 8-bit Glimmer", .{});
+        return error.InvalidServerOptions;
+    }
     if (options.glimmer_combined_draft and kind != .glimmer_q8) {
         log.err("--glimmer-combined-draft requires 8-bit Glimmer", .{});
         return error.InvalidServerOptions;
@@ -293,6 +302,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .bits = if (kind == .glimmer_q4) .q4 else .q8,
         .batch_limit = options.glimmer_max_batch orelse 1,
         .combined_draft = options.glimmer_combined_draft,
+        .kv_pool_tokens = options.glimmer_kv_pool_tokens,
         .reject_dir = options.glimmer_reject_dir,
         .decode = options.glimmer_decode orelse .auto,
         .webui = options.webui,

@@ -22,6 +22,7 @@ pub const Config = struct {
     capacity: usize,
     cache_tokens: usize,
     streams: usize = 1,
+    kv_pool_tokens: ?usize = null,
     draft_dir: ?S = null,
 };
 
@@ -47,13 +48,14 @@ pub const Limits = struct {
 };
 
 pub fn memory(target: usize, draft: usize, cfg: Config) Limits {
-    // Only weights and scratch are shared. A round, even with all
-    // streams active, never submits more than 16 verifier rows.
-    const each = states.bytes(cfg.capacity, cfg.cache_tokens >= c.chunk, draft != 0) +
+    // Local windows, hidden taps, sampler outputs and draft KV are always
+    // private. Only physical capacity for global K/V can be pooled.
+    const global = cfg.kv_pool_tokens orelse (cfg.capacity * cfg.streams);
+    const each = states.bytes(0, cfg.cache_tokens >= c.chunk, draft != 0) +
         @as(usize, if (draft != 0) c.draft_bytes else 0);
     return .{
         .weights = target + draft,
-        .states = cfg.streams * each,
+        .states = cfg.streams * each + global * states.per_token,
         .scratch = (800 << 20) + @as(usize, if (draft != 0) 512 << 20 else 0),
     };
 }
@@ -76,6 +78,9 @@ pub const Model = struct {
     pub fn open(a: A, io: std.Io, repo: *const st.Repository, bits: c.Bits, cfg: Config) !*Model {
         if (cfg.capacity == 0 or cfg.capacity > c.context) return error.InvalidContext;
         if (cfg.streams == 0 or cfg.streams > c.max_streams) return error.InvalidBatchSize;
+        if (cfg.kv_pool_tokens) |pool| {
+            if (bits != .q8 or !c.validPool(pool, cfg.capacity, cfg.streams)) return error.InvalidGlimmerPool;
+        }
         const target = try weights.inspect(repo, bits, weights.Target);
         var assistant: ?st.Repository = null;
         defer if (assistant) |*d| d.deinit();
@@ -92,6 +97,10 @@ pub const Model = struct {
         self.limits = memory(target.bytes, draft_bytes, cfg);
         self.device = try m.Device.create();
         errdefer self.device.destroy();
+        if (cfg.kv_pool_tokens != null and !m.SparseGroup.supported(&self.device)) {
+            std.log.err("--glimmer-kv-pool-tokens needs Metal placement sparse buffers on macOS 26.4 or newer. Omit the flag for dense KV.", .{});
+            return error.PlacementSparseUnavailable;
+        }
         const room = self.device.recommendedWorkingSet();
         if (!self.limits.fits(room)) {
             std.log.err("Glimmer needs {d:.2} GiB for weights, KV and scratch with --max-context {d} and --glimmer-max-batch {d}. Metal recommends {d:.2} GiB. Reduce --max-context or --glimmer-max-batch, use --no-dflash or choose the 4-bit model.", .{
@@ -131,7 +140,7 @@ pub const Model = struct {
     }
 
     pub fn state(self: *Model, cfg: Config) !State {
-        return State.init(self.a, &self.device, cfg.capacity, cfg.cache_tokens, self.draft != null);
+        return State.init(self.a, &self.device, cfg.capacity, cfg.cache_tokens, self.draft != null, if (cfg.kv_pool_tokens != null) &self.queue else null);
     }
 
     pub fn begin(self: *Model) !W {
@@ -436,4 +445,25 @@ test "Glimmer checks the 272K reservation before loading weights" {
     try std.testing.expect(!plain.fits(32 << 30));
     try std.testing.expect(memory(target, 0, old).fits(32 << 30));
     try std.testing.expect(memory(15_670_313_984, draft, cfg).fits(24 << 30));
+}
+
+test "Glimmer physical pool counts all private state and enough whole stripes for a full stream" {
+    const expect = std.testing.expect;
+    for ([_]usize{ 1, 2047, 2048, 2049, 65536, 278528, c.context }) |capacity| {
+        const padded = c.stripes(capacity) * c.chunk;
+        for (1..c.max_streams + 1) |streams| {
+            try expect(!c.validPool(padded - 1, capacity, streams));
+            try expect(!c.validPool(padded * streams + c.chunk, capacity, streams));
+            try expect(c.validPool(padded, capacity, streams));
+            for ([_]usize{ 0, 3042728448 }) |draft| {
+                var cfg = Config{ .capacity = capacity, .streams = streams, .cache_tokens = capacity };
+                const dense = memory(29597008896, draft, cfg);
+                cfg.kv_pool_tokens = padded;
+                const pooled = memory(29597008896, draft, cfg);
+                try std.testing.expectEqual(dense.total() - capacity * streams * states.per_token + padded * states.per_token, pooled.total());
+                try expect(!pooled.fits(pooled.total() - 1));
+                try expect(pooled.fits(pooled.total()));
+            }
+        }
+    }
 }

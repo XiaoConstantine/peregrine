@@ -544,7 +544,9 @@ pub const Live = struct {
     stats: ?CumulativeCacheStats = null,
     config: BusyPrefixCacheConfig,
     qwen4: ?Qwen4 = null,
-    glimmer: ?struct { active_streams: u32, limit: usize, draft: bool } = null,
+    glimmer: ?struct { active_streams: u32, limit: usize, draft: bool, pool: ?Pool = null } = null,
+
+    pub const Pool = struct { capacity: usize, reserved: usize, mapped: usize };
 
     const Qwen4 = struct {
         active_streams: u32,
@@ -574,6 +576,7 @@ pub fn renderMetricsSnapshot(
     }
 
     if (live.glimmer) |g| {
+        if (g.pool) |p| try out.print(gpa, "\"kv_pool\":{{\"capacity_tokens\":{d},\"reserved_tokens\":{d},\"mapped_tokens\":{d}}},", .{ p.capacity, p.reserved, p.mapped });
         try out.print(gpa, "\"batch\":{{\"active_streams\":{d},\"limit\":{d}}},\"dflash_enabled\":{},", .{ g.active_streams, g.limit, g.draft });
     }
 

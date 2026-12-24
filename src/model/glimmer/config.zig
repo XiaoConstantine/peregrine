@@ -19,6 +19,16 @@ pub const chunk = 2048;
 pub const taps = [_]u32{ 1, 13, 25, 37, 49 };
 pub const proposals = 16;
 pub const max_streams = 8;
+
+// One stripe spans all 13 global layers' private BF16 K and V planes.
+pub fn stripes(tokens: usize) usize {
+    return tokens / chunk + @as(usize, @intFromBool(tokens % chunk != 0));
+}
+
+pub fn validPool(tokens: usize, capacity: usize, streams: usize) bool {
+    if (capacity == 0 or capacity > context or streams == 0 or streams > max_streams) return false;
+    return tokens >= capacity and tokens % chunk == 0 and tokens / chunk <= stripes(capacity) * streams;
+}
 pub const rank = 256;
 pub const draft_kv = 1024;
 pub const draft_slots = window * 3 + proposals;

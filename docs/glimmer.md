@@ -60,6 +60,21 @@ At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or
 - The 13 global layers use 13 KiB of KV per context token per stream. The other 39 layers keep a 2,048-token sliding window. One 272K stream uses 3.45 GiB of global KV, up from 1.625 GiB at 128K.
 - Each slot keeps one prompt checkpoint, limited by `--prefix-cache-tokens`. It can always reuse a matching 2,048-token chunk boundary. On M5 with 8-bit weights it can also reuse matching 64-token tiles of the last partial chunk if the original matrix reductions stay identical. Glimmer leaves at least 129 rows of that chunk for prefill and recomputes the final prompt token and previous replies. Reusing decode state there can change logits. The Qwen4 disk cache does not apply.
 
+### Sharing the global KV budget
+
+For many short 8-bit sessions on hardware with placement-sparse Metal buffers (macOS 26.4 or later), try this opt-in configuration.
+
+```sh
+./peregrine serve --model glimmer --max-context 272K --glimmer-max-batch 8 \
+  --glimmer-kv-pool-tokens 272K --glimmer-combined-draft
+```
+
+Each stream can reach 272K tokens when it has the pool to itself. The eight slots together reserve about 42.62 GiB with DFlash2, compared with 66.79 GiB with dedicated global KV. These are allocation budgets. Leave additional space for Metal, the host and other apps. Without `--glimmer-kv-pool-tokens`, each slot still has dedicated memory.
+
+Set the pool in multiples of 2,048 tokens from one full context (rounded up) to the sum of the slot capacities. A request reserves its prompt plus its context-clamped output limit, rounded up to 2,048. Excess requests wait. Set realistic output limits to allow more concurrent requests. Each slot maps its own BF16 keys and values as needed, in 26 MiB increments. Under pressure the server discards idle checkpoints in least-recently-used order. Slots never share token data. The local windows and assistant state still have a fixed cost per slot.
+
+Check `settings.glimmer_kv_pool_tokens` in `/status`. In `/v1/metrics`, `kv_pool.reserved_tokens` tracks active commitments and `kv_pool.mapped_tokens` includes idle backing until reclaimed. Both draw from `capacity_tokens` and can overlap.
+
 ## Exactness
 
 `--glimmer-decode auto` uses `nax` on the 8-bit checkpoint when M5 matrix kernels are available. Otherwise it uses `mlx`. For seed replay, keep the target checkpoint, decoder, rendered input and sampling settings fixed. Glimmer's system prefix includes the current date, so the same request sent on another day can produce a different answer.
@@ -204,6 +219,8 @@ zig build install-bench-glimmer -Doptimize=ReleaseFast
   --assistant-reference "$ref/m5u-8bit-assistant.json" > "$results/native.jsonl"
 "$guard" "$results/packed.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax.json" "$draft" \
   --batch 8 --compare-batches 64 > "$results/packed.jsonl"
+"$guard" "$results/pooled.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax.json" "$draft" \
+  --sparse-kv --batch 8 --compare-batches 64 > "$results/pooled.jsonl"
 "$guard" "$results/long.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-long.json" "$draft" > "$results/long.jsonl"
 "$guard" "$results/272k.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-272k.json" "$draft" > "$results/272k.jsonl"
 )

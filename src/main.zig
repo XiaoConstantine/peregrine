@@ -111,6 +111,8 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
         } else if (cli.eq(argv[i], "--glimmer-decode")) {
             const raw = try nextArg(argv, &i, problem);
             out.options.glimmer_decode = std.meta.stringToEnum(@TypeOf(out.options.glimmer_decode.?), raw) orelse return problem.fail("--glimmer-decode expects auto, mlx or nax");
+        } else if (cli.eq(argv[i], "--glimmer-kv-pool-tokens")) {
+            out.options.glimmer_kv_pool_tokens = try nextInt(usize, argv, &i, problem);
         } else if (cli.eq(argv[i], "--glimmer-combined-draft")) {
             out.options.glimmer_combined_draft = true;
         } else if (cli.eq(argv[i], "--glimmer-reject-dir")) {
@@ -352,6 +354,10 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expect((try parseServe(reject[0..3])).options.glimmer_reject_dir == null);
     try std.testing.expectError(error.Usage, parseServe(&reject));
     try std.testing.expectEqualStrings("private evidence", (try parseServe(&(reject ++ .{"private evidence"}))).options.glimmer_reject_dir.?);
+    const pool = [_][]const u8{ "peregrine", "serve", "/tmp/glimmer", "--glimmer-max-batch", "4", "--glimmer-kv-pool-tokens" };
+    try std.testing.expectEqual(@as(usize, 278528), (try parseServe(&(pool ++ .{"272K"}))).options.glimmer_kv_pool_tokens);
+    try std.testing.expect((try parseServe(pool[0..5])).options.glimmer_kv_pool_tokens == null);
+    for ([_][]const u8{ "128K", "273K", "2M" }) |bad| try std.testing.expectError(error.Usage, parseServe(&(pool ++ .{bad})));
     const combined = [_][]const u8{ "peregrine", "serve", "/tmp/glimmer", "--glimmer-combined-draft" };
     try std.testing.expect(!(try parseServe(combined[0..3])).options.glimmer_combined_draft);
     try std.testing.expectError(error.Usage, parseServe(&combined));

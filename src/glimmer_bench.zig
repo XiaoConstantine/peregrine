@@ -35,6 +35,7 @@ const Suite = struct {
     bits: ?u8 = null,
     capacity: usize,
     cache_tokens: usize = 0,
+    sparse_kv: bool = false,
     cases: []const Case,
     // Indices of isolated cases to replay concurrently, with the same seeds.
     batches: []const []const usize = &.{},
@@ -289,6 +290,7 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
     try std.json.Stringify.value(.{
         .batch = indices,
         .batch_policy = @tagName(suite.batch_policy),
+        .sparse_kv = suite.sparse_kv,
         .combined_calls = combined_calls,
         .max_batch = peak,
         .full_calls = full_calls,
@@ -442,7 +444,7 @@ pub fn main(init: std.process.Init) !void {
         if (group.len < 2 or group.len > cfg.max_streams) return error.InvalidTestCase;
         width = @max(width, group.len);
     }
-    const settings = gl.Config{ .decode = suite.decode, .draft_dir = inputs.draft, .capacity = suite.capacity, .cache_tokens = suite.cache_tokens, .streams = width };
+    const settings = gl.Config{ .decode = suite.decode, .draft_dir = inputs.draft, .capacity = suite.capacity, .cache_tokens = suite.cache_tokens, .streams = width, .kv_pool_tokens = if (suite.sparse_kv) cfg.stripes(suite.capacity) * cfg.chunk * width else null };
     const model = try gl.Model.open(std.heap.smp_allocator, init.io, &repo, bits, settings);
     defer model.close();
     const streams = try a.alloc(gen.Stream, width);

@@ -461,11 +461,20 @@ def check_glimmer(model, settings, engine):
         assert record["reuse_tokens"] == cached and record["generated_tokens"] == warm["usage"]["output_tokens"]
         assert request("/v1/metrics")["dflash_enabled"] == (settings["draft"] == "DFlash2")
         print("PASS Glimmer cold and cached output, prompt reuse and telemetry")
+        capacity = settings.get("glimmer_kv_pool_tokens") or 0
         if settings["batch_limit"] > 1:
-            check_glimmer_batch(plain, settings["batch_limit"], settings.get("glimmer_combined_draft", False))
+            check_glimmer_batch(plain, settings["batch_limit"], settings.get("glimmer_combined_draft", False), capacity)
+        pool = request("/v1/metrics").get("kv_pool")
+        if capacity:
+            assert pool and pool["capacity_tokens"] == capacity, pool
+            assert 0 < pool["mapped_tokens"] <= capacity and pool["mapped_tokens"] % 2048 == 0, pool
+            assert pool["reserved_tokens"] == 0, pool
+            print(f"PASS Glimmer KV pool released all reservations ({pool['mapped_tokens']}/{capacity} tokens mapped)")
+        else:
+            assert pool is None
 
 
-def check_glimmer_batch(base, width, combined):
+def check_glimmer_batch(base, width, combined, capacity):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
@@ -493,11 +502,12 @@ def check_glimmer_batch(base, width, combined):
     with ThreadPoolExecutor(max_workers=width) as pool:
         assert list(pool.map(together, jobs)) == serial
     rows = request("/v1/metrics/history")["records"][-width:]
-    assert 1 < max(row["batch_size"] for row in rows) <= width
+    limit = min(width, capacity // 2048) if capacity else width
+    assert min(2, limit) <= max(row["batch_size"] for row in rows) <= limit
     assert request("/v1/metrics")["batch"]["limit"] == width
     packed = [r.get("combined_draft_rounds", 0) for r in rows]
     assert all(n <= r["verify_rounds"] for n, r in zip(packed, rows))
-    assert bool(sum(packed)) == combined, (combined, packed)
+    assert bool(sum(packed)) == (combined and limit > 1), (combined, packed)
     print(f"PASS Glimmer {width} concurrent greedy and seeded clients reproduce serial responses")
 
 

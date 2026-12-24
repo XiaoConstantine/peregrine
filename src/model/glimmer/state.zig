@@ -58,6 +58,12 @@ pub const State = struct {
     pos: Position = .{},
     local: B,
     global: [globals * 2]B,
+    sparse: ?m.SparseGroup = null,
+    // Dashboard snapshots never read a live Metal group.
+    mapped: std.atomic.Value(usize) = .init(0),
+    // The server grants enough stripes for the full prompt and output cap
+    // before prefill. The benchmark reserves one full context per stream.
+    reserved: usize = 0,
     features: ?B,
     logits: B,
     best: B,
@@ -70,7 +76,7 @@ pub const State = struct {
     owns: std.ArrayList(B),
     epoch: usize = 0,
 
-    pub fn init(a: A, dev: *m.Device, capacity: usize, budget: usize, capture: bool) !State {
+    pub fn init(a: A, dev: *m.Device, capacity: usize, budget: usize, capture: bool, mapping_queue: ?*m.Queue) !State {
         if (capacity == 0 or capacity > c.context) return error.InvalidContext;
         const limit = @min(budget, capacity - 1) / c.chunk * c.chunk;
         var owns: std.ArrayList(B) = .empty;
@@ -87,7 +93,14 @@ pub const State = struct {
             }
         }.add;
         var global: [globals * 2]B = undefined;
-        for (&global) |*b| b.* = try allocate(&owns, dev, capacity * row_bytes, false);
+        var sparse: ?m.SparseGroup = if (mapping_queue) |q|
+            try m.SparseGroup.init(dev, q, &global, c.stripes(capacity), c.chunk * row_bytes)
+        else
+            null;
+        errdefer if (sparse) |*g| g.deinit();
+        if (sparse == null) {
+            for (&global) |*b| b.* = try allocate(&owns, dev, capacity * row_bytes, false);
+        }
         const local = try allocate(&owns, dev, planes * slots * row_bytes, false);
         const features = if (capture) try allocate(&owns, dev, slots * feature_bytes, false) else null;
         const frozen = if (limit > 0) try allocate(&owns, dev, snapshot_size, false) else null;
@@ -99,6 +112,8 @@ pub const State = struct {
             .device = dev,
             .capacity = capacity,
             .global = global,
+            .sparse = sparse,
+            .reserved = if (sparse != null) c.stripes(capacity) else 0,
             .local = local,
             .features = features,
             .logits = logits,
@@ -112,6 +127,7 @@ pub const State = struct {
     }
 
     pub fn deinit(self: *State) void {
+        if (self.sparse) |*g| g.deinit();
         for (self.owns.items) |*buf| buf.destroy();
         self.owns.deinit(self.a);
         self.a.free(self.prefix);
@@ -127,8 +143,28 @@ pub const State = struct {
         return .{ .keys = self.local, .values = self.local, .k = i * slot_bytes, .v = (i + 1) * slot_bytes };
     }
 
+    /// Never truncate a checkpoint to an earlier stripe. The frozen local
+    /// window belongs to exactly one position. Called only on an idle slot,
+    /// or when acquiring it, while the compute queue is quiescent.
+    pub fn trim(self: *State, stripes: usize) !void {
+        const g = if (self.sparse) |*group| group else return error.InvalidSparseLayout;
+        if (stripes >= g.count) return;
+        try g.resize(stripes);
+        self.mapped.store(g.count, .monotonic);
+        if (c.stripes(self.checkpoint) > stripes) self.checkpoint = 0;
+        self.pending_path = null;
+    }
+
     pub fn prepare(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, n: usize) !Position {
         if (n == 0 or n > c.chunk or n > self.capacity - self.pos.length) return error.ContextExceeded;
+        if (self.sparse) |*g| {
+            const end = c.stripes(self.pos.length + n);
+            if (end > self.reserved) return error.KvReservationExceeded;
+            if (end > g.count or g.poisoned) {
+                try g.resize(end);
+                self.mapped.store(g.count, .monotonic);
+            }
+        }
         // An accepted alternate path is a contiguous run after the
         // main proposal. Move only its accepted rows. Copy forward in
         // steps no larger than the shift so a run may overlap itself.
