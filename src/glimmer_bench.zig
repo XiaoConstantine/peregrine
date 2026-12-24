@@ -109,8 +109,10 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     var sampling = if (case.sampling.enabled()) try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids) else null;
     defer if (sampling) |*sampler| sampler.deinit(a);
     var seq = gen.Generation{ .model = model, .state = state, .draft = draft, .lookup = .{ .prompt = case.prompt_ids, .mode = case.copy_mode }, .sampler = if (sampling) |*sampler| sampler else null, .width = case.draft_width, .tree_rows = case.tree_rows, .forecast_rows = case.forecast_rows };
-    var shift = if (case.reanchor != .off) try proposal.Reanchor.init(model, draft.?, case.reanchor, case.reanchor_rows, case.reanchor_overlap) else null;
+    const prepare = if (case.reanchor != .off) time.monotonicNowNs() else 0;
+    var shift = if (case.reanchor != .off) try proposal.Reanchor.init(model, draft.?, case.reanchor, case.reanchor_rows, case.reanchor_overlap, case.prompt_ids) else null;
     defer if (shift) |*sh| sh.deinit();
+    const prepare_ns = if (shift != null) time.monotonicNowNs() - prepare else 0;
     if (shift) |*sh| seq.reanchor = sh;
     const first = try seq.next(case.steps + 1, null);
     const ok_draft = case.assistant_blocks.len == 0 or try checkAssistant(model, state, draft orelse return error.MissingAssistant, first, case.assistant_blocks);
@@ -210,6 +212,9 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .tree_rows = case.tree_rows,
         .forecast_rows = case.forecast_rows,
         .reanchor = @tagName(case.reanchor),
+        .reanchor_setup_ns = prepare_ns,
+        .reanchor_cap = case.reanchor_rows,
+        .reanchor_overlap = case.reanchor_overlap,
         .reanchor_attempts = if (shift) |sh| sh.attempts else 0,
         .reanchor_attachments = if (shift) |sh| sh.attachments else 0,
         .reanchor_rows = if (shift) |sh| sh.rows else 0,
@@ -588,7 +593,7 @@ pub fn main(init: std.process.Init) !void {
                 numbers = gen.edits.Numbers.init(tok.vocab);
             }
         }
-        if (case.reanchor != .off and (case.verify != 1 or case.reanchor_rows == 0 or case.reanchor_rows >= cfg.proposals or case.reanchor_overlap == 0 or case.reanchor_overlap >= cfg.proposals)) return error.BadAnchorConfig;
+        if (case.reanchor != .off and (case.verify != 1 or !case.reanchor.valid(case.reanchor_rows, case.reanchor_overlap))) return error.BadAnchorConfig;
         if (case.forecast_rows < cfg.proposals or case.forecast_rows > case.tree_rows or
             (case.forecast_rows > cfg.proposals and (case.reanchor != .off or case.verify != 1))) return error.InvalidForecast;
         if (case.tree_rows < cfg.proposals or case.tree_rows > cfg.wide_rows) return error.InvalidTreeWidth;

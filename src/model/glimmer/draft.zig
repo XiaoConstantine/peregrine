@@ -413,14 +413,17 @@ pub const Draft = struct {
     }
 };
 
-// Optional single-stream benchmark. A rejected input may have predicted
-// useful continuation IDs. These hints can change what we verify. They
+// Optional single-stream benchmarks. A rejected input or a draft that
+// begins to quote the prompt can supply new continuations. These hints
 // cannot consume a draw, change a committed ID, or advance the KV cursor.
 // Compare https://arxiv.org/abs/2610.26531 with the greedy-only control.
 pub const AnchorMode = enum {
     off,
     // Reuse target argmax IDs directly, without a second proposal block.
     jacobi,
+    // Search the current prompt along the primary draft path, even when
+    // no copy was available before the draft.
+    prompt,
     // Condition the same assistant on a discarded prefix of length 1,
     // 2, 4, the furthest stable match (up to 6), or the last usable row.
     next,
@@ -429,11 +432,17 @@ pub const AnchorMode = enum {
     stable,
     last,
 
+    pub fn valid(mode: AnchorMode, cap: u32, min_match: u32) bool {
+        const rows: u32 = if (mode == .prompt) c.wide_rows else c.proposals;
+        const key: u32 = if (mode == .prompt) PromptIndex.key else 1;
+        return mode != .off and cap > 0 and cap < rows and min_match >= key and min_match < c.proposals;
+    }
+
     fn offset(mode: AnchorMode, predictions: []const u32, rejected: []const u32) usize {
         const n = predictions.len;
         if (n == 0) return 0;
         return switch (mode) {
-            .off => 0,
+            .off, .prompt => 0,
             .jacobi => @intFromBool(n > 1),
             .next => 1,
             .second => @min(n, 2),
@@ -445,6 +454,45 @@ pub const AnchorMode = enum {
                 break :blk 1;
             },
         };
+    }
+};
+
+// One per request, never part of a target snapshot. Each slot stores the
+// position after the last copyable occurrence. A collision can only cost
+// a proposal, since glimmer_prompt_link checks all six words before use.
+const PromptIndex = struct {
+    const key = 6;
+    const header = 2 + c.proposals;
+
+    fn words(length: usize) usize {
+        std.debug.assert(length <= c.context);
+        return header + length + std.math.ceilPowerOfTwoAssert(usize, @max(2, length * 2));
+    }
+
+    fn hash(ids: []const u32) u32 {
+        std.debug.assert(ids.len == key);
+        var h: u32 = 0;
+        for (ids) |id| h = (h ^ id) *% 0x01000193;
+        return h ^ (h >> 16);
+    }
+
+    fn build(data: []u32, prompt: []const u32) void {
+        std.debug.assert(data.len == words(prompt.len));
+        const slots = data[header + prompt.len ..];
+        data[0] = @intCast(prompt.len);
+        data[1] = @intCast(slots.len - 1);
+        @memset(data[2..header], 0);
+        @memcpy(data[header..][0..prompt.len], prompt);
+        @memset(slots, 0);
+        var end: usize = key;
+        while (end + 3 <= prompt.len) : (end += 1)
+            slots[hash(prompt[end - key .. end]) & data[1]] = @intCast(end);
+    }
+
+    fn shape(data: []u32, suffix: []const u32, rows: usize, cap: u32, min_match: u32) u32 {
+        std.debug.assert(suffix.len <= c.proposals and rows <= c.wide_rows);
+        @memcpy(data[header - suffix.len .. header], suffix);
+        return @as(u32, @intCast(rows | (suffix.len << 8))) | (cap << 16) | (min_match << 24);
     }
 };
 
@@ -469,18 +517,29 @@ pub const Reanchor = struct {
     collisions: usize = 0,
     extended: usize = 0,
 
-    pub fn init(t: *model.Model, draft: *Draft, mode: AnchorMode, cap: u32, overlap: u32) !Reanchor {
-        if (mode == .off or cap == 0 or cap >= c.proposals or overlap == 0 or overlap >= c.proposals or !t.long_copy) return error.BadAnchorConfig;
-        const extra: usize = if (mode == .jacobi) 0 else c.draft_bytes + 2 * (c.wide_rows - c.proposals) * 4;
+    pub fn init(t: *model.Model, draft: *Draft, mode: AnchorMode, cap: u32, overlap: u32, prompt: []const u32) !Reanchor {
+        if (!mode.valid(cap, overlap) or !t.long_copy or prompt.len > c.context) return error.BadAnchorConfig;
+        const extra = mode != .jacobi and mode != .prompt;
+        const aux: usize = if (extra) c.draft_bytes + 2 * (c.wide_rows - c.proposals) * 4 else 0;
+        const size = if (mode == .prompt) PromptIndex.words(prompt.len) else c.proposals;
         const budget = t.device.recommendedWorkingSet();
-        if (budget != 0 and budget -| t.limits.total() < extra + (c.proposals + 4) * 4) return error.BadAnchorConfig;
-        var predicted = try t.device.createSharedBuffer(c.proposals * 4);
+        if (budget != 0 and budget -| t.limits.total() < aux + (size + 4) * 4) return error.BadAnchorConfig;
+        var predicted = try t.device.createSharedBuffer(size * 4);
         errdefer predicted.destroy();
+        if (mode == .prompt) PromptIndex.build(predicted.slice(u32)[0..size], prompt);
         var result = try t.device.createSharedBuffer(4 * 4);
         errdefer result.destroy();
-        var kernel = try t.device.createPipeline(t.lib, "glimmer_link");
+        var kernel = try t.device.createPipeline(t.lib, if (mode == .prompt) "glimmer_prompt_link" else "glimmer_link");
         errdefer kernel.destroy();
-        return .{ .kernel = kernel, .predicted = predicted, .result = result, .extra = if (mode != .jacobi) try draft.cloneEmpty(t) else null, .overlap = overlap, .cap = cap, .mode = mode };
+        return .{
+            .kernel = kernel,
+            .predicted = predicted,
+            .result = result,
+            .extra = if (extra) try draft.cloneEmpty(t) else null,
+            .overlap = overlap,
+            .cap = cap,
+            .mode = mode,
+        };
     }
 
     pub fn deinit(self: *Reanchor) void {
@@ -501,6 +560,7 @@ pub const Reanchor = struct {
         self.offset = 0;
         self.rejected = 0;
         self.linked = 0;
+        if (self.mode == .prompt) return;
         const depth = block.depth orelse return;
         // Compaction and window rotation can overwrite discarded taps.
         // Only contiguous main-path rows carry a usable causal prefix.
@@ -537,8 +597,8 @@ pub const Reanchor = struct {
         return full;
     }
 
-    pub fn offer(self: *Reanchor, d: *Draft, t: *model.Model, state: *State, ws: *W, pos: Position, anchor: u32, width: usize) !Context {
-        std.debug.assert(width >= c.proposals and width <= c.wide_rows and self.offset > 0);
+    pub fn offer(self: *Reanchor, d: *Draft, t: *model.Model, state: *State, ws: *W, pos: Position, anchor: u32, width: usize, suffix: []const u32) !Context {
+        std.debug.assert(width >= c.proposals and width <= c.wide_rows and (self.mode == .prompt or self.offset > 0));
         var main = d.stage(state, pos, anchor, width, true);
         main.priority = true;
         const valid = main.extension.next;
@@ -572,7 +632,10 @@ pub const Reanchor = struct {
             var tmp = [_]Draft.Segment{main};
             try Draft.project(t, ws, &tmp);
         }
-        const info = @as(u32, @intCast(width | (count << 8))) | (self.cap << 16) | (self.overlap << 24) | (@as(u32, @intCast(self.offset)) << 28);
+        const info = if (self.mode == .prompt)
+            PromptIndex.shape(hint.slice(u32), suffix, width, self.cap, self.overlap)
+        else
+            @as(u32, @intCast(width | (count << 8))) | (self.cap << 16) | (self.overlap << 24) | (@as(u32, @intCast(self.offset)) << 28);
         try gpu.dispatch(ws, self.kernel, &.{ d.ids, d.depth, hint, try ws.u32buf(info), self.result }, &.{}, .{ 1, 1, 1 }, .{ 32, 1, 1 });
         ws.barrier();
         // Commit only the ordinary assistant context for the next step.
@@ -885,6 +948,100 @@ test "packed Glimmer proposals extend only a fully matching sibling path" {
                     try std.testing.expectEqual(42 + i, words[at + j]);
                     try std.testing.expectEqual(aim + 1 + i | (if (kind == 0) 0 else i << 8), nodes[at + j]);
                 }
+            }
+            for (nodes[0..n]) |node| try std.testing.expect(node <= 65535);
+            try std.testing.expectEqual(999, words[n]);
+            try std.testing.expectEqual(999, nodes[n]);
+        }
+    }
+}
+
+test "Glimmer prompt index bounds keys, slots and request-local suffixes" {
+    try std.testing.expect(AnchorMode.prompt.valid(31, 6));
+    try std.testing.expect(!AnchorMode.prompt.valid(32, 6));
+    try std.testing.expect(!AnchorMode.prompt.valid(31, 5));
+    try std.testing.expect(!AnchorMode.jacobi.valid(16, 6));
+    try std.testing.expectEqual(18 + 3 * c.context, PromptIndex.words(c.context));
+    const source = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 11, 12, 13 };
+    var data: [PromptIndex.words(source.len)]u32 = undefined;
+    for (0..source.len + 1) |n| {
+        const table = data[0..PromptIndex.words(n)];
+        PromptIndex.build(table, source[0..n]);
+        try std.testing.expectEqualSlices(u32, source[0..n], table[PromptIndex.header..][0..n]);
+        const slots = table[PromptIndex.header + n ..];
+        for (slots, 0..) |end, slot| {
+            if (end == 0) continue;
+            try std.testing.expect(end >= 6 and end + 3 <= n);
+            try std.testing.expectEqual(slot, PromptIndex.hash(source[end - 6 .. end]) & table[1]);
+        }
+        if (n == source.len) {
+            try std.testing.expectEqual(15, slots[PromptIndex.hash(source[0..6]) & table[1]]);
+            _ = PromptIndex.shape(table, &.{ 10, 11 }, 32, 15, 6);
+            try std.testing.expectEqualSlices(u32, &.{ 10, 11 }, table[PromptIndex.header - 2 .. PromptIndex.header]);
+        }
+    }
+}
+
+test "packed Glimmer proposals attach only exact prompt keys inside the forecast" {
+    var dev = m.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.destroy();
+    if (!@import("../qwen4/gpu.zig").Family.of(&dev).nax()) return error.SkipZigTest;
+    var queue = try dev.createQueue();
+    defer queue.destroy();
+    var lib = try dev.loadDefaultLibrary();
+    defer lib.destroy();
+    var kernel = try dev.createPipeline(lib, "glimmer_prompt_link");
+    defer kernel.destroy();
+    var ids = try dev.createSharedBuffer((c.wide_rows + 1) * 4);
+    defer ids.destroy();
+    var meta = try dev.createSharedBuffer((c.wide_rows + 1) * 4);
+    defer meta.destroy();
+    var hint = try dev.createSharedBuffer(PromptIndex.words(64) * 4);
+    defer hint.destroy();
+    var out = try dev.createSharedBuffer(4 * 4);
+    defer out.destroy();
+    var pool: m.ScratchPool = .{};
+    defer pool.deinit();
+
+    var prompt: [64]u32 = undefined;
+    for (&prompt, 95..) |*id, i| id.* = @intCast(i);
+    const data = hint.slice(u32)[0..PromptIndex.words(prompt.len)];
+    for ([_]u32{ 16, 23, 32 }) |n| {
+        for (0..5) |kind| {
+            PromptIndex.build(data, &prompt);
+            const words = ids.slice(u32);
+            const nodes = meta.slice(u32);
+            @memset(words, 999);
+            @memset(nodes, 999);
+            for (0..n) |j| {
+                const i: u32 = @intCast(j);
+                words[j] = if (i <= 5) 100 + i else 200 + i;
+                nodes[j] = (i << 16) | if (i <= 5) i else 3;
+            }
+            // An exact key can bridge previous output and the new draft.
+            // A collision, too little history or an insufficient match
+            // never consumes a slot. No history is needed after six rows.
+            if (kind == 1 or kind == 3) words[3] = 800;
+            if (kind == 2) @memset(data[PromptIndex.header + prompt.len ..], 40);
+            const suffix = if (kind >= 3) prompt[5..6] else prompt[0..6];
+            const info = PromptIndex.shape(data, suffix, n, 31, 6);
+            var ws = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
+            {
+                errdefer ws.abort();
+                try gpu.dispatch(&ws, kernel, &.{ ids, meta, hint, try ws.u32buf(info), out }, &.{}, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+            }
+            try ws.commitAndWait();
+            const count = out.slice(u32)[0];
+            const skipped = kind == 2 or kind == 3;
+            try std.testing.expectEqual(if (skipped) 0 else n - 6, count);
+            for (0..count) |j| {
+                const i: u32 = @intCast(j);
+                const d = if (kind == 1) 3 + i else 6 + i;
+                try std.testing.expectEqual(100 + d, words[6 + i]);
+                try std.testing.expectEqual(d | (if (kind == 1) i << 8 else 0), nodes[6 + i]);
             }
             for (nodes[0..n]) |node| try std.testing.expect(node <= 65535);
             try std.testing.expectEqual(999, words[n]);

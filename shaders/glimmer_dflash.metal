@@ -202,27 +202,18 @@ kernel void glimmer_paths(
     if (!lane) meta[0] = 0;
 }
 
-// Inputs come from a disposable proposal context. Only the verifier commits a row.
-// meta before this pass has priority in its upper 16 bits and ordinary depth and
-// alternate span in its low 16. Preserve all high-priority ancestors of kept nodes.
-kernel void glimmer_link(device uint *ids, device uint *meta, device const uint *hint,
-                         constant uint &shape, device uint *stats,
-                         uint lane [[thread_index_in_simdgroup]]) {
-    const uint rows = shape & 255;
-    const uint limit = (shape >> 8) & 255;
-    const uint cap = (shape >> 16) & 255;
-    const uint min_overlap = (shape >> 24) & 15u, aim = shape >> 28;
+// All sources of extra proposals use the same ancestry and priority rules.
+// t=32 disables insertion but still strips temporary priority bits before
+// verification. Even a disabled source supplies one valid word.
+static inline void glimmer_attach(device uint *ids, device uint *meta, device const uint *hint,
+                                  uint rows, uint limit, uint cap, uint min_overlap, uint t,
+                                  device uint *stats, uint lane) {
     const bool active = lane < rows;
     const uint id = active ? ids[lane] : 0;
     const uint node = active ? meta[lane] : 0;
     const uint rank = node >> 16;
     const uint depth = node & 65535;
     const uint main = simd_max(active && depth == lane ? lane : 0u);
-    // Punctuation and indentation often repeat within the main path.
-    // Anchor at the occurrence nearest its predicted position.
-    const uint score = lane && lane <= main && id == hint[0]
-        ? ((abs(int(aim) - int(lane)) << 6) | lane) : 0xffffu;
-    const uint t = min(simd_min(score) & 63u, 32u);
     const uint off = min(lane - min(lane, t), limit - 1);
     const uint current = hint[off];
     const uint start = simd_min(lane > t && lane < t + limit && (lane > main || current != id) ? lane : 32u);
@@ -273,4 +264,62 @@ kernel void glimmer_link(device uint *ids, device uint *meta, device const uint 
         stats[2] = t;
         stats[3] = collision ? 1 : 0;
     }
+}
+
+// Inputs come from a disposable proposal context. Only the verifier commits a row.
+// meta before this pass has priority in its upper 16 bits and ordinary depth and
+// alternate span in its low 16. Preserve all high-priority ancestors of kept nodes.
+kernel void glimmer_link(device uint *ids, device uint *meta, device const uint *hint,
+                         constant uint &shape, device uint *stats,
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint rows = shape & 255;
+    const uint limit = (shape >> 8) & 255;
+    const uint cap = (shape >> 16) & 255;
+    const uint min_overlap = (shape >> 24) & 15u, aim = shape >> 28;
+    const bool active = lane < rows;
+    const uint id = active ? ids[lane] : 0;
+    const uint node = active ? meta[lane] : 0;
+    const uint depth = node & 65535;
+    const uint main = simd_max(active && depth == lane ? lane : 0u);
+    // Punctuation and indentation often repeat within the main path.
+    // Anchor at the occurrence nearest its predicted position.
+    const uint score = lane && lane <= main && id == hint[0]
+        ? ((abs(int(aim) - int(lane)) << 6) | lane) : 0xffffu;
+    const uint t = min(simd_min(score) & 63u, 32u);
+    glimmer_attach(ids, meta, hint, rows, limit, cap, min_overlap, t, stats, lane);
+}
+
+// For each main-path depth, try its last six IDs in the request's index.
+// The small prefix before ids[0] is the accepted output ending in ids[0].
+// Only a verified key can contribute, even if two hashes share a slot.
+kernel void glimmer_prompt_link(device uint *ids, device uint *meta,
+                                device const uint *index, constant uint &shape,
+                                device uint *stats, uint lane [[thread_index_in_simdgroup]]) {
+    const uint rows = shape & 255, have = (shape >> 8) & 255;
+    const uint cap = (shape >> 16) & 255, min_match = shape >> 24;
+    const uint length = index[0], mask = index[1];
+    device const uint *prompt = index + 18;
+    device const uint *slots = prompt + length;
+    uint match = 0, next = 0;
+    if (lane < rows && (meta[lane] & 65535) == lane && lane + have >= min_match) {
+        uint hash = 0;
+        for (int i = 5; i >= 0; --i) {
+            const uint word = lane >= uint(i) ? ids[lane - i] : index[17 + lane - i];
+            hash = (hash ^ word) * 0x01000193u;
+        }
+        next = slots[(hash ^ (hash >> 16)) & mask];
+        const uint bound = min(min(lane + have, 16u), next);
+        while (match < bound) {
+            const uint word = lane >= match ? ids[lane - match] : index[17 + lane - match];
+            if (word != prompt[next - match - 1]) break;
+            ++match;
+        }
+    }
+    // Prefer a longer exact suffix, then the earlier attachment.
+    const uint score = simd_max(match >= min_match ? match * 32 + (31 - lane) : 0u);
+    const uint owner = 31 - (score & 31);
+    const uint first = simd_broadcast(next, ushort(owner));
+    const uint limit = score ? min(32u, length - first + 1) : 1u;
+    device const uint *hint = score ? prompt + (first - 1) : index;
+    glimmer_attach(ids, meta, hint, rows, limit, cap, 1, score ? owner : 32u, stats, lane);
 }

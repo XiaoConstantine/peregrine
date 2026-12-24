@@ -351,8 +351,9 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
                 break :blk proposal_ids;
             }
             if (seq.reanchor) |sh| {
-                if (jobs.len == 1 and n >= c.proposals and tree and sh.offset > 0) {
-                    next[i] = try sh.offer(seq.draft.?, model, seq.state, &ws, pos, seq.anchor.?, n);
+                if (jobs.len == 1 and n >= c.proposals and tree and (sh.mode == .prompt or sh.offset > 0)) {
+                    const suffix = seq.lookup.suffix[c.proposals - seq.lookup.have ..];
+                    next[i] = try sh.offer(seq.draft.?, model, seq.state, &ws, pos, seq.anchor.?, n, suffix);
                     shifting = sh;
                     break :blk seq.draft.?.ids;
                 }
