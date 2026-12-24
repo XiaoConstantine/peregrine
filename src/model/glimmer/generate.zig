@@ -40,6 +40,8 @@ pub const Stats = struct {
     alternate_rows: usize = 0,
     alternate_continuations: usize = 0,
     copy_rounds: usize = 0,
+    long_copy_rounds: usize = 0,
+    copy_rows: usize = 0,
     copied: usize = 0,
 };
 
@@ -147,11 +149,23 @@ const Block = struct {
     }
 };
 
+pub const CopyMode = enum {
+    standard,
+    early,
+    wide,
+    adaptive,
+
+    pub fn expands(self: CopyMode) bool {
+        return self == .wide or self == .adaptive;
+    }
+};
+
 /// Use a full block of matching output before skipping the assistant.
 /// Shorter matches are common in code and tables even when every line
 /// needs an edit. Prompt IDs are borrowed until generation finishes.
 const Lookup = struct {
     const window = c.proposals;
+    mode: CopyMode = .standard,
     prompt: []const u32 = &.{},
     suffix: [window]u32 = @splat(0),
     have: usize = 0,
@@ -163,6 +177,28 @@ const Lookup = struct {
         self.suffix[window - 1] = id;
         self.have = @min(window, self.have + 1);
         self.cooldown -|= 1;
+    }
+
+    // An exact 16-token hit always wins. For a shorter 8-token
+    // match require a unique, long enough continuation. Never copy
+    // from generated tokens. The target still scores every proposal.
+    fn early(self: *const Lookup) ?usize {
+        const span = 8;
+        if (self.have < span or self.cooldown != 0 or self.prompt.len < 2 * span) return null;
+        const suffix = self.suffix[window - span ..];
+        const key = std.mem.findScalar(u32, suffix, std.mem.max(u32, suffix)).?;
+        const candidates = self.prompt[key..][0 .. self.prompt.len - 2 * span + 1];
+        var offset: usize = 0;
+        var found: ?usize = null;
+        for (0..128) |_| {
+            const i = std.mem.findScalarPos(u32, candidates, offset, suffix[key]) orelse return found;
+            if (std.mem.eql(u32, self.prompt[i..][0..span], suffix)) {
+                if (found != null) return null;
+                found = i + span;
+            }
+            offset = i + 1;
+        }
+        return null;
     }
 
     fn match(self: *const Lookup) ?usize {
@@ -228,7 +264,7 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
     for (jobs, 0..) |job, i| {
         const seq = job.seq;
         if (seq.model != model or seq.active != null or seq.anchor == null or seq.anchor.? >= c.vocab or
-            job.wanted == 0 or job.wanted > seq.model.verifyWidth(seq.state.pos.length, c.proposals) or
+            job.wanted == 0 or job.wanted > seq.model.verifyWidth(seq.state.pos.length, seq.copyLimit(job.prompt_at != null)) or
             (job.wanted > 1 and seq.draft == null)) return error.InvalidBlock;
         if (job.prompt_at) |at| {
             const prompt = seq.lookup.prompt;
@@ -238,7 +274,7 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
         for (jobs[0..i]) |prev| if (prev.seq.state == seq.state) return error.InvalidBlock;
         requested[i] = job.wanted;
     }
-    const wide = policy == .combined32;
+    const wide = policy == .combined32 or (jobs.len == 1 and requested[0] > c.proposals);
     if (wide and model.kernels.wide == null) return error.MissingGlimmerPipeline;
     widths(requested[0..jobs.len], granted[0..jobs.len], if (wide) c.wide_rows else c.proposals);
     if (policy != .independent and (model.bits != .q8 or model.kernels.decode != .nax or model.draft == null))
@@ -296,7 +332,11 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
             seq.active = .{ .origin = p.pos, .ids = p.ids.slice(u32)[0..p.rows], .depth = if (p.depth) |b| b.slice(u32)[0..p.rows] else null };
             seq.active.?.from_prompt = job.prompt_at != null;
             seq.stats.combined_rounds += @intFromBool(count > 1 and job.prompt_at == null);
-            seq.stats.copy_rounds += @intFromBool(seq.active.?.from_prompt);
+            if (seq.active.?.from_prompt) {
+                seq.stats.copy_rounds += 1;
+                seq.stats.long_copy_rounds += @intFromBool(p.rows > c.proposals);
+                seq.stats.copy_rows += p.rows - 1;
+            }
             seq.stats.drafted += p.rows - 1;
             seq.stats.rounds += 1;
         }
@@ -329,15 +369,23 @@ pub const Generation = struct {
         return self.state.greedy(i);
     }
 
+    fn copyLimit(self: *const Generation, full: bool) usize {
+        if (!full or !self.lookup.mode.expands() or !self.model.long_copy or self.state.pos.length + 1 < 128) return c.proposals;
+        return gl.State.copyRoom(self.state.pos);
+    }
+
     pub fn requestStep(self: *Generation, budget: usize) !Step {
         const automatic = self.width == 0 and self.draft != null;
-        const at = if (automatic and budget >= 4 and self.model.kernels.decode == .nax) self.lookup.match() else null;
+        const search = automatic and budget >= 4 and self.model.kernels.decode == .nax;
+        const full = if (search) self.lookup.match() else null;
+        const short = self.lookup.mode == .early or self.lookup.mode == .adaptive;
+        const at = if (search and full == null and short) self.lookup.early() else full;
         var n = if (at) |index| self.lookup.prompt.len - index + 1 else if (self.width == 0) self.policy.width else self.width;
         // The stock Q8 dot can reuse each weight across six rows. Crossing
         // that boundary streams the target again. Fixed-width tests and
         // the matrix decoder select their own block sizes.
         if (automatic and self.model.bits == .q8 and self.model.kernels.decode == .mlx) n = @min(n, 6);
-        n = self.model.verifyWidth(self.state.pos.length, @min(n, budget, c.proposals, self.state.capacity - self.state.pos.length));
+        n = self.model.verifyWidth(self.state.pos.length, @min(n, budget, self.copyLimit(full != null), self.state.capacity - self.state.pos.length));
         if (n == 0) return error.ContextExceeded;
         if (self.draft == null or (self.width == 0 and ((at == null and self.policy.pause != 0) or n < 3))) n = 1;
         return .{ .seq = self, .wanted = n, .prompt_at = if (n > 1) at else null };
@@ -537,4 +585,52 @@ test "Glimmer packed decode grants an anchor to every stream without exceeding t
             try std.testing.expectEqual(@min(limit, total), used);
         }
     }
+}
+
+test "early Glimmer lookups require a unique continuation and respect cooldown" {
+    const span = [_]u32{ 17, 73, 61, 3, 0, 1, 2, 99 };
+    const prompt = [_]u32{ 5, 6, 7, 8, 9 } ++ span ++ .{ 9, 10, 11, 12, 13, 14, 15, 16 };
+    var lookup = Lookup{ .prompt = &prompt, .mode = .early };
+    for (span[0..7]) |id| lookup.push(id);
+    try std.testing.expectEqual(null, lookup.early());
+    lookup.push(span[7]);
+    try std.testing.expectEqual(null, lookup.match());
+    try std.testing.expectEqual(@as(?usize, 13), lookup.early());
+    lookup.cooldown = 1;
+    try std.testing.expectEqual(null, lookup.early());
+    lookup.cooldown = 0;
+    const ambiguous = prompt ++ prompt;
+    lookup.prompt = &ambiguous;
+    try std.testing.expectEqual(null, lookup.early());
+    lookup.prompt = prompt[0..20];
+    try std.testing.expectEqual(null, lookup.early());
+}
+
+test "Glimmer long prompt copies never widen an actual draft" {
+    var model: gl.Model = undefined;
+    model.bits = .q8;
+    model.kernels.decode = .nax;
+    model.long_copy = true;
+    var state: gl.State = undefined;
+    state.pos = .{ .length = 7900, .cursor = 2400 };
+    state.capacity = 12000;
+    var draft: Draft = undefined;
+    const ids = [_]u32{ 99, 100, 101, 102, 37, 73, 40, 50, 60, 70, 80, 90, 100, 200, 300, 400 } ++ [1]u32{888} ** 44;
+    var seq = Generation{ .model = &model, .state = &state, .draft = &draft, .lookup = .{ .prompt = &ids, .mode = .adaptive } };
+    for (ids[0..16]) |id| seq.lookup.push(id);
+    try std.testing.expectEqual(c.wide_rows, (try seq.requestStep(64)).wanted);
+    try std.testing.expectEqual(21, (try seq.requestStep(21)).wanted);
+    state.pos.cursor = 2 * c.window - 1;
+    try std.testing.expectEqual(17, (try seq.requestStep(64)).wanted);
+    state.pos.cursor = 2 * c.window;
+    try std.testing.expectEqual(32, (try seq.requestStep(64)).wanted);
+    state.pos.length = 2 * 1280 - 3;
+    try std.testing.expectEqual(3, (try seq.requestStep(64)).wanted);
+    state.pos.length = 7900;
+    seq.lookup.mode = .standard;
+    try std.testing.expectEqual(c.proposals, (try seq.requestStep(64)).wanted);
+    seq.lookup.mode = .adaptive;
+    seq.lookup.push(12);
+    try std.testing.expectEqual(null, (try seq.requestStep(64)).prompt_at);
+    try std.testing.expect((try seq.requestStep(64)).wanted <= c.proposals);
 }

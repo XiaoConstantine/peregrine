@@ -108,6 +108,16 @@ def run(args):
     if hashlib.sha256((args.model / "config.json").read_bytes()).hexdigest() != ref["config_sha256"]:
         raise SystemExit("The supplied checkpoint does not match this reference.")
     cases = cases_for(ref, args.draft)
+    if args.copy_modes:
+        expanded = []
+        for case in cases:
+            expanded.append(case)
+            if case["name"].startswith("copy-") and case["draft_width"] == 0:
+                for mode in ("early", "wide", "adaptive"):
+                    expanded.append(dict(case, name=case["name"][:-1] + mode, copy_mode=mode))
+        if len(expanded) == len(cases):
+            raise SystemExit("--copy-modes needs the short Q8 NAX reference and assistant.")
+        cases = expanded
     if args.assistant_reference:
         if not args.draft or ref.get("decode") != "nax" or ref["bits"] != 8:
             raise SystemExit("Assistant references require the 8-bit NAX target and a draft.")
@@ -209,6 +219,8 @@ def run(args):
                 raise SystemExit(f"No prompt lookup candidates accepted at {name}")
         if name.startswith("rollback-") and c["steps"] >= 3 and not r["rejected"]:
             raise SystemExit(f"No rejected rows at {name}")
+    if args.copy_modes and not any(r.get("long_copy_rounds") for r in reports):
+        raise SystemExit("No prompt spans longer than a normal verification block.")
     for (group, policy), r in zip(trials, reports[len(cases):]):
         if r["batch"] != group or r["max_batch"] != len(group) or not r["serial_match"]:
             raise SystemExit(f"Batch verification failed at {group}")
@@ -232,6 +244,8 @@ if __name__ == "__main__":
                         help="check the first DFlash2 block against assistant.py outputs")
     parser.add_argument("--batch", type=int, choices=(2, 4, 8),
                         help="also compare this many simultaneous streams to isolated runs")
+    parser.add_argument("--copy-modes", action="store_true",
+                        help="verify early lookup and long copied spans against one-row target draws")
     parser.add_argument("--wide", action="store_true", help="compare 16 and 32 aggregate verifier rows")
     parser.add_argument("--tile-q8", action="store_true", help="try losslessly tiled 8-bit target layers")
     parser.add_argument("--sparse-kv", action="store_true",

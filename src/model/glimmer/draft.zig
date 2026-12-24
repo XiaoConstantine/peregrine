@@ -90,7 +90,8 @@ pub const Draft = struct {
     fn allocate(p: Pipelines, target: *model.Model) !Draft {
         var kv = try target.device.createPrivateBuffer(stride * planes);
         errdefer kv.destroy();
-        var ids = try target.device.createSharedBuffer(c.proposals * 4);
+        const width: usize = if (target.long_copy) c.wide_rows else c.proposals;
+        var ids = try target.device.createSharedBuffer(width * 4);
         errdefer ids.destroy();
         return .{ .p = p, .kv = kv, .ids = ids, .depth = try target.device.createSharedBuffer(c.proposals * 4) };
     }

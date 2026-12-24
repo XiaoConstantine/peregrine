@@ -25,6 +25,7 @@ pub const Config = struct {
     kv_pool_tokens: ?usize = null,
     tile_q8: bool = false,
     wide_verifier: bool = false,
+    long_copy: bool = false,
     draft_dir: ?S = null,
 };
 
@@ -54,7 +55,8 @@ pub fn memory(target: usize, draft: usize, cfg: Config) Limits {
     // private. Only physical capacity for global K/V can be pooled.
     const global = cfg.kv_pool_tokens orelse (cfg.capacity * cfg.streams);
     const each = states.bytes(0, cfg.cache_tokens >= c.chunk, draft != 0) +
-        @as(usize, if (draft != 0) c.draft_bytes else 0);
+        @as(usize, if (draft != 0) c.draft_bytes else 0) +
+        @as(usize, if (cfg.long_copy) (c.wide_rows - c.proposals) * (c.vocab * 2 + 8) else 0);
     return .{
         .weights = target + draft,
         .states = cfg.streams * each + global * states.per_token,
@@ -74,6 +76,7 @@ pub const Model = struct {
     kernels: gpu.Kernels,
     pool: *m.ScratchPool,
     limits: Limits,
+    long_copy: bool = false,
     gpu_ns: u64 = 0,
 
     /// Keep the device address stable for buffers and memory accounting.
@@ -96,6 +99,7 @@ pub const Model = struct {
         self.a = a;
         self.bits = bits;
         self.gpu_ns = 0;
+        self.long_copy = cfg.long_copy;
         self.limits = memory(target.bytes, draft_bytes, cfg);
         self.device = try m.Device.create();
         errdefer self.device.destroy();
@@ -119,7 +123,7 @@ pub const Model = struct {
         self.pool = try a.create(m.ScratchPool);
         errdefer a.destroy(self.pool);
         self.pool.* = .{};
-        if (cfg.wide_verifier) {
+        if (cfg.wide_verifier or cfg.long_copy) {
             if (bits != .q8 or self.kernels.decode != .nax or assistant == null) return error.RequiresGlimmer8BitNaxDraft;
             try self.kernels.enableWide(&self.device, self.lib);
         }
@@ -150,7 +154,7 @@ pub const Model = struct {
     }
 
     pub fn state(self: *Model, cfg: Config) !State {
-        return State.init(self.a, &self.device, cfg.capacity, cfg.cache_tokens, self.draft != null, if (cfg.kv_pool_tokens != null) &self.queue else null);
+        return State.init(self.a, &self.device, cfg.capacity, cfg.cache_tokens, self.draft != null, self.long_copy, if (cfg.kv_pool_tokens != null) &self.queue else null);
     }
 
     pub fn begin(self: *Model) !W {
@@ -310,7 +314,7 @@ pub const Model = struct {
             rows += piece.rows;
         }
         const wide = path == .verify and rows > c.proposals;
-        if (wide and (k.wide == null or streams.len == 1 or rows > c.wide_rows)) return error.InvalidBlock;
+        if (wide and (k.wide == null or rows > c.wide_rows or (streams.len == 1 and !self.long_copy))) return error.InvalidBlock;
         const pitch = if (wide) c.wide_rows else rows;
         const x = try ws.scratch(rows * c.dim * 2);
         const norm = try ws.scratch(pitch * c.dim * 2);
@@ -414,10 +418,12 @@ pub const Model = struct {
         }
         if (path == .verify) {
             const s = pieces[0].s;
-            // A slot only ever has 16 readback rows. Wider batches use
-            // temporary buffers and publish every slot, including zero.
-            const logits = if (wide) try ws.scratch(rows * c.vocab * 2) else s.logits;
-            const best = if (wide) try ws.scratch(rows * 4) else s.best;
+            // Independent slots normally have 16 readback rows. Larger
+            // batches publish from scratch. A single long linear copy
+            // writes directly into its own expanded readback buffers.
+            const scatter = wide and streams.len > 1;
+            const logits = if (scatter) try ws.scratch(rows * c.vocab * 2) else s.logits;
+            const best = if (scatter) try ws.scratch(rows * 4) else s.best;
             try k.linear(ws, self.target.head, norm, rows, logits, .verify);
             ws.barrier();
             try ws.cmd.dispatch1D(k.get(.logits), &.{logits}, rows * c.vocab);
@@ -491,4 +497,12 @@ test "Glimmer physical pool counts all private state and enough whole stripes fo
             }
         }
     }
+}
+
+test "Glimmer linear copy adds only readback and ID storage per slot" {
+    var cfg = Config{ .capacity = 16384, .cache_tokens = 0, .streams = 4 };
+    const ordinary = memory(100, 200, cfg);
+    cfg.long_copy = true;
+    const longer = memory(100, 200, cfg);
+    try std.testing.expectEqual(cfg.streams * 16 * (c.vocab * 2 + 8), longer.total() - ordinary.total());
 }

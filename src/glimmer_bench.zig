@@ -18,6 +18,7 @@ const Case = struct {
     reset: bool = true,
     until_end: bool = false,
     draft_width: usize = 0,
+    copy_mode: gen.CopyMode = .standard,
     // Run a one-row oracle in isolation and a speculative batch on
     // exactly the same inputs, including each stream's own RNG seed.
     batch_width: ?usize = null,
@@ -95,7 +96,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     const pre = try model.prefill(state, case.prompt_ids);
     var sampling = if (case.sampling.enabled()) try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids) else null;
     defer if (sampling) |*sampler| sampler.deinit(a);
-    var seq = gen.Generation{ .model = model, .state = state, .draft = draft, .lookup = .{ .prompt = case.prompt_ids }, .sampler = if (sampling) |*sampler| sampler else null, .width = case.draft_width };
+    var seq = gen.Generation{ .model = model, .state = state, .draft = draft, .lookup = .{ .prompt = case.prompt_ids, .mode = case.copy_mode }, .sampler = if (sampling) |*sampler| sampler else null, .width = case.draft_width };
     const first = try seq.next(case.steps + 1, null);
     const ok_draft = case.assistant_blocks.len == 0 or try checkAssistant(model, state, draft orelse return error.MissingAssistant, first, case.assistant_blocks);
     var hash = Hash.init(.{});
@@ -179,7 +180,10 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .assistant_blocks = case.assistant_blocks.len,
         .assistant_ok = if (case.assistant_blocks.len > 0) @as(?bool, ok_draft) else null,
         .draft_rounds = seq.stats.rounds,
+        .copy_mode = @tagName(case.copy_mode),
         .copy_rounds = seq.stats.copy_rounds,
+        .long_copy_rounds = seq.stats.long_copy_rounds,
+        .copy_rows = seq.stats.copy_rows,
         .copied = seq.stats.copied,
         .rejected = rejected,
         .next = next,
@@ -223,6 +227,7 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
         initialized += 1;
         if (case.sampling.enabled()) run.sampler = try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids);
         run.seq = stream.generation(model, case.prompt_ids, if (run.sampler) |*sampler| sampler else null);
+        run.seq.lookup.mode = case.copy_mode;
         run.seq.width = case.batch_width orelse case.draft_width;
         if (run.seq.width > cfg.proposals) return error.InvalidTestCase;
         run.next = try run.seq.next(case.steps + 1, null);
@@ -457,7 +462,10 @@ pub fn main(init: std.process.Init) !void {
         if (group.len < 2 or group.len > cfg.max_streams) return error.InvalidTestCase;
         width = @max(width, group.len);
     }
+    var long_copy = false;
+    for (suite.cases) |case| long_copy = long_copy or case.copy_mode.expands();
     const settings = gl.Config{
+        .long_copy = long_copy,
         .decode = suite.decode,
         .tile_q8 = suite.tile_q8,
         .wide_verifier = suite.batch_policy == .combined32 or std.mem.indexOfScalar(gen.BatchPolicy, suite.batch_order, .combined32) != null,

@@ -76,7 +76,7 @@ pub const State = struct {
     owns: std.ArrayList(B),
     epoch: usize = 0,
 
-    pub fn init(a: A, dev: *m.Device, capacity: usize, budget: usize, capture: bool, mapping_queue: ?*m.Queue) !State {
+    pub fn init(a: A, dev: *m.Device, capacity: usize, budget: usize, capture: bool, long_copy: bool, mapping_queue: ?*m.Queue) !State {
         if (capacity == 0 or capacity > c.context) return error.InvalidContext;
         const limit = @min(budget, capacity - 1) / c.chunk * c.chunk;
         var owns: std.ArrayList(B) = .empty;
@@ -105,8 +105,9 @@ pub const State = struct {
         const features = if (capture) try allocate(&owns, dev, slots * feature_bytes, false) else null;
         const frozen = if (limit > 0) try allocate(&owns, dev, snapshot_size, false) else null;
         const frozen_features = if (capture and limit > 0) try allocate(&owns, dev, c.window * feature_bytes, false) else null;
-        const logits = try allocate(&owns, dev, c.proposals * c.vocab * 2, true);
-        const best = try allocate(&owns, dev, c.proposals * 4, true);
+        const width: usize = if (long_copy) c.wide_rows else c.proposals;
+        const logits = try allocate(&owns, dev, width * c.vocab * 2, true);
+        const best = try allocate(&owns, dev, width * 4, true);
         return .{
             .a = a,
             .device = dev,
@@ -200,6 +201,12 @@ pub const State = struct {
     // paths) before the next compaction. The remaining local slots can
     // hold a partial prefill without extra GPU allocations.
     const bank = 2 * c.window + c.proposals;
+
+    // Leave the frozen checkpoint at the same address. The final few
+    // slots before compaction can still serve a normal 16-row block.
+    pub fn copyRoom(pos: Position) usize {
+        return @min(c.wide_rows, bank - pos.compacted().cursor);
+    }
     const bank_rows = slots - bank;
     // Resume only at a complete NAX tile. Moving the start of a
     // sliding attention tile can change the BF16 result.
@@ -358,8 +365,11 @@ test "Glimmer tail checkpoint resolves exact common prefix, rerender and width c
 }
 
 test "Glimmer tail checkpoint never aliases a live row or a speculative sibling" {
-    for (0..2 * c.window) |cursor| {
-        try std.testing.expect(cursor + c.proposals <= State.bank);
+    for (0..State.bank) |cursor| {
+        const pos = Position{ .cursor = cursor, .length = cursor };
+        const n = State.copyRoom(pos);
+        try std.testing.expect(n >= c.proposals and n <= c.wide_rows);
+        try std.testing.expect(pos.compacted().cursor + n <= State.bank);
     }
     for (0..c.chunk) |tail| {
         const stored: usize = @min(tail, State.bank_rows);

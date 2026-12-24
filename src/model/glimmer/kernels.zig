@@ -584,8 +584,8 @@ pub fn matrixWidth(pos: usize, wanted: usize) usize {
 
 test "Glimmer matrix verification never changes the split of an accepted prefix" {
     for (0..c.context) |pos| {
-        const count = matrixWidth(pos, c.proposals);
-        try std.testing.expect(count >= 1 and count <= c.proposals);
+        const count = matrixWidth(pos, c.wide_rows);
+        try std.testing.expect(count >= 1 and count <= c.wide_rows);
         const first = pos + 1;
         const last = pos + count;
         try std.testing.expectEqual(first < 128, last < 128);
@@ -816,6 +816,69 @@ test "all native Q8 layer shapes use a supported tile and split alignment" {
                 .mma => try std.testing.expect(rows <= c.proposals),
                 .matrix => |plan| try std.testing.expect(plan.native and s.k % (plan.parts * 128) == 0),
                 .verify => return error.InvalidTiledShape,
+            }
+        }
+    }
+}
+
+test "linear Glimmer Q8 blocks reproduce isolated NAX attention including sliding and partial splits" {
+    var dev = m.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.destroy();
+    if (!Family.of(&dev).nax()) return error.SkipZigTest;
+    var queue = try dev.createQueue();
+    defer queue.destroy();
+    var lib = try dev.loadDefaultLibrary();
+    defer lib.destroy();
+    var k = try Kernels.init(std.testing.allocator, &dev, lib, .q8, false, .nax);
+    defer k.deinit();
+    var pool: m.ScratchPool = .{};
+    defer pool.deinit();
+    const cap = 8192 + c.wide_rows;
+    var q = try dev.createSharedBuffer(c.wide_rows * c.q * 2);
+    defer q.destroy();
+    var keys = try dev.createSharedBuffer(cap * c.kv * 2);
+    defer keys.destroy();
+    var values = try dev.createSharedBuffer(cap * c.kv * 2);
+    defer values.destroy();
+    var serial = try dev.createSharedBuffer(q.length);
+    defer serial.destroy();
+    var joined = try dev.createSharedBuffer(q.length);
+    defer joined.destroy();
+    var r = std.Random.DefaultPrng.init(119);
+    for ([_]B{ q, keys, values }) |buf| {
+        r.random().bytes(buf.slice(u8));
+        for (buf.slice(u16)) |*word| word.* = 0x3e00 | (word.* & 0x81ff);
+    }
+    const kv = KV{ .keys = keys, .values = values };
+    for ([_]usize{ 127, 607, 1248, 2015, 2047, 8192 }) |pos| {
+        for ([_]bool{ false, true }) |local| {
+            const prev = if (local) @min(pos, c.window - 1) else pos;
+            const rolling = local and prev == c.window - 1;
+            const rotation: ?usize = if (local) pos % c.window else null;
+            var ws = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
+            ws.reuse_scalars = true;
+            const dummy = try ws.scratch(16);
+            const mark = ws.scratchMark();
+            for (0..c.wide_rows) |i| {
+                const row = try Attention.init(&k, &ws, .verify, i, 1, 0, if (rolling) prev else prev + i, rotation, null);
+                try row.encode(&k, &ws, q, if (rolling) kv.skip(i, c.kv) else kv, serial, dummy, dummy);
+                ws.barrier();
+                ws.resetReusableScratchTo(mark);
+            }
+            try ws.commitAndWait();
+            for ([_]usize{ 17, 23, 31, 32 }) |count| {
+                try std.testing.expectEqual(count, matrixWidth(pos, count));
+                @memset(joined.slice(u16), 0x7fff);
+                var verify = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
+                const none = try verify.scratch(16);
+                const span = try Attention.init(&k, &verify, .verify, 0, count, 0, prev, rotation, null);
+                try span.encode(&k, &verify, q, kv, joined, none, none);
+                try verify.commitAndWait();
+                try std.testing.expect(std.mem.eql(u16, serial.slice(u16)[0 .. count * c.q], joined.slice(u16)[0 .. count * c.q]));
+                try std.testing.expect(std.mem.allEqual(u16, joined.slice(u16)[count * c.q ..], 0x7fff));
             }
         }
     }
