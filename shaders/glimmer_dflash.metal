@@ -152,8 +152,10 @@ kernel void glimmer_paths(
     device const Candidate *candidates, device const GlimmerChoice *choices,
     device uint *ids, constant uint &n, device uint *meta,
     uint lane [[thread_index_in_simdgroup]]) {
-    // Lane zero is the anchor. Guarantee three main-path proposals,
-    // then allocate the remaining rows by cumulative path cost.
+    // Lane zero is the anchor. A three- or four-proposal segment
+    // can spend its last rows on siblings of a low-confidence choice.
+    // Full trees retain the original three-token main path.
+    const uint trunk = n < 5 ? 1u : 3u;
     uint d = 0, parent = 0, choice = 0, branch = 0, span = 0;
     float cost = 0;
     bool active = !lane;
@@ -161,7 +163,7 @@ kernel void glimmer_paths(
         GlimmerChoice opt = {0, INFINITY};
         if (active) opt = choices[(d * 16 + parent) * 4 + choice];
         float trial = cost + opt.cost;
-        const float key = active && d < 3 && !branch && !choice ? 0.0f : trial;
+        const float key = active && d < trunk && !branch && !choice ? 0.0f : trial;
         const float low = simd_min(key);
         const ushort owner = ushort(simd_min(key == low ? lane : 32u));
         const uint dep = simd_broadcast(d, owner) + 1;

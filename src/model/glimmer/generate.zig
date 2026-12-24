@@ -293,9 +293,11 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
         // pass. A two-row independent draft still pays the full cost.
         const n = if (!combine and granted[i] < 3 and seq.width == 0) 1 else granted[i];
         const pos = try seq.state.prepare(&model.kernels, &ws, n);
-        // Branches substitute a suffix in the same split attention
-        // tiles as the main path. Small grants stay linear.
-        const tree = job.prompt_at == null and model.kernels.decode == .nax and pos.length + 1 >= 128 and n >= 6;
+        // Short forks help when long contexts share 32 rows. Keep
+        // short prompts and the ordinary assistant path unchanged.
+        const short = policy == .combined32 and combine and model.kernels.global_tree != null and pos.length >= 16 * 1024;
+        const tree = job.prompt_at == null and model.kernels.decode == .nax and pos.length + 1 >= 128 and
+            (n >= 6 or (short and n >= 4));
         const ids = if (n > 1) blk: {
             if (job.prompt_at) |at| {
                 // Propose the continuation in the same input buffer.
