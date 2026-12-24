@@ -501,6 +501,7 @@ pub const Kernels = struct {
 /// queries, without padding the sequence or letting the verifier see future KV.
 const Tile = struct {
     const keys_per_block = 32;
+    const interior_start = 3072;
     depth: ?B = null,
     global_tree: bool = false,
     queries: usize,
@@ -592,7 +593,7 @@ const Tile = struct {
         tile.depth = depth;
         // Short queries benefit from a single loop. Never use the global
         // layout on the sliding window, even while it is still growing.
-        tile.global_tree = depth != null and !local and prev >= 3072;
+        tile.global_tree = depth != null and !local and prev >= interior_start;
         return tile;
     }
 
@@ -651,7 +652,18 @@ pub const Attention = union(enum) {
 
     pub fn init(k: *const Kernels, ws: *W, path: Path, start: usize, rows: usize, first_block: usize, prev: usize, rotation: ?usize, depth: ?B) !Attention {
         if (k.decode == .nax and path == .verify and prev + 1 >= 128) {
-            return .{ .tiled = try Tile.decode(ws, start, rows, prev, rotation != null, depth) };
+            // A linear proposal has a trivial ancestor chain. Pair its
+            // queries on the global tree pipeline without changing the
+            // sequence's own depth metadata or the sliding attention.
+            const chain = depth == null and k.global_tree != null and rotation == null and
+                prev >= Tile.interior_start and rows >= 2 and rows <= c.wide_rows;
+            const indices = comptime blk: {
+                var r: [c.wide_rows]u32 = undefined;
+                for (&r, 0..) |*v, i| v.* = @intCast(i);
+                break :blk r;
+            };
+            const mask = if (chain) try ws.valueBuf(@TypeOf(indices), indices) else depth;
+            return .{ .tiled = try Tile.decode(ws, start, rows, prev, rotation != null, mask) };
         }
         return .{ .single = try Vector.init(ws, path, start, rows, first_block, prev, rotation) };
     }
@@ -946,8 +958,10 @@ test "linear Glimmer Q8 blocks reproduce isolated NAX attention including slidin
     defer queue.destroy();
     var lib = try dev.loadDefaultLibrary();
     defer lib.destroy();
-    var k = try Kernels.init(std.testing.allocator, &dev, lib, .q8, false, .nax);
+    var k = try Kernels.init(std.testing.allocator, &dev, lib, .q8, true, .nax);
     defer k.deinit();
+    try k.enableGlobalTree(&dev, lib);
+    const paired = k.global_tree;
     var pool: m.ScratchPool = .{};
     defer pool.deinit();
     const cap = 8192 + c.wide_rows;
@@ -967,7 +981,7 @@ test "linear Glimmer Q8 blocks reproduce isolated NAX attention including slidin
         for (buf.slice(u16)) |*word| word.* = 0x3e00 | (word.* & 0x81ff);
     }
     const kv = KV{ .keys = keys, .values = values };
-    for ([_]usize{ 127, 607, 1248, 2015, 2047, 8192 }) |pos| {
+    for ([_]usize{ 127, 607, 1248, 2015, 2047, 3072, 8192 }) |pos| {
         for ([_]bool{ false, true }) |local| {
             const prev = if (local) @min(pos, c.window - 1) else pos;
             const rolling = local and prev == c.window - 1;
@@ -983,16 +997,22 @@ test "linear Glimmer Q8 blocks reproduce isolated NAX attention including slidin
                 ws.resetReusableScratchTo(mark);
             }
             try ws.commitAndWait();
-            for ([_]usize{ 17, 23, 31, 32 }) |count| {
-                try std.testing.expectEqual(count, matrixWidth(pos, count));
-                @memset(joined.slice(u16), 0x7fff);
-                var verify = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
-                const none = try verify.scratch(16);
-                const span = try Attention.init(&k, &verify, .verify, 0, count, 0, prev, rotation, null);
-                try span.encode(&k, &verify, q, kv, joined, none, none);
-                try verify.commitAndWait();
-                try std.testing.expect(std.mem.eql(u16, serial.slice(u16)[0 .. count * c.q], joined.slice(u16)[0 .. count * c.q]));
-                try std.testing.expect(std.mem.allEqual(u16, joined.slice(u16)[count * c.q ..], 0x7fff));
+            for ([_]usize{ 2, 3, 4, 5, 8, 17, 23, 31, 32 }) |count| {
+                for ([_]bool{ false, true }) |specialized| {
+                    if (specialized and (prev < Tile.interior_start or local)) continue;
+                    k.global_tree = if (specialized) paired else null;
+                    try std.testing.expectEqual(count, matrixWidth(pos, count));
+                    @memset(joined.slice(u16), 0x7fff);
+                    var verify = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
+                    const none = try verify.scratch(16);
+                    const span = try Attention.init(&k, &verify, .verify, 0, count, 0, prev, rotation, null);
+                    try std.testing.expectEqual(specialized, span.tiled.global_tree);
+                    try span.encode(&k, &verify, q, kv, joined, none, none);
+                    try verify.commitAndWait();
+                    try std.testing.expect(std.mem.eql(u16, serial.slice(u16)[0 .. count * c.q], joined.slice(u16)[0 .. count * c.q]));
+                    try std.testing.expect(std.mem.allEqual(u16, joined.slice(u16)[count * c.q ..], 0x7fff));
+                }
+                k.global_tree = paired;
             }
         }
     }
