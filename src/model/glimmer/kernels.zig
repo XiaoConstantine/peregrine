@@ -522,6 +522,12 @@ const Tile = struct {
     }
 
     fn encode(t: Tile, k: *const Kernels, ws: *W, q: B, kv: KV, out: B) !void {
+        try t.partial(k, ws, q, kv);
+        ws.barrier();
+        return t.reduce(k, ws, out);
+    }
+
+    fn partial(t: Tile, k: *const Kernels, ws: *W, q: B, kv: KV) !void {
         const args = [_]B{ q, kv.keys, kv.values, t.partials, t.sums, t.peaks, t.params, t.span_arg, t.depth orelse t.span_arg };
         const inputs: []const B = if (t.depth != null) &args else args[0..8];
         // Neighboring tree rows visit the same prefix. Schedule each
@@ -532,7 +538,9 @@ const Tile = struct {
         const ordinary = try k.tilePipeline(tree);
         const pipeline = if (t.global_tree) k.global_tree orelse ordinary else ordinary;
         try dispatch(ws, pipeline, inputs, &.{ t.offset, kv.k, kv.v }, .{ t.blocks * t.groups, c.nk, z }, .{ 32, width, 1 });
-        ws.barrier();
+    }
+
+    fn reduce(t: Tile, k: *const Kernels, ws: *W, out: B) !void {
         return dispatch(ws, k.get(.split_reduce), &.{ t.partials, t.sums, t.peaks, out, t.blocks_arg }, &.{ 0, 0, 0, t.offset }, .{ t.queries, c.nq, t.batches }, .{ 32, 1, 1 });
     }
 
@@ -576,6 +584,32 @@ const Tile = struct {
 
     const global_blocks = 40;
     const local_blocks = 20;
+};
+
+/// Each tiled stream owns its own scratch buffers and output range.
+/// Run independent partials together. The caller must keep the plans
+/// alive through finish and fence the output before using it.
+pub const AttentionBatch = struct {
+    pending: [c.max_streams]*const Tile = undefined,
+    count: usize = 0,
+
+    pub fn issue(batch: *AttentionBatch, plan: *const Attention, k: *const Kernels, ws: *W, q: B, kv: KV, out: B, partials: B, stats: B) !void {
+        switch (plan.*) {
+            .single => try plan.encode(k, ws, q, kv, out, partials, stats),
+            .tiled => |*t| {
+                try t.partial(k, ws, q, kv);
+                batch.pending[batch.count] = t;
+                batch.count += 1;
+            },
+        }
+    }
+
+    pub fn finish(batch: *AttentionBatch, k: *const Kernels, ws: *W, out: B) !void {
+        if (batch.count == 0) return;
+        ws.barrier();
+        for (batch.pending[0..batch.count]) |t| try t.reduce(k, ws, out);
+        batch.count = 0;
+    }
 };
 
 pub const Attention = union(enum) {
@@ -990,4 +1024,79 @@ fn matrixTreeProbe(dev: *m.Device, queue: *m.Queue, pool: *m.ScratchPool, k: *co
     try k.copy(&ws, t.peaks, data, 0, n * (c.h + 1), n, 0, 0, 1);
     try ws.commitAndWait();
     return n * (c.h + 2);
+}
+
+test "Glimmer multi-stream reductions isolate partials with unequal KV, tree and short rows" {
+    var dev = m.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.destroy();
+    if (!Family.of(&dev).nax()) return error.SkipZigTest;
+    var queue = try dev.createQueue();
+    defer queue.destroy();
+    var lib = try dev.loadDefaultLibrary();
+    defer lib.destroy();
+    var k = try Kernels.init(std.testing.allocator, &dev, lib, .q8, true, .nax);
+    defer k.deinit();
+    try k.enableGlobalTree(&dev, lib);
+    var pool: m.ScratchPool = .{};
+    defer pool.deinit();
+    const counts = [_]usize{ 1, 2, 3, 4, 6, 7, 8, 1 };
+    const positions = [_]usize{ 13, 95, 128, 1701, 2047, 8192, 61440, 32768 };
+    const cap = comptime blk: {
+        var size: usize = 0;
+        for (positions, counts) |p, n| size += p + n;
+        break :blk size;
+    };
+    var q = try dev.createSharedBuffer(c.wide_rows * c.q * 2);
+    defer q.destroy();
+    var keys = try dev.createSharedBuffer(cap * c.kv * 2);
+    defer keys.destroy();
+    var values = try dev.createSharedBuffer(keys.length);
+    defer values.destroy();
+    var ref = try dev.createSharedBuffer(q.length);
+    defer ref.destroy();
+    var together = try dev.createSharedBuffer(q.length);
+    defer together.destroy();
+    var r = std.Random.DefaultPrng.init(291);
+    for ([_]B{ q, keys, values }) |buf| {
+        r.random().bytes(buf.slice(u8));
+        for (buf.slice(u16)) |*word| word.* = 0x3e00 | (word.* & 0x81ff);
+    }
+    const kv = KV{ .keys = keys, .values = values };
+    for ([_]bool{ false, true }) |local| {
+        @memset(ref.slice(u16), 0);
+        @memset(together.slice(u16), 0x7abc);
+        var ws = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
+        {
+            errdefer ws.abort();
+            ws.reuse_scalars = true;
+            var start: usize = 0;
+            var offset: usize = 0;
+            var plans: [counts.len]Attention = undefined;
+            var src: [counts.len]KV = undefined;
+            for (&plans, &src, positions, counts) |*plan, *input, pos, n| {
+                try std.testing.expectEqual(n, matrixWidth(pos, n));
+                const prev = if (local) @min(pos, c.window - 1) else pos;
+                const depth: ?B = if (n >= 6) try ws.valueBuf([8]u32, .{ 0, 1, 2, 3, 4, 2, 259, 516 }) else null;
+                plan.* = try Attention.init(&k, &ws, .verify, start, n, 0, prev, if (local) pos % c.window else null, depth);
+                try std.testing.expectEqual(0, plan.vectorBlocks());
+                input.* = kv.skip(offset + pos - prev, c.kv);
+                offset += pos + n;
+                start += n;
+            }
+            try std.testing.expectEqual(c.wide_rows, start);
+            const dummy = try ws.scratch(16);
+            for (&plans, src) |*plan, input| try plan.encode(&k, &ws, q, input, ref, dummy, dummy);
+            ws.barrier();
+            var batch: AttentionBatch = .{};
+            for (&plans, src) |*plan, input| try batch.issue(plan, &k, &ws, q, input, together, dummy, dummy);
+            try std.testing.expectEqual(6, batch.count);
+            try batch.finish(&k, &ws, together);
+            try std.testing.expectEqual(0, batch.count);
+        }
+        try ws.commitAndWait();
+        try std.testing.expectEqualSlices(u16, ref.slice(u16), together.slice(u16));
+    }
 }

@@ -398,17 +398,21 @@ pub const Model = struct {
             }
             if (finish) return;
             ws.barrier();
+            var attention: gpu.AttentionBatch = .{};
             for (streams) |*seg| {
                 const pos = seg.piece.pos;
                 const previous = if (local) @min(pos.length, c.window - 1) else pos.length;
                 const read = seg.piece.s.kv(i).skip(if (local) pos.cursor - previous else 0, c.kv);
                 if (vector) {
                     const plan = if (local) &seg.local else &seg.full;
-                    try plan.encode(k, ws, q, read, attn, partials, stats);
+                    if (streams.len > 1 and self.bits == .q8) {
+                        try attention.issue(plan, k, ws, q, read, attn, partials, stats);
+                    } else try plan.encode(k, ws, q, read, attn, partials, stats);
                 } else {
                     try k.multiAttention(ws, q, read, attn, rows, previous, if (local) .sliding else .full);
                 }
             }
+            try attention.finish(k, ws, attn);
             ws.barrier();
             // The attention barrier above makes q available as a
             // disjoint destination for the permuted gated activations.
