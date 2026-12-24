@@ -93,7 +93,7 @@ pub const Draft = struct {
         const width: usize = if (target.long_copy) c.wide_rows else c.proposals;
         var ids = try target.device.createSharedBuffer(width * 4);
         errdefer ids.destroy();
-        return .{ .p = p, .kv = kv, .ids = ids, .depth = try target.device.createSharedBuffer(c.proposals * 4) };
+        return .{ .p = p, .kv = kv, .ids = ids, .depth = try target.device.createSharedBuffer(width * 4) };
     }
 
     pub fn deinit(self: *Draft) void {
@@ -144,6 +144,9 @@ pub const Draft = struct {
         context_start: ?usize = null,
         rows: usize,
         tree: bool,
+        // Extra siblings share the same positions and proposal logits.
+        // Only the target and the path selector use the larger width.
+        tree_rows: usize = 0,
         start: usize = 0,
         score_start: usize = 0,
     };
@@ -340,7 +343,7 @@ pub const Draft = struct {
         var used: usize = 0;
         for (segments) |seg| {
             const part = seg.rows - 1;
-            const n = try gpu.val(ws, part);
+            const n = try gpu.val(ws, @max(seg.rows, seg.tree_rows) - 1);
             const draft = seg.draft;
             // Each score row now contains 16 (f32, u32) candidates.
             const off = [_]usize{ seg.score_start * 16 * 8, seg.score_start * c.rank * 2 };
@@ -367,12 +370,14 @@ pub const Draft = struct {
     // projection. Each stream still supplies its own anchor and masks.
     // The caller commits the returned context after the GPU completes.
     pub fn stage(self: *Draft, s: *State, pos: Position, anchor: u32, rows: usize, tree: bool) Segment {
-        std.debug.assert(rows >= 2 and rows <= c.proposals);
-        const ids = self.ids.slice(u32)[0..rows];
+        std.debug.assert(rows >= 2 and (rows <= c.proposals or (tree and rows <= c.wide_rows)));
+        std.debug.assert(rows * 4 <= self.ids.length and rows * 4 <= self.depth.length);
+        const inputs = @min(rows, c.proposals);
+        const ids = self.ids.slice(u32)[0..inputs];
         ids[0] = anchor;
         @memset(ids[1..], @import("format.zig").mask);
         const plan = self.context.plan(s.epoch, pos);
-        return .{ .draft = self, .features = s.features.?, .extension = plan, .rows = rows, .tree = tree };
+        return .{ .draft = self, .features = s.features.?, .extension = plan, .rows = inputs, .tree = tree, .tree_rows = if (tree) rows else 0 };
     }
 
     pub fn encode(self: *Draft, t: *model.Model, s: *State, ws: *W, pos: Position, anchor: u32, rows: usize, tree: bool) !Context {
@@ -487,7 +492,7 @@ test "packed Glimmer proposals let short uncertain paths fork without crossing i
     // clear maximum on each row produces a chain. Ties prefer index 15.
     const Candidate = extern struct { score: f32, id: u32 };
     const lengths = [_]usize{ 4, 2, 5, 6 };
-    const count = 3 + 1 + 4 + 5;
+    const count = c.proposals - 1;
     var zero = try dev.createSharedBuffer(count * 16 * c.rank * 2);
     defer zero.destroy();
     @memset(zero.slice(u8), 0);
@@ -516,7 +521,7 @@ test "packed Glimmer proposals let short uncertain paths fork without crossing i
         d.ids.slice(u32)[0] = @intCast(i);
         seg.* = .{ .draft = d, .tree = n > 2, .rows = n, .extension = undefined, .features = undefined };
     }
-    try std.testing.expectEqual(count + lengths.len, Draft.layout(&segments));
+    try std.testing.expectEqual(4 + 2 + 5 + 6, Draft.layout(&segments));
     var pool: m.ScratchPool = .{};
     defer pool.deinit();
     var ws = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
@@ -531,5 +536,34 @@ test "packed Glimmer proposals let short uncertain paths fork without crossing i
         try std.testing.expectEqualSlices(u32, want, d.ids.slice(u32)[0..want.len]);
         try std.testing.expectEqualSlices(u32, mask, d.depth.slice(u32)[0..mask.len]);
         try std.testing.expectEqual(999, d.ids.slice(u32)[want.len]);
+    }
+
+    // Force a long main path and give the verifier more slots than
+    // there are prediction levels. Only the first 15 levels exist.
+    var ids32 = try dev.createSharedBuffer((c.wide_rows + 1) * 4);
+    defer ids32.destroy();
+    var depth32 = try dev.createSharedBuffer((c.wide_rows + 1) * 4);
+    defer depth32.destroy();
+    var wide = Draft{ .ids = ids32, .depth = depth32, .p = p, .kv = undefined };
+    for (scores.slice(Candidate), 0..) |*v, i| v.score = if (i % 16 == 15) 80 else 0;
+    for ([_]usize{ 17, 24, c.wide_rows }) |n| {
+        @memset(ids32.slice(u32), 999);
+        @memset(depth32.slice(u32), 999);
+        ids32.slice(u32)[0] = 1;
+        var single = [_]Draft.Segment{.{ .draft = &wide, .tree = true, .rows = c.proposals, .tree_rows = n, .extension = undefined, .features = undefined }};
+        var cmd = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
+        {
+            errdefer cmd.abort();
+            try Draft.choose(&cmd, &single, scores, zero, zero, zero);
+        }
+        try cmd.commitAndWait();
+        for (1..n) |i| {
+            const d = depth32.slice(u32)[i] & 255;
+            try std.testing.expect(d > 0 and d < c.proposals);
+            try std.testing.expectEqual(d - 1, ids32.slice(u32)[i] / 16);
+            if (i < c.proposals) try std.testing.expectEqual(i, d);
+        }
+        try std.testing.expectEqual(999, ids32.slice(u32)[n]);
+        try std.testing.expectEqual(999, depth32.slice(u32)[n]);
     }
 }

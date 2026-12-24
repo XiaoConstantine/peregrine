@@ -182,7 +182,9 @@ kernel void glimmer_paths(
             branch = stem;
             span = count;
             choice = 0;
-            active = dep < n;
+            // The 32-row verifier may buy more branches from the
+            // same 15 levels. Never read a sixteenth prediction.
+            active = dep < min(n, 15u);
         }
     }
     // Pack one contiguous run per branch. Logical positions stay in

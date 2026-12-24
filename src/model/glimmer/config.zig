@@ -18,8 +18,8 @@ pub const vocab = @import("format.zig").vocab;
 pub const chunk = 2048;
 pub const taps = [_]u32{ 1, 13, 25, 37, 49 };
 pub const proposals = 16;
-// One target pass can hold several streams or one long prompt copy.
-// An assistant tree always has at most 16 positions.
+// One target pass can hold several streams, one long prompt copy,
+// or extra siblings at the same 16 assistant positions.
 pub const wide_rows = 2 * proposals;
 pub const max_streams = 8;
 

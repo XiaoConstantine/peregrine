@@ -70,7 +70,7 @@ pub fn memory(target: usize, draft: usize, cfg: Config) Limits {
         (if (retries) states.retryBytes(draft != 0) else 0) +
         (if (cfg.canYield()) State.activationBytes(cfg.capacity) else 0) +
         @as(usize, if (draft != 0) c.draft_bytes else 0) +
-        @as(usize, if (cfg.long_copy) (c.wide_rows - c.proposals) * (c.vocab * 2 + 8) else 0);
+        @as(usize, if (cfg.long_copy) (c.wide_rows - c.proposals) * (c.vocab * 2 + 12) else 0);
     return .{
         .weights = target + draft,
         .states = cfg.streams * each + global * states.per_token,
@@ -529,7 +529,7 @@ pub const Model = struct {
         if (path == .verify) {
             const s = pieces[0].s;
             // Independent slots normally have 16 readback rows. Larger
-            // batches publish from scratch. A single long linear copy
+            // batches publish from scratch. A single wide verification
             // writes directly into its own expanded readback buffers.
             const scatter = wide and streams.len > 1;
             const logits = if (scatter) try ws.scratch(rows * c.vocab * 2) else s.logits;
@@ -672,12 +672,12 @@ test "only multi-stream tiled prefill reserves two private BF16 activation matri
     try std.testing.expectEqual(52 << 20, State.activationBytes(c.context));
 }
 
-test "Glimmer linear copy adds only readback and ID storage per slot" {
+test "Glimmer wide verification adds readback, IDs and branch depths per slot" {
     var cfg = Config{ .capacity = 16384, .cache_tokens = 0, .streams = 4 };
     const ordinary = memory(100, 200, cfg);
     cfg.long_copy = true;
     const longer = memory(100, 200, cfg);
-    try std.testing.expectEqual(cfg.streams * 16 * (c.vocab * 2 + 8), longer.total() - ordinary.total());
+    try std.testing.expectEqual(cfg.streams * 16 * (c.vocab * 2 + 12), longer.total() - ordinary.total());
 }
 
 test "Glimmer retry storage is bounded and independent of context and verifier width" {

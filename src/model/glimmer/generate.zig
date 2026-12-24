@@ -292,8 +292,9 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
     var granted: [c.max_streams]usize = undefined;
     for (jobs, 0..) |job, i| {
         const seq = job.seq;
+        const mode: Generation.Expansion = if (job.prompt_at != null) .copy else if (jobs.len == 1) .tree else .none;
         if (seq.model != model or seq.active != null or seq.anchor == null or seq.anchor.? >= c.vocab or
-            job.wanted == 0 or job.wanted > seq.model.verifyWidth(seq.state.pos.length, seq.copyLimit(job.prompt_at != null)) or
+            job.wanted == 0 or job.wanted > seq.model.verifyWidth(seq.state.pos.length, seq.rowLimit(mode)) or
             (job.wanted > 1 and seq.draft == null)) return error.InvalidBlock;
         if (job.prompt_at) |at| {
             const prompt = seq.lookup.prompt;
@@ -386,6 +387,9 @@ pub const Generation = struct {
     driver: ?Driver = null,
     // Zero adapts to observed acceptance. One is ordinary decode.
     width: usize = 0,
+    // Verification budget for one direct draft. The assistant still
+    // sees at most 16 tokens. A group uses its own grant policy.
+    tree_rows: usize = c.proposals,
     policy: Policy = .{},
     lookup: Lookup = .{},
     stats: Stats = .{},
@@ -400,9 +404,16 @@ pub const Generation = struct {
         return self.state.greedy(i);
     }
 
-    fn copyLimit(self: *const Generation, full: bool) usize {
-        if (!full or !self.lookup.mode.expands() or !self.model.long_copy or self.state.pos.length + 1 < 128) return c.proposals;
-        return gl.State.copyRoom(self.state.pos);
+    const Expansion = enum { none, copy, tree };
+
+    fn rowLimit(self: *const Generation, mode: Expansion) usize {
+        const desired = switch (mode) {
+            .none => return c.proposals,
+            .copy => if (self.lookup.mode.expands()) c.wide_rows else return c.proposals,
+            .tree => if (self.tree_rows > c.proposals and self.driver == null) self.tree_rows else return c.proposals,
+        };
+        if (!self.model.long_copy or self.model.kernels.decode != .nax or self.state.pos.length + 1 < 128) return c.proposals;
+        return @min(desired, gl.State.copyRoom(self.state.pos));
     }
 
     pub fn requestStep(self: *Generation, budget: usize) !Step {
@@ -416,7 +427,10 @@ pub const Generation = struct {
         // that boundary streams the target again. Fixed-width tests and
         // the matrix decoder select their own block sizes.
         if (automatic and self.model.bits == .q8 and self.model.kernels.decode == .mlx) n = @min(n, 6);
-        n = self.model.verifyWidth(self.state.pos.length, @min(n, budget, self.copyLimit(can_expand), self.state.capacity - self.state.pos.length));
+        const tree = search and at == null and n == c.proposals;
+        const limit = self.rowLimit(if (can_expand) .copy else if (tree) .tree else .none);
+        if (tree) n = limit;
+        n = self.model.verifyWidth(self.state.pos.length, @min(n, budget, limit, self.state.capacity - self.state.pos.length));
         if (n == 0) return error.ContextExceeded;
         if (self.draft == null or (self.width == 0 and ((at == null and self.policy.pause != 0) or n < 3))) n = 1;
         return .{ .seq = self, .wanted = n, .prompt_at = if (n > 1) at else null };
@@ -749,4 +763,34 @@ test "Glimmer long prompt copies never widen an actual draft" {
     seq.lookup.push(12);
     try std.testing.expectEqual(null, (try seq.requestStep(64)).prompt_at);
     try std.testing.expect((try seq.requestStep(64)).wanted <= c.proposals);
+}
+
+test "a wide direct tree clips at the turn budget, context, split and frozen KV bank" {
+    var model: gl.Model = undefined;
+    model.bits = .q8;
+    model.kernels.decode = .nax;
+    model.long_copy = true;
+    var draft: Draft = undefined;
+    var state: gl.State = undefined;
+    state.pos = .{ .length = 300, .cursor = 300 };
+    state.capacity = 8192;
+    var seq = Generation{ .model = &model, .state = &state, .draft = &draft, .policy = .{ .width = c.proposals } };
+    try std.testing.expectEqual(16, (try seq.requestStep(128)).wanted);
+    seq.tree_rows = 32;
+    try std.testing.expectEqual(32, (try seq.requestStep(128)).wanted);
+    try std.testing.expectEqual(23, (try seq.requestStep(23)).wanted);
+    state.capacity = 321;
+    try std.testing.expectEqual(21, (try seq.requestStep(128)).wanted);
+    state.capacity = 8192;
+    state.pos = .{ .length = 620, .cursor = 620 };
+    try std.testing.expectEqual(20, (try seq.requestStep(128)).wanted);
+    state.pos = .{ .length = 4095, .cursor = 4095 };
+    try std.testing.expectEqual(17, (try seq.requestStep(128)).wanted);
+    state.pos = .{ .length = 4096, .cursor = 4096 };
+    try std.testing.expectEqual(32, (try seq.requestStep(128)).wanted);
+    seq.policy.width = 8;
+    try std.testing.expectEqual(8, (try seq.requestStep(128)).wanted);
+    seq.policy.width = c.proposals;
+    model.long_copy = false;
+    try std.testing.expectEqual(16, (try seq.requestStep(128)).wanted);
 }

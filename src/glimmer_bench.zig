@@ -18,6 +18,7 @@ const Case = struct {
     reset: bool = true,
     until_end: bool = false,
     draft_width: usize = 0,
+    tree_rows: usize = cfg.proposals,
     copy_mode: gen.CopyMode = .standard,
     // Run a one-row oracle in isolation and a speculative batch on
     // exactly the same inputs, including each stream's own RNG seed.
@@ -100,7 +101,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     const pre = try model.prefill(state, case.prompt_ids);
     var sampling = if (case.sampling.enabled()) try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids) else null;
     defer if (sampling) |*sampler| sampler.deinit(a);
-    var seq = gen.Generation{ .model = model, .state = state, .draft = draft, .lookup = .{ .prompt = case.prompt_ids, .mode = case.copy_mode }, .sampler = if (sampling) |*sampler| sampler else null, .width = case.draft_width };
+    var seq = gen.Generation{ .model = model, .state = state, .draft = draft, .lookup = .{ .prompt = case.prompt_ids, .mode = case.copy_mode }, .sampler = if (sampling) |*sampler| sampler else null, .width = case.draft_width, .tree_rows = case.tree_rows };
     const first = try seq.next(case.steps + 1, null);
     const ok_draft = case.assistant_blocks.len == 0 or try checkAssistant(model, state, draft orelse return error.MissingAssistant, first, case.assistant_blocks);
     var hash = Hash.init(.{});
@@ -536,7 +537,12 @@ pub fn main(init: std.process.Init) !void {
         width = @max(width, group.len);
     }
     var long_copy = false;
-    for (suite.cases) |case| long_copy = long_copy or case.copy_mode.expands();
+    for (suite.cases) |case| {
+        if (case.tree_rows < cfg.proposals or case.tree_rows > cfg.wide_rows) return error.InvalidTreeWidth;
+        if (case.tree_rows > cfg.proposals and (case.draft_width != 0 or inputs.draft == null or suite.batches.len != 0 or bits != .q8 or suite.decode != .nax))
+            return error.RequiresSoloGlimmer8BitNaxDraft;
+        long_copy = long_copy or case.copy_mode.expands() or case.tree_rows > cfg.proposals;
+    }
     const settings = gl.Config{
         .long_copy = long_copy,
         .cache_retries = suite.cache_retries,
