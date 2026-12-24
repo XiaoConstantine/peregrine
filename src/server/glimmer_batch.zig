@@ -348,8 +348,8 @@ test "Glimmer tail checkpoint two-worker affinity uses common IDs and excludes l
     var q = Self{ .io = std.testing.io, .slots = &slots, .stamp = 2 };
     const one = q.acquire(&b);
     try std.testing.expect(one == &slots[1]);
-    try std.testing.expectEqual(4096 + 1536, one.stream.state.restorePoint(&b));
-    try std.testing.expectEqual(4096 + 64, slots[0].stream.state.restorePoint(&b));
+    try std.testing.expectEqual(4096 + 1536, one.stream.state.reusable(&b));
+    try std.testing.expectEqual(4096 + 64, slots[0].stream.state.reusable(&b));
     try std.testing.expect(choose(&slots, &b) == &slots[0]);
     const two = q.acquire(&a);
     try std.testing.expect(two == &slots[0] and choose(&slots, &b) == null);
@@ -365,11 +365,11 @@ test "Glimmer tail checkpoint two-worker affinity uses common IDs and excludes l
     var changed = b;
     changed[4096 + 700] += 1;
     try std.testing.expect(choose(&slots, &changed) == &slots[1]);
-    try std.testing.expectEqual(4096 + 640, slots[1].stream.state.restorePoint(&changed));
+    try std.testing.expectEqual(4096 + 640, slots[1].stream.state.reusable(&changed));
     changed[1024] += 1;
     try std.testing.expect(choose(&slots, &changed) == &slots[0]);
-    try std.testing.expectEqual(0, slots[0].stream.state.restorePoint(&changed));
-    try std.testing.expectEqual(0, slots[1].stream.state.restorePoint(&changed));
+    try std.testing.expectEqual(0, slots[0].stream.state.reusable(&changed));
+    try std.testing.expectEqual(0, slots[1].stream.state.reusable(&changed));
 }
 
 test "Glimmer scheduling prefers a full retry to an older matching prefill window" {

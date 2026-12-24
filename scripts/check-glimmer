@@ -154,6 +154,24 @@ def run(args):
                 cases.append(dict(name=name, prompt_ids=ids[:length], steps=25,
                                   draft_width=int(reset), reset=reset,
                                   sampling=dict(seed=seed, temperature=0.9, top_k=32, top_p=0.95)))
+        # A longer tail overlaps part of the undo window. Compare
+        # recovery to cold, then re-open the partial checkpoint twice
+        # and force a miss into its unavailable region.
+        ids = synthetic(8999)
+        for suffix, length, reset, reused in (
+            ("cold", 7830, True, 0),
+            ("prime", 9000, True, 0),
+            ("cut", 7830, False, 7680),
+            ("retry", 7830, False, 7830),
+            ("extend", 8192, False, 7808),
+            ("miss", 7077, False, 0),
+            ("miss-cold", 7077, True, 0),
+        ):
+            name = f"retry-partial-{suffix}"
+            retries[name] = (reused, length, 53)
+            cases.append(dict(name=name, prompt_ids=ids[:length], steps=25,
+                              draft_width=int(reset), reset=reset,
+                              sampling=dict(seed=53, temperature=0.9, top_k=32, top_p=0.95)))
     batches = []
     policies = None
     if args.wide and not args.compare_batches:

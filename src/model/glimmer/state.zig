@@ -59,9 +59,21 @@ pub const Position = struct {
 const Retry = struct {
     const Terminal = struct { pos: Position, best: u32 };
     terminal: ?Terminal = null,
-    // A prompt of n*2048 + 1 needs only one bank row for its
-    // verifier. Store the preceding window behind it for rollback.
-    previous: bool = false,
+    // The current tail occupies bank[0..tail], including its last
+    // verifier row. Use the rest to hold the *suffix* of the previous
+    // window at fixed offsets, bank[1+i]. A hit must restore at least
+    // the same number of rows from the next chunk as are missing here.
+    previous_gap: ?usize = null,
+    // After such an undo, frozen may itself hold only a suffix. Never
+    // use this window at an earlier position or export it to a peer.
+    gap: usize = 0,
+
+    fn fit(edge: usize, length: usize, missing: usize) ?usize {
+        if (length <= edge or length - edge > c.chunk) return null;
+        if (edge == c.chunk) return 0; // No window before position zero.
+        const skip = @max(missing, length - edge - 1);
+        return if (skip <= State.compatible(c.chunk, c.chunk)) skip else null;
+    }
 };
 
 pub const State = struct {
@@ -168,7 +180,14 @@ pub const State = struct {
     }
 
     fn retainStripes(self: *State, stripes: usize) void {
-        if (c.stripes(self.checkpoint) > stripes) return self.invalidate();
+        if (c.stripes(self.checkpoint) > stripes) {
+            // The owner may be undoing a tail after reserving one fewer
+            // stripe. Dropping just that partial tail keeps the *same*
+            // frozen window and its previous suffix backed in full.
+            const edge = self.checkpoint / c.chunk * c.chunk;
+            if (edge == 0 or c.stripes(edge) > stripes or self.retry == null or self.retry.?.gap != 0) return self.invalidate();
+            self.checkpoint = edge;
+        }
         if (c.stripes(self.resident()) > stripes) self.retry.?.terminal = null;
     }
 
@@ -181,8 +200,8 @@ pub const State = struct {
         return .{ .keys = self.local, .values = self.local, .k = i * self.slotBytes(), .v = (i + 1) * self.slotBytes() };
     }
 
-    /// Never truncate a checkpoint to an earlier stripe. The frozen local
-    /// window belongs to exactly one position. Called only on an idle slot,
+    /// Never move a frozen window to an earlier boundary when unmapping
+    /// global rows. Called only on an idle slot,
     /// or when acquiring it, while the compute queue is quiescent.
     pub fn trim(self: *State, stripes: usize) !void {
         const g = if (self.sparse) |*group| group else return error.InvalidSparseLayout;
@@ -290,7 +309,7 @@ pub const State = struct {
         return @min(saved, need - 129) / stride * stride;
     }
 
-    pub fn restorePoint(self: *const State, ids: []const u32) usize {
+    fn restorePoint(self: *const State, ids: []const u32) usize {
         if (self.checkpoint == 0) return 0;
         const r = self.checkpoint % c.chunk;
         const base = self.checkpoint - r;
@@ -309,15 +328,18 @@ pub const State = struct {
             if (ids.len == t.pos.length and std.mem.eql(u32, ids, self.prefix[0..ids.len])) return ids.len;
         }
         const n = self.restorePoint(ids);
-        if (n != 0 or !r.previous) return n;
-        // A shorter or edited input can no longer use the latest
-        // complete window. Its first differing row is in that window.
-        std.debug.assert(self.checkpoint >= c.chunk and self.checkpoint % c.chunk == 0);
-        const base = self.checkpoint - c.chunk;
+        // The next attention and the assistant start no further back
+        // than cursor - window. Guard the same gap on every re-restore.
+        if (n != 0) return if (n % c.chunk >= r.gap) n else 0;
+        // A cut or edit reached into the latest complete chunk.
+        const skip = r.previous_gap orelse return 0;
+        std.debug.assert(self.checkpoint >= c.chunk and r.gap == 0);
+        const base = self.checkpoint / c.chunk * c.chunk - c.chunk;
         if (ids.len <= base or !std.mem.eql(u32, ids[0..base], self.prefix[0..base])) return 0;
         const end = base + compatible(c.chunk, @min(ids.len - 1 - base, c.chunk));
         const common = std.mem.findDiff(u32, ids[base..end], self.prefix[base..end]) orelse end - base;
-        return base + common / stride * stride;
+        const extra = common / stride * stride;
+        return if (extra >= skip) base + extra else 0;
     }
 
     /// Peers are inspected only while holding the GPU turn. While a slot
@@ -339,6 +361,7 @@ pub const State = struct {
     };
 
     fn transferable(self: *const State, ids: []const u32) usize {
+        if (self.retry) |r| if (r.gap != 0) return 0;
         const n = self.restorePoint(ids);
         // A fork inside the first complete chunk can start from its
         // frozen rows. For a later fork we would also need the preceding
@@ -409,14 +432,15 @@ pub const State = struct {
         self.pos = .{ .length = n, .cursor = prior + extra, .rotation = @min(n, c.window) % c.window };
     }
 
-    fn freeze(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, start: usize) !void {
-        try k.copy(ws, self.local, self.frozen.?, start * row_bytes, 0, c.window * row_bytes, self.slotBytes(), c.window * row_bytes, planes);
-        if (self.frozen_features) |b| try k.copy(ws, self.features.?, b, start * feature_bytes, 0, c.window * feature_bytes, 0, 0, 1);
+    fn freeze(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, start: usize, gap: usize) !void {
+        const count = c.window - gap;
+        try k.copy(ws, self.local, self.frozen.?, (start + gap) * row_bytes, gap * row_bytes, count * row_bytes, self.slotBytes(), c.window * row_bytes, planes);
+        if (self.frozen_features) |b| try k.copy(ws, self.features.?, b, (start + gap) * feature_bytes, gap * feature_bytes, count * feature_bytes, 0, 0, 1);
     }
 
-    fn thaw(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, dst: usize, count: usize) !void {
-        try k.copy(ws, self.frozen.?, self.local, 0, dst * row_bytes, count * row_bytes, c.window * row_bytes, self.slotBytes(), planes);
-        if (self.frozen_features) |b| try k.copy(ws, b, self.features.?, 0, dst * feature_bytes, count * feature_bytes, 0, 0, 1);
+    fn thaw(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, dst: usize, gap: usize, count: usize) !void {
+        try k.copy(ws, self.frozen.?, self.local, gap * row_bytes, dst * row_bytes, count * row_bytes, c.window * row_bytes, self.slotBytes(), planes);
+        if (self.frozen_features) |b| try k.copy(ws, b, self.features.?, gap * feature_bytes, dst * feature_bytes, count * feature_bytes, 0, 0, 1);
     }
 
     fn terminalRow(self: *State) []u16 {
@@ -453,19 +477,23 @@ pub const State = struct {
         const base = (n - @as(usize, @intFromBool(exact))) / c.chunk * c.chunk;
         const extra = n - base;
         const prior: usize = @min(base, c.window);
-        if (n > 0 and base < self.checkpoint / c.chunk * c.chunk) {
+        const undo = n > 0 and base < self.checkpoint / c.chunk * c.chunk;
+        const retry: Retry = self.retry orelse .{};
+        const gap = if (undo) retry.previous_gap.? else if (n > 0) retry.gap else 0;
+        std.debug.assert(gap <= extra and gap <= prior);
+        if (undo) {
             // Undo: the preceding window is in the protected bank and
             // the partial continuation is in frozen. Read both before
             // moving the restored window into its normal location.
-            std.debug.assert(!exact and self.retry.?.previous);
-            if (prior != 0) try self.copyTail(k, ws, bank + 1, 0, prior);
-            if (extra != 0) try self.thaw(k, ws, prior, extra);
+            std.debug.assert(!exact);
+            if (prior != 0) try self.copyTail(k, ws, bank + 1 + gap, gap, prior - gap);
+            if (extra != 0) try self.thaw(k, ws, prior, 0, extra);
             if (prior != 0) {
                 ws.barrier();
-                try self.freeze(k, ws, 0);
+                try self.freeze(k, ws, 0, gap);
             }
         } else {
-            if (prior != 0) try self.thaw(k, ws, 0, prior);
+            if (prior != 0) try self.thaw(k, ws, gap, gap, prior - gap);
             if (extra != 0) try self.copyTail(k, ws, bank, prior, extra);
         }
         if (exact) {
@@ -476,6 +504,14 @@ pub const State = struct {
             self.best.slice(u32)[0] = t.best;
         } else {
             self.invalidate();
+            if (self.retry) |*r| {
+                r.gap = gap;
+                // The bank survives an extension inside the current
+                // chunk. Account for tail writes before allowing undo.
+                if (!undo and base != 0) {
+                    if (retry.previous_gap) |missing| r.previous_gap = Retry.fit(base, ids.len, missing);
+                }
+            }
             self.checkpoint = base;
             self.pos = .{ .cursor = prior + extra, .length = n, .rotation = @min(n, c.window) % c.window };
         }
@@ -490,12 +526,15 @@ pub const State = struct {
     pub fn save(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32, pos: Position) !void {
         std.debug.assert(pos.length > 0 and pos.length % c.chunk == 0 and pos.length <= self.savePoint(ids.len));
         const start = pos.cursor - c.window;
-        try self.freeze(k, ws, start);
+        try self.freeze(k, ws, start, 0);
         if (self.retry) |*r| {
-            r.previous = pos.length + 1 == ids.len;
-            if (r.previous and pos.length > c.window) {
-                std.debug.assert(start == c.window);
-                try self.copyTail(k, ws, 0, bank + 1, c.window);
+            r.previous_gap = Retry.fit(pos.length, ids.len, r.gap);
+            r.gap = 0;
+            if (r.previous_gap) |skip| {
+                if (pos.length > c.window) {
+                    std.debug.assert(start == c.window);
+                    try self.copyTail(k, ws, skip, bank + 1 + skip, c.window - skip);
+                }
             }
         }
         @memcpy(self.prefix[0..pos.length], ids[0..pos.length]);
@@ -665,6 +704,7 @@ test "Glimmer cross-slot reuse stops at proven prompt rows and compatible NAX ti
     var source_ids = [_]u32{17} ** 8192;
     var ids = source_ids;
     var src: State = undefined;
+    src.retry = null;
     src.prefix = &source_ids;
     src.checkpoint = c.chunk;
     // Neither live cursor nor accepted speculative rows can extend the match.
@@ -715,9 +755,11 @@ test "Glimmer shared prefill extends a private hit once, from the longest compat
     owner.retry = null;
     owner.checkpoint = 2048;
     var farther: State = undefined;
+    farther.retry = null;
     farther.prefix = &ids;
     farther.checkpoint = 6144;
     var near: State = undefined;
+    near.retry = null;
     near.prefix = &ids;
     near.checkpoint = 4096;
     const peers = [_]*const State{ &owner, &near, &farther };
@@ -769,7 +811,7 @@ test "Glimmer undo of a terminal token uses the previous window and only compati
     for ([_]usize{ c.chunk, 4 * c.chunk }) |edge| {
         const base = edge - c.chunk;
         s.checkpoint = edge;
-        s.retry = .{ .previous = true, .terminal = .{ .pos = .{ .length = edge + 1 }, .best = 51 } };
+        s.retry = .{ .previous_gap = 0, .terminal = .{ .pos = .{ .length = edge + 1 }, .best = 51 } };
         try expect(edge + 1, s.reusable(now[0 .. edge + 1]));
         try expect(edge, s.reusable(now[0 .. edge + 2]));
         try expect(base + 1856, s.reusable(now[0..edge]));
@@ -784,4 +826,74 @@ test "Glimmer undo of a terminal token uses the previous window and only compati
         s.invalidate();
         try expect(0, s.reusable(now[0..edge]));
     }
+}
+
+test "Glimmer partial undo fits behind the new tail and covers every row in the live window" {
+    const expect = std.testing.expectEqual;
+    const edge = 4 * c.chunk;
+    const base = edge - c.chunk;
+    var prefix = [_]u32{17} ** (edge + c.chunk);
+    var now = prefix;
+    var s: State = undefined;
+    s.prefix = &prefix;
+    s.limit = prefix.len;
+    const last = State.compatible(c.chunk, c.chunk - 1);
+    for (1..c.chunk + 1) |tail| {
+        const retained = Retry.fit(edge, edge + tail, 0);
+        s.retry = .{ .previous_gap = retained };
+        s.checkpoint = if (tail > 129) edge + tail - 1 else edge;
+        if (tail - 1 <= last) {
+            const skip = retained.?;
+            try expect(tail - 1, skip);
+            try std.testing.expect(State.bank + tail <= State.bank + 1 + skip);
+            try expect(s.slotBytes(), (State.bank + 1 + skip + c.window - skip) * row_bytes);
+            try expect(base + last, s.reusable(now[0..edge]));
+            if (skip != 0) {
+                now[base + skip - 1] += 1;
+                try expect(0, s.reusable(now[0..edge]));
+                now[base + skip - 1] -= 1;
+            }
+        } else {
+            try expect(null, retained);
+            try expect(0, s.reusable(now[0..edge]));
+        }
+        try expect(@as(?usize, 0), Retry.fit(c.chunk, c.chunk + tail, 0));
+    }
+    try expect(null, Retry.fit(edge, edge + c.chunk + 1, 0));
+    try expect(@as(?usize, 600), Retry.fit(edge, edge + 17, 600));
+    try expect(@as(?usize, 700), Retry.fit(edge, edge + 701, 600));
+}
+
+test "Glimmer undo keeps the current frozen window on a partial trim and refuses incomplete peer loans" {
+    const expect = std.testing.expectEqual;
+    var prefix = [_]u32{17} ** 9300;
+    var now = prefix;
+    var s: State = undefined;
+    s.prefix = &prefix;
+    s.limit = prefix.len;
+    s.checkpoint = 8999;
+    s.retry = .{ .previous_gap = 807, .terminal = .{ .pos = .{ .length = 9000 }, .best = 79 } };
+    s.retainStripes(4);
+    try expect(8192, s.resident());
+    try expect(null, s.retry.?.terminal);
+    try expect(8000, s.reusable(now[0..8192]));
+    try expect(7680, s.reusable(now[0..7830]));
+    s.retainStripes(3);
+    try expect(0, s.resident());
+    try expect(null, s.retry.?.previous_gap);
+
+    // Simulate the state after the shortened input completed. Its
+    // earliest reusable tile must cover the lost 807 rows on every use.
+    s.checkpoint = 8191;
+    s.retry = .{ .gap = 807, .terminal = .{ .pos = .{ .length = 8192 }, .best = 43 } };
+    try expect(8192, s.reusable(now[0..8192]));
+    try expect(8000, s.reusable(now[0..8193]));
+    try expect(0, s.transferable(now[0..8193]));
+    try expect(0, s.reusable(now[0..6800]));
+    now[6144 + 832] += 1;
+    try expect(6144 + 832, s.reusable(now[0..8192]));
+    now[6144 + 831] += 1;
+    try expect(0, s.reusable(now[0..8192]));
+    s.retainStripes(3);
+    try expect(0, s.resident());
 }
