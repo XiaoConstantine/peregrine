@@ -27,6 +27,7 @@ pub const Config = struct {
     wide_verifier: bool = false,
     global_tree: bool = false,
     long_copy: bool = false,
+    cache_retries: bool = false,
     draft_dir: ?S = null,
 };
 
@@ -56,7 +57,9 @@ pub fn memory(target: usize, draft: usize, cfg: Config) Limits {
     // Local windows, hidden taps, sampler outputs and draft KV are always
     // private. Only physical capacity for global K/V can be pooled.
     const global = cfg.kv_pool_tokens orelse (cfg.capacity * cfg.streams);
+    const retries = cfg.cache_retries and @min(cfg.cache_tokens, cfg.capacity -| 1) >= c.chunk;
     const each = states.bytes(0, cfg.cache_tokens >= c.chunk, draft != 0) +
+        (if (retries) states.retryBytes(draft != 0) else 0) +
         @as(usize, if (draft != 0) c.draft_bytes else 0) +
         @as(usize, if (cfg.long_copy) (c.wide_rows - c.proposals) * (c.vocab * 2 + 8) else 0);
     return .{
@@ -79,6 +82,7 @@ pub const Model = struct {
     pool: *m.ScratchPool,
     limits: Limits,
     long_copy: bool = false,
+    cache_retries: bool = false,
     gpu_ns: u64 = 0,
 
     /// Keep the device address stable for buffers and memory accounting.
@@ -102,6 +106,7 @@ pub const Model = struct {
         self.bits = bits;
         self.gpu_ns = 0;
         self.long_copy = cfg.long_copy;
+        self.cache_retries = cfg.cache_retries;
         self.limits = memory(target.bytes, draft_bytes, cfg);
         self.device = try m.Device.create();
         errdefer self.device.destroy();
@@ -125,6 +130,7 @@ pub const Model = struct {
         self.pool = try a.create(m.ScratchPool);
         errdefer a.destroy(self.pool);
         self.pool.* = .{};
+        if (cfg.cache_retries and (bits != .q8 or !self.kernels.native)) return error.RequiresM5Glimmer8Bit;
         if (cfg.global_tree) try self.kernels.enableGlobalTree(&self.device, self.lib);
         if (cfg.wide_verifier or cfg.long_copy) {
             if (bits != .q8 or self.kernels.decode != .nax or assistant == null) return error.RequiresGlimmer8BitNaxDraft;
@@ -157,7 +163,7 @@ pub const Model = struct {
     }
 
     pub fn state(self: *Model, cfg: Config) !State {
-        return State.init(self.a, &self.device, cfg.capacity, cfg.cache_tokens, self.draft != null, self.long_copy, if (cfg.kv_pool_tokens != null) &self.queue else null);
+        return State.init(self.a, &self.device, cfg.capacity, cfg.cache_tokens, self.draft != null, self.long_copy, self.cache_retries, if (cfg.kv_pool_tokens != null) &self.queue else null);
     }
 
     pub fn begin(self: *Model) !W {
@@ -198,7 +204,7 @@ pub const Model = struct {
         }
         const start = clock.monotonicNowNs();
         const gpu_start = self.gpu_ns;
-        errdefer s.checkpoint = 0;
+        errdefer s.invalidate();
         var ws = try self.begin();
         var submitted = false;
         errdefer if (!submitted) ws.abort();
@@ -216,7 +222,17 @@ pub const Model = struct {
                 return false;
             }
         }
-        if (first) result.reused = try s.restore(&self.kernels, &ws, ids);
+        if (first) {
+            result.reused = try s.restore(&self.kernels, &ws, ids);
+            if (result.reused == ids.len) {
+                submitted = true;
+                try self.wait(&ws);
+                result.saved = ids.len;
+                result.gpu_ns += self.gpu_ns - gpu_start;
+                result.elapsed_ns += clock.monotonicNowNs() - start;
+                return true;
+            }
+        }
         const from = s.pos.length;
         const last = from == ids.len - 1;
         const rows = if (last) 1 else @min(c.chunk - from % c.chunk, ids.len - 1 - from);
@@ -225,7 +241,10 @@ pub const Model = struct {
         try self.forward(&ws, s, pos, try tokens(&ws, ids[from..][0..rows]), rows, path);
         const after = pos.advanced(rows, path);
         const offer = share and after.length % c.chunk == 0 and after.length <= s.savePoint(ids.len);
-        if (!last and (after.length == s.savePoint(ids.len) or offer)) {
+        const retain = last and s.retry != null and ids.len > 1 and ids.len <= s.limit;
+        if (retain) {
+            try s.saveTerminal(&self.kernels, &ws, ids, after);
+        } else if (!last and (after.length == s.savePoint(ids.len) or offer)) {
             ws.barrier();
             try s.save(&self.kernels, &ws, ids, after);
             result.saved = after.length;
@@ -236,6 +255,10 @@ pub const Model = struct {
         submitted = true;
         try self.wait(&ws);
         s.pos = after;
+        if (retain) {
+            s.publishTerminal(after);
+            result.saved = ids.len;
+        }
         result.gpu_ns += self.gpu_ns - gpu_start;
         result.elapsed_ns += clock.monotonicNowNs() - start;
         return last;
@@ -533,4 +556,19 @@ test "Glimmer linear copy adds only readback and ID storage per slot" {
     cfg.long_copy = true;
     const longer = memory(100, 200, cfg);
     try std.testing.expectEqual(cfg.streams * 16 * (c.vocab * 2 + 8), longer.total() - ordinary.total());
+}
+
+test "Glimmer retry storage is bounded and independent of context and verifier width" {
+    for ([_]usize{ 0, 4 << 30 }) |draft| {
+        var cfg = Config{ .capacity = 272 * 1024, .cache_tokens = 272 * 1024, .streams = 8, .long_copy = draft != 0 };
+        const ordinary = memory(123, draft, cfg).total();
+        cfg.cache_retries = true;
+        const extra = memory(123, draft, cfg).total() - ordinary;
+        try std.testing.expectEqual(8 * states.retryBytes(draft != 0), extra);
+        try std.testing.expect(extra < 8 * (3 << 20));
+        cfg.cache_tokens = 1;
+        const disabled = memory(123, draft, cfg).total();
+        cfg.cache_retries = false;
+        try std.testing.expectEqual(disabled, memory(123, draft, cfg).total());
+    }
 }

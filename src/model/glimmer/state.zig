@@ -12,6 +12,13 @@ const A = std.mem.Allocator;
 const globals = c.layers / 4;
 const planes = 2 * (c.layers - globals);
 const slots = 2 * c.window + c.chunk;
+// A complete terminal chunk fits behind the 16-row speculative
+// overhang. One more protected row can precede a full undo window.
+const extra_slots = c.proposals + 1;
+
+pub fn retryBytes(capture: bool) usize {
+    return extra_slots * (planes * row_bytes + @as(usize, if (capture) feature_bytes else 0)) + c.vocab * 2;
+}
 const row_bytes = c.kv * 2;
 pub const feature_width = c.taps.len * c.dim;
 pub const feature_bytes = feature_width * 2;
@@ -49,7 +56,13 @@ pub const Position = struct {
     }
 };
 
-const slot_bytes = slots * row_bytes;
+const Retry = struct {
+    const Terminal = struct { pos: Position, best: u32 };
+    terminal: ?Terminal = null,
+    // A prompt of n*2048 + 1 needs only one bank row for its
+    // verifier. Store the preceding window behind it for rollback.
+    previous: bool = false,
+};
 
 pub const State = struct {
     a: A,
@@ -71,14 +84,18 @@ pub const State = struct {
     frozen_features: ?B,
     prefix: []u32,
     checkpoint: usize = 0,
+    retry: ?Retry = null,
     pending_path: ?struct { shift: usize, rows: usize } = null,
     limit: usize,
     owns: std.ArrayList(B),
     epoch: usize = 0,
 
-    pub fn init(a: A, dev: *m.Device, capacity: usize, budget: usize, capture: bool, long_copy: bool, mapping_queue: ?*m.Queue) !State {
+    pub fn init(a: A, dev: *m.Device, capacity: usize, budget: usize, capture: bool, long_copy: bool, cache_retries: bool, mapping_queue: ?*m.Queue) !State {
         if (capacity == 0 or capacity > c.context) return error.InvalidContext;
-        const limit = @min(budget, capacity - 1) / c.chunk * c.chunk;
+        const max_tokens = @min(budget, capacity - 1);
+        const retain = cache_retries and max_tokens >= c.chunk;
+        const limit = if (retain) max_tokens else max_tokens / c.chunk * c.chunk;
+        const pitch = slots + @as(usize, if (retain) extra_slots else 0);
         var owns: std.ArrayList(B) = .empty;
         try owns.ensureTotalCapacity(a, 2 * globals + 6);
         errdefer {
@@ -101,12 +118,12 @@ pub const State = struct {
         if (sparse == null) {
             for (&global) |*b| b.* = try allocate(&owns, dev, capacity * row_bytes, false);
         }
-        const local = try allocate(&owns, dev, planes * slots * row_bytes, false);
-        const features = if (capture) try allocate(&owns, dev, slots * feature_bytes, false) else null;
+        const local = try allocate(&owns, dev, planes * pitch * row_bytes, false);
+        const features = if (capture) try allocate(&owns, dev, pitch * feature_bytes, false) else null;
         const frozen = if (limit > 0) try allocate(&owns, dev, snapshot_size, false) else null;
         const frozen_features = if (capture and limit > 0) try allocate(&owns, dev, c.window * feature_bytes, false) else null;
         const width: usize = if (long_copy) c.wide_rows else c.proposals;
-        const logits = try allocate(&owns, dev, width * c.vocab * 2, true);
+        const logits = try allocate(&owns, dev, (width + @as(usize, @intFromBool(retain))) * c.vocab * 2, true);
         const best = try allocate(&owns, dev, width * 4, true);
         return .{
             .a = a,
@@ -123,6 +140,7 @@ pub const State = struct {
             .frozen_features = frozen_features,
             .prefix = try a.alloc(u32, limit),
             .limit = limit,
+            .retry = if (retain) .{} else null,
             .owns = owns,
         };
     }
@@ -135,13 +153,32 @@ pub const State = struct {
         self.* = undefined;
     }
 
+    fn slotBytes(self: *const State) usize {
+        return (slots + @as(usize, if (self.retry != null) extra_slots else 0)) * row_bytes;
+    }
+
+    pub fn invalidate(self: *State) void {
+        self.checkpoint = 0;
+        if (self.retry) |*r| r.* = .{};
+    }
+
+    pub fn resident(self: *const State) usize {
+        if (self.retry) |r| if (r.terminal) |t| return t.pos.length;
+        return self.checkpoint;
+    }
+
+    fn retainStripes(self: *State, stripes: usize) void {
+        if (c.stripes(self.checkpoint) > stripes) return self.invalidate();
+        if (c.stripes(self.resident()) > stripes) self.retry.?.terminal = null;
+    }
+
     pub fn kv(self: *const State, layer: usize) gpu.KV {
         if (!c.local(layer)) {
             const i = 2 * (layer / 4);
             return .{ .keys = self.global[i], .values = self.global[i + 1] };
         }
         const i = 2 * (layer - layer / 4);
-        return .{ .keys = self.local, .values = self.local, .k = i * slot_bytes, .v = (i + 1) * slot_bytes };
+        return .{ .keys = self.local, .values = self.local, .k = i * self.slotBytes(), .v = (i + 1) * self.slotBytes() };
     }
 
     /// Never truncate a checkpoint to an earlier stripe. The frozen local
@@ -152,7 +189,7 @@ pub const State = struct {
         if (stripes >= g.count) return;
         try g.resize(stripes);
         self.mapped.store(g.count, .monotonic);
-        if (c.stripes(self.checkpoint) > stripes) self.checkpoint = 0;
+        self.retainStripes(stripes);
         self.pending_path = null;
     }
 
@@ -182,7 +219,7 @@ pub const State = struct {
                 const start = self.pos.cursor - rest;
                 const take = @min(rest, shift);
                 for (self.global) |g| try k.copy(ws, g, g, (dst + shift) * row_bytes, dst * row_bytes, take * row_bytes, 0, 0, 1);
-                try k.copy(ws, self.local, self.local, (start + shift) * row_bytes, start * row_bytes, take * row_bytes, slot_bytes, slot_bytes, planes);
+                try k.copy(ws, self.local, self.local, (start + shift) * row_bytes, start * row_bytes, take * row_bytes, self.slotBytes(), self.slotBytes(), planes);
                 const f = self.features.?;
                 try k.copy(ws, f, f, (start + shift) * feature_bytes, start * feature_bytes, take * feature_bytes, 0, 0, 1);
                 ws.barrier();
@@ -193,7 +230,7 @@ pub const State = struct {
         const pos = self.pos.compacted();
         if (pos.cursor != self.pos.cursor) {
             const start = self.pos.cursor - c.window;
-            try k.copy(ws, self.local, self.local, start * row_bytes, 0, c.window * row_bytes, slots * row_bytes, slots * row_bytes, planes);
+            try k.copy(ws, self.local, self.local, start * row_bytes, 0, c.window * row_bytes, self.slotBytes(), self.slotBytes(), planes);
             if (self.features) |b| try k.copy(ws, b, b, start * feature_bytes, 0, c.window * feature_bytes, 0, 0, 1);
             ws.barrier();
         }
@@ -220,10 +257,11 @@ pub const State = struct {
     }
 
     fn copyTail(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, from: usize, to: usize, n: usize) !void {
-        std.debug.assert(n > 0 and n <= bank_rows);
-        std.debug.assert((from == bank and to + n <= 2 * c.window) or
-            (to == bank and from + n <= 2 * c.window));
-        try k.copy(ws, self.local, self.local, from * row_bytes, to * row_bytes, n * row_bytes, slot_bytes, slot_bytes, planes);
+        std.debug.assert(n > 0 and n <= c.window);
+        std.debug.assert((from >= bank and to + n <= 2 * c.window) or
+            (to >= bank and from + n <= 2 * c.window));
+        std.debug.assert((@max(from, to) + n) * row_bytes <= self.slotBytes());
+        try k.copy(ws, self.local, self.local, from * row_bytes, to * row_bytes, n * row_bytes, self.slotBytes(), self.slotBytes(), planes);
         if (self.features) |b| try k.copy(ws, b, b, from * feature_bytes, to * feature_bytes, n * feature_bytes, 0, 0, 1);
     }
 
@@ -237,7 +275,7 @@ pub const State = struct {
         const base = pos.length - rows;
         std.debug.assert(pos.length + 1 == ids.len and base == self.checkpoint);
         std.debug.assert(pos.cursor == @min(c.window, base) + rows);
-        const stored = @min(rows, bank_rows);
+        const stored = if (self.retry != null) rows else @min(rows, bank_rows);
         ws.barrier();
         try self.copyTail(k, ws, pos.cursor - rows, bank, stored);
         @memcpy(self.prefix[base..][0..stored], ids[base..][0..stored]);
@@ -261,6 +299,25 @@ pub const State = struct {
         const extra = compatible(r, @min(ids.len - 1 - base, c.chunk));
         const n = std.mem.findDiff(u32, ids[base..][0..extra], self.prefix[base..][0..extra]) orelse extra;
         return base + n / stride * stride;
+    }
+
+    /// The unsampled logit row is local to an exactly matching input.
+    /// A peer can lend ordinary prefill rows, never a terminal or undo.
+    pub fn reusable(self: *const State, ids: []const u32) usize {
+        const r = self.retry orelse return self.restorePoint(ids);
+        if (r.terminal) |t| {
+            if (ids.len == t.pos.length and std.mem.eql(u32, ids, self.prefix[0..ids.len])) return ids.len;
+        }
+        const n = self.restorePoint(ids);
+        if (n != 0 or !r.previous) return n;
+        // A shorter or edited input can no longer use the latest
+        // complete window. Its first differing row is in that window.
+        std.debug.assert(self.checkpoint >= c.chunk and self.checkpoint % c.chunk == 0);
+        const base = self.checkpoint - c.chunk;
+        if (ids.len <= base or !std.mem.eql(u32, ids[0..base], self.prefix[0..base])) return 0;
+        const end = base + compatible(c.chunk, @min(ids.len - 1 - base, c.chunk));
+        const common = std.mem.findDiff(u32, ids[base..end], self.prefix[base..end]) orelse end - base;
+        return base + common / stride * stride;
     }
 
     /// Peers are inspected only while holding the GPU turn. While a slot
@@ -294,7 +351,7 @@ pub const State = struct {
 
     pub fn bestPeer(self: *const State, ids: []const u32, first: bool, peers: []const *const State) ?Loan {
         if (peers.len == 0 or self.limit == 0 or ids.len <= 1) return null;
-        const skip = if (first) self.restorePoint(ids) else self.pos.length;
+        const skip = if (first) self.reusable(ids) else self.pos.length;
         var best = skip;
         var found: ?Loan = null;
         for (peers) |other| {
@@ -327,7 +384,7 @@ pub const State = struct {
         if (prior != 0) {
             // Keep our own complete checkpoint as well as the live copy.
             const plane = c.window * row_bytes;
-            try k.copy(ws, src.frozen.?, self.local, 0, 0, plane, plane, slot_bytes, planes);
+            try k.copy(ws, src.frozen.?, self.local, 0, 0, plane, plane, self.slotBytes(), planes);
             try k.copy(ws, src.frozen.?, self.frozen.?, 0, 0, plane, plane, plane, planes);
             if (self.features) |v| {
                 try k.copy(ws, src.frozen_features.?, v, 0, 0, dest.taps, 0, 0, 1);
@@ -338,8 +395,8 @@ pub const State = struct {
         if (extra != 0) {
             const from = if (loan.first_tile) src.frozen.? else src.local;
             const offset: usize = if (loan.first_tile) 0 else bank;
-            const plane: usize = if (loan.first_tile) c.window * row_bytes else slot_bytes;
-            try k.copy(ws, from, self.local, offset * row_bytes, dest.kv, extra * row_bytes, plane, slot_bytes, planes);
+            const plane: usize = if (loan.first_tile) c.window * row_bytes else src.slotBytes();
+            try k.copy(ws, from, self.local, offset * row_bytes, dest.kv, extra * row_bytes, plane, self.slotBytes(), planes);
             if (self.features) |v| {
                 const taps = if (loan.first_tile) src.frozen_features.? else src.features.?;
                 try k.copy(ws, taps, v, offset * feature_bytes, dest.taps, extra * feature_bytes, 0, 0, 1);
@@ -347,25 +404,81 @@ pub const State = struct {
         }
         self.pending_path = null;
         self.epoch +%= 1;
+        self.invalidate();
         self.checkpoint = base;
         self.pos = .{ .length = n, .cursor = prior + extra, .rotation = @min(n, c.window) % c.window };
     }
 
-    /// A full checkpoint stays valid while its global rows are unchanged.
-    /// Invalidate the extension before appending to the same global KV.
+    fn freeze(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, start: usize) !void {
+        try k.copy(ws, self.local, self.frozen.?, start * row_bytes, 0, c.window * row_bytes, self.slotBytes(), c.window * row_bytes, planes);
+        if (self.frozen_features) |b| try k.copy(ws, self.features.?, b, start * feature_bytes, 0, c.window * feature_bytes, 0, 0, 1);
+    }
+
+    fn thaw(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, dst: usize, count: usize) !void {
+        try k.copy(ws, self.frozen.?, self.local, 0, dst * row_bytes, count * row_bytes, c.window * row_bytes, self.slotBytes(), planes);
+        if (self.frozen_features) |b| try k.copy(ws, b, self.features.?, 0, dst * feature_bytes, count * feature_bytes, 0, 0, 1);
+    }
+
+    fn terminalRow(self: *State) []u16 {
+        // best has exactly one element per writable verifier row, even
+        // for long copy rounds. The extra logit row has no live writer.
+        return self.row(self.best.length / @sizeOf(u32));
+    }
+
+    pub fn saveTerminal(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32, pos: Position) !void {
+        std.debug.assert(self.retry != null and ids.len == pos.length and ids.len <= self.limit);
+        const base = self.savePoint(ids.len);
+        std.debug.assert(self.checkpoint == base or self.checkpoint == ids.len - 1);
+        // Short tails did not pass through saveTail. Preserve those
+        // along with the final verifier input, never its prediction.
+        const missing = ids.len - self.checkpoint;
+        ws.barrier();
+        try self.copyTail(k, ws, pos.cursor - missing, bank + self.checkpoint - base, missing);
+        @memcpy(self.prefix[self.checkpoint..ids.len], ids[self.checkpoint..]);
+    }
+
+    pub fn publishTerminal(self: *State, pos: Position) void {
+        // Called only after GPU completion, before the first target draw.
+        @memcpy(self.terminalRow(), self.row(0));
+        self.retry.?.terminal = .{ .pos = pos, .best = self.greedy(0) };
+    }
+
     pub fn restore(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32) !usize {
         self.pending_path = null;
-        const n = self.restorePoint(ids);
+        const n = self.reusable(ids);
+        const exact = n != 0 and n == ids.len;
         self.epoch +%= 1;
-        const extra = n % c.chunk;
-        self.checkpoint = n - extra;
-        const prior = @min(self.checkpoint, c.window);
-        if (prior != 0) {
-            try k.copy(ws, self.frozen.?, self.local, 0, 0, c.window * row_bytes, c.window * row_bytes, slots * row_bytes, planes);
-            if (self.frozen_features) |b| try k.copy(ws, b, self.features.?, 0, 0, c.window * feature_bytes, 0, 0, 1);
+        // If n is itself a boundary, a terminal row belongs to the
+        // preceding chunk. An ordinary prefill hit starts the next one.
+        const base = (n - @as(usize, @intFromBool(exact))) / c.chunk * c.chunk;
+        const extra = n - base;
+        const prior: usize = @min(base, c.window);
+        if (n > 0 and base < self.checkpoint / c.chunk * c.chunk) {
+            // Undo: the preceding window is in the protected bank and
+            // the partial continuation is in frozen. Read both before
+            // moving the restored window into its normal location.
+            std.debug.assert(!exact and self.retry.?.previous);
+            if (prior != 0) try self.copyTail(k, ws, bank + 1, 0, prior);
+            if (extra != 0) try self.thaw(k, ws, prior, extra);
+            if (prior != 0) {
+                ws.barrier();
+                try self.freeze(k, ws, 0);
+            }
+        } else {
+            if (prior != 0) try self.thaw(k, ws, 0, prior);
+            if (extra != 0) try self.copyTail(k, ws, bank, prior, extra);
         }
-        if (extra != 0) try self.copyTail(k, ws, bank, prior, extra);
-        self.pos = .{ .cursor = prior + extra, .length = n, .rotation = @min(n, c.window) % c.window };
+        if (exact) {
+            const t = self.retry.?.terminal.?;
+            std.debug.assert(t.pos.cursor == prior + extra);
+            self.pos = t.pos;
+            @memcpy(self.row(0), self.terminalRow());
+            self.best.slice(u32)[0] = t.best;
+        } else {
+            self.invalidate();
+            self.checkpoint = base;
+            self.pos = .{ .cursor = prior + extra, .length = n, .rotation = @min(n, c.window) % c.window };
+        }
         if (n != 0) ws.barrier();
         return n;
     }
@@ -377,8 +490,14 @@ pub const State = struct {
     pub fn save(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32, pos: Position) !void {
         std.debug.assert(pos.length > 0 and pos.length % c.chunk == 0 and pos.length <= self.savePoint(ids.len));
         const start = pos.cursor - c.window;
-        try k.copy(ws, self.local, self.frozen.?, start * row_bytes, 0, c.window * row_bytes, slots * row_bytes, c.window * row_bytes, planes);
-        if (self.frozen_features) |b| try k.copy(ws, self.features.?, b, start * feature_bytes, 0, c.window * feature_bytes, 0, 0, 1);
+        try self.freeze(k, ws, start);
+        if (self.retry) |*r| {
+            r.previous = pos.length + 1 == ids.len;
+            if (r.previous and pos.length > c.window) {
+                std.debug.assert(start == c.window);
+                try self.copyTail(k, ws, 0, bank + 1, c.window);
+            }
+        }
         @memcpy(self.prefix[0..pos.length], ids[0..pos.length]);
         self.checkpoint = pos.length;
     }
@@ -551,6 +670,7 @@ test "Glimmer cross-slot reuse stops at proven prompt rows and compatible NAX ti
     // Neither live cursor nor accepted speculative rows can extend the match.
     src.pos = .{ .length = 7_999 };
     var dst: State = undefined;
+    dst.retry = null;
     dst.limit = 8192;
     dst.checkpoint = 0;
     const peers = [_]*const State{ &src, &dst };
@@ -592,6 +712,7 @@ test "Glimmer shared prefill extends a private hit once, from the longest compat
     var owner: State = undefined;
     owner.limit = 8192;
     owner.prefix = &ids;
+    owner.retry = null;
     owner.checkpoint = 2048;
     var farther: State = undefined;
     farther.prefix = &ids;
@@ -606,4 +727,61 @@ test "Glimmer shared prefill extends a private hit once, from the longest compat
     try std.testing.expectEqual(6144, loan.through);
     owner.checkpoint = 6144;
     try std.testing.expectEqual(null, owner.bestPeer(&ids, true, &peers));
+}
+
+test "Glimmer terminal rows require identical IDs, live global KV and a separate verifier slot" {
+    const expect = std.testing.expectEqual;
+    var prefix = [_]u32{58} ** 10241;
+    var now = prefix;
+    var s: State = undefined;
+    s.prefix = &prefix;
+    s.limit = prefix.len;
+    s.retry = .{};
+    try expect((State.bank + 1 + c.chunk) * row_bytes, s.slotBytes());
+    for ([_]usize{ 2, 128, 129, 130, 1024, 2048, 2049, 3600, 4096, 4100, 8192, 8193 }) |n| {
+        const base = s.savePoint(n);
+        s.checkpoint = if (n - base > 129) n - 1 else base;
+        s.retry = .{ .terminal = .{ .pos = .{ .length = n }, .best = 901 } };
+        try expect(n, s.resident());
+        try expect(n, s.reusable(now[0..n]));
+        try expect(s.restorePoint(now[0 .. n + 1]), s.reusable(now[0 .. n + 1]));
+        try std.testing.expect(s.transferable(now[0..n]) < n);
+        now[n - 1] += 1;
+        try std.testing.expect(s.reusable(now[0..n]) < n);
+        now[n - 1] -= 1;
+    }
+    try expect(8193, s.resident());
+    s.retainStripes(4);
+    try expect(8192, s.resident());
+    try expect(8192, s.reusable(now[0..8193]));
+    s.retainStripes(3);
+    try expect(0, s.resident());
+    try expect(0, s.reusable(&now));
+}
+
+test "Glimmer undo of a terminal token uses the previous window and only compatible complete tiles" {
+    const expect = std.testing.expectEqual;
+    var prefix = [_]u32{58} ** 8256;
+    var now = prefix;
+    var s: State = undefined;
+    s.prefix = &prefix;
+    s.limit = prefix.len;
+    for ([_]usize{ c.chunk, 4 * c.chunk }) |edge| {
+        const base = edge - c.chunk;
+        s.checkpoint = edge;
+        s.retry = .{ .previous = true, .terminal = .{ .pos = .{ .length = edge + 1 }, .best = 51 } };
+        try expect(edge + 1, s.reusable(now[0 .. edge + 1]));
+        try expect(edge, s.reusable(now[0 .. edge + 2]));
+        try expect(base + 1856, s.reusable(now[0..edge]));
+        try expect(base, s.reusable(now[0 .. base + 1025]));
+        try expect(0, s.reusable(now[0..base]));
+        now[base + 645] += 1;
+        try expect(base + 640, s.reusable(now[0 .. edge + 1]));
+        now[base + 645] -= 1;
+        now[1] += 1;
+        try expect(0, s.reusable(&now));
+        now[1] -= 1;
+        s.invalidate();
+        try expect(0, s.reusable(now[0..edge]));
+    }
 }

@@ -131,6 +131,29 @@ def run(args):
             if f"cold-{n}" not in cold or not blocks:
                 raise SystemExit(f"No matching cold target and assistant probes for row {n}.")
             cold[f"cold-{n}"]["assistant_blocks"] = blocks
+    retries = {}
+    if args.cache_retries:
+        if ref["bits"] != 8 or ref.get("decode") != "nax":
+            raise SystemExit("--cache-retries requires the native Q8 target reference.")
+        # A prompt of n*2048 + 1 gets a complete frozen window, one
+        # terminal row and a previous window. Compare an undo, a retry
+        # with a different seed, and a longer continuation to cold.
+        for n in (2048, 8192):
+            ids = synthetic(n)
+            for suffix, length, seed, reset, reused in (
+                ("cold", n, 53, True, 0),
+                ("prime", n + 1, 37, True, 0),
+                ("retry", n + 1, 41, False, n + 1),
+                ("undo", n, 53, False, n - 192),
+                ("exact", n, 53, False, n),
+                ("extend", n + 1, 37, False, n - 192),
+                ("other-seed", n + 1, 41, True, 0),
+            ):
+                name = f"retry-{n}-{suffix}"
+                retries[name] = (reused, length, seed)
+                cases.append(dict(name=name, prompt_ids=ids[:length], steps=25,
+                                  draft_width=int(reset), reset=reset,
+                                  sampling=dict(seed=seed, temperature=0.9, top_k=32, top_p=0.95)))
     batches = []
     policies = None
     if args.wide and not args.compare_batches:
@@ -176,6 +199,8 @@ def run(args):
                  cache_tokens=capacity, cases=cases, batches=batches)
     if args.share_prefix:
         suite["prefill_order"] = ["interleaved", "shared", "interleaved"]
+    if args.cache_retries:
+        suite["cache_retries"] = True
     if args.tile_q8:
         if ref.get("bits") != 8 or ref.get("decode") != "nax":
             raise SystemExit("Use Q8 tiles only with the 8-bit NAX reference.")
@@ -222,6 +247,15 @@ def run(args):
             raise SystemExit(f"Assistant mismatch at {name}")
         if "greedy" in c and (r["ids_ok"] is not True or r["logits_ok"] is not True):
             raise SystemExit(f"Target mismatch at {name}")
+        if args.cache_retries and not r.get("cache_retries"):
+            raise SystemExit("The benchmark did not enable the retry cache.")
+        if name in retries:
+            want, length, seed = retries[name]
+            if r["reused"] != want or r["saved"] != length:
+                raise SystemExit(f"Wrong retry checkpoint at {name}, expected {want} rows and saved {length}")
+            result = r["ids"], r["next"], r["logits_sha256"]
+            if result != baseline.setdefault((length, seed), result):
+                raise SystemExit(f"Seed or logits changed on retry at {name}")
         if name.startswith(("restore-", "draft-", "seed-", "copy-", "tail-")):
             end = r["prompt"] - 1
             limit = (capacity - 1) // 2048 * 2048
@@ -230,6 +264,8 @@ def run(args):
                 expected = {"tail-extend": 3520, "tail-edit": 2496, "tail-split": 2048}[name]
             elif name.startswith(("seed-", "copy-")) and c["draft_width"] == 1:
                 expected = 0
+            elif args.cache_retries and r["prompt"] > 1:
+                expected = r["prompt"]
             elif end <= limit and (r["decode"] == "nax" or r["saved"] % 2048):
                 # M5 Q8 can also prefill with NAX when single-row decode
                 # uses MLX arithmetic. Leave at least 129 rows to prefill.
@@ -278,6 +314,8 @@ if __name__ == "__main__":
                         help="check the first DFlash2 block against assistant.py outputs")
     parser.add_argument("--batch", type=int, choices=(2, 4, 8),
                         help="also compare this many simultaneous streams to isolated runs")
+    parser.add_argument("--cache-retries", action="store_true",
+                        help="check exact retry, resampling and undo at complete prompt boundaries")
     parser.add_argument("--copy-modes", action="store_true",
                         help="verify early lookup and long copied spans against one-row target draws")
     parser.add_argument("--share-prefix", action="store_true",

@@ -37,6 +37,7 @@ const Suite = struct {
     capacity: usize,
     cache_tokens: usize = 0,
     sparse_kv: bool = false,
+    cache_retries: bool = false,
     global_tree: bool = false,
     tile_q8: bool = false,
     cases: []const Case,
@@ -95,7 +96,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         (case.verify > 1 and case.greedy == null) or
         (case.until_end and case.greedy != null) or
         (case.greedy != null and case.greedy.?.len != case.steps)) return error.InvalidTestCase;
-    if (case.reset) state.checkpoint = 0;
+    if (case.reset) state.invalidate();
     const pre = try model.prefill(state, case.prompt_ids);
     var sampling = if (case.sampling.enabled()) try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids) else null;
     defer if (sampling) |*sampler| sampler.deinit(a);
@@ -167,6 +168,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .prompt = case.prompt_ids.len,
         .steps = ids.len,
         .reused = pre.reused,
+        .cache_retries = model.cache_retries,
         .saved = pre.saved,
         .prefill_ms = time.msFromNs(pre.elapsed_ns),
         .prefill_gpu_ms = time.msFromNs(pre.gpu_ns),
@@ -221,7 +223,7 @@ fn prefillGroup(model: *gl.Model, streams: []gen.Stream, suite: Suite, indices: 
         if (index >= suite.cases.len) return error.InvalidTestCase;
         const case = suite.cases[index];
         if (case.until_end or case.verify != 1 or (case.sampling.stochastic() and case.sampling.seed == null)) return error.InvalidTestCase;
-        stream.state.checkpoint = 0;
+        stream.state.invalidate();
         peers[i] = &stream.state;
         result.prompt += case.prompt_ids.len;
     }
@@ -359,6 +361,7 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
         .prefill_mode = @tagName(suite.prefill_mode),
         .prompt = pre.prompt,
         .reused = pre.reused,
+        .cache_retries = model.cache_retries,
         .shared = pre.shared,
         .shared_by_stream = pre.by_stream[0..indices.len],
         .computed = pre.prompt - pre.reused,
@@ -527,6 +530,7 @@ pub fn main(init: std.process.Init) !void {
     for (suite.cases) |case| long_copy = long_copy or case.copy_mode.expands();
     const settings = gl.Config{
         .long_copy = long_copy,
+        .cache_retries = suite.cache_retries,
         .decode = suite.decode,
         .tile_q8 = suite.tile_q8,
         .global_tree = suite.global_tree,
