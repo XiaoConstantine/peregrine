@@ -1,6 +1,7 @@
 //! Aggregates model/runtime unit tests that need the src/ module root.
 
 test {
+    _ = @import("server/glimmer.zig");
     _ = @import("server/glimmer_output.zig");
     _ = @import("server/glimmer_reject.zig");
     _ = @import("server/glimmer_batch.zig");

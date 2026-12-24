@@ -60,6 +60,17 @@ At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or
 - The 13 global layers use 13 KiB of KV per context token per stream. The other 39 layers keep a 2,048-token sliding window. One 272K stream uses 3.45 GiB of global KV, up from 1.625 GiB at 128K.
 - Each slot keeps one prompt checkpoint, limited by `--prefix-cache-tokens`. It can always reuse a matching 2,048-token chunk boundary. On M5 with 8-bit weights it can also reuse matching 64-token tiles of the last partial chunk if the original matrix reductions stay identical. Glimmer leaves at least 129 rows of that chunk for prefill and recomputes the final prompt token and previous replies. Reusing decode state there can change logits. The Qwen4 disk cache does not apply.
 
+### Experimental 8-bit layout
+
+Use `--glimmer-tiled` to try a different in-memory arrangement of the 8-bit target on M5. Peregrine repacks the existing integers, scales and biases during upload. The checkpoint on disk stays untouched. This requires native NAX decode. With DFlash2 it also selects a specialized global attention kernel for long draft trees. The default layout is unchanged.
+
+```sh
+./peregrine serve --model glimmer --glimmer-max-batch 4 \
+  --glimmer-tiled --glimmer-combined-draft
+```
+
+This combination raises the verification budget from 16 to 32 rows across all active streams. Each stream still has its own seed, target verification and limit of 16 rows. Check `settings.glimmer_tiled` and `settings.glimmer_batch_rows` in `/status`. The latter is present only with combined drafting. If the automatic assistant is unavailable, the server keeps the tiled target and disables combined drafting.
+
 ### Concurrent requests with the same prefix
 
 For trusted clients that often submit the same document or code together, try `--glimmer-share-prefix` on M5 with the 8-bit model and two or more slots. It is off by default. It works with or without DFlash2. `/status` reports `settings.glimmer_share_prefix`.

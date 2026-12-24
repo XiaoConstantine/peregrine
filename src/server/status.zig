@@ -21,7 +21,9 @@ pub const Settings = struct {
     max_active_connections: usize,
     lookup: []const u8,
     glimmer_decode: ?[]const u8 = null,
+    glimmer_tiled: ?bool = null,
     glimmer_combined_draft: ?bool = null,
+    glimmer_batch_rows: ?usize = null,
     glimmer_share_prefix: ?bool = null,
     glimmer_kv_pool_tokens: ?usize = null,
     max_thinking_tokens: ?u32 = null,
@@ -106,7 +108,8 @@ pub fn start(server: *net.Server, s: Settings) !Status {
     if (s.max_thinking_tokens) |n| std.debug.print("  Thinking  Up to {d} tokens, subject to the output limit\n", .{n});
     if (s.glimmer_kv_pool_tokens) |tokens| std.debug.print("  KV pool   {d} global BF16 positions across {d} slots\n", .{ tokens, s.batch_limit });
     if (s.glimmer_share_prefix orelse false) std.debug.print("  Prefix    Copy matching prompt tiles between slots\n", .{});
-    if (s.glimmer_combined_draft orelse false) std.debug.print("  Draft     Combined across active streams\n", .{});
+    if (s.glimmer_tiled orelse false) std.debug.print("  Layout    Tiled 8-bit projections (experimental)\n", .{});
+    if (s.glimmer_batch_rows) |n| std.debug.print("  Draft     Combined across active streams (up to {d} rows)\n", .{n});
     if (s.glimmer_decode != null) {
         std.debug.print("  Sampling  Model preset (temperature 1, top-k 64, top-p 0.95)\n", .{});
     } else if (s.sample_thinking) {

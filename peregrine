@@ -171,6 +171,8 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
                    help="Share a global BF16 KV budget on 8-bit Glimmer (multiples of 2048, off by default).")
     g.add_argument("--glimmer-share-prefix", action="store_true",
                    help="copy matching Q8 prompt tiles across Glimmer slots (off, M5)")
+    g.add_argument("--glimmer-tiled", action="store_true",
+                   help="Use experimental 8-bit weight tiles on M5. With combined drafting, verify up to 32 total rows (off).")
     g.add_argument("--glimmer-combined-draft", action="store_true",
                    help="Share native 8-bit DFlash2 projections across 2 to 8 streams (default off).")
     g.add_argument("--glimmer-reject-dir", type=reject_dir, metavar="DIR",
@@ -382,8 +384,11 @@ def status(args):
         print(f"  KV pool   {s['glimmer_kv_pool_tokens']} global BF16 positions")
     if s.get("glimmer_share_prefix"):
         print("  Prefix    Copy matching prompt tiles between slots")
+    if s.get("glimmer_tiled"):
+        print("  Layout    Tiled 8-bit projections (experimental)")
     if s.get("glimmer_combined_draft"):
-        print("  Draft     Combined across active streams")
+        rows = s.get("glimmer_batch_rows")
+        print("  Draft     Combined across active streams" + (f" (up to {rows} rows)" if rows else ""))
     if s.get("glimmer_decode") in ("mlx", "nax"):
         print(f"  Decode    {s['glimmer_decode']}")
     print(f"  Draft     {s['draft']}{detail}")
@@ -550,19 +555,26 @@ def serve_flags(name, args):
     agent = q35 if args.agent is None else args.agent
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
-    batching = ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_combined_draft", "glimmer_share_prefix", "glimmer_kv_pool_tokens", "qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
+    glimmer = ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_tiled",
+               "glimmer_combined_draft", "glimmer_share_prefix", "glimmer_kv_pool_tokens")
+    batching = glimmer + ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
                 "max_thinking_tokens", "thinking_transition", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
                "prewarm_request_file", "prefix_state_file", "no_prefix_state")
     invalid = batching if q35 else prewarm
     if not q35 and name not in setup.GLIMMER_TARGETS:
-        invalid += ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_combined_draft", "glimmer_share_prefix", "glimmer_kv_pool_tokens")
+        invalid += glimmer
     if name in setup.GLIMMER_TARGETS:
         invalid += ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "thinking_transition",
                     "tool_loop_threshold", "loop_log")
     for key in invalid:
         if supplied(getattr(args, key)):
             raise setup.SetupError(f"{flag(key)} does not apply to {name}.")
+    if args.glimmer_tiled:
+        if name != "glimmer":
+            raise setup.SetupError("--glimmer-tiled requires 8-bit Glimmer.")
+        if args.glimmer_decode == "mlx":
+            raise setup.SetupError("--glimmer-tiled requires native nax decode.")
     if args.glimmer_combined_draft:
         if name != "glimmer":
             raise setup.SetupError("--glimmer-combined-draft requires 8-bit Glimmer.")

@@ -462,6 +462,9 @@ def check_glimmer(model, settings, engine):
         assert request("/v1/metrics")["dflash_enabled"] == (settings["draft"] == "DFlash2")
         print("PASS Glimmer cold and cached output, prompt reuse and telemetry")
         capacity = settings.get("glimmer_kv_pool_tokens") or 0
+        if settings.get("glimmer_tiled"):
+            assert settings["glimmer_decode"] == "nax"
+            assert settings.get("glimmer_batch_rows") == (32 if settings.get("glimmer_combined_draft") else None)
         if settings["batch_limit"] > 1:
             check_glimmer_batch(plain, settings["batch_limit"], settings.get("glimmer_combined_draft", False), capacity)
         if settings.get("glimmer_share_prefix") and (not capacity or capacity >= 8192):
@@ -511,7 +514,9 @@ def check_glimmer_batch(base, width, combined, capacity):
 
     jobs = []
     for i in range(width):
-        prompt = f"Write the complete Go implementation of countUnique{i}, with comments and tests."
+        # Cross the 128-token tree threshold before the first draft.
+        series = ", ".join(str((i + j * 7) % 31) for j in range(75 + i))
+        prompt = f"Example input [{series}]. Write a complete Go implementation of countUnique{i}, with comments and tests."
         opts = dict(input=prompt, max_output_tokens=67 + i * 3)
         if i % 2:
             opts.update(seed=str(8001 + i), temperature=0.8, top_k=16)

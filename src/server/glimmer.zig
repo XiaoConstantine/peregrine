@@ -35,6 +35,7 @@ pub const Options = struct {
     decode: config.Decode = .auto,
     reject_dir: ?S = null,
     batch_limit: usize,
+    tiled: bool = false,
     combined_draft: bool = false,
     share_prefix: bool = false,
     kv_pool_tokens: ?usize = null,
@@ -247,6 +248,29 @@ fn snapshotRevision(dir: S) ?S {
     return name;
 }
 
+// Also called on the automatic fallback. A failed draft must leave
+// neither a tree pipeline nor a wide verifier in the target-only run.
+fn configureDraft(cfg: *gl.Config, dir: ?S, combine: bool) void {
+    cfg.draft_dir = dir;
+    cfg.global_tree = cfg.tile_q8 and dir != null;
+    cfg.wide_verifier = cfg.global_tree and combine;
+}
+
+test "tiled Glimmer keeps its target layout if the automatic assistant is unavailable" {
+    for ([_]bool{ true, false }) |tiled| {
+        var cfg = gl.Config{ .tile_q8 = tiled, .capacity = 8192, .cache_tokens = 4096, .streams = 4 };
+        configureDraft(&cfg, "assistant", true);
+        try std.testing.expectEqual(tiled, cfg.wide_verifier);
+        try std.testing.expectEqual(tiled, cfg.global_tree);
+        configureDraft(&cfg, "assistant", false);
+        try std.testing.expect(!cfg.wide_verifier);
+        try std.testing.expectEqual(tiled, cfg.global_tree);
+        configureDraft(&cfg, null, true);
+        try std.testing.expect(!cfg.wide_verifier and !cfg.global_tree and cfg.draft_dir == null);
+        try std.testing.expectEqual(tiled, cfg.tile_q8);
+    }
+}
+
 pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Server, options: Options) !void {
     api.served = if (options.bits == .q8) api.glimmer_q8 else api.glimmer_q4;
     var tok = try Tokenizer.loadGlimmer(a, io, dir);
@@ -257,13 +281,21 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
     const snapshot = "models--exa-quants--Muse-Glimmer-1.5-30B-assistant-MLX-8bit/snapshots/" ++ pin;
     const cached = if (options.no_dflash or options.dflash_dir != null) null else @import("hf_snapshot.zig").path(a, io, snapshot) catch null;
     defer if (cached) |p| a.free(p);
-    var cfg = gl.Config{ .decode = options.decode, .capacity = options.max_total_tokens, .streams = options.batch_limit, .kv_pool_tokens = options.kv_pool_tokens, .cache_tokens = options.prefix_cache_tokens, .draft_dir = options.dflash_dir orelse cached };
+    var cfg = gl.Config{
+        .decode = if (options.tiled) .nax else options.decode,
+        .capacity = options.max_total_tokens,
+        .streams = options.batch_limit,
+        .kv_pool_tokens = options.kv_pool_tokens,
+        .cache_tokens = options.prefix_cache_tokens,
+        .tile_q8 = options.tiled,
+    };
+    configureDraft(&cfg, options.dflash_dir orelse cached, options.combined_draft);
     const model = gl.Model.open(a, io, repo, options.bits, cfg) catch |err| blk: {
         // A bad or oversized automatic draft must not prevent target-only use.
         // An explicit directory is a requirement and its error reaches the CLI.
         if (cached == null or err == error.RequiresM5Glimmer8Bit or err == error.PlacementSparseUnavailable or err == error.InvalidGlimmerPool) return err;
         std.log.warn("Automatic Glimmer DFlash2 unavailable ({s}). Using ordinary decoding.", .{@errorName(err)});
-        cfg.draft_dir = null;
+        configureDraft(&cfg, null, false);
         break :blk try gl.Model.open(a, io, repo, options.bits, cfg);
     };
     defer model.close();
@@ -273,6 +305,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
     const combined = options.combined_draft and model.draft != null and model.kernels.decode == .nax;
     if (options.combined_draft and !combined)
         std.log.warn("Combined drafting needs native 8-bit DFlash2. Using independent streams.", .{});
+    const policy: gen.BatchPolicy = if (!combined) .independent else if (cfg.wide_verifier) .combined32 else .combined;
     const slots = try a.alloc(Batch.Slot, cfg.streams);
     defer a.free(slots);
     var initialized: usize = 0;
@@ -306,7 +339,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         .tok = &tok,
         .prompt_template = &template,
         .model = model,
-        .batch = .{ .io = io, .slots = slots, .policy = if (combined) .combined else .independent, .pool = (cfg.kv_pool_tokens orelse 0) / config.chunk },
+        .batch = .{ .io = io, .slots = slots, .policy = policy, .pool = (cfg.kv_pool_tokens orelse 0) / config.chunk },
         .cache_limit = @intCast(cache_limit),
         .closer = closer,
         .direct = direct,
@@ -328,7 +361,9 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .sample_thinking = true,
             .lookup = "GPU",
             .glimmer_decode = @tagName(model.kernels.decode),
+            .glimmer_tiled = cfg.tile_q8,
             .glimmer_combined_draft = combined,
+            .glimmer_batch_rows = if (combined) (if (cfg.wide_verifier) config.wide_rows else config.proposals) else null,
             .glimmer_share_prefix = share,
             .glimmer_kv_pool_tokens = cfg.kv_pool_tokens,
             .draft = if (model.draft != null) "DFlash2" else "off",
