@@ -9,7 +9,8 @@ template <bool tiled, short planes, bool row_major = false>
     device const uint *w, device const bfloat *scale, device const bfloat *bias,
     device const bfloat *x, device bfloat *y,
     constant int &K, constant int &N, constant int &M,
-    uint3 tid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint3 tid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
     using Frag = BaseNAXFrag;
     using Fragment = Frag::dtype_frag_t<bfloat>;
     using Accum = NAXTile<float, planes, 2>;
@@ -96,34 +97,22 @@ template <bool tiled, short planes, bool row_major = false>
             }
         }
     }
-    // The eight K partitions and order of FP32 sums must match the
-    // verifier used by a request in isolation.
-    constexpr int block = cols * 32;
-    threadgroup float parts[7 * block];
-    if (sg > 0) sums.template store<float, 32, 1>(parts + (sg - 1) * block);
+    // Transpose the eight K stripes into contiguous channels in shared
+    // memory. Each thread finishes four outputs in isolation's sum order.
+    // 32 channels use all 32 KiB. The 16-channel KV kernel uses half.
+    constexpr int stripe = cols * 32 / 4;
+    threadgroup float4 parts[8 * stripe];
+    sums.template store<float, 1, cols>((threadgroup float*)parts + sg * stripe * 4);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg != 0) return;
-    for (short i = 0; i < 7; ++i) {
-        Accum other;
-        other.template load<float, 32, 1>(parts + i * block);
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < sums.kNumFrags; ++j) sums.val_frags[j] += other.val_frags[j];
-    }
+    const int i = sg * 32 + lane;
+    const int row = (4 * i) / cols;
+    if (row >= M) return;
+    float4 v = parts[i];
     STEEL_PRAGMA_UNROLL
-    for (short u = 0; u < planes; ++u) {
-        STEEL_PRAGMA_UNROLL
-        for (short t = 0; t < 2; ++t) {
-            STEEL_PRAGMA_UNROLL
-            for (short j = 0; j < 4; ++j) {
-                const int dst = t * 16 + coord.x + j;
-                if (dst < M) {
-                    y[N * dst + fm + u * 16] = bfloat(sums.frag_at(u, t)[j]);
-                    y[N * dst + fm + u * 16 + 8] = bfloat(sums.frag_at(u, t)[j + 4]);
-                }
-            }
-        }
-    }
+    for (short j = 1; j < 8; ++j) v += parts[i + j * stripe];
+    *(device bfloat4*)(y + row * N + 4 * i % cols) = bfloat4(v);
 }
+
 instantiate_kernel("glimmer_draft32", glimmer_verify32, false, 2, true)
 instantiate_kernel("glimmer_verify32_linear", glimmer_verify32, false, 2)
 instantiate_kernel("glimmer_verify32_tiled", glimmer_verify32, true, 2)
