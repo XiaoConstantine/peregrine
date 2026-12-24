@@ -100,6 +100,7 @@ pub const Kernels = struct {
     split_attention: P = undefined,
     one_values: ?P = null,
     local_values: ?P = null,
+    draft_heads: ?struct { partial: P, reduce: P } = null,
     tree_attention: ?P = null,
     global_tree: ?P = null,
     split_groups: usize = 0,
@@ -221,7 +222,13 @@ pub const Kernels = struct {
         }
         if (Family.of(device).m5Ultra()) {
             self.one_values = try self.splitKernel(device, lib, "glimmer_one_values_nax");
-            if (self.tree_attention != null) self.local_values = try self.splitKernel(device, lib, "glimmer_local_values_nax");
+            if (self.tree_attention != null) {
+                self.local_values = try self.splitKernel(device, lib, "glimmer_local_values_nax");
+                self.draft_heads = .{
+                    .partial = try self.add(device, lib, "glimmer_draft_grouped"),
+                    .reduce = try self.add(device, lib, "glimmer_draft_reduce"),
+                };
+            }
             for (&self.narrow_values, 0..) |*set, i| {
                 if (self.attn[i] == null) continue;
                 const kind: AttentionKind = @enumFromInt(i);
@@ -492,12 +499,24 @@ pub const Kernels = struct {
         const po = v.first_block * c.q * 2;
         const so = v.first_block * c.nq * 8;
         std.debug.assert(partials.length >= po + v.rows * c.q * v.blocks * 2 and stats.length >= so + v.rows * c.nq * v.blocks * 8);
-        const first = self.get(if (v.draft) .draft_partial else if (v.gqa) .sdpa_gqa else .sdpa_partial);
-        // Grouped attention uses four heads per SIMD group, once for
-        // each half of the key block. Other vector kernels use one head.
-        const groups: usize = if (v.gqa) 8 else 16;
-        try dispatch(ws, first, &.{ q, kv.keys, kv.values, partials, stats, v.params }, &.{ offset, kv.k, kv.v, po, so }, .{ c.nk, v.rows, v.blocks }, .{ 32, groups, 1 });
-        const reduction = VectorReduction{ .partials = partials, .stats = stats, .params = v.params, .offsets = .{ po, so, offset }, .rows = v.rows };
+        const heads = if (v.draft and v.blocks == 128) self.draft_heads else null;
+        if (heads) |pair| {
+            try dispatch(ws, pair.partial, &.{ q, kv.keys, kv.values, partials, stats, v.params }, &.{ offset, kv.k, kv.v, po, so }, .{ c.nq / 4, v.rows, v.blocks }, .{ 32, 1, 1 });
+        } else {
+            const first = self.get(if (v.draft) .draft_partial else if (v.gqa) .sdpa_gqa else .sdpa_partial);
+            // Grouped target attention uses four heads per SIMD group for
+            // each half of the key block. Other paths use one head.
+            const groups: usize = if (v.gqa) 8 else 16;
+            try dispatch(ws, first, &.{ q, kv.keys, kv.values, partials, stats, v.params }, &.{ offset, kv.k, kv.v, po, so }, .{ c.nk, v.rows, v.blocks }, .{ 32, groups, 1 });
+        }
+        const reduction = VectorReduction{
+            .partials = partials,
+            .stats = stats,
+            .params = v.params,
+            .offsets = .{ po, so, offset },
+            .rows = v.rows,
+            .draft_reduce = if (heads) |pair| pair.reduce else null,
+        };
         if (batch) |b| return b.add(.{ .vector = reduction });
         ws.barrier();
         try reduction.reduce(self, ws, out);
@@ -643,8 +662,10 @@ const VectorReduction = struct {
     params: B,
     offsets: [3]usize,
     rows: usize,
+    draft_reduce: ?P,
 
     fn reduce(v: VectorReduction, k: *const Kernels, ws: *W, out: B) !void {
+        if (v.draft_reduce) |p| return dispatch(ws, p, &.{ v.partials, v.stats, out }, &v.offsets, .{ c.nq * v.rows, 1, 1 }, .{ 1024, 1, 1 });
         try dispatch(ws, k.get(.sdpa_reduce), &.{ v.partials, v.stats, out, v.params }, &v.offsets, .{ c.nq * v.rows, 1, 1 }, .{ 1024, 1, 1 });
     }
 };
@@ -1260,11 +1281,19 @@ test "Glimmer multi-stream reductions isolate partials with unequal KV, tree and
         try std.testing.expectEqualSlices(u16, ref.slice(u16), together.slice(u16));
     }
 
+    if (Family.of(&dev).m5Ultra()) {
+        try k.enableTiles(&dev, lib);
+        try std.testing.expect(k.draft_heads != null);
+    }
+    var reference = k;
+    reference.draft_heads = null;
+    reference.narrow_values = .{ null, null, null };
     // The assistant mixes unsplit, split and fused attention in a
     // single submission. Include both sides of the 1,024-key boundary.
     const Case = struct { rows: []const usize, past: []const usize, deferred: usize };
     for ([_]Case{
         .{ .rows = &.{ 9, 4, 8, 2, 3, 6 }, .past = &.{ 2047, 1019, 1016, 2047, 3, 1800 }, .deferred = 3 },
+        .{ .rows = &.{ 8, 7, 5, 4, 3, 2, 2, 1 }, .past = &.{ 1017, 1333, 2047, 2043, 1599, 1022, 2047, 1662 }, .deferred = c.max_streams },
         .{ .rows = &([_]usize{4} ** c.max_streams), .past = &([_]usize{2047} ** c.max_streams), .deferred = c.max_streams },
     }) |case| {
         @memset(ref.slice(u16), 0);
@@ -1281,7 +1310,7 @@ test "Glimmer multi-stream reductions isolate partials with unequal KV, tree and
                 const read = kv.skip(offset, c.draft_kv);
                 offset += n + prev;
                 try std.testing.expect(offset * c.draft_kv * 2 <= keys.length);
-                try k.multiAttentionAt(&ws, q, read, ref, start, n, prev, .draft, null);
+                try reference.multiAttentionAt(&ws, q, read, ref, start, n, prev, .draft, null);
                 start += n;
             }
             try std.testing.expectEqual(c.wide_rows, start);

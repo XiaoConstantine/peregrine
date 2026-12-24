@@ -122,6 +122,63 @@ kernel void glimmer_vector_partial(
 template [[host_name("glimmer_sdpa_partial")]] kernel decltype(glimmer_vector_partial<false>) glimmer_vector_partial<false>;
 template [[host_name("glimmer_draft_partial")]] kernel decltype(glimmer_vector_partial<true>) glimmer_vector_partial<true>;
 
+// Short bidirectional assistant blocks have four query heads per KV
+// head. One SIMD group reads each pair of K and V vectors once. Keep
+// the same 128 stripes, per-head update order and BF16 partial store.
+kernel void glimmer_draft_grouped(
+    device const bfloat *q, device const bfloat *k, device const bfloat *v,
+    device bfloat *partial, device float2 *stats, constant VectorArgs &a,
+    uint3 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = g.y, first = g.x * 4, off = g.x * 128 + lane * 4;
+    float4 x[4];
+    Partial p[4];
+    #pragma clang loop unroll(full)
+    for (uint h = 0; h < 4; ++h) {
+        x[h] = query(q, row, first + h, lane);
+        p[h].init();
+    }
+    for (uint i = g.z; i < a.previous; i += 128) {
+        const uint j = off + i * 1024;
+        float4 key = read_row(k + j), val = read_row(v + j);
+        #pragma clang loop unroll(full)
+        for (uint h = 0; h < 4; ++h) p[h].add(x[h], key, val);
+    }
+    #pragma clang loop unroll(full)
+    for (uint h = 0; h < 4; ++h) {
+        uint slot = (row * 32 + first + h) * 128 + g.z;
+        if (lane == 0) stats[slot] = float2(p[h].sum, p[h].peak);
+        write_row(partial + slot * 128 + lane * 4, p[h].out);
+    }
+}
+
+// Each lane now reads the four stripes previously assigned to a SIMD
+// group. This leaves the same 32 sums in the same lanes for simd_sum
+// without the shared-memory transpose and its eight barriers.
+kernel void glimmer_draft_reduce(
+    device const bfloat *partial, device const float2 *stats,
+    device bfloat *out, uint g [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    float2 h[4];
+    float peak = -FLT_MAX;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+        h[i] = stats[g * 128 + lane + i * 32];
+        peak = max(peak, h[i].y);
+    }
+    peak = simd_max(peak);
+    float sum = 0;
+    float4 o = 0;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+        float weight = fast::exp(h[i].y - peak);
+        sum += weight * h[i].x;
+        o += weight * read_row(partial + (g * 128 + lane + i * 32) * 128 + sg * 4);
+    }
+    sum = simd_sum(sum);
+    o = simd_sum(o);
+    if (lane == 0) write_row(out + g * 128 + sg * 4, sum == 0 ? o : o / sum);
+}
+
 // At 8K keys and above stock MLX splits each block into two halves.
 // Share one KV read across four query heads. The two halves still
 // normalize independently before the ordered merge and BF16 store.
