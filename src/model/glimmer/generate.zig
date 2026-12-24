@@ -161,9 +161,10 @@ pub const CopyMode = enum {
     wide,
     adaptive,
     consensus,
+    agreement,
 
     pub fn expands(self: CopyMode) bool {
-        return self == .wide or self == .adaptive or self == .consensus;
+        return self == .wide or self == .adaptive or self == .consensus or self == .agreement;
     }
 };
 
@@ -186,18 +187,13 @@ const Lookup = struct {
         self.cooldown -|= 1;
     }
 
-    // The original early experiment requires a unique eight-token
-    // match. The consensus trial also considers repeated boilerplate,
-    // but all its occurrences must agree on the next twelve tokens.
-    // Near the end skip occurrences with less than eight available,
-    // exactly like the original early probe. Never fall back to the
-    // first hit if a common token exhausts the search budget.
-    fn early(self: *const Lookup) ?usize {
-        return self.continuation(8, false);
-    }
+    const Match = struct { at: usize, expand: bool };
 
-    fn continuation(self: *const Lookup, comptime span: usize, comptime consensus: bool) ?usize {
-        const agreement = 12;
+    // First try the regular 16-token anchor. Shorter matches only
+    // replace the assistant in the explicit benchmark trials. A match
+    // exhausted by the scan cap is not evidence of agreement.
+    fn continuation(self: *const Lookup, comptime span: usize, comptime policy: CopyMode) ?Match {
+        const required = if (policy == .consensus) 12 else 8;
         if (self.have < span or self.cooldown != 0 or self.prompt.len < span + 8) return null;
         const suffix = self.suffix[window - span ..];
         const key = std.mem.findScalar(u32, suffix, std.mem.max(u32, suffix)).?;
@@ -205,15 +201,25 @@ const Lookup = struct {
         var offset: usize = 0;
         var found: ?usize = null;
         var repeated = false;
+        var long = true;
         for (0..128) |_| {
-            const i = std.mem.findScalarPos(u32, candidates, offset, suffix[key]) orelse
-                return if (span == 4 and !repeated) null else found;
+            const i = std.mem.findScalarPos(u32, candidates, offset, suffix[key]) orelse {
+                const at = found orelse return null;
+                if (span == 4 and !repeated) return null;
+                return .{ .at = at, .expand = policy == .consensus or (policy == .agreement and repeated and long) };
+            };
             if (std.mem.eql(u32, self.prompt[i..][0..span], suffix)) {
                 const next = i + span;
-                if (consensus and self.prompt.len - next < agreement) return null;
+                const following = self.prompt[next..];
+                if (following.len < required) return null;
                 if (found) |other| {
-                    if (!consensus or !std.mem.eql(u32, self.prompt[other..][0..agreement], self.prompt[next..][0..agreement])) return null;
+                    const prior = self.prompt[other..];
+                    if (policy == .early or !std.mem.eql(u32, prior[0..required], following[0..required])) return null;
                     repeated = true;
+                    // Two agreeing 8-token continuations justify a trial.
+                    // Spend 32 verifier rows only with 16-token agreement.
+                    if (policy == .agreement and long)
+                        long = prior.len >= 16 and following.len >= 16 and std.mem.eql(u32, prior[8..16], following[8..16]);
                 }
                 found = next;
             }
@@ -222,11 +228,12 @@ const Lookup = struct {
         return null;
     }
 
-    fn shorter(self: *const Lookup) ?usize {
+    fn shorter(self: *const Lookup) ?Match {
         return switch (self.mode) {
             .standard, .wide => null,
-            .early, .adaptive => self.early(),
-            .consensus => self.continuation(8, true) orelse self.continuation(4, true),
+            .early, .adaptive => self.continuation(8, .early),
+            .consensus => self.continuation(8, .consensus) orelse self.continuation(4, .consensus),
+            .agreement => self.continuation(8, .agreement) orelse self.continuation(4, .agreement),
         };
     }
 
@@ -396,8 +403,8 @@ pub const Generation = struct {
     driver: ?Driver = null,
     // Zero adapts to observed acceptance. One is ordinary decode.
     width: usize = 0,
-    // Verification budget for one direct draft. The assistant still
-    // sees at most 16 tokens. A group uses its own grant policy.
+    // A direct draft can spend extra verifier rows on branches without
+    // extending its forecast. A group uses its own grant policy.
     tree_rows: usize = c.proposals,
     forecast_rows: usize = c.proposals,
     // The optional diagnostic is owned by the benchmark caller.
@@ -432,8 +439,9 @@ pub const Generation = struct {
         const automatic = self.width == 0 and self.draft != null;
         const search = automatic and budget >= 4 and self.model.kernels.decode == .nax;
         const full = if (search) self.lookup.match() else null;
-        const at = if (search and full == null) self.lookup.shorter() else full;
-        const can_expand = full != null or (at != null and self.lookup.mode == .consensus);
+        const shorter = if (search and full == null) self.lookup.shorter() else null;
+        const at = if (shorter) |hit| hit.at else full;
+        const can_expand = if (shorter) |hit| hit.expand else full != null;
         var n = if (at) |index| self.lookup.prompt.len - index + 1 else if (self.width == 0) self.policy.width else self.width;
         // The stock Q8 dot can reuse each weight across six rows. Crossing
         // that boundary streams the target again. Fixed-width tests and
@@ -651,18 +659,18 @@ test "early Glimmer lookups require a unique continuation and respect cooldown" 
     const prompt = [_]u32{ 5, 6, 7, 8, 9 } ++ span ++ .{ 9, 10, 11, 12, 13, 14, 15, 16 };
     var lookup = Lookup{ .prompt = &prompt, .mode = .early };
     for (span[0..7]) |id| lookup.push(id);
-    try std.testing.expectEqual(null, lookup.early());
+    try std.testing.expectEqual(null, lookup.shorter());
     lookup.push(span[7]);
     try std.testing.expectEqual(null, lookup.match());
-    try std.testing.expectEqual(@as(?usize, 13), lookup.early());
+    try std.testing.expectEqual(13, lookup.shorter().?.at);
     lookup.cooldown = 1;
-    try std.testing.expectEqual(null, lookup.early());
+    try std.testing.expectEqual(null, lookup.shorter());
     lookup.cooldown = 0;
     const ambiguous = prompt ++ prompt;
     lookup.prompt = &ambiguous;
-    try std.testing.expectEqual(null, lookup.early());
+    try std.testing.expectEqual(null, lookup.shorter());
     lookup.prompt = prompt[0..20];
-    try std.testing.expectEqual(null, lookup.early());
+    try std.testing.expectEqual(null, lookup.shorter());
 }
 
 test "Glimmer short copies need consistent history before replacing the assistant" {
@@ -674,13 +682,13 @@ test "Glimmer short copies need consistent history before replacing the assistan
     for (suffix[4..7]) |id| probe.push(id);
     try expect(null, probe.shorter());
     probe.push(suffix[7]);
-    try expect(@as(?usize, 28), probe.shorter());
+    try expect(28, probe.shorter().?.at);
     probe.prompt = &phrase;
     try expect(null, probe.shorter());
     for (suffix) |id| probe.push(id);
-    try expect(@as(?usize, 8), probe.shorter());
+    try expect(8, probe.shorter().?.at);
     probe.prompt = &prompt;
-    try expect(@as(?usize, 28), probe.shorter());
+    try expect(28, probe.shorter().?.at);
     prompt[39] += 1;
     try expect(null, probe.shorter());
     prompt[39] -= 1;
@@ -693,6 +701,66 @@ test "Glimmer short copies need consistent history before replacing the assistan
     probe.prompt = &frequent;
     for (frequent[0..8]) |id| probe.push(id);
     try expect(null, probe.shorter());
+}
+
+test "Glimmer agreement grants wide rows only when all short anchors support a long copy" {
+    const expect = std.testing.expectEqual;
+    const anchor = [_]u32{ 31, 92, 23, 86, 721, 43, 257, 511 };
+    const body = comptime blk: {
+        var a: [32]u32 = undefined;
+        for (&a, 0..) |*id, i| id.* = @intCast(1000 + i);
+        break :blk a;
+    };
+    const phrase = anchor ++ body;
+    var ids = phrase ** 3;
+    var state: gl.State = undefined;
+    state.capacity = 8192;
+    state.pos = .{ .length = 400, .cursor = 400 };
+    var model: gl.Model = undefined;
+    model.bits = .q8;
+    model.long_copy = true;
+    model.kernels.decode = .nax;
+    var draft: Draft = undefined;
+    var seq = Generation{ .model = &model, .state = &state, .draft = &draft, .lookup = .{ .mode = .agreement, .prompt = &phrase } };
+    // Even a 32-row forecast must respect the short-copy limits.
+    seq.tree_rows = 32;
+    seq.forecast_rows = 32;
+    seq.policy.width = c.proposals;
+    // Four needs two occurrences. Eight may use one, capped at 16.
+    for (anchor[4..]) |id| seq.lookup.push(id);
+    try expect(null, (try seq.requestStep(64)).prompt_at);
+    try expect(32, (try seq.requestStep(64)).wanted);
+    seq.lookup.prompt = &ids;
+    const four = try seq.requestStep(64);
+    try expect(@as(?usize, 88), four.prompt_at);
+    try expect(32, four.wanted);
+    for (anchor) |id| seq.lookup.push(id);
+    seq.lookup.prompt = &phrase;
+    const unique = try seq.requestStep(64);
+    try expect(@as(?usize, 8), unique.prompt_at);
+    try expect(16, unique.wanted);
+    try expect(null, (try seq.requestStep(3)).prompt_at);
+    try expect(1, (try seq.requestStep(1)).wanted);
+    seq.lookup.prompt = &ids;
+    try expect(32, (try seq.requestStep(64)).wanted);
+    ids[8 + 15] += 1;
+    try expect(16, (try seq.requestStep(64)).wanted);
+    ids[8 + 7] += 1;
+    try expect(null, (try seq.requestStep(64)).prompt_at);
+    ids[8 + 7] -= 1;
+    ids[8 + 15] -= 1;
+    try expect(5, (try seq.requestStep(5)).wanted);
+    state.pos.length = 1279;
+    try expect(null, (try seq.requestStep(64)).prompt_at);
+    state.pos.length = 400;
+    seq.lookup.cooldown = 1;
+    try expect(null, (try seq.requestStep(64)).prompt_at);
+    seq.lookup.cooldown = 0;
+    seq.lookup.prompt = ids[0..96]; // Only eight positions remain after the last anchor.
+    try expect(9, (try seq.requestStep(64)).wanted);
+    seq.lookup.prompt = &([_]u32{9} ** 512);
+    for (0..8) |_| seq.lookup.push(9);
+    try expect(null, (try seq.requestStep(64)).prompt_at);
 }
 
 test "Glimmer consensus can verify a long copy but cannot widen an assistant step" {
