@@ -70,12 +70,14 @@ For an input one token past a complete 2,048-token chunk, this option also keeps
 
 Use `--glimmer-tiled` to try a different in-memory arrangement of the 8-bit target on M5. Peregrine repacks the existing integers, scales and biases during upload. Up to eight reads share a staging buffer of at most 512 rows (10.36 MiB). The checkpoint on disk stays untouched. This requires native NAX decode. With DFlash2 it also pairs queries on long global attention layers. The default layout is unchanged.
 
+When the last 16 output tokens match a span of the input, a tiled server with DFlash2 can check up to 32 rows of the prompt continuation at once. Each accepted token still comes from the target, with the same sequence of sampler draws. This costs another 6.17 MiB per slot for logits and IDs. `long_copy_rounds` in `/v1/metrics/history` counts passes wider than 16 rows for a single copy and is omitted at zero.
+
 ```sh
 ./peregrine serve --model glimmer --glimmer-max-batch 4 \
   --glimmer-tiled --glimmer-combined-draft
 ```
 
-This combination raises the verification budget from 16 to 32 rows across all active streams. Each stream still has its own seed, target verification and limit of 16 rows. Check `settings.glimmer_tiled` and `settings.glimmer_batch_rows` in `/status`. The latter is present only with combined drafting. If the automatic assistant is unavailable, the server keeps the tiled target and disables combined drafting.
+This combination raises the verification budget from 16 to 32 rows across all active streams. Each stream still has its own seed and target verification. An individual assistant tree stays within 16 rows. Check `settings.glimmer_tiled` and `settings.glimmer_batch_rows` in `/status`. The latter is present only with combined drafting. If the automatic assistant is unavailable, the server keeps the tiled target and disables combined drafting.
 
 ### Concurrent requests with the same prefix
 

@@ -260,6 +260,9 @@ fn configureDraft(cfg: *gl.Config, dir: ?S, combine: bool) void {
     cfg.draft_dir = dir;
     cfg.global_tree = cfg.tile_q8 and dir != null;
     cfg.wide_verifier = cfg.global_tree and combine;
+    // A prompt match needs no assistant tree. The target can verify
+    // another 16 tokens in the same weight sweep, even with one slot.
+    cfg.long_copy = cfg.global_tree;
 }
 
 test "tiled Glimmer keeps its target layout if the automatic assistant is unavailable" {
@@ -268,11 +271,13 @@ test "tiled Glimmer keeps its target layout if the automatic assistant is unavai
         configureDraft(&cfg, "assistant", true);
         try std.testing.expectEqual(tiled, cfg.wide_verifier);
         try std.testing.expectEqual(tiled, cfg.global_tree);
+        try std.testing.expectEqual(tiled, cfg.long_copy);
         configureDraft(&cfg, "assistant", false);
+        try std.testing.expectEqual(tiled, cfg.long_copy);
         try std.testing.expect(!cfg.wide_verifier);
         try std.testing.expectEqual(tiled, cfg.global_tree);
         configureDraft(&cfg, null, true);
-        try std.testing.expect(!cfg.wide_verifier and !cfg.global_tree and cfg.draft_dir == null);
+        try std.testing.expect(!cfg.wide_verifier and !cfg.global_tree and !cfg.long_copy and cfg.draft_dir == null);
         try std.testing.expectEqual(tiled, cfg.tile_q8);
     }
 }
@@ -561,6 +566,7 @@ const Turn = struct {
         if (r.decode_steps != 0) r.tokens_per_step = @as(f64, @floatFromInt(count)) / @as(f64, @floatFromInt(r.decode_steps));
         r.verify_rounds = @intCast(st.rounds);
         r.combined_draft_rounds = @intCast(st.combined_rounds);
+        r.long_copy_rounds = @intCast(st.long_copy_rounds);
         if (st.drafted != 0) {
             t.metric.setMode(.dflash);
             r.accepted = @intCast(st.accepted);

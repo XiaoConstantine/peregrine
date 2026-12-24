@@ -174,7 +174,7 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g.add_argument("--glimmer-cache-retries", action="store_true",
                    help="Reuse the final prompt state for exact retries (8-bit M5, off by default).")
     g.add_argument("--glimmer-tiled", action="store_true",
-                   help="Use experimental 8-bit weight tiles on M5. With combined drafting, verify up to 32 total rows (off).")
+                   help="Use experimental 8-bit tiles on M5. Verify up to 32 rows for prompt copies or combined drafting (off).")
     g.add_argument("--glimmer-combined-draft", action="store_true",
                    help="Share native 8-bit DFlash2 projections across 2 to 8 streams (default off).")
     g.add_argument("--glimmer-reject-dir", type=reject_dir, metavar="DIR",

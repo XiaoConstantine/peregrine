@@ -23,7 +23,13 @@ pub const Stream = struct {
     }
 
     pub fn generation(self: *Stream, model: *gl.Model, prompt: []const u32, sampler: ?*Sampler) Generation {
-        return .{ .model = model, .state = &self.state, .draft = if (self.draft) |*d| d else null, .sampler = sampler, .lookup = .{ .prompt = prompt } };
+        return .{
+            .model = model,
+            .state = &self.state,
+            .draft = if (self.draft) |*d| d else null,
+            .sampler = sampler,
+            .lookup = .{ .prompt = prompt, .mode = if (model.long_copy) .wide else .standard },
+        };
     }
 };
 
@@ -574,7 +580,7 @@ test "Glimmer packed decode grants an anchor to every stream without exceeding t
         for (0..1024) |_| {
             var total: usize = 0;
             for (requested[0..n]) |*k| {
-                k.* = 1 + rng.random().uintLessThan(usize, c.proposals);
+                k.* = 1 + rng.random().uintLessThan(usize, c.wide_rows);
                 total += k.*;
             }
             const limit: usize = if (rng.random().boolean()) c.wide_rows else c.proposals;
@@ -606,6 +612,35 @@ test "early Glimmer lookups require a unique continuation and respect cooldown" 
     try std.testing.expectEqual(null, lookup.early());
     lookup.prompt = prompt[0..20];
     try std.testing.expectEqual(null, lookup.early());
+}
+
+test "Glimmer service widens only a complete lookup and clips before a split" {
+    var stream: Stream = undefined;
+    stream.draft = @as(Draft, undefined);
+    var model: gl.Model = undefined;
+    model.bits = .q8;
+    model.kernels.decode = .nax;
+    stream.state.capacity = 8192;
+    const prompt = comptime blk: {
+        var ids: [128]u32 = undefined;
+        for (&ids, 0..) |*id, i| id.* = i + 1;
+        break :blk ids;
+    };
+    for ([_]bool{ false, true }) |enabled| {
+        model.long_copy = enabled;
+        stream.state.pos = .{ .length = 4900, .cursor = 2800 };
+        var seq = stream.generation(&model, &prompt, null);
+        for (prompt[0 .. c.proposals - 1]) |id| seq.lookup.push(id);
+        try std.testing.expectEqual(null, (try seq.requestStep(64)).prompt_at);
+        seq.lookup.push(prompt[c.proposals - 1]);
+        const block = try seq.requestStep(64);
+        try std.testing.expectEqual(@as(?usize, c.proposals), block.prompt_at);
+        try std.testing.expectEqual(if (enabled) @as(usize, c.wide_rows) else c.proposals, block.wanted);
+        stream.state.pos.length = 5111;
+        try std.testing.expectEqual(9, (try seq.requestStep(64)).wanted);
+        stream.state.pos.length = 5119;
+        try std.testing.expectEqual(1, (try seq.requestStep(64)).wanted);
+    }
 }
 
 test "Glimmer long prompt copies never widen an actual draft" {

@@ -18,8 +18,8 @@ pub const vocab = @import("format.zig").vocab;
 pub const chunk = 2048;
 pub const taps = [_]u32{ 1, 13, 25, 37, 49 };
 pub const proposals = 16;
-// The aggregate limit across different streams. No individual stream
-// stores or scores more than 16 positions in a round.
+// One target pass can hold several streams or one long prompt copy.
+// An assistant tree always has at most 16 positions.
 pub const wide_rows = 2 * proposals;
 pub const max_streams = 8;
 

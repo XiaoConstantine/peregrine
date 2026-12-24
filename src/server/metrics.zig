@@ -154,6 +154,7 @@ pub const RequestMetricsRecord = struct {
     /// Qwen4 phase counters. Continuation prefill is part of decode_ms.
     verify_rounds: u32 = 0,
     combined_draft_rounds: u32 = 0,
+    long_copy_rounds: u32 = 0,
     draft_probes: u32 = 0,
     draft_paused_tokens: u32 = 0,
     draft_retired_tokens: u32 = 0,
@@ -714,6 +715,8 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
             reply.reasoning_tokens, std.json.fmt(reply.closed_thinking_reason, .{}), @tagName(reply.stop_reason),
         });
     }
+    if (r.long_copy_rounds > 0)
+        try out.print(gpa, "\"long_copy_rounds\":{d},", .{r.long_copy_rounds});
     if (r.shared_prefix_tokens > 0)
         try out.print(gpa, "\"shared_prefix_tokens\":{d},", .{r.shared_prefix_tokens});
     try out.print(gpa, "\"reuse_tokens\":{d},\"computed_tokens\":{d},", .{ r.reuse_tokens, r.computed_tokens });
@@ -983,6 +986,7 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
         var req = state.beginRequest(128);
         req.setMode(.dflash);
         req.record.sampled = true;
+        req.record.long_copy_rounds = 2;
         req.record.tool_loop_turns = 7;
         req.record.tool_loop_collapsed_turns = 5;
         req.record.tool_loop_collapsed_tokens = 45;
@@ -996,6 +1000,7 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
     try renderMetricsHistory(&out, std.testing.allocator, buf[0..n]);
     // Spot-check key fields are present.
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"object\":\"metrics.history\"") != null);
+    try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"long_copy_rounds\":2"));
     try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"shared_prefix_tokens\":"));
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"shared_prefix_tokens\":64,\"reuse_tokens\":80,\"computed_tokens\":20") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"request_id\":1") != null);
