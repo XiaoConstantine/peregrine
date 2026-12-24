@@ -20,6 +20,7 @@ const Case = struct {
     until_end: bool = false,
     draft_width: usize = 0,
     tree_rows: usize = cfg.proposals,
+    forecast_rows: usize = cfg.proposals,
     reanchor: proposal.AnchorMode = .off,
     reanchor_rows: u32 = 6,
     reanchor_overlap: u32 = 1,
@@ -105,7 +106,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     const pre = try model.prefill(state, case.prompt_ids);
     var sampling = if (case.sampling.enabled()) try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids) else null;
     defer if (sampling) |*sampler| sampler.deinit(a);
-    var seq = gen.Generation{ .model = model, .state = state, .draft = draft, .lookup = .{ .prompt = case.prompt_ids, .mode = case.copy_mode }, .sampler = if (sampling) |*sampler| sampler else null, .width = case.draft_width, .tree_rows = case.tree_rows };
+    var seq = gen.Generation{ .model = model, .state = state, .draft = draft, .lookup = .{ .prompt = case.prompt_ids, .mode = case.copy_mode }, .sampler = if (sampling) |*sampler| sampler else null, .width = case.draft_width, .tree_rows = case.tree_rows, .forecast_rows = case.forecast_rows };
     var shift = if (case.reanchor != .off) try proposal.Reanchor.init(model, draft.?, case.reanchor, case.reanchor_rows, case.reanchor_overlap) else null;
     defer if (shift) |*sh| sh.deinit();
     if (shift) |*sh| seq.reanchor = sh;
@@ -188,6 +189,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .calls = calls,
         .draft_width = if (draft == null) 1 else case.draft_width,
         .tree_rows = case.tree_rows,
+        .forecast_rows = case.forecast_rows,
         .reanchor = @tagName(case.reanchor),
         .reanchor_attempts = if (shift) |sh| sh.attempts else 0,
         .reanchor_attachments = if (shift) |sh| sh.attachments else 0,
@@ -553,6 +555,8 @@ pub fn main(init: std.process.Init) !void {
     var long_copy = false;
     for (suite.cases) |case| {
         if (case.reanchor != .off and (case.verify != 1 or case.reanchor_rows == 0 or case.reanchor_rows >= cfg.proposals or case.reanchor_overlap == 0 or case.reanchor_overlap >= cfg.proposals)) return error.BadAnchorConfig;
+        if (case.forecast_rows < cfg.proposals or case.forecast_rows > case.tree_rows or
+            (case.forecast_rows > cfg.proposals and (case.reanchor != .off or case.verify != 1))) return error.InvalidForecast;
         if (case.tree_rows < cfg.proposals or case.tree_rows > cfg.wide_rows) return error.InvalidTreeWidth;
         if ((case.tree_rows > cfg.proposals or case.reanchor != .off) and (case.draft_width != 0 or inputs.draft == null or suite.batches.len != 0 or bits != .q8 or suite.decode != .nax))
             return error.RequiresSoloGlimmer8BitNaxDraft;

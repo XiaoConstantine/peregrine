@@ -353,7 +353,7 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
                 next[i] = segments[count].extension.next;
                 count += 1;
             } else {
-                next[i] = try seq.draft.?.encode(model, seq.state, &ws, pos, seq.anchor.?, n, tree);
+                next[i] = try seq.draft.?.forecast(model, seq.state, &ws, pos, seq.anchor.?, n, tree, seq.forecast_rows);
             }
             break :blk seq.draft.?.ids;
         } else try ws.u32buf(seq.anchor.?);
@@ -399,6 +399,7 @@ pub const Generation = struct {
     // Verification budget for one direct draft. The assistant still
     // sees at most 16 tokens. A group uses its own grant policy.
     tree_rows: usize = c.proposals,
+    forecast_rows: usize = c.proposals,
     // The optional diagnostic is owned by the benchmark caller.
     reanchor: ?*proposal.Reanchor = null,
     policy: Policy = .{},

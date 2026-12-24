@@ -222,7 +222,8 @@ pub const Draft = struct {
     fn layout(segments: []Segment) usize {
         var rows: usize = 0;
         for (segments, 0..) |*s, i| {
-            std.debug.assert(s.rows >= 2 and s.rows <= c.proposals and rows + s.rows <= c.wide_rows);
+            std.debug.assert(s.rows >= 2 and rows + s.rows <= c.wide_rows);
+            std.debug.assert(s.rows <= c.proposals or (s.tree and segments.len == 1));
             s.start = rows;
             s.score_start = rows - i;
             rows += s.rows;
@@ -345,7 +346,11 @@ pub const Draft = struct {
         var used: usize = 0;
         for (segments) |seg| {
             const part = seg.rows - 1;
-            const n = try gpu.val(ws, (@max(seg.rows, seg.tree_rows) - 1) | (@as(usize, @intFromBool(seg.priority)) << 8));
+            const plan = if (seg.tree)
+                (@max(seg.rows, seg.tree_rows) - 1) | (@as(usize, @intFromBool(seg.priority)) << 8) | (part << 16)
+            else
+                part;
+            const n = try gpu.val(ws, plan);
             const draft = seg.draft;
             // Each score row now contains 16 (f32, u32) candidates.
             const off = [_]usize{ seg.score_start * 16 * 8, seg.score_start * c.rank * 2 };
@@ -383,7 +388,26 @@ pub const Draft = struct {
     }
 
     pub fn encode(self: *Draft, t: *model.Model, s: *State, ws: *W, pos: Position, anchor: u32, rows: usize, tree: bool) !Context {
+        return self.forecast(t, s, ws, pos, anchor, rows, tree, c.proposals);
+    }
+
+    fn forecastSize(cursor: usize, rows: usize, horizon: usize) !usize {
+        const inputs = @min(horizon, rows, capacity -| cursor);
+        if (inputs < c.proposals or inputs > c.wide_rows) return error.InvalidBlock;
+        return inputs;
+    }
+
+    // The checkpoint was trained on a 16-row block. The direct benchmark
+    // can extrapolate its parallel masks without changing any target math.
+    // The last physical window only guarantees space for a normal block.
+    pub fn forecast(self: *Draft, t: *model.Model, s: *State, ws: *W, pos: Position, anchor: u32, rows: usize, tree: bool, horizon: usize) !Context {
         var segments = [_]Segment{self.stage(s, pos, anchor, rows, tree)};
+        const seg = &segments[0];
+        if (tree and horizon > c.proposals and rows > c.proposals) {
+            const n = try forecastSize(seg.extension.next.cursor, rows, horizon);
+            @memset(self.ids.slice(u32)[seg.rows..n], @import("format.zig").mask);
+            seg.rows = n;
+        }
         try project(t, ws, &segments);
         return segments[0].extension.next;
     }
@@ -554,6 +578,16 @@ pub const Reanchor = struct {
     }
 };
 
+test "Glimmer forecast clips the mask block to the cursor and verifier" {
+    try std.testing.expectEqual(32, try Draft.forecastSize(4095, 32, 32));
+    try std.testing.expectEqual(23, try Draft.forecastSize(4095, 32, 23));
+    try std.testing.expectEqual(19, try Draft.forecastSize(4095, 19, 32));
+    try std.testing.expectEqual(16, try Draft.forecastSize(capacity - 16, 32, 32));
+    try std.testing.expectEqual(20, try Draft.forecastSize(capacity - 20, 32, 32));
+    try std.testing.expectError(error.InvalidBlock, Draft.forecastSize(capacity - 15, 32, 32));
+    try std.testing.expectError(error.InvalidBlock, Draft.forecastSize(capacity + 1, 32, 32));
+}
+
 test "Glimmer reanchor only sees consecutive rejected main rows" {
     const depths = [_]u32{ 0, 1, 2, 3, 4, 5, 1, 258, 2 };
     try std.testing.expectEqual(4, Reanchor.discarded(&depths, 2));
@@ -691,7 +725,7 @@ test "packed Glimmer proposals let short uncertain paths fork without crossing i
     // clear maximum on each row produces a chain. Ties prefer index 15.
     const Candidate = extern struct { score: f32, id: u32 };
     const lengths = [_]usize{ 4, 2, 5, 6 };
-    const count = c.proposals - 1;
+    const count = c.wide_rows - 1;
     var zero = try dev.createSharedBuffer(count * 16 * c.rank * 2);
     defer zero.destroy();
     @memset(zero.slice(u8), 0);
@@ -738,18 +772,19 @@ test "packed Glimmer proposals let short uncertain paths fork without crossing i
     }
 
     // Force a long main path and give the verifier more slots than
-    // there are prediction levels. Only the first 15 levels exist.
+    // there are prediction levels. Only scored rows may be selected.
     var ids32 = try dev.createSharedBuffer((c.wide_rows + 1) * 4);
     defer ids32.destroy();
     var depth32 = try dev.createSharedBuffer((c.wide_rows + 1) * 4);
     defer depth32.destroy();
     var wide = Draft{ .ids = ids32, .depth = depth32, .p = p, .kv = undefined };
     for (scores.slice(Candidate), 0..) |*v, i| v.score = if (i % 16 == 15) 80 else 0;
-    for ([_]usize{ 17, 24, c.wide_rows }) |n| {
+    for ([_][2]usize{ .{ 17, 16 }, .{ 24, 16 }, .{ 32, 16 }, .{ 32, 20 }, .{ 24, 24 }, .{ 32, 32 } }) |shape| {
+        const n, const inputs = shape;
         @memset(ids32.slice(u32), 999);
         @memset(depth32.slice(u32), 999);
         ids32.slice(u32)[0] = 1;
-        var single = [_]Draft.Segment{.{ .draft = &wide, .tree = true, .rows = c.proposals, .tree_rows = n, .extension = undefined, .features = undefined }};
+        var single = [_]Draft.Segment{.{ .draft = &wide, .tree = true, .rows = inputs, .tree_rows = n, .extension = undefined, .features = undefined }};
         var cmd = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
         {
             errdefer cmd.abort();
@@ -758,9 +793,9 @@ test "packed Glimmer proposals let short uncertain paths fork without crossing i
         try cmd.commitAndWait();
         for (1..n) |i| {
             const d = depth32.slice(u32)[i] & 255;
-            try std.testing.expect(d > 0 and d < c.proposals);
+            try std.testing.expect(d > 0 and d < inputs);
             try std.testing.expectEqual(d - 1, ids32.slice(u32)[i] / 16);
-            if (i < c.proposals) try std.testing.expectEqual(i, d);
+            if (i < inputs) try std.testing.expectEqual(i, d);
         }
         try std.testing.expectEqual(999, ids32.slice(u32)[n]);
         try std.testing.expectEqual(999, depth32.slice(u32)[n]);

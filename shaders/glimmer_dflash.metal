@@ -153,6 +153,7 @@ kernel void glimmer_paths(
     device uint *ids, constant uint &plan, device uint *meta,
     uint lane [[thread_index_in_simdgroup]]) {
     const uint n = plan & 255u;
+    const uint levels = plan >> 16;
     // Lane zero is the anchor. A three- or four-proposal segment
     // can spend its last rows on siblings of a low-confidence choice.
     // Full trees retain the original three-token main path.
@@ -183,19 +184,20 @@ kernel void glimmer_paths(
             branch = stem;
             span = count;
             choice = 0;
-            // The 32-row verifier may buy more branches from the
-            // same 15 levels. Never read a sixteenth prediction.
-            active = dep < min(n, 15u);
+            // A short forecast can supply many branches. The depth
+            // bound is the number of produced score rows, independent
+            // of the verification budget.
+            active = dep < levels;
         }
     }
     // Pack one contiguous run per branch. Logical positions stay in
     // the low byte. A positive high byte counts preceding branch rows.
-    const uint order = branch * 16 + d;
+    const uint order = branch * 32 + d;
     uint dst = 0;
     for (ushort j = 0; j <= n; ++j) dst += simd_broadcast(order,j) < order;
     if (lane && lane <= n) {
         ids[dst] = candidates[(d - 1) * 16 + parent].id;
-        meta[dst] = d | ((max(span, 1u) - 1) << 8) | (plan > 255u ? lane << 16 : 0u);
+        meta[dst] = d | ((max(span, 1u) - 1) << 8) | ((plan & 256u) ? lane << 16 : 0u);
     }
     if (!lane) meta[0] = 0;
 }
