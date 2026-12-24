@@ -143,6 +143,13 @@ class Launcher(unittest.TestCase):
         self.assertIn("8-bit", self.cli(*args, "--model", "glimmer-4bit", share, fails=True))
         self.assertIn("does not apply", self.cli(*args, "--model", "qwen4", share, fails=True))
         self.assertIn("2048", self.cli(*args, *pack, share, "--prefix-cache-tokens", "2047", fails=True))
+        retries = "--glimmer-cache-retries"
+        self.assertNotIn(retries, self.cli(*args, *pack))
+        self.assertIn(retries, self.cli(*args, "--model", "glimmer", retries))
+        self.assertIn(retries, self.cli(*args, *pack, share, retries, "--no-dflash"))
+        self.assertIn("8-bit", self.cli(*args, "--model", "glimmer-4bit", retries, fails=True))
+        self.assertIn("does not apply", self.cli(*args, "--model", "qwen4", retries, fails=True))
+        self.assertIn("2048", self.cli(*args, *pack, retries, "--prefix-cache-tokens", "1", fails=True))
         tiled = "--glimmer-tiled"
         self.assertNotIn(tiled, self.cli(*args, *pack))
         self.assertIn(tiled, self.cli(*args, "--model", "glimmer", tiled, "--no-dflash"))

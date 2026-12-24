@@ -36,6 +36,7 @@ pub const Options = struct {
     reject_dir: ?S = null,
     batch_limit: usize,
     tiled: bool = false,
+    cache_retries: bool = false,
     combined_draft: bool = false,
     share_prefix: bool = false,
     kv_pool_tokens: ?usize = null,
@@ -75,6 +76,7 @@ const Context = struct {
     admission: Io.Mutex = .init,
     cached: u32 = 0,
     entries: u32 = 0,
+    logits_entries: u32 = 0,
     stats: metrics.CumulativeCacheStats = .{
         .hits = 0,
         .misses = 0,
@@ -156,7 +158,7 @@ const Context = struct {
             .reserved_tokens = self.cache_limit,
             .resident_tokens = self.cached,
             .pinned_entries = 0,
-            .cached_logits = false,
+            .cached_logits = self.logits_entries != 0,
             .evictions_total = self.stats.evictions,
         };
     }
@@ -177,9 +179,9 @@ const Context = struct {
         for (self.batch.slots, 0..) |*s, i| {
             const state = &s.stream.state;
             if (keep[i] >= state.sparse.?.count) continue;
-            const prior = state.checkpoint;
+            const prior = state.resident();
             try state.trim(keep[i]);
-            if (prior != 0 and state.checkpoint == 0) self.publish(s, null, 0, metric);
+            if (prior != state.resident()) self.publish(s, null, 0, metric);
         }
         return slot;
     }
@@ -215,7 +217,11 @@ const Context = struct {
             self.cached -= slot.published;
             self.entries -= 1;
         }
-        slot.published = @intCast(slot.stream.state.checkpoint);
+        self.logits_entries -= @intFromBool(slot.published_logits);
+        const state = &slot.stream.state;
+        slot.published = @intCast(state.resident());
+        slot.published_logits = state.retry != null and state.retry.?.terminal != null;
+        self.logits_entries += @intFromBool(slot.published_logits);
         self.cached += slot.published;
         self.entries += @intFromBool(slot.published != 0);
         if (pre) |p| {
@@ -288,6 +294,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         .kv_pool_tokens = options.kv_pool_tokens,
         .cache_tokens = options.prefix_cache_tokens,
         .tile_q8 = options.tiled,
+        .cache_retries = options.cache_retries,
     };
     configureDraft(&cfg, options.dflash_dir orelse cached, options.combined_draft);
     const model = gl.Model.open(a, io, repo, options.bits, cfg) catch |err| blk: {
@@ -362,6 +369,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .lookup = "GPU",
             .glimmer_decode = @tagName(model.kernels.decode),
             .glimmer_tiled = cfg.tile_q8,
+            .glimmer_cache_retries = cfg.cache_retries,
             .glimmer_combined_draft = combined,
             .glimmer_batch_rows = if (combined) (if (cfg.wide_verifier) config.wide_rows else config.proposals) else null,
             .glimmer_share_prefix = share,

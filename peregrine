@@ -171,6 +171,8 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
                    help="Share a global BF16 KV budget on 8-bit Glimmer (multiples of 2048, off by default).")
     g.add_argument("--glimmer-share-prefix", action="store_true",
                    help="copy matching Q8 prompt tiles across Glimmer slots (off, M5)")
+    g.add_argument("--glimmer-cache-retries", action="store_true",
+                   help="Reuse the final prompt state for exact retries (8-bit M5, off by default).")
     g.add_argument("--glimmer-tiled", action="store_true",
                    help="Use experimental 8-bit weight tiles on M5. With combined drafting, verify up to 32 total rows (off).")
     g.add_argument("--glimmer-combined-draft", action="store_true",
@@ -384,6 +386,8 @@ def status(args):
         print(f"  KV pool   {s['glimmer_kv_pool_tokens']} global BF16 positions")
     if s.get("glimmer_share_prefix"):
         print("  Prefix    Copy matching prompt tiles between slots")
+    if s.get("glimmer_cache_retries"):
+        print("  Retries   Reuse unsampled logits for identical prompts")
     if s.get("glimmer_tiled"):
         print("  Layout    Tiled 8-bit projections (experimental)")
     if s.get("glimmer_combined_draft"):
@@ -556,7 +560,7 @@ def serve_flags(name, args):
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
     glimmer = ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_tiled",
-               "glimmer_combined_draft", "glimmer_share_prefix", "glimmer_kv_pool_tokens")
+               "glimmer_combined_draft", "glimmer_share_prefix", "glimmer_cache_retries", "glimmer_kv_pool_tokens")
     batching = glimmer + ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
                 "max_thinking_tokens", "thinking_transition", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
@@ -609,13 +613,15 @@ def serve_flags(name, args):
     else:
         default_total = 128 * 1024
     total = args.max_total_tokens or default_total
-    if args.glimmer_share_prefix:
+    for key in ("glimmer_share_prefix", "glimmer_cache_retries"):
+        if not getattr(args, key):
+            continue
         if name != "glimmer":
-            raise setup.SetupError("--glimmer-share-prefix requires 8-bit Glimmer.")
-        if (args.glimmer_max_batch or 1) < 2:
-            raise setup.SetupError("--glimmer-share-prefix needs --glimmer-max-batch 2 or higher.")
+            raise setup.SetupError(f"{flag(key)} requires 8-bit Glimmer.")
         if total <= 2048 or (args.prefix_cache_tokens or total) < 2048:
-            raise setup.SetupError("--glimmer-share-prefix needs a context above 2048 tokens and at least 2048 prefix cache tokens.")
+            raise setup.SetupError(f"{flag(key)} needs a context above 2048 tokens and at least 2048 prefix cache tokens.")
+    if args.glimmer_share_prefix and (args.glimmer_max_batch or 1) < 2:
+        raise setup.SetupError("--glimmer-share-prefix needs --glimmer-max-batch 2 or higher.")
     if args.glimmer_kv_pool_tokens is not None:
         if name != "glimmer":
             raise setup.SetupError("--glimmer-kv-pool-tokens requires 8-bit Glimmer.")

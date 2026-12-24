@@ -451,15 +451,22 @@ def check_glimmer(model, settings, engine):
         stored = cold["usage"]["input_tokens_details"]["cache_write_tokens"]
         end = cold["usage"]["input_tokens"] - 1
         base = end // 2048 * 2048
-        expected = base
-        if stored > base:
-            expected += max(0, end - base - 129) // 64 * 64
-        assert 2048 <= cached == expected <= stored <= end, (cached, expected, stored, end)
+        retries = settings.get("glimmer_cache_retries")
+        if retries and stored == end + 1:
+            assert cached == stored, (cached, stored)
+        else:
+            expected = base
+            if stored > base:
+                expected += max(0, end - base - 129) // 64 * 64
+            assert 2048 <= cached == expected <= stored <= end, (cached, expected, stored, end)
         assert [(x["type"], x["content"]) for x in cold["output"]] == [
             (x["type"], x["content"]) for x in warm["output"]]
         record = request("/v1/metrics/history")["records"][-1]
         assert record["reuse_tokens"] == cached and record["generated_tokens"] == warm["usage"]["output_tokens"]
         assert request("/v1/metrics")["dflash_enabled"] == (settings["draft"] == "DFlash2")
+        if retries and settings["prefix_cache_tokens"] >= (end + 1) * settings["batch_limit"]:
+            assert cached == end + 1 and record["computed_tokens"] == 0
+            assert record["cache_cached_logits"]
         print("PASS Glimmer cold and cached output, prompt reuse and telemetry")
         capacity = settings.get("glimmer_kv_pool_tokens") or 0
         if settings.get("glimmer_tiled"):

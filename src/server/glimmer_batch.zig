@@ -15,6 +15,7 @@ pub const Slot = struct {
     last: u64 = 0,
     // Only updated under Context.publication, never read in choose().
     published: u32 = 0,
+    published_logits: bool = false,
 };
 
 const Ticket = struct {
@@ -48,7 +49,7 @@ fn choose(slots: []Slot, ids: []const u32) ?*Slot {
     var longest: usize = 0;
     for (slots) |*s| {
         if (s.busy) continue;
-        const n = s.stream.state.restorePoint(ids);
+        const n = s.stream.state.reusable(ids);
         if (best == null or n > longest or (n == longest and s.last < best.?.last)) {
             best = s;
             longest = n;
@@ -137,7 +138,7 @@ pub fn plan(self: *Self, owner: *Slot) ![c.max_streams]usize {
         const g = state.sparse orelse return error.InvalidSparseLayout;
         if (g.poisoned) return error.MappingTimeout;
         if (s != owner and s.busy and g.count > s.reserved) return error.KvReservationExceeded;
-        charges[i] = .{ .mapped = g.count, .checkpoint = c.stripes(state.checkpoint), .reserved = s.reserved, .last = s.last };
+        charges[i] = .{ .mapped = g.count, .checkpoint = c.stripes(state.resident()), .reserved = s.reserved, .last = s.last };
     }
     return retained(charges[0..self.slots.len], self.pool);
 }
@@ -265,6 +266,7 @@ test "Glimmer scheduling finds the longest idle checkpoint, then the least recen
     for (&slots, 0..) |*slot, i| {
         slot.* = .{ .stream = undefined, .last = i + 10 };
         slot.stream.state.prefix = &prefix;
+        slot.stream.state.retry = null;
         slot.stream.state.checkpoint = i * 2048;
     }
     var q = Self{ .io = std.testing.io, .slots = &slots, .stamp = 13 };
@@ -339,6 +341,7 @@ test "Glimmer tail checkpoint two-worker affinity uses common IDs and excludes l
     var slots: [2]Slot = undefined;
     for (&slots, 0..) |*s, i| {
         s.* = .{ .stream = undefined, .last = i + 1 };
+        s.stream.state.retry = null;
         s.stream.state.checkpoint = 4096 + 1554;
         s.stream.state.prefix = if (i == 0) &a else &b;
     }
@@ -369,6 +372,23 @@ test "Glimmer tail checkpoint two-worker affinity uses common IDs and excludes l
     try std.testing.expectEqual(0, slots[1].stream.state.restorePoint(&changed));
 }
 
+test "Glimmer scheduling prefers a full retry to an older matching prefill window" {
+    var ids = [_]u32{93} ** 3900;
+    var slots: [2]Slot = undefined;
+    for (&slots, 0..) |*slot, i| {
+        slot.* = .{ .stream = undefined, .last = i };
+        slot.stream.state.checkpoint = ids.len - 1;
+        slot.stream.state.prefix = &ids;
+        slot.stream.state.retry = .{};
+    }
+    slots[1].stream.state.retry.?.terminal = .{ .pos = .{ .length = ids.len }, .best = 27 };
+    try std.testing.expect(choose(&slots, &ids).? == &slots[1]);
+    slots[1].busy = true;
+    try std.testing.expect(choose(&slots, &ids).? == &slots[0]);
+    slots[1].busy = false;
+    try std.testing.expect(choose(&slots, ids[0 .. ids.len - 1]).? == &slots[0]);
+}
+
 test "pooled KV trims work past the checkpoint then evicts only whole idle windows" {
     var slots = [_]Charge{
         .{ .mapped = 27, .checkpoint = 26, .reserved = 42, .last = 2 },
@@ -389,7 +409,10 @@ test "pooled KV trims work past the checkpoint then evicts only whole idle windo
 
 test "pooled KV reservations count output room and return it on release" {
     var slots = [_]Slot{.{ .stream = undefined }} ** 2;
-    for (&slots) |*slot| slot.stream.state.checkpoint = 0;
+    for (&slots) |*slot| {
+        slot.stream.state.retry = null;
+        slot.stream.state.checkpoint = 0;
+    }
     var q = Self{ .io = std.testing.io, .slots = &slots, .pool = 3 };
     const first = try q.reserve(&.{ 1, 2 }, 2047);
     const second = try q.reserve(&.{1}, 2047);
@@ -414,7 +437,10 @@ test "KV pressure does not block existing decoders from finishing" {
         }
     };
     var slots = [_]Slot{.{ .stream = undefined }} ** 2;
-    for (&slots) |*slot| slot.stream.state.checkpoint = 0;
+    for (&slots) |*slot| {
+        slot.stream.state.retry = null;
+        slot.stream.state.checkpoint = 0;
+    }
     var q = Self{ .io = std.testing.io, .slots = &slots, .pool = 3 };
     const first = try q.reserve(&.{1}, 2047);
     var waiter = Waiter{ .scheduler = &q };
