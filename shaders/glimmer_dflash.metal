@@ -150,8 +150,9 @@ kernel void glimmer_options(
 // may select siblings, each sibling may follow its own most likely path.
 kernel void glimmer_paths(
     device const Candidate *candidates, device const GlimmerChoice *choices,
-    device uint *ids, constant uint &n, device uint *meta,
+    device uint *ids, constant uint &plan, device uint *meta,
     uint lane [[thread_index_in_simdgroup]]) {
+    const uint n = plan & 255u;
     // Lane zero is the anchor. A three- or four-proposal segment
     // can spend its last rows on siblings of a low-confidence choice.
     // Full trees retain the original three-token main path.
@@ -194,7 +195,65 @@ kernel void glimmer_paths(
     for (ushort j = 0; j <= n; ++j) dst += simd_broadcast(order,j) < order;
     if (lane && lane <= n) {
         ids[dst] = candidates[(d - 1) * 16 + parent].id;
-        meta[dst] = d | ((max(span, 1u) - 1) << 8);
+        meta[dst] = d | ((max(span, 1u) - 1) << 8) | (plan > 255u ? lane << 16 : 0u);
     }
     if (!lane) meta[0] = 0;
+}
+
+// Inputs come from a disposable proposal context. Only the verifier commits a row.
+// meta before this pass has priority in its upper 16 bits and ordinary depth and
+// alternate span in its low 16. Preserve all high-priority ancestors of kept nodes.
+kernel void glimmer_link(device uint *ids, device uint *meta, device const uint *hint,
+                         constant uint &shape, device uint *stats,
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint rows = shape & 255;
+    const uint limit = (shape >> 8) & 255;
+    const uint cap = (shape >> 16) & 255;
+    const uint min_overlap = (shape >> 24) & 15u, aim = shape >> 28;
+    const bool active = lane < rows;
+    const uint id = active ? ids[lane] : 0;
+    const uint node = active ? meta[lane] : 0;
+    const uint rank = node >> 16;
+    const uint depth = node & 65535;
+    const uint main = simd_max(active && depth == lane ? lane : 0u);
+    // Punctuation and indentation often repeat within the main path.
+    // Anchor at the occurrence nearest its predicted position.
+    const uint score = lane && lane <= main && id == hint[0]
+        ? ((abs(int(aim) - int(lane)) << 6) | lane) : 0xffffu;
+    const uint t = min(simd_min(score) & 63u, 32u);
+    const uint off = min(lane - min(lane, t), limit - 1);
+    const uint current = hint[off];
+    const uint start = simd_min(lane > t && lane < t + limit && (lane > main || current != id) ? lane : 32u);
+    const uint first = hint[min(start - t, limit - 1)];
+    const bool collision = simd_any(lane > main && active && depth == start && id == first);
+    // Shifted suffix may extend the main path or introduce one new fork.
+    const uint count = !collision && start < 32 && start - t >= min_overlap
+        ? min(min(cap, rows - main - 1), t + limit - start) : 0u;
+    const bool extend = start > main;
+    const uint insert = extend ? main + 1 : rows - count;
+    // Never drop a parent. A child was created later than every ancestor.
+    uint preceding = 0;
+    for (ushort p = 0; p < 32; ++p) {
+        const uint earlier = simd_broadcast(rank, p);
+        preceding += p > main && p < rows && earlier < rank;
+    }
+    const uint keep = rows - (main + 1) - count;
+    const bool retain = active && (lane <= main || preceding < keep);
+    const uint dst = simd_prefix_exclusive_sum(uint(retain)) + (extend && lane > main ? count : 0u);
+    const uint shifted = hint[min(start - t + lane, limit - 1)];
+    simdgroup_barrier(mem_flags::mem_device);
+    if (retain) {
+        ids[dst] = id;
+        meta[dst] = depth;
+    }
+    if (lane < count) {
+        ids[insert + lane] = shifted;
+        meta[insert + lane] = (start + lane) | ((extend ? 0 : lane) << 8);
+    }
+    if (!lane) {
+        stats[0] = count;
+        stats[1] = insert;
+        stats[2] = t;
+        stats[3] = collision ? 1 : 0;
+    }
 }

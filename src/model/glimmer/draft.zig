@@ -147,6 +147,8 @@ pub const Draft = struct {
         // Extra siblings share the same positions and proposal logits.
         // Only the target and the path selector use the larger width.
         tree_rows: usize = 0,
+        // The extra rank bits are temporary and removed before verification.
+        priority: bool = false,
         start: usize = 0,
         score_start: usize = 0,
     };
@@ -343,7 +345,7 @@ pub const Draft = struct {
         var used: usize = 0;
         for (segments) |seg| {
             const part = seg.rows - 1;
-            const n = try gpu.val(ws, @max(seg.rows, seg.tree_rows) - 1);
+            const n = try gpu.val(ws, (@max(seg.rows, seg.tree_rows) - 1) | (@as(usize, @intFromBool(seg.priority)) << 8));
             const draft = seg.draft;
             // Each score row now contains 16 (f32, u32) candidates.
             const off = [_]usize{ seg.score_start * 16 * 8, seg.score_start * c.rank * 2 };
@@ -386,6 +388,203 @@ pub const Draft = struct {
         return segments[0].extension.next;
     }
 };
+
+// Optional single-stream benchmark. A rejected input may have predicted
+// useful continuation IDs. These hints can change what we verify. They
+// cannot consume a draw, change a committed ID, or advance the KV cursor.
+// Compare https://arxiv.org/abs/2610.26531 with the greedy-only control.
+pub const AnchorMode = enum {
+    off,
+    // Reuse target argmax IDs directly, without a second proposal block.
+    jacobi,
+    // Condition the same assistant on a discarded prefix of length 1,
+    // 2, 4, the furthest stable match (up to 6), or the last usable row.
+    next,
+    second,
+    far,
+    stable,
+    last,
+
+    fn offset(mode: AnchorMode, predictions: []const u32, rejected: []const u32) usize {
+        const n = predictions.len;
+        if (n == 0) return 0;
+        return switch (mode) {
+            .off => 0,
+            .jacobi => @intFromBool(n > 1),
+            .next => 1,
+            .second => @min(n, 2),
+            .far => @min(n, 4),
+            .last => n,
+            .stable => blk: {
+                var r = @min(6, n - 1);
+                while (r > 0) : (r -= 1) if (predictions[r - 1] == rejected[r]) break :blk r;
+                break :blk 1;
+            },
+        };
+    }
+};
+
+pub const Reanchor = struct {
+    mode: AnchorMode,
+    cap: u32,
+    overlap: u32,
+    kernel: P,
+    extra: ?Draft,
+    predicted: B,
+    result: B,
+    offset: usize = 0,
+    rejected: usize = 0,
+    // Only the verified assistant prefix may be shared between attempts.
+    mirror: ?Context = null,
+    insert: usize = 0,
+    linked: usize = 0,
+    attempts: usize = 0,
+    hits: usize = 0,
+    rows: usize = 0,
+    attachments: usize = 0,
+    collisions: usize = 0,
+
+    pub fn init(t: *model.Model, draft: *Draft, mode: AnchorMode, cap: u32, overlap: u32) !Reanchor {
+        if (mode == .off or cap == 0 or cap >= c.proposals or overlap == 0 or overlap >= c.proposals or !t.long_copy) return error.BadAnchorConfig;
+        const extra: usize = if (mode == .jacobi) 0 else c.draft_bytes + 2 * (c.wide_rows - c.proposals) * 4;
+        const budget = t.device.recommendedWorkingSet();
+        if (budget != 0 and budget -| t.limits.total() < extra + (c.proposals + 4) * 4) return error.BadAnchorConfig;
+        var predicted = try t.device.createSharedBuffer(c.proposals * 4);
+        errdefer predicted.destroy();
+        var result = try t.device.createSharedBuffer(4 * 4);
+        errdefer result.destroy();
+        var kernel = try t.device.createPipeline(t.lib, "glimmer_link");
+        errdefer kernel.destroy();
+        return .{ .kernel = kernel, .predicted = predicted, .result = result, .extra = if (mode != .jacobi) try draft.cloneEmpty(t) else null, .overlap = overlap, .cap = cap, .mode = mode };
+    }
+
+    pub fn deinit(self: *Reanchor) void {
+        if (self.extra) |*other| other.deinit();
+        self.predicted.destroy();
+        self.result.destroy();
+        self.kernel.destroy();
+        self.* = undefined;
+    }
+
+    fn discarded(depth: []const u32, at: usize) usize {
+        var end = at;
+        while (end < depth.len and end - at < c.proposals - 1 and depth[end] == end) end += 1;
+        return end - at;
+    }
+
+    pub fn finish(self: *Reanchor, block: anytype, state: *State) void {
+        self.offset = 0;
+        self.rejected = 0;
+        self.linked = 0;
+        const depth = block.depth orelse return;
+        // Compaction and window rotation can overwrite discarded taps.
+        // Only contiguous main-path rows carry a usable causal prefix.
+        if (state.pending_path != null or state.pos.cursor >= 2 * c.window) return;
+        self.rejected = discarded(depth, block.at);
+        const pred = self.predicted.slice(u32)[0..self.rejected];
+        for (pred, block.at..) |*id, row| id.* = state.greedy(row);
+        self.offset = self.mode.offset(pred, block.ids[block.at..]);
+    }
+
+    pub fn ready(self: *Reanchor) void {
+        self.attempts += 1;
+        const info = self.result.slice(u32);
+        self.linked = info[0];
+        self.insert = info[1];
+        self.rows += self.linked;
+        self.attachments += @intFromBool(self.linked > 0);
+        self.collisions += info[3];
+        self.offset = 0;
+    }
+
+    pub fn used(self: *Reanchor, row: usize) void {
+        self.hits += @intFromBool(row >= self.insert and row < self.insert + self.linked);
+    }
+
+    // A private KV tail is necessary. Each proposal block writes its own
+    // inputs at a different cursor after reading the same accepted prefix.
+    fn copyCount(mirror: ?Context, existing: Context, ext: Plan) usize {
+        const full = @min(keep, ext.next.length);
+        if (ext.copy == null and mirror != null and std.meta.eql(existing, mirror.?) and
+            ext.next.epoch == existing.epoch and ext.write == existing.cursor)
+            return @min(full, ext.count);
+        return full;
+    }
+
+    pub fn offer(self: *Reanchor, d: *Draft, t: *model.Model, state: *State, ws: *W, pos: Position, anchor: u32, width: usize) !Context {
+        std.debug.assert(width >= c.proposals and width <= c.wide_rows and self.offset > 0);
+        var main = d.stage(state, pos, anchor, width, true);
+        main.priority = true;
+        const valid = main.extension.next;
+        var hint = self.predicted;
+        var count = self.rejected;
+        if (self.extra) |*aux| {
+            // Project true inputs plus the rejected tail just once.
+            // The tail gets overwritten at the next real extension.
+            var ext = main.extension;
+            ext.count += self.offset;
+            ext.next.cursor += self.offset;
+            ext.next.length += self.offset;
+            if (ext.next.cursor + c.proposals > capacity or ext.from + ext.count > main.features.length / @import("state.zig").feature_bytes) return error.InvalidBlock;
+            try d.extend(t, ws, main.features, ext);
+            const n = copyCount(self.mirror, d.context, ext);
+            const first = (ext.next.cursor - n) * row_bytes;
+            try t.kernels.copy(ws, d.kv, aux.kv, first, first, n * row_bytes, stride, stride, planes);
+            ws.barrier();
+            self.mirror = valid;
+            var other = aux.stage(state, pos.advanced(self.offset, .verify), self.predicted.slice(u32)[self.offset - 1], c.proposals, false);
+            main.extension.count = 0;
+            main.extension.copy = null;
+            other.extension.count = 0;
+            other.extension.copy = null;
+            other.extension.next = ext.next;
+            var segments = [_]Draft.Segment{ main, other };
+            try Draft.project(t, ws, &segments);
+            hint = aux.ids;
+            count = c.proposals;
+        } else {
+            var tmp = [_]Draft.Segment{main};
+            try Draft.project(t, ws, &tmp);
+        }
+        const info = @as(u32, @intCast(width | (count << 8))) | (self.cap << 16) | (self.overlap << 24) | (@as(u32, @intCast(self.offset)) << 28);
+        try gpu.dispatch(ws, self.kernel, &.{ d.ids, d.depth, hint, try ws.u32buf(info), self.result }, &.{}, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+        ws.barrier();
+        // Commit only the ordinary assistant context for the next step.
+        return valid;
+    }
+};
+
+test "Glimmer reanchor only sees consecutive rejected main rows" {
+    const depths = [_]u32{ 0, 1, 2, 3, 4, 5, 1, 258, 2 };
+    try std.testing.expectEqual(4, Reanchor.discarded(&depths, 2));
+    try std.testing.expectEqual(0, Reanchor.discarded(&depths, 6));
+    try std.testing.expectEqual(0, Reanchor.discarded(&depths, depths.len));
+    var path: [c.wide_rows]u32 = undefined;
+    for (&path, 0..) |*d, i| d.* = @intCast(i);
+    try std.testing.expectEqual(c.proposals - 1, Reanchor.discarded(&path, 1));
+    const ids = [_]u32{ 11, 7, 11, 7, 12 };
+    const guess = [_]u32{ 7, 11, 7, 3, 1 };
+    try std.testing.expectEqual(3, AnchorMode.stable.offset(&guess, &ids));
+    try std.testing.expectEqual(0, AnchorMode.jacobi.offset(guess[0..1], &ids));
+    try std.testing.expectEqual(1, AnchorMode.next.offset(&guess, &ids));
+    try std.testing.expectEqual(2, AnchorMode.second.offset(&guess, &ids));
+    try std.testing.expectEqual(4, AnchorMode.far.offset(&guess, &ids));
+    try std.testing.expectEqual(5, AnchorMode.last.offset(&guess, &ids));
+    try std.testing.expectEqual(0, AnchorMode.last.offset(&.{}, &.{}));
+}
+
+test "Glimmer reanchor private KV reuses only a proven common prefix" {
+    var ctx = Context{ .epoch = 4, .length = 92000, .cursor = 3500 };
+    const a = ctx.plan(4, .{ .length = 92008, .cursor = 3508 });
+    try std.testing.expectEqual(keep, Reanchor.copyCount(null, ctx, a));
+    try std.testing.expectEqual(8, Reanchor.copyCount(ctx, ctx, a));
+    try std.testing.expectEqual(keep, Reanchor.copyCount(a.next, ctx, a));
+    const reset = ctx.plan(5, .{ .length = 92008, .cursor = 3508 });
+    try std.testing.expectEqual(keep, Reanchor.copyCount(ctx, ctx, reset));
+    ctx.cursor = 2 * c.window;
+    const roll = ctx.plan(4, .{ .length = 92008, .cursor = c.window + 8 });
+    try std.testing.expectEqual(keep, Reanchor.copyCount(ctx, ctx, roll));
+}
 
 test "Glimmer draft cache projects only accepted target positions and discards stale windows" {
     var p = Position{ .length = 110000, .cursor = 4095 };
@@ -565,5 +764,74 @@ test "packed Glimmer proposals let short uncertain paths fork without crossing i
         }
         try std.testing.expectEqual(999, ids32.slice(u32)[n]);
         try std.testing.expectEqual(999, depth32.slice(u32)[n]);
+    }
+}
+
+// Exercise repeats, compact alternate spans and logits beyond the
+// ordinary 15-token forecast with no model, weights or remote data.
+test "packed Glimmer proposals merge one continuation and reject existing siblings" {
+    var dev = m.Device.create() catch |err| switch (err) {
+        error.DeviceUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dev.destroy();
+    if (!@import("../qwen4/gpu.zig").Family.of(&dev).nax()) return error.SkipZigTest;
+    var queue = try dev.createQueue();
+    defer queue.destroy();
+    var lib = try dev.loadDefaultLibrary();
+    defer lib.destroy();
+    var kernel = try dev.createPipeline(lib, "glimmer_link");
+    defer kernel.destroy();
+    var ids = try dev.createSharedBuffer((c.wide_rows + 1) * 4);
+    defer ids.destroy();
+    var meta = try dev.createSharedBuffer((c.wide_rows + 1) * 4);
+    defer meta.destroy();
+    var hint = try dev.createSharedBuffer(4 * 4);
+    defer hint.destroy();
+    var out = try dev.createSharedBuffer(4 * 4);
+    defer out.destroy();
+    var pool: m.ScratchPool = .{};
+    defer pool.deinit();
+
+    for ([_]u32{ 16, 23, 32 }) |n| {
+        for (0..4) |kind| {
+            // Repeated 7 at depths 2 and 14. The only usable occurrence
+            // for extending this path is the later one.
+            const last: u32 = if (kind == 0) 14 else 9;
+            const aim: u32 = if (kind == 0) 14 else 2;
+            const words = ids.slice(u32);
+            const nodes = meta.slice(u32);
+            @memset(words, 999);
+            @memset(nodes, 999);
+            for (0..n) |j| {
+                const i: u32 = @intCast(j);
+                words[j] = if (i == 2 or (i == 14 and kind == 0)) 7 else 100 + i;
+                nodes[j] = (i << 16) | if (i <= last) i else 3;
+            }
+            @memcpy(hint.slice(u32), &[_]u32{ if (kind == 3) 999 else 7, if (kind == 2) 110 else 42, 43, 44 });
+            var ws = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
+            {
+                errdefer ws.abort();
+                const info = n | (4 << 8) | (3 << 16) | (1 << 24) | (aim << 28);
+                try gpu.dispatch(&ws, kernel, &.{ ids, meta, hint, try ws.u32buf(info), out }, &.{}, .{ 1, 1, 1 }, .{ 32, 1, 1 });
+            }
+            try ws.commitAndWait();
+            const result = out.slice(u32);
+            const count: u32 = if (kind >= 2) 0 else @min(3, n - last - 1);
+            try std.testing.expectEqual(count, result[0]);
+            try std.testing.expectEqual(@as(u32, @intFromBool(kind == 2)), result[3]);
+            if (count != 0) {
+                const at = if (kind == 0) last + 1 else n - count;
+                try std.testing.expectEqual(at, result[1]);
+                for (0..count) |j| {
+                    const i: u32 = @intCast(j);
+                    try std.testing.expectEqual(42 + i, words[at + j]);
+                    try std.testing.expectEqual(aim + 1 + i | (if (kind == 0) 0 else i << 8), nodes[at + j]);
+                }
+            }
+            for (nodes[0..n]) |node| try std.testing.expect(node <= 65535);
+            try std.testing.expectEqual(999, words[n]);
+            try std.testing.expectEqual(999, nodes[n]);
+        }
     }
 }

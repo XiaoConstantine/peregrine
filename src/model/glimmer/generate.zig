@@ -314,6 +314,7 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
     var next: [c.max_streams]proposal.Context = undefined;
     var segments: [c.max_streams]Draft.Segment = undefined;
     var count: usize = 0;
+    var shifting: ?*proposal.Reanchor = null;
     var ws = try model.begin();
     var submitted = false;
     errdefer if (!submitted) ws.abort();
@@ -340,6 +341,13 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
                 next[i] = seq.draft.?.context;
                 break :blk proposal_ids;
             }
+            if (seq.reanchor) |sh| {
+                if (jobs.len == 1 and n >= c.proposals and tree and sh.offset > 0) {
+                    next[i] = try sh.offer(seq.draft.?, model, seq.state, &ws, pos, seq.anchor.?, n);
+                    shifting = sh;
+                    break :blk seq.draft.?.ids;
+                }
+            }
             if (combine) {
                 segments[count] = seq.draft.?.stage(seq.state, pos, seq.anchor.?, n, tree);
                 next[i] = segments[count].extension.next;
@@ -354,6 +362,7 @@ pub fn batchWithPolicy(jobs: []const Step, policy: BatchPolicy) !void {
     if (count > 0) try Draft.project(model, &ws, segments[0..count]);
     submitted = true;
     try model.verifyBatch(&ws, pieces[0..jobs.len]);
+    if (shifting) |sh| sh.ready();
     for (jobs, pieces[0..jobs.len], 0..) |job, p, i| {
         const seq = job.seq;
         if (p.rows == 1) {
@@ -390,6 +399,8 @@ pub const Generation = struct {
     // Verification budget for one direct draft. The assistant still
     // sees at most 16 tokens. A group uses its own grant policy.
     tree_rows: usize = c.proposals,
+    // The optional diagnostic is owned by the benchmark caller.
+    reanchor: ?*proposal.Reanchor = null,
     policy: Policy = .{},
     lookup: Lookup = .{},
     stats: Stats = .{},
@@ -459,6 +470,7 @@ pub const Generation = struct {
         const block = &self.active.?;
         const sampled = self.pick(block.row);
         const token = override orelse sampled;
+        if (self.reanchor) |sh| sh.used(block.row);
         if (!block.consume(token, self.state, &self.stats)) {
             if (block.from_prompt) {
                 // Frequent short matches can underperform an ordinary draft.
@@ -468,6 +480,7 @@ pub const Generation = struct {
                     self.policy.recordMatrix(block.ids.len, block.at, self.state.pos.length);
                 } else self.policy.record(block.ids.len, block.at);
             }
+            if (self.reanchor) |sh| sh.finish(block, self.state);
             self.active = null;
         }
         self.lookup.push(token);

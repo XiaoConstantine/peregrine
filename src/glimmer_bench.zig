@@ -3,6 +3,7 @@
 const std = @import("std");
 const gl = @import("model/glimmer/model.zig");
 const gen = @import("model/glimmer/generate.zig");
+const proposal = @import("model/glimmer/draft.zig");
 const terminal = @import("model/glimmer/format.zig").terminal;
 const cfg = @import("model/glimmer/config.zig");
 const Repository = @import("model/safetensors.zig").Repository;
@@ -19,6 +20,9 @@ const Case = struct {
     until_end: bool = false,
     draft_width: usize = 0,
     tree_rows: usize = cfg.proposals,
+    reanchor: proposal.AnchorMode = .off,
+    reanchor_rows: u32 = 6,
+    reanchor_overlap: u32 = 1,
     copy_mode: gen.CopyMode = .standard,
     // Run a one-row oracle in isolation and a speculative batch on
     // exactly the same inputs, including each stream's own RNG seed.
@@ -102,6 +106,9 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     var sampling = if (case.sampling.enabled()) try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids) else null;
     defer if (sampling) |*sampler| sampler.deinit(a);
     var seq = gen.Generation{ .model = model, .state = state, .draft = draft, .lookup = .{ .prompt = case.prompt_ids, .mode = case.copy_mode }, .sampler = if (sampling) |*sampler| sampler else null, .width = case.draft_width, .tree_rows = case.tree_rows };
+    var shift = if (case.reanchor != .off) try proposal.Reanchor.init(model, draft.?, case.reanchor, case.reanchor_rows, case.reanchor_overlap) else null;
+    defer if (shift) |*sh| sh.deinit();
+    if (shift) |*sh| seq.reanchor = sh;
     const first = try seq.next(case.steps + 1, null);
     const ok_draft = case.assistant_blocks.len == 0 or try checkAssistant(model, state, draft orelse return error.MissingAssistant, first, case.assistant_blocks);
     var hash = Hash.init(.{});
@@ -180,6 +187,13 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .peak_bytes = model.device.memory.peak,
         .calls = calls,
         .draft_width = if (draft == null) 1 else case.draft_width,
+        .tree_rows = case.tree_rows,
+        .reanchor = @tagName(case.reanchor),
+        .reanchor_attempts = if (shift) |sh| sh.attempts else 0,
+        .reanchor_attachments = if (shift) |sh| sh.attachments else 0,
+        .reanchor_rows = if (shift) |sh| sh.rows else 0,
+        .reanchor_hits = if (shift) |sh| sh.hits else 0,
+        .reanchor_collisions = if (shift) |sh| sh.collisions else 0,
         .alternate_rows = seq.stats.alternate_rows,
         .alternate_continuations = seq.stats.alternate_continuations,
         .drafted = seq.stats.drafted,
@@ -538,10 +552,11 @@ pub fn main(init: std.process.Init) !void {
     }
     var long_copy = false;
     for (suite.cases) |case| {
+        if (case.reanchor != .off and (case.verify != 1 or case.reanchor_rows == 0 or case.reanchor_rows >= cfg.proposals or case.reanchor_overlap == 0 or case.reanchor_overlap >= cfg.proposals)) return error.BadAnchorConfig;
         if (case.tree_rows < cfg.proposals or case.tree_rows > cfg.wide_rows) return error.InvalidTreeWidth;
-        if (case.tree_rows > cfg.proposals and (case.draft_width != 0 or inputs.draft == null or suite.batches.len != 0 or bits != .q8 or suite.decode != .nax))
+        if ((case.tree_rows > cfg.proposals or case.reanchor != .off) and (case.draft_width != 0 or inputs.draft == null or suite.batches.len != 0 or bits != .q8 or suite.decode != .nax))
             return error.RequiresSoloGlimmer8BitNaxDraft;
-        long_copy = long_copy or case.copy_mode.expands() or case.tree_rows > cfg.proposals;
+        long_copy = long_copy or case.reanchor != .off or case.copy_mode.expands() or case.tree_rows > cfg.proposals;
     }
     const settings = gl.Config{
         .long_copy = long_copy,
