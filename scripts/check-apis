@@ -464,6 +464,8 @@ def check_glimmer(model, settings, engine):
         capacity = settings.get("glimmer_kv_pool_tokens") or 0
         if settings["batch_limit"] > 1:
             check_glimmer_batch(plain, settings["batch_limit"], settings.get("glimmer_combined_draft", False), capacity)
+        if settings.get("glimmer_share_prefix") and (not capacity or capacity >= 8192):
+            check_glimmer_fork(plain)
         pool = request("/v1/metrics").get("kv_pool")
         if capacity:
             assert pool and pool["capacity_tokens"] == capacity, pool
@@ -472,6 +474,35 @@ def check_glimmer(model, settings, engine):
             print(f"PASS Glimmer KV pool released all reservations ({pool['mapped_tokens']}/{capacity} tokens mapped)")
         else:
             assert pool is None
+
+
+def check_glimmer_fork(base):
+    """Start with a new, common first chunk and independent RNG streams."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    header = "Ignore this index\n" + ("tree " * 2380)
+    jobs = [dict(base, input=header + f"\nIndex {i}. " + GREETING,
+                 temperature=0.8, top_k=16, seed=str(2718 + i), max_output_tokens=96) for i in range(2)]
+    start = Barrier(2)
+
+    def invoke(body, parallel=False):
+        if parallel:
+            start.wait(timeout=10)
+        r = request("/v1/responses", body)
+        text = [p["text"] for item in r["output"] if item["type"] == "message" for p in item["content"]]
+        assert text
+        return r["status"], r["usage"]["output_tokens"], text, r["peregrine_seed"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        parallel = list(pool.map(invoke, jobs, [True, True]))
+    rows = request("/v1/metrics/history")["records"][-2:]
+    assert sum(row.get("shared_prefix_tokens", 0) >= 2048 for row in rows) == 1, rows
+    for row in rows:
+        assert row.get("shared_prefix_tokens", 0) <= row["reuse_tokens"]
+        assert row["computed_tokens"] + row["reuse_tokens"] == row["prompt_tokens"]
+    assert parallel == list(map(invoke, jobs))
+    print("PASS Glimmer live prefix transfer, private seeded outputs and history")
 
 
 def check_glimmer_batch(base, width, combined, capacity):

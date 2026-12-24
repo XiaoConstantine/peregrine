@@ -36,6 +36,7 @@ pub const Options = struct {
     reject_dir: ?S = null,
     batch_limit: usize,
     combined_draft: bool = false,
+    share_prefix: bool = false,
     kv_pool_tokens: ?usize = null,
     webui: bool,
     max_total_tokens: usize,
@@ -183,13 +184,24 @@ const Context = struct {
     }
 
     fn prefill(self: *Context, slot: *Batch.Slot, socket: Socket, prompt: []const u32) !gl.Prefill {
+        // Slot addresses are stable for the life of the server. Read
+        // their checkpoints only inside a GPU turn, like sparse trimming.
+        var peers: [config.max_streams]*const gl.State = undefined;
+        var n: usize = 0;
+        if (self.status.settings.glimmer_share_prefix orelse false) {
+            for (self.batch.slots) |*other| {
+                if (other == slot) continue;
+                peers[n] = &other.stream.state;
+                n += 1;
+            }
+        }
         var result: gl.Prefill = .{};
         var first = true;
         while (true) {
             self.batch.beginChunk();
             defer self.batch.leave();
             if (!connected(socket)) return error.Canceled;
-            if (try self.model.prefillChunk(&slot.stream.state, prompt, first, &result)) return result;
+            if (try self.model.prefillWithPeers(&slot.stream.state, prompt, first, &result, peers[0..n])) return result;
             first = false;
         }
     }
@@ -255,6 +267,9 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         break :blk try gl.Model.open(a, io, repo, options.bits, cfg);
     };
     defer model.close();
+    const share = options.share_prefix and model.kernels.native;
+    if (options.share_prefix and !share)
+        std.log.warn("Sharing Glimmer prompt tiles needs native M5 prefill. Using private checkpoints.", .{});
     const combined = options.combined_draft and model.draft != null and model.kernels.decode == .nax;
     if (options.combined_draft and !combined)
         std.log.warn("Combined drafting needs native 8-bit DFlash2. Using independent streams.", .{});
@@ -314,6 +329,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .lookup = "GPU",
             .glimmer_decode = @tagName(model.kernels.decode),
             .glimmer_combined_draft = combined,
+            .glimmer_share_prefix = share,
             .glimmer_kv_pool_tokens = cfg.kv_pool_tokens,
             .draft = if (model.draft != null) "DFlash2" else "off",
             .dflash_streams = if (model.draft != null) cfg.streams else 0,
@@ -375,6 +391,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     ctx.publish(slot, pre, prompt.len, metric);
     metric.setPromptStats(@intCast(prompt.len), cap, @intCast(pre.reused), @intCast(prompt.len - pre.reused));
     metric.record.prefill_ms = ms(pre.elapsed_ns);
+    metric.record.shared_prefix_tokens = @intCast(pre.shared);
     metric.record.batch_size = 1;
     metric.record.sampled = params.sampling.stochastic();
     metric.setMode(if (metric.record.sampled) .sampled else .greedy);

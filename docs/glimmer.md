@@ -60,6 +60,14 @@ At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or
 - The 13 global layers use 13 KiB of KV per context token per stream. The other 39 layers keep a 2,048-token sliding window. One 272K stream uses 3.45 GiB of global KV, up from 1.625 GiB at 128K.
 - Each slot keeps one prompt checkpoint, limited by `--prefix-cache-tokens`. It can always reuse a matching 2,048-token chunk boundary. On M5 with 8-bit weights it can also reuse matching 64-token tiles of the last partial chunk if the original matrix reductions stay identical. Glimmer leaves at least 129 rows of that chunk for prefill and recomputes the final prompt token and previous replies. Reusing decode state there can change logits. The Qwen4 disk cache does not apply.
 
+### Concurrent requests with the same prefix
+
+For trusted clients that often submit the same document or code together, try `--glimmer-share-prefix` on M5 with the 8-bit model and two or more slots. It is off by default. It works with or without DFlash2. `/status` reports `settings.glimmer_share_prefix`.
+
+Each slot can copy a matching completed prefill chunk from a busy peer between GPU turns. The copy includes the sliding window and assistant features. Compatible tiles at a fork can also transfer. The receiving request keeps its own KV storage, sampler, generated tokens and output budget. This saves computation at the cost of extra checkpoint writes during prefill. Each stream still needs enough room for its entire context.
+
+In `/v1/metrics/history`, `shared_prefix_tokens` is the part of `reuse_tokens` copied from other slots. The field is absent at zero. Timing and cache hits can reveal common input to other clients on the same server.
+
 ### Sharing the global KV budget
 
 For many short 8-bit sessions on hardware with placement-sparse Metal buffers (macOS 26.4 or later), try this opt-in configuration.

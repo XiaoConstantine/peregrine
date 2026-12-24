@@ -125,6 +125,8 @@ pub const RequestMetricsRecord = struct {
     /// Prompt tokens reused from the prefix cache. For System One this
     /// includes the logical input covered by saved answers.
     reuse_tokens: u32,
+    /// Subset of reuse_tokens copied from another Glimmer slot.
+    shared_prefix_tokens: u32 = 0,
     /// Prompt tokens computed fresh for this request. For a direct fill of an
     /// empty cache, the full prompt is counted as computed even though it
     /// becomes a future cache hit.
@@ -712,6 +714,8 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
             reply.reasoning_tokens, std.json.fmt(reply.closed_thinking_reason, .{}), @tagName(reply.stop_reason),
         });
     }
+    if (r.shared_prefix_tokens > 0)
+        try out.print(gpa, "\"shared_prefix_tokens\":{d},", .{r.shared_prefix_tokens});
     try out.print(gpa, "\"reuse_tokens\":{d},\"computed_tokens\":{d},", .{ r.reuse_tokens, r.computed_tokens });
     if (r.mode != .systemone and r.prompt_tokens > 0) {
         const ratio = @as(f64, @floatFromInt(r.reuse_tokens)) / @as(f64, @floatFromInt(r.prompt_tokens));
@@ -957,6 +961,7 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
     {
         var req = state.beginRequest(256);
         req.setPromptStats(100, 256, 80, 20);
+        req.record.shared_prefix_tokens = 64;
         req.setDecodeMetrics(10, 5, 15, 100, 24, 40, 24, 50, 1.5, 40, 50, 0.8, 2.5, 75);
         req.setMode(.mtp);
         req.record.endpoint = .responses;
@@ -991,6 +996,8 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
     try renderMetricsHistory(&out, std.testing.allocator, buf[0..n]);
     // Spot-check key fields are present.
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"object\":\"metrics.history\"") != null);
+    try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"shared_prefix_tokens\":"));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"shared_prefix_tokens\":64,\"reuse_tokens\":80,\"computed_tokens\":20") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"request_id\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"mode\":\"mtp\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"api\":\"responses\",\"stream\":true") != null);
