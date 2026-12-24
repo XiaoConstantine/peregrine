@@ -151,13 +151,13 @@ pub const Draft = struct {
     // Layout of the *previous* accepted rows. A new request can have a
     // whole window to catch up. Keep those and rare rollover copies on
     // their own path, even while the other streams stay packed.
-    fn contextLayout(segments: []Segment) usize {
+    fn contextLayout(segments: []Segment, limit: usize) usize {
         var n: usize = 0;
         var rows: usize = 0;
         for (segments) |*seg| {
             const p = seg.extension;
             seg.context_start = null;
-            if (p.count == 0 or p.copy != null or p.count > c.proposals - rows) continue;
+            if (p.count == 0 or p.copy != null or p.count > limit - rows) continue;
             seg.context_start = rows;
             rows += p.count;
             n += 1;
@@ -173,7 +173,7 @@ pub const Draft = struct {
     // never reads these buffers. A different assistant route can change
     // proposals but does not consume a random draw.
     fn extendBatch(t: *const model.Model, ws: *W, segments: []Segment) !void {
-        const rows = contextLayout(segments);
+        const rows = contextLayout(segments, if (t.kernels.wide != null) c.wide_rows else c.proposals);
         for (segments) |seg| {
             if (seg.context_start == null) try seg.draft.extend(t, ws, seg.features, seg.extension);
         }
@@ -428,7 +428,7 @@ test "packed Glimmer context uses committed counts, not new widths, and excludes
         s.* = .{ .features = undefined, .draft = undefined, .extension = previous.plan(0, p), .rows = 2, .tree = false };
     }
     const inputs = [_]?usize{ null, 0, null, null, 2, 3, null, null };
-    try std.testing.expectEqual(c.proposals, Draft.contextLayout(&segments));
+    try std.testing.expectEqual(c.proposals, Draft.contextLayout(&segments, c.proposals));
     for (segments, inputs, 0..) |s, at, i| {
         try std.testing.expectEqual(at, s.context_start);
         try std.testing.expectEqual(32768 + i, s.extension.start + s.extension.count);
@@ -436,9 +436,12 @@ test "packed Glimmer context uses committed counts, not new widths, and excludes
         try std.testing.expectEqual(s.extension.write + s.extension.count, s.extension.next.cursor);
     }
     try std.testing.expect(segments[3].extension.copy != null);
-    try std.testing.expectEqual(0, Draft.contextLayout(segments[0..4]));
+    try std.testing.expectEqual(29, Draft.contextLayout(&segments, c.wide_rows));
+    const wide = [_]?usize{ null, 0, null, null, 2, 3, 16, 21 };
+    for (segments, wide) |seg, at| try std.testing.expectEqual(at, seg.context_start);
+    try std.testing.expectEqual(0, Draft.contextLayout(segments[0..4], c.proposals));
     for (segments[0..4]) |s| try std.testing.expect(s.context_start == null);
-    try std.testing.expectEqual(13, Draft.contextLayout(segments[6..]));
+    try std.testing.expectEqual(13, Draft.contextLayout(segments[6..], c.proposals));
     try std.testing.expectEqual(0, segments[6].context_start.?);
     try std.testing.expectEqual(5, segments[7].context_start.?);
 }

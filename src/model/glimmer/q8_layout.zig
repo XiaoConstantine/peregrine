@@ -188,6 +188,16 @@ test "tiled Glimmer Q8 projects each BF16 row exactly like ordinary weights" {
                 try ws.commitAndWait();
                 @memcpy(answer[start * width ..][0 .. length * width], a1.slice(u16)[0 .. length * width]);
             }
+            // The assistant does not interleave its activation rows.
+            // Exercise its pipeline directly at this reduced test width.
+            {
+                @memset(a2.slice(u16), 0x7abc);
+                var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);
+                try gpu.dispatch(&ws, kernels.wide.?.draft, &.{ w, s, b, x, a2, try gpu.val(&ws, k), try gpu.val(&ws, width), try gpu.val(&ws, count) }, &.{}, .{ width / 32, 1, 1 }, .{ 32, 8, 1 });
+                try ws.commitAndWait();
+                try std.testing.expectEqualSlices(u16, answer[0 .. count * width], a2.slice(u16)[0 .. count * width]);
+                try std.testing.expect(std.mem.allEqual(u16, a2.slice(u16)[count * width ..], 0x7abc));
+            }
             for ([_]Linear{ lhs, rhs }) |l| {
                 @memset(a2.slice(u16), 0x7abc);
                 var ws = try m.Workspace.beginConcurrentWithScratchPool(&device, &queue, &pool);

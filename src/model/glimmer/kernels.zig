@@ -20,7 +20,12 @@ pub const Path = enum {
     verify,
 };
 
+fn draftWide(l: Linear, rows: usize) bool {
+    return rows > c.proposals and rows <= c.wide_rows and l.bits == .q8 and !l.tiled and l.n >= c.dim;
+}
+
 const Wide = struct {
+    draft: P,
     normal: P,
     tiled: P,
     kv_normal: P,
@@ -196,6 +201,7 @@ pub const Kernels = struct {
 
     pub fn enableWide(self: *Kernels, device: *m.Device, lib: m.Library) !void {
         self.wide = .{
+            .draft = try self.add(device, lib, "glimmer_draft32"),
             .normal = try self.add(device, lib, "glimmer_verify32_linear"),
             .tiled = try self.add(device, lib, "glimmer_verify32_tiled"),
             .kv_normal = try self.add(device, lib, "glimmer_verify32_kv_linear"),
@@ -275,6 +281,12 @@ pub const Kernels = struct {
             if (rows > c.wide_rows or l.bits != .q8 or start != 0 or x.length < c.wide_rows * 2 * k) return error.InvalidBlock;
             const launch = wide.shape(n, l.tiled);
             return dispatch(ws, launch.pipeline, io, &offsets, .{ launch.groups, 1, 1 }, .{ 32, 8, 1 });
+        }
+        // The packed assistant usually has 17–32 positions and 24–30
+        // vocabulary rows. Avoid 64-row prefill tiles on the largest
+        // projections. No activation interleave, target or sampler change.
+        if (path == .draft and self.wide != null and draftWide(l, rows)) {
+            return dispatch(ws, self.wide.?.draft, io, &offsets, .{ n / 32, 1, 1 }, .{ 32, 8, 1 });
         }
         if (l.tiled and self.tiles == null) return error.MissingGlimmerPipeline;
         const tiled: ?*const Tiles = if (l.tiled) &self.tiles.? else null;
@@ -886,6 +898,20 @@ test "all native Q8 layer shapes use a supported tile and split alignment" {
             }
         }
     }
+}
+
+test "wide assistant projections are confined to large untiled Q8 predictions" {
+    var l = Linear{ .weight = undefined, .biases = undefined, .scales = undefined, .k = c.dim, .bits = .q8, .n = c.vocab };
+    for (1..65) |n| try std.testing.expectEqual(n > 16 and n <= 32, draftWide(l, n));
+    l.n = 2 * c.draft_kv;
+    try std.testing.expect(!draftWide(l, 24));
+    l.n = c.dim;
+    try std.testing.expect(draftWide(l, 24));
+    l.tiled = true;
+    try std.testing.expect(!draftWide(l, 24));
+    l.tiled = false;
+    l.bits = .q4;
+    try std.testing.expect(!draftWide(l, 24));
 }
 
 test "linear Glimmer Q8 blocks reproduce isolated NAX attention including sliding and partial splits" {

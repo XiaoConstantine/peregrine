@@ -4,7 +4,7 @@
 // small KV projection, where more groups keep the GPU occupied.
 #pragma once
 
-template <bool tiled, short planes>
+template <bool tiled, short planes, bool row_major = false>
 [[kernel]] void glimmer_verify32(
     device const uint *w, device const bfloat *scale, device const bfloat *bias,
     device const bfloat *x, device bfloat *y,
@@ -20,7 +20,9 @@ template <bool tiled, short planes>
     const int sub = coord.x / 4;
     const bool valid[4] = { fm < M, fm + 8 < M, fm + 16 < M, fm + 24 < M };
     const int linear = 4 * fm + sub;
-    x += linear * 8;
+    // Assistant projections consume ordinary rows. Verification uses
+    // interleaved operands written by the preceding pointwise kernels.
+    x += row_major ? fm * K + sub * 32 : linear * 8;
     y += channel;
     Accum sums;
     sums.clear();
@@ -62,7 +64,8 @@ template <bool tiled, short planes>
                 vec<bfloat, 8> data[4];
                 STEEL_PRAGMA_UNROLL
                 for (short r = 0; r < 4; ++r) {
-                    const int offset = (k / 128) * 4096 + q0 * 1024 + r * 256;
+                    const int offset = row_major ? k + q0 * 8 + r * 8 * K
+                                                 : (k / 128) * 4096 + q0 * 1024 + r * 256;
                     data[r] = valid[r] ? *(const device vec<bfloat, 8>*)(x + offset) : vec<bfloat, 8>(0);
                 }
                 STEEL_PRAGMA_UNROLL
@@ -121,6 +124,7 @@ template <bool tiled, short planes>
         }
     }
 }
+instantiate_kernel("glimmer_draft32", glimmer_verify32, false, 2, true)
 instantiate_kernel("glimmer_verify32_linear", glimmer_verify32, false, 2)
 instantiate_kernel("glimmer_verify32_tiled", glimmer_verify32, true, 2)
 instantiate_kernel("glimmer_verify32_kv_linear", glimmer_verify32, false, 1)
