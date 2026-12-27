@@ -146,10 +146,11 @@ pub const Lane = struct {
             timing.width = @max(timing.width, width);
             if (!target.connected()) return error.ConnectionResetByPeer;
             for (work[at..][0..width], 0..) |i, row| {
-                timing.forwarded += input.prefix_tokens + input.suffixes[i].len - p.reused;
+                const reused = if (row == 0) p.reused else p.shared;
+                timing.forwarded += input.prefix_tokens + input.suffixes[i].len - reused;
                 // Charge the shared prefix once, even when several
                 // questions reuse the same KV rows inside this request.
-                timing.reused += if (at + row == 0) p.reused else p.reused -| input.prefix_tokens;
+                timing.reused += if (at + row == 0) reused else reused -| input.prefix_tokens;
                 try decision.score(questions[i], &self.labels, target.row(row), input.probabilities[i]);
             }
             at += width;

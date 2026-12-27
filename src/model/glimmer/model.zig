@@ -390,29 +390,41 @@ pub const Model = struct {
         local: gpu.Attention = undefined,
     };
 
-    /// Pack only prompts whose serial forwards would use this very
-    /// checkpoint. Every suffix keeps its own attention keys, logical
-    /// position and final verifier row. Never pad with real token IDs.
+    /// Build the common prefix in the first branch if it is cold.
+    /// Every suffix keeps its own attention keys, logical position and
+    /// final verifier row. Never pad with real token IDs.
     pub const DecisionBlock = struct {
         // Fixed storage for at most one verifier tile. The full IDs
         // live here because the request overwrites its one suffix buffer.
         ids: [State.flat_limit]u32 = undefined,
         starts: [c.proposals + 1]usize = @splat(0),
         count: usize = 0,
+        // The first branch consumes the checkpoint. Subsequent
+        // branches may instead use KV produced by the first branch.
+        origin: usize = 0,
         shared: usize = 0,
         terminal: bool = false,
 
         pub fn append(b: *DecisionBlock, s: *const State, ids: []const u32) bool {
             if (ids.len <= 129 or b.count == c.proposals or ids.len > s.capacity - b.starts[b.count]) return false;
             const rows = ids[0 .. ids.len - 1];
-            const n = s.decisionReuse(rows);
+            const hit = s.decisionReuse(rows);
+            var n = hit;
+            if (b.count != 0 and b.origin == 0) {
+                // Submit the first question in full. All other branches
+                // start at a compatible tile of THAT question, not a
+                // partially overwritten checkpoint or another suffix.
+                const first = b.prompt(0);
+                n = State.commonDecisionRows(first[0 .. first.len - 1], rows);
+                if (hit > n or n == 0) return false;
+            }
             // Each branch needs one cold-compatible final prefill
             // chunk followed by one verifier row. Never span a chunk
             // boundary or mix the narrow KV projection's two K splits.
             const logical = rows.len - n / c.chunk * c.chunk;
-            if (n == 0 or logical <= 128 or logical > c.chunk or rows.len - n < 9) return false;
+            if (logical <= 128 or logical > c.chunk or rows.len - n < 9) return false;
             if (b.count > 0) {
-                if (n != b.shared) return false;
+                if ((b.count > 1 or b.origin != 0) and n != b.shared) return false;
                 const narrow = logical <= State.decision_rows;
                 if (narrow != (b.coldRows() <= State.decision_rows)) return false;
                 const cap: usize = if (narrow) State.decision_rows else c.chunk;
@@ -424,6 +436,7 @@ pub const Model = struct {
             }
             const start = b.starts[b.count];
             @memcpy(b.ids[start..][0..ids.len], ids);
+            if (b.count == 0) b.origin = n;
             b.count += 1;
             b.starts[b.count] = start + ids.len;
             b.shared = n;
@@ -435,7 +448,8 @@ pub const Model = struct {
         }
 
         fn consumed(b: *const DecisionBlock, i: usize) usize {
-            return if (b.terminal) b.prompt(i).len - 1 else b.shared;
+            if (b.terminal) return b.prompt(i).len - 1;
+            return if (i == 0) b.origin else b.shared;
         }
 
         fn pending(b: *const DecisionBlock, i: usize) []const u32 {
@@ -444,11 +458,11 @@ pub const Model = struct {
         }
 
         fn coldRows(b: *const DecisionBlock) usize {
-            return b.prompt(0).len - 1 - b.shared / c.chunk * c.chunk;
+            return b.prompt(0).len - 1 - b.origin / c.chunk * c.chunk;
         }
 
         fn physicalRows(b: *const DecisionBlock) usize {
-            return if (b.terminal) b.count else b.starts[b.count] - b.count * (b.shared + 1);
+            return if (b.terminal) b.count else b.starts[b.count] - b.count - b.origin - (b.count - 1) * b.shared;
         }
     };
 
@@ -467,9 +481,12 @@ pub const Model = struct {
             std.debug.assert(!b.terminal and result.layer == 0);
             for (b.ids[0..b.starts[b.count]]) |id| if (id >= c.vocab) return error.InvalidToken;
             s.invalidate();
-            for (b.starts[1..b.count]) |base| try s.forkDecision(&self.kernels, &ws, base, b.shared);
-            ws.barrier();
-            result.reused = b.shared;
+            if (b.origin > 0) {
+                for (b.starts[1..b.count]) |base| try s.forkDecision(&self.kernels, &ws, base, b.origin);
+                ws.barrier();
+            }
+            result.reused = b.origin;
+            result.shared = b.shared;
         }
         var pieces: [c.proposals]Piece = undefined;
         for (pieces[0..b.count], 0..) |*piece, i| {
@@ -626,6 +643,20 @@ pub const Model = struct {
                 try gpu.dispatch(ws, k.get(.qk), &.{ qg, kv, q, write.keys, write.values, seg.absolute, mode, seg.piece.depth orelse no }, &.{
                     off * (2 * c.q), off * (2 * c.kv), off * c.q, write.k, write.v,
                 }, .{ seg.piece.rows * (if (finish) @as(usize, c.nk) else c.nq + c.nk), 1, 1 }, .{ 32, 1, 1 });
+            }
+            if (decisions and path == .prefill and pieces[0].pos.length == 0) {
+                // The K/V rows are causal. Copy only the complete
+                // common prefix after this layer writes it and before
+                // any branch attends to it, including the final KV-only
+                // layer that the verifier consumes on its next ticket.
+                ws.barrier();
+                const from = pieces[0].cache(i);
+                for (pieces[1..]) |piece| {
+                    const to = piece.cache(i);
+                    const bytes = piece.pos.length * c.kv * 2;
+                    try k.copy(ws, from.keys, to.keys, from.k, to.k, bytes, 0, 0, 1);
+                    try k.copy(ws, from.values, to.values, from.v, to.v, bytes, 0, 0, 1);
+                }
             }
             if (finish) return;
             ws.barrier();
@@ -907,7 +938,7 @@ test "packed decisions keep the same logical tokens and causal ranges at both st
     }
 }
 
-test "decision packing declines cold prompts, different prefixes and better serial hits" {
+test "decision packing declines different prefixes and better serial hits" {
     const T = std.testing;
     var prefix = [_]u32{1} ** State.decision_rows;
     var s: State = undefined;
@@ -918,7 +949,11 @@ test "decision packing declines cold prompts, different prefixes and better seri
     var b: Model.DecisionBlock = .{};
     var input = [_]u32{1} ** 230;
     input[162] = 2;
+    try T.expect(b.append(&s, &input));
+    input[0] = 42;
     try T.expect(!b.append(&s, &input));
+    input[0] = 1;
+    b = .{};
     s.checkpoint = 213;
     try T.expect(!b.append(&s, input[0..129]));
     try T.expect(b.append(&s, &input));
@@ -1020,4 +1055,43 @@ test "Glimmer packs only one cold split class across a document boundary" {
     ids[2350] = 1;
     b = .{};
     try T.expect(!b.append(&s, ids[0 .. c.chunk + 1])); // marker only
+}
+
+test "cold Glimmer decision forks publish shared KV exactly once and before every marker" {
+    const T = std.testing;
+    var prefix = [_]u32{0} ** State.decision_rows;
+    var s: State = undefined;
+    s.prefix = &prefix;
+    s.capacity = prefix.len;
+    s.checkpoint = 0;
+    s.decision = true;
+    s.retry = null;
+    var b: Model.DecisionBlock = .{};
+    var ids = [_]u32{1} ** 214;
+    for (0..3) |i| {
+        ids[178] = @intCast(i + 7);
+        try T.expect(b.append(&s, &ids));
+    }
+    try T.expectEqual(0, b.origin);
+    try T.expectEqual(160, b.shared);
+    try T.expectEqual(319, b.physicalRows());
+    try T.expectEqual(213, b.pending(0).len);
+    try T.expectEqual(53, b.pending(1).len);
+    try T.expectEqual(53, b.pending(2).len);
+    // Model each layer's exact write, fork and read order with the
+    // original tokens as independent labels for the stored keys.
+    var kv = [_]u32{0} ** State.decision_rows;
+    for (0..b.count) |i| {
+        const p = b.starts[i] + b.consumed(i);
+        @memcpy(kv[p..][0..b.pending(i).len], b.pending(i));
+    }
+    for (1..b.count) |i| {
+        @memcpy(kv[b.starts[i]..][0..b.shared], kv[0..b.shared]);
+    }
+    b.terminal = true;
+    for (0..b.count) |i| {
+        kv[b.starts[i] + b.consumed(i)] = b.pending(i)[0];
+        try T.expectEqualSlices(u32, b.prompt(i), kv[b.starts[i]..b.starts[i + 1]]);
+    }
+    try T.expectEqual(3, b.physicalRows());
 }

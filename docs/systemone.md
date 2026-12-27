@@ -71,8 +71,9 @@ decision reuse, set `--prefix-cache-tokens 1` and omit
 `--glimmer-cache-retries`, `--glimmer-share-prefix` and `--glimmer-pack-decisions`.
 
 `--glimmer-pack-decisions` is experimental and off by default. On native
-8-bit M5 it can evaluate up to 16 compatible questions together. Each
-question keeps an independent attention range. The server can grow a
+8-bit M5 it can evaluate up to 16 compatible questions together, even
+on the first request. The first question computes a cold common prefix
+once. Each question keeps an independent attention range. The server can grow a
 private slot to 8,192 positions within the same memory allowance. When
 the group is too large or would change a reduction, it splits the group
 or scores individual questions. Check `batch_size` in the history for the
