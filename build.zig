@@ -13,6 +13,7 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     const metallib_path = b.allocator.dupeZ(u8, b.getInstallPath(.lib, "peregrine.metallib")) catch @panic("oom");
     options.addOption([:0]const u8, "metallib_path", metallib_path);
+    options.addOption(bool, "metal_tests", b.option(bool, "metal-tests", "Allow unit tests to open a Metal device (default true)") orelse true);
     // Library module (the package surface). It owns the Objective-C Metal
     // bridge and links the Apple frameworks; consumers get them transitively.
     const mod = b.addModule("peregrine", .{

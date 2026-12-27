@@ -166,6 +166,8 @@ pub const Device = struct {
     /// Acquire the system default Metal device. Returns `DeviceUnavailable`
     /// when no GPU is reachable (e.g. a headless/sandboxed environment).
     pub fn create() Error!Device {
+        // Exercise the existing headless test path while another job owns the GPU.
+        if (@import("builtin").is_test and !build_options.metal_tests) return error.DeviceUnavailable;
         const handle = ffi.prg_device_create() orelse return error.DeviceUnavailable;
         return .{ .handle = handle };
     }

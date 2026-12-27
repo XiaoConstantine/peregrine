@@ -122,3 +122,6 @@ zig build test
 zig build ci
 zig build -Doptimize=ReleaseFast
 ```
+
+Use `zig build ci -Dmetal-tests=false` while the GPU is reserved. This
+still compiles the shaders and reports tests that need Metal as skipped.
