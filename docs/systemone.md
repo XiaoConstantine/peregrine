@@ -43,9 +43,10 @@ One decision request at a time owns the scoring workspace. On native
 8-bit M5 prefill, prompts up to 1,024 tokens can also reuse the last
 short decision’s complete 32-token tiles. The checkpoint includes the
 template date and needs under 85 MiB. A longer request releases it
-before allocating its own state. Long prefills yield to chat workers.
-Chat checkpoints stay in place. Usage
-counts the shared state once and each question once. In `/v1/metrics/history`,
+before allocating its own state. With live decoders, even a short prefill
+of more than 64 new rows yields to chat between groups of layers. Chat
+checkpoints stay in place. Usage counts the shared state once and each
+question once. In `/v1/metrics/history`,
 `decision_prefill_tokens` counts actual work, including any partial tile
 recomputed. `cached_questions` counts exact answer hits. A full hit skips
 the GPU and reports zero score time and zero forwarded tokens.
@@ -57,7 +58,7 @@ answer labels and temperature. Prompts over 65,536 tokens bypass this cache.
 A renamed question can reuse its probabilities. The response always uses
 the current request’s names and logical usage. For no cross-request
 decision reuse, set `--prefix-cache-tokens 1` and omit
-`--glimmer-cache-retries` and `--glimmer-share-prefix`.
+`--glimmer-cache-retries`, `--glimmer-share-prefix` and `--glimmer-pack-decisions`.
 
 `--glimmer-pack-decisions` is experimental and off by default. On native
 8-bit M5 it can combine short questions sharing a compatible warm prefix.

@@ -259,7 +259,7 @@ pub const Model = struct {
         const rows = if (last) 1 else @min(c.chunk - from % c.chunk, ids.len - 1 - from);
         const pos = try s.prepare(&self.kernels, &ws, rows);
         const path: gpu.Path = if (last) .verify else .prefill;
-        const span = LayerSpan.next(result.layer, rows, competing and s.activations != null);
+        const span = LayerSpan.prompt(result.layer, rows, competing and s.activations != null, s.decision);
         const piece = Piece{ .s = s, .pos = pos, .ids = try tokens(&ws, ids[from..][0..rows]), .rows = rows };
         try self.forwardPieces(&ws, &.{piece}, path, null, span);
         if (span.end < c.layers) {
@@ -348,6 +348,16 @@ pub const Model = struct {
     const LayerSpan = struct {
         start: usize = 0,
         end: usize = c.layers,
+
+        // Short decisions often occupy an entire 52-layer forward on
+        // one ticket. With decoders waiting, yield near halfway, after
+        // seven complete groups of four layers. Single matrix tiles and
+        // the verifier are already short and keep their original ticket.
+        fn prompt(layer: usize, rows: usize, competing: bool, decision: bool) LayerSpan {
+            var span = next(layer, rows, competing);
+            if (decision and competing and rows > 64) span.end = @min(span.end, layer + 28);
+            return span;
+        }
 
         fn next(layer: usize, rows: usize, competing: bool) LayerSpan {
             std.debug.assert(layer < c.layers and layer % 4 == 0 and rows != 0);
@@ -460,7 +470,7 @@ pub const Model = struct {
                 .rows = active.len,
             };
         }
-        const span = LayerSpan.next(result.layer, b.physicalRows(), competing and !b.terminal);
+        const span = LayerSpan.prompt(result.layer, b.physicalRows(), competing and !b.terminal, true);
         try self.forwardPieces(&ws, pieces[0..b.count], if (b.terminal) .verify else .prefill, null, span);
         submitted = true;
         try self.wait(&ws);
@@ -903,4 +913,25 @@ test "decision packing declines cold prompts, different prefixes and better seri
     try T.expectEqual(1, b.count);
     try T.expectEqual(230, b.starts[1]);
     try T.expectEqual(1, b.prompt(0)[210]);
+}
+
+test "short decisions yield to live decoders without splitting reductions or delaying lone requests" {
+    const span = Model.LayerSpan;
+    const T = std.testing;
+    for (1..State.decision_rows + 1) |rows| {
+        try T.expectEqualDeep(span.next(0, rows, true), span.prompt(0, rows, true, false));
+        try T.expectEqual(c.layers, span.prompt(0, rows, false, true).end);
+        var layer: usize = 0;
+        while (layer < c.layers) {
+            const part = span.prompt(layer, rows, true, true);
+            const rest = span.prompt(layer, rows, false, true);
+            try T.expectEqual(layer, part.start);
+            try T.expect(part.end > layer and part.end % 4 == 0);
+            if (rows <= 64) try T.expectEqual(c.layers, part.end) else try T.expect(part.end - layer <= 28);
+            try T.expectEqual(layer, rest.start);
+            try T.expectEqual(c.layers, rest.end);
+            layer = part.end;
+        }
+        try T.expectEqual(c.layers, layer);
+    }
 }
