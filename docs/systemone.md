@@ -5,7 +5,7 @@
 ```
 
 [yev3-35b-a3b](https://huggingface.co/choyiny/yev3-35b-a3b) is Qwen4-35B-A3B
-fine-tuned for decisions. Both models accept `POST /v1/systemone` with a
+fine-tuned for decisions. Glimmer, Qwen4 and yev3 accept `POST /v1/systemone` with a
 shared `state` and named `questions`. The server scores the possible answers
 without generating text.
 
@@ -30,6 +30,32 @@ curl -sS http://127.0.0.1:8080/v1/systemone \
                 "urgent": {"type": "noul", "instructions": "Did the customer lose money?"}}}'
 ```
 
+## Glimmer
+
+Start `./peregrine serve --model glimmer` and use the same request above.
+Glimmer scores the first direct answer after its low-effort chat header.
+It uses the loaded target and skips the assistant. Probabilities are
+uncalibrated, with temperature 1 for each type. Ask up to 16 questions.
+Labels are `Yes` and `No`, `A`–`Z` then `a`–`z` for 2–52 choices, and
+`0`–`9` for 2–10 ordered levels. Scores are zero-based expectations.
+
+One decision request runs at a time. Its private state reuses matching
+prompt tiles across questions and is released before the response. Long
+prefills yield to chat workers. Chat checkpoints stay in place. Usage
+counts the shared state once and each question once. In `/v1/metrics/history`,
+`decision_prefill_tokens` counts actual work, including any partial tile
+recomputed. There is no cross-request answer cache.
+
+`/status` reports `settings.systemone_max_tokens` after reserving chat
+memory. The limit includes the state, template and longest question.
+Exceeding the context returns HTTP 400. Insufficient spare memory returns
+HTTP 503 (`decision_capacity`). Shorten the input or reserve less chat memory.
+
+[The Glimmer check](../scripts/check-glimmer-systemone) separates a CPU
+template check (`prepare`), a cold MLX run (`reference`), and the dedicated
+test server (`live`). Use the [memory guard](glimmer.md#reproduce-on-m5-ultra) for each model
+process and finish the reference before starting the server.
+
 ## Setup
 
 yev3 ships bf16 weights only. On first run [Peregrine](cli.md) prepares stock
@@ -44,7 +70,7 @@ local files. The `./scripts/run-yev3` shortcut accepts the same serve flags.
 
 ## Batching and reuse
 
-The server groups compatible questions and queued requests into idle GPU
+Qwen4 and yev3 group compatible questions and queued requests into idle GPU
 slots on M5 Ultra. Each keeps its own attention history, projection
 reductions, option order and calibration. The input token count always
 charges the state once and every question, including repeats.
@@ -62,7 +88,7 @@ for inference and chat snapshots.
 
 ## Checking answers
 
-To check the endpoint, start a separate reference server with
+For Qwen4 or yev3, start a separate reference server with
 `PEREGRINE_QWEN4_CPU_LOOKUP=1`, `--qwen4-max-batch 1` and
 `--prefix-cache-tokens 1`. Run `scripts/check-systemone --record /tmp/answers.json`.
 Restart with the same model and normal options and run
@@ -71,7 +97,7 @@ to both checks for the stock model. Use `--port` to select a local port.
 
 ## Measuring throughput
 
-For throughput, omit `--plain` for both models. Record a separate reference
+For Qwen4 and yev3 throughput, omit `--plain`. Record a separate reference
 for each checkpoint on the serial server with
 `scripts/check-systemone --throughput fresh --record /tmp/tickets.json`.
 On a fresh server for **each** measurement, run one of the commands below.

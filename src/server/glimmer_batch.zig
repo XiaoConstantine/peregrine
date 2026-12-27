@@ -8,6 +8,15 @@ const gen = @import("../model/glimmer/generate.zig");
 const PendingPrefix = @import("../model/glimmer/state.zig").State.PendingPrefix;
 const Self = @This();
 
+// Darwin reports a read half-close on a socket even when the client
+// still expects a response. Observe the write side without consuming data.
+pub fn connected(socket: std.posix.fd_t) bool {
+    const P = std.posix.POLL;
+    var fds = [_]std.posix.pollfd{.{ .fd = socket, .events = P.OUT, .revents = 0 }};
+    _ = std.posix.poll(&fds, 0) catch return true;
+    return fds[0].revents & (P.ERR | P.NVAL | P.HUP) == 0;
+}
+
 pub const Slot = struct {
     stream: gen.Stream,
     busy: bool = false,
@@ -665,4 +674,17 @@ test "an unrelated prompt, a full private hit and a different tail shape never w
     state.pos.length = 6144;
     state.limit = 6144;
     try expect(state.pendingPrefix(&source) == null);
+}
+
+test "Glimmer decision and chat connections still accept a reply after a client write half-close" {
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer _ = std.c.close(pair[0]);
+    {
+        defer _ = std.c.close(pair[1]);
+        try std.testing.expect(connected(pair[0]));
+        try std.testing.expectEqual(0, std.c.shutdown(pair[1], std.c.SHUT.WR));
+        try std.testing.expect(connected(pair[0]));
+    }
+    try std.testing.expect(!connected(pair[0]));
 }

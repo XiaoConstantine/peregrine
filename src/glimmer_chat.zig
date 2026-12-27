@@ -265,6 +265,39 @@ const Renderer = struct {
         };
     }
 
+    fn beginSystem(r: *Renderer, date_override: ?S) !void {
+        try r.put("<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.");
+        var date: [11]u8 = undefined;
+        const today = date_override orelse if (prg_local_date(&date)) date[0..10] else return error.InvalidDate;
+        try r.put("\n\nCurrent date: ");
+        try r.put(today);
+        try r.put(".");
+    }
+
+    fn endSystem(r: *Renderer, template: *const Template, tools: []const V, specified: ?S) !void {
+        if (specified) |strength| {
+            try r.put("\n\nReasoning strength: ");
+            try r.put(strength);
+            try r.put(".");
+        }
+        try r.put("\n\n");
+        try r.put(template.recipients);
+        if (tools.len > 0) try r.put(template.tool_recipient);
+        try r.put(template.user_recipient);
+        try r.put("\n# Valid recipients: \"self\", \"commentary\", ");
+        if (tools.len > 0) {
+            try r.put("\"[func_name] (e.g., ");
+            try r.header(try optional(try toolFunction(tools[0]), "name"));
+            try r.put(")\", ");
+        }
+        try r.put("\"user\".<|eot|>");
+    }
+
+    fn assistantHeader(r: *Renderer, direct: bool) !void {
+        try r.put("<|start|>assistant");
+        if (direct) try r.put(" to=user<|message|>");
+    }
+
     fn turn(self: *Renderer, m: Obj, who: S, has_more: bool) !void {
         const text = try self.content(field(m, "content"));
         if (eq(who, "assistant")) return self.assistant(m, text, has_more);
@@ -322,12 +355,7 @@ pub fn render(gpa: A, root: *const Obj, template: *const Template, date_override
     const direct = (enabled == .bool and !enabled.bool) or eq(effort, "off") or eq(effort, "none");
     if (direct and tools.len != 0) return error.GlimmerToolsRequireThinking;
     const strength: S = if (direct or eq(effort, "low") or eq(effort, "minimal")) "8" else if (eq(effort, "medium")) "32" else if (eq(effort, "high")) "256" else if (effort.len == 0 or eq(effort, "xhigh")) "512" else return error.UnsupportedReasoningEffort;
-    try r.put("<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.");
-    var date: [11]u8 = undefined;
-    const today = date_override orelse if (prg_local_date(&date)) date[0..10] else return error.InvalidDate;
-    try r.put("\n\nCurrent date: ");
-    try r.put(today);
-    try r.put(".");
+    try r.beginSystem(date_override);
     const first_role = try role(messages[0]);
     const system = eq(first_role, "system") or eq(first_role, "developer");
     var explicit_strength = false;
@@ -353,30 +381,36 @@ pub fn render(gpa: A, root: *const Obj, template: *const Template, date_override
             try r.json(schema);
         },
     }
-    if (!explicit_strength) {
-        try r.put("\n\nReasoning strength: ");
-        try r.put(strength);
-        try r.put(".");
-    }
-    try r.put("\n\n");
-    try r.put(template.recipients);
-    if (tools.len > 0) try r.put(template.tool_recipient);
-    try r.put(template.user_recipient);
-    try r.put("\n# Valid recipients: \"self\", \"commentary\", ");
-    if (tools.len > 0) {
-        try r.put("\"[func_name] (e.g., ");
-        try r.header(try optional(try toolFunction(tools[0]), "name"));
-        try r.put(")\", ");
-    }
-    try r.put("\"user\".<|eot|>");
+    try r.endSystem(template, tools, if (explicit_strength) null else strength);
     for (messages, 0..) |item, i| {
         if (i == 0 and system) continue;
         const who = try role(item);
         try r.turn(item.object, who, i + 1 < messages.len and eq(try role(messages[i + 1]), who));
     }
-    try r.put("<|start|>assistant");
-    if (direct) try r.put(" to=user<|message|>");
+    try r.assistantHeader(direct);
     const text = try gpa.dupe(u8, r.out.items);
     errdefer gpa.free(text);
     return .{ .text = text, .direct = direct, .validation = response_format.validationFor(format), .tools = if (tools.len == 0) null else try std.json.Stringify.valueAlloc(gpa, raw_tools, .{}) };
+}
+
+/// An ordinary low-effort user turn, split at the blank line before the
+/// question. Use a single date for the entire request. The final recipient
+/// is forced, so the first unfilled position belongs to the answer.
+pub fn decisionPrefix(a: A, template: *const Template, content: S, date_override: ?S) ![]u8 {
+    var r = Renderer{ .a = a };
+    errdefer r.out.deinit(a);
+    try r.beginSystem(date_override);
+    try r.endSystem(template, &.{}, "8");
+    try r.put("<|start|>user<|message|>");
+    try r.escape(content);
+    return r.out.toOwnedSlice(a);
+}
+
+pub fn decisionSuffix(a: A, content: S) ![]u8 {
+    var r = Renderer{ .a = a };
+    errdefer r.out.deinit(a);
+    try r.escape(content);
+    try r.put("<|eot|>");
+    try r.assistantHeader(true);
+    return r.out.toOwnedSlice(a);
 }

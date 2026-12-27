@@ -260,9 +260,9 @@ function showRows() {
   const pick = $("filter").value;
   const rows = records.filter(r => pick === "all" || pick === r.api ||
     (pick === "failed" && !r.ok) || (pick === "all-chat" && r.mode !== "systemone")).reverse();
-  const q4 = settings?.systemone !== "off";
+  const showBatch = settings?.systemone !== "off" || settings?.glimmer_decode;
   const cols = ["ID", "API", "Mode", "Result", "Total", "Time", "Input", "Reused", "Output", "First token", "Tok/s"];
-  if (q4) cols.push("Batch", "Queue", "Answers hit");
+  if (showBatch) cols.push("Batch", "Queue", "Answers hit");
   cols.push("Prefill", "Tok/step", "Accept");
   $("columns").replaceChildren(...cols.map(label => {
     const th = node("th", "", label);
@@ -290,7 +290,7 @@ function showRows() {
       fmtInt(r.prompt_tokens), fmtInt(r.reuse_tokens), decision ? dash : fmtInt(r.generated_tokens),
       fmtMs(r.ttft_ms), fmt(r.tok_s)
     ];
-    if (q4) values.push(fmtInt(r.batch_size || null), fmtMs(r.queue_ms),
+    if (showBatch) values.push(fmtInt(r.batch_size || null), fmtMs(r.queue_ms),
       r.questions ? `${r.cached_questions}/${r.questions}` : dash);
     values.push(fmtMs(r.prefill_ms), fmt(r.tokens_per_step, 2), pct(r.acceptance));
     for (const value of values) {
@@ -327,6 +327,7 @@ function showDetail(r) {
   if (r.mode === "systemone") {
     fields.push(["Questions", fmtInt(r.questions)], ["Cached answers", fmtInt(r.cached_questions)],
       ["Scoring", fmtMs(r.score_ms)]);
+    if (r.decision_prefill_tokens != null) fields.push(["Prefill tokens processed", fmtInt(r.decision_prefill_tokens)]);
   } else {
     fields.push(["Generated tokens", fmtInt(r.generated_tokens)], ["Output limit", fmtInt(r.max_new_tokens || null)]);
     if (isNum(r.reasoning_tokens)) {

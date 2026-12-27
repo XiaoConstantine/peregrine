@@ -3,6 +3,9 @@ const std = @import("std");
 const glimmer = @import("glimmer_chat.zig");
 const Tokenizer = @import("model/tokenizer.zig").Tokenizer;
 
+const decisions = @import("model/glimmer/decision.zig");
+const systemone = @import("systemone.zig");
+const api = @import("api/response.zig");
 const config = @import("model/glimmer/config.zig");
 const weights = @import("model/glimmer/weights.zig");
 const Repository = @import("model/safetensors.zig").Repository;
@@ -31,10 +34,28 @@ pub fn main(init: std.process.Init) !void {
     var storage: [65536]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &storage);
     const w = &stdout.interface;
+    // The decision fixtures exercise the production split-tokenization
+    // path. No model repository is opened outside the inspect command.
+    api.served = api.glimmer_q8;
+    var labels: ?decisions.Labels = null;
     for (args[2..]) |file| {
         const json = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(32 << 20));
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
         if (root != .object) return error.InvalidRequestJson;
+        if (root.object.contains("questions")) {
+            if (labels == null) labels = try decisions.labelIds(a, &tok);
+            var req = try systemone.parseUser(a, json, api.isServedModelId);
+            defer req.deinit();
+            const input = try decisions.prepare(a, &tok, &template, &req, config.context, null);
+            try std.json.Stringify.value(.{
+                .labels = labels.?,
+                .prefix = input.storage[0..input.prefix_tokens],
+                .suffixes = input.suffixes,
+                .tokens = input.input_tokens,
+            }, .{}, w);
+            try w.writeByte('\n');
+            continue;
+        }
         const prompt = try glimmer.render(a, &root.object, &template, "2026-12-22");
         const ids = try tok.encode(a, prompt.text);
         try std.json.Stringify.value(.{ .text = prompt.text, .ids = ids }, .{}, w);

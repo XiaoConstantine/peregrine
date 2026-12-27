@@ -78,7 +78,7 @@ def configure_memory():
     mx.clear_cache()
 
 
-def reference(model, ids, steps, decode, *, teacher=None, progress=None):
+def reference(model, ids, steps, decode, *, teacher=None, progress=None, first_row=None):
     """Return greedy IDs, the next choice and the full BF16 row digest.
 
     A recorded continuation holds the prefix fixed for every comparison.
@@ -117,6 +117,9 @@ def reference(model, ids, steps, decode, *, teacher=None, progress=None):
         assert logits.shape == (1, 202048) and logits.dtype == mx.bfloat16
         token = mx.argmax(logits - mx.logsumexp(logits, axis=-1, keepdims=True), axis=-1)
         mx.eval(token, logits)
+        if i == 0 and first_row is not None:
+            # System One compares selected logits from this exact cold pass.
+            first_row(np.asarray(logits.view(mx.uint16), dtype="<u2").reshape(-1))
         sha.update(np.asarray(logits.view(mx.uint16), dtype="<u2").tobytes())
         del logits
         if (i + 1) % 128 == 0:

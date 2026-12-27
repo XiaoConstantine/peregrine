@@ -456,6 +456,11 @@ fn generationErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
             .code = "unsupported_on_device",
             .message = "this prompt needs a kernel route not ported for this GPU; nothing was computed",
         },
+        error.DecisionCapacity => .{
+            .status = .service_unavailable,
+            .code = "decision_capacity",
+            .message = "Insufficient reserved memory for a private decision state. See /status settings.systemone_max_tokens. Shorten the state or reduce the chat memory reservation.",
+        },
         error.DecisionTooLong => .{
             .status = .bad_request,
             .code = "context_too_long",
@@ -476,4 +481,15 @@ fn generationErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
             .message = "request failed",
         },
     };
+}
+
+test "Glimmer decision capacity distinguishes an oversized input from unavailable private memory" {
+    const caps = TokenCaps{ .default_new = 4096, .max_new_cap = 4096, .max_total = 32768 };
+    var buf: [256]u8 = undefined;
+    const full = generationErrorResponse(caps, error.DecisionCapacity, &buf);
+    try std.testing.expectEqual(.service_unavailable, full.status);
+    try std.testing.expectEqualStrings("decision_capacity", full.code);
+    const long = generationErrorResponse(caps, error.DecisionTooLong, &buf);
+    try std.testing.expectEqual(.bad_request, long.status);
+    try std.testing.expectEqualStrings("context_too_long", long.code);
 }

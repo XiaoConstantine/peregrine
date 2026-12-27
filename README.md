@@ -110,7 +110,7 @@ curl -sS http://127.0.0.1:8080/v1/systemone \
 | All models | `/chat`, `/health`, `/ready`, `/status`, `/v1/models`, `/v1/models/{id}` | `/v1/chat/completions` (JSON or SSE) |
 | [All models · agents](docs/agent-apis.md) | — | `/v1/responses`, `/v1/messages` (JSON or SSE), `/v1/responses/input_tokens`, `/v1/messages/count_tokens` |
 | [All models · metrics](docs/cli.md#dashboard) | `/dashboard`, `/metrics` (Prometheus), `/v1/metrics` and `/v1/metrics/history` (JSON) | — |
-| Qwen4 and yev3 | — | `/v1/systemone` |
+| [Glimmer, Qwen4 and yev3](docs/systemone.md) | — | `/v1/systemone` |
 | Qwen3.5 | `/v1/me`, `/v1/prefix/status` | `/v1/prefix/warmup` |
 
 ## Development

@@ -12,6 +12,9 @@ const gl = @import("../model/glimmer/model.zig");
 const config = @import("../model/glimmer/config.zig");
 const gen = @import("../model/glimmer/generate.zig");
 const Batch = @import("glimmer_batch.zig");
+const systemone = @import("../systemone.zig");
+const decision = @import("../model/glimmer/decision.zig");
+const scoring = @import("glimmer_decision.zig");
 const fmt = @import("../model/glimmer/format.zig");
 const api = @import("../api/response.zig");
 const request = @import("../api/request.zig");
@@ -69,6 +72,7 @@ const Context = struct {
     prompt_template: *const Template,
     model: *gl.Model,
     batch: Batch,
+    decisions: scoring.Lane,
     cache_limit: u32,
     closer: []const u32,
     direct: []const u32,
@@ -93,6 +97,50 @@ const Context = struct {
 
     pub const template = request.Template.glimmer;
     pub const serveChat = chat;
+
+    pub fn serveDecision(self: *Context, req: *Request, body: S, socket: Socket, metric: *metrics.Request) !void {
+        metric.setMode(.systemone);
+        metric.record.stream = false;
+        var parsed = systemone.parseUser(self.gpa, body, api.isServedModelId) catch |err| {
+            metric.record.error_kind = .validation;
+            return errors.respondRequestError(self.gpa, req, self.caps(), .chat, err);
+        };
+        defer parsed.deinit();
+        metric.record.questions = @intCast(parsed.questions.len);
+        self.decide(req, &parsed, socket, metric) catch |err| {
+            metric.record.error_kind = metrics.errorKind(err);
+            if (metric.record.error_kind == .client_disconnect) return err;
+            return errors.respondGenError(self.gpa, req, self.caps(), .chat, err);
+        };
+    }
+
+    fn decide(self: *Context, req: *Request, parsed: *systemone.Request, socket: Socket, metric: *metrics.Request) !void {
+        if (!Batch.connected(socket)) return error.ConnectionResetByPeer;
+        if (self.decisions.limit == 0) return error.DecisionCapacity;
+        const a = parsed.arena.allocator();
+        const input = try decision.prepare(a, self.tok, self.prompt_template, parsed, self.options.max_total_tokens, null);
+        metric.record.setup_ms = ms(now() -| metric.record.started_mono_ns);
+        var target = scoring.Target{ .model = self.model, .socket = socket };
+        const timing = self.decisions.run(&self.batch, &target, parsed.questions, input) catch |err| switch (err) {
+            error.BufferCreateFailed => return error.DecisionCapacity,
+            else => return err,
+        };
+        self.afterWork();
+        metric.record.queue_ms = ms(timing.queue_ns);
+        metric.record.prefill_ms = ms(timing.score_ns);
+        metric.record.prefill_yields = @intCast(timing.yields);
+        metric.record.batch_size = 1;
+        // Usage charges the input exactly once. Physical work can include
+        // a recomputed partial tile or a repeated question's cached logits.
+        metric.record.decision_prefill_tokens = @intCast(timing.forwarded);
+        metric.setPromptStats(@intCast(input.input_tokens), 0, 0, @intCast(input.input_tokens));
+        self.publication.lockUncancelable(self.io);
+        metric.setCacheSnapshot(self.snapshot());
+        self.publication.unlock(self.io);
+        const result = try systemone.writeResponse(a, api.served.id, parsed, input.probabilities, input.input_tokens);
+        self.status.decisionUsage(input.input_tokens);
+        try req.respond(result, .{ .keep_alive = true, .extra_headers = &api.json_ct });
+    }
 
     pub fn caps(self: *const Context) errors.TokenCaps {
         return .{ .default_new = self.options.default_new_tokens, .max_new_cap = self.options.max_new_tokens, .max_total = self.options.max_total_tokens };
@@ -207,7 +255,7 @@ const Context = struct {
                 self.batch.beginPrompt();
             var pending: ?gl.State.PendingPrefix = null;
             defer self.batch.leavePrompt(slot, pending);
-            if (!connected(socket)) return error.Canceled;
+            if (!Batch.connected(socket)) return error.Canceled;
             if (try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing)) return result;
             if (n != 0 and result.layer != 0) pending = slot.stream.state.pendingPrefix(prompt);
             first = false;
@@ -293,6 +341,10 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
     defer tok.deinit();
     var template = try Template.load(a, io, dir);
     defer template.deinit();
+    const labels = decision.labelIds(a, &tok) catch |err| {
+        std.log.err("Glimmer System One requires each label to be a distinct single token after the user-recipient header ({s}).", .{@errorName(err)});
+        return err;
+    };
     const pin = comptime std.mem.trimEnd(u8, @embedFile("../model/glimmer/dflash-revision.txt"), "\r\n");
     const snapshot = "models--exa-quants--Muse-Glimmer-1.5-30B-assistant-MLX-8bit/snapshots/" ++ pin;
     const cached = if (options.no_dflash or options.dflash_dir != null) null else @import("hf_snapshot.zig").path(a, io, snapshot) catch null;
@@ -316,6 +368,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         break :blk try gl.Model.open(a, io, repo, options.bits, cfg);
     };
     defer model.close();
+    const decision_limit = scoring.Lane.capacity(cfg.capacity, model.limits.total(), model.device.recommendedWorkingSet());
     const share = options.share_prefix and model.kernels.native;
     if (options.share_prefix and !share)
         std.log.warn("Sharing Glimmer prompt tiles needs native M5 prefill. Using private checkpoints.", .{});
@@ -357,6 +410,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         .prompt_template = &template,
         .model = model,
         .batch = .{ .io = io, .slots = slots, .policy = policy, .pool = (cfg.kv_pool_tokens orelse 0) / config.chunk },
+        .decisions = .{ .limit = decision_limit, .labels = labels },
         .cache_limit = @intCast(cache_limit),
         .closer = closer,
         .direct = direct,
@@ -377,6 +431,8 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .seed_per_prompt = options.base_seed != null,
             .sample_thinking = true,
             .lookup = "GPU",
+            .systemone = if (decision_limit == 0) "off" else "plain",
+            .systemone_max_tokens = decision_limit,
             .glimmer_decode = @tagName(model.kernels.decode),
             .glimmer_tiled = cfg.tile_q8,
             .glimmer_cache_retries = cfg.cache_retries,
@@ -397,15 +453,6 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
     defer if (thread) |t| ctx.stopStandby(t);
     ctx.afterWork();
     return transport.serve(listener, &ctx);
-}
-
-// Darwin reports a read half-close on a socket even when the client
-// still expects a response. Observe the write side without consuming data.
-fn connected(socket: Socket) bool {
-    const P = std.posix.POLL;
-    var fds = [_]std.posix.pollfd{.{ .fd = socket, .events = P.OUT, .revents = 0 }};
-    _ = std.posix.poll(&fds, 0) catch return true;
-    return fds[0].revents & (P.ERR | P.NVAL | P.HUP) == 0;
 }
 
 fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket: Socket, metric: *metrics.Request) !void {
@@ -434,7 +481,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     const started = now();
     metric.record.setup_ms = ms(queued -| metric.record.started_mono_ns);
     metric.record.queue_ms = ms(started -| queued);
-    if (!connected(socket)) return error.ConnectionResetByPeer;
+    if (!Batch.connected(socket)) return error.ConnectionResetByPeer;
     defer ctx.afterWork();
     const pre = ctx.prefill(slot, socket, prompt) catch |err| {
         ctx.publish(slot, null, prompt.len, metric);
@@ -531,7 +578,7 @@ const Turn = struct {
         defer t.record(start, now());
         var inject: []const u32 = &.{};
         for (t.ids, 0..) |*slot, i| {
-            if (i % 8 == 0 and !connected(t.socket)) return error.ConnectionResetByPeer;
+            if (i % 8 == 0 and !Batch.connected(t.socket)) return error.ConnectionResetByPeer;
             if (t.out.close) {
                 inject = if (t.out.force_user) t.ctx.direct else t.ctx.closer;
                 t.out.close = false;

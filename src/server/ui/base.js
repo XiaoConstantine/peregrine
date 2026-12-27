@@ -42,6 +42,10 @@ function showServer(data) {
     ["In flight", r.in_flight], ["Chat requests", r.chat],
   ];
   if (s.systemone !== "off") rows.push(["System One requests", r.systemone]);
+  if (s.systemone_max_tokens != null) {
+    const limit = s.systemone_max_tokens;
+    rows.push(["System One limit", limit ? limit.toLocaleString() + " tokens per question with state" : "Off"]);
+  }
   $("values").replaceChildren();
   for (const [key, value] of rows) $("values").append(node("dt", "", key), node("dd", "", String(value)));
   $("model").textContent = name;

@@ -2,10 +2,12 @@
 
 test {
     _ = @import("server/glimmer.zig");
+    _ = @import("server/glimmer_decision.zig");
     _ = @import("server/glimmer_output.zig");
     _ = @import("server/glimmer_reject.zig");
     _ = @import("server/glimmer_batch.zig");
     _ = @import("server/status.zig");
+    _ = @import("server/errors.zig");
     _ = @import("server/generation_limits.zig");
     _ = @import("server/repetition.zig");
     _ = @import("server/web.zig");
@@ -15,6 +17,7 @@ test {
     _ = @import("api/messages.zig");
     _ = @import("glimmer_chat.zig");
     _ = @import("model/glimmer/config.zig");
+    _ = @import("model/glimmer/decision.zig");
     _ = @import("model/glimmer/model.zig");
     _ = @import("model/glimmer/format.zig");
     _ = @import("model/glimmer/kernels.zig");

@@ -137,6 +137,7 @@ pub const RequestMetricsRecord = struct {
     batch_size: u32 = 0,
     questions: u32 = 0,
     cached_questions: u32 = 0,
+    decision_prefill_tokens: ?u32 = null,
     queue_ms: f64 = 0,
     prefill_ms: f64,
     setup_ms: f64,
@@ -576,6 +577,8 @@ pub fn renderMetricsSnapshot(
 
     if (live.qwen4) |q| {
         try out.print(gpa, "\"batch\":{{\"active_streams\":{d},\"limit\":{d}}},\"dflash_enabled\":{},", .{ q.active_streams, q.batch_limit, q.dflash_enabled });
+    }
+    if (live.qwen4 != null or live.glimmer != null) {
         try out.print(gpa, "\"systemone\":{{\"requests\":{d},\"questions\":{d},\"cached_questions\":{d}}},", .{ totals.decisions, totals.questions, totals.cached_questions });
     }
 
@@ -741,6 +744,7 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
         try out.print(gpa, "\"queue_ms\":{d:.3},\"batch_size\":{d},", .{ r.queue_ms, r.batch_size });
     }
     if (r.mode == .systemone) {
+        if (r.decision_prefill_tokens) |n| try out.print(gpa, "\"decision_prefill_tokens\":{d},", .{n});
         try out.print(gpa, "\"questions\":{d},\"cached_questions\":{d},", .{ r.questions, r.cached_questions });
         try out.appendSlice(gpa, "\"ttft_ms\":null,\"decode_ms\":null,\"tok_s\":null,\"itl_ms\":null,\"emit_tok_s\":null,");
     } else if (r.generated_tokens < 2) {
@@ -960,6 +964,46 @@ test "decisions and failed drafts stay out of chat averages and acceptance" {
     for ([_][]const u8{ "ttft_ms", "tok_s", "decode_ms", "prefix_hit_ratio", "prefill_ms" }) |key|
         try std.testing.expect(row.get(key).? == .null);
     try std.testing.expectEqual(3, row.get("questions").?.integer);
+}
+
+test "Glimmer decisions expose scoring work without adding generated tokens or chat cache hits" {
+    const a = std.testing.allocator;
+    var state = MetricsState.init(testIo());
+    var request = state.beginRequest(0);
+    request.setMode(.systemone);
+    request.record.questions = 3;
+    request.record.batch_size = 1;
+    request.record.prefill_ms = 8.125;
+    request.record.decision_prefill_tokens = 4321;
+    request.setPromptStats(4096, 0, 0, 4096);
+    request.finish();
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try renderMetricsHistory(&out, a, &.{request.record});
+    const history = try std.json.parseFromSlice(std.json.Value, a, out.items, .{});
+    defer history.deinit();
+    const row = history.value.object.get("records").?.array.items[0].object;
+    try std.testing.expectEqualStrings("systemone", row.get("api").?.string);
+    try std.testing.expectEqual(4096, row.get("prompt_tokens").?.integer);
+    try std.testing.expectEqual(4321, row.get("decision_prefill_tokens").?.integer);
+    try std.testing.expectEqual(8.125, row.get("score_ms").?.float);
+    try std.testing.expectEqual(0, row.get("generated_tokens").?.integer);
+    try std.testing.expect(row.get("ttft_ms").? == .null);
+
+    out.clearRetainingCapacity();
+    try renderMetricsSnapshot(&out, a, state.totals(), state.recent(), .{
+        .busy = true,
+        .config = .{ .max_cache_tokens = 8192, .prefill_chunk_tokens = 2048, .prefill_chunk_group_size = 1 },
+        .glimmer = .{ .active_streams = 4, .limit = 4, .draft = true },
+    });
+    const snapshot = try std.json.parseFromSlice(std.json.Value, a, out.items, .{});
+    defer snapshot.deinit();
+    const stats = snapshot.value.object.get("systemone").?.object;
+    try std.testing.expectEqual(1, stats.get("requests").?.integer);
+    try std.testing.expectEqual(3, stats.get("questions").?.integer);
+    try std.testing.expectEqual(0, stats.get("cached_questions").?.integer);
+    try std.testing.expectEqual(4, snapshot.value.object.get("batch").?.object.get("active_streams").?.integer);
 }
 
 test "renderMetricsHistory produces valid JSON with expected fields" {

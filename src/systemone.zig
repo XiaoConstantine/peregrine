@@ -62,8 +62,7 @@ pub const Option = struct {
 pub const Question = struct {
     name: []const u8,
     kind: Kind,
-    /// The rendered suffix: question, options, end of turn, assistant
-    /// header with an empty think block.
+    /// Question and options, including the closing chat frame for Qwen.
     suffix: []const u8,
     options: []const Option,
     /// Divides the options' logits before the softmax.
@@ -72,7 +71,7 @@ pub const Question = struct {
 
 pub const Request = struct {
     arena: std.heap.ArenaAllocator,
-    /// The rendered prefix every question shares: system turn and the state.
+    /// State and instructions shared by all questions.
     prefix: []const u8,
     questions: []const Question,
 
@@ -105,7 +104,8 @@ pub fn labelIndex(label: []const u8) usize {
 /// Qwen4's thinking-off chat prompt up to the user's text.
 const template_head = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n";
 /// The prefix up to the state.
-const prefix_head = template_head ++ "Read the input, then answer the question after it.\n\n<input>\n";
+const user_head = "Read the input, then answer the question after it.\n\n<input>\n";
+const prefix_head = template_head ++ user_head;
 const prefix_tail = "\n</input>\n\n";
 const suffix_tail = "<|im_end|>\n<|im_start|>assistant\n<think></think>";
 
@@ -127,6 +127,16 @@ const yev_default_question = std.EnumArray(Kind, []const u8).init(.{
 /// `specials` are the tokenizer's added tokens: user text that contains one
 /// is escaped so it never encodes as a control token.
 pub fn parse(gpa: std.mem.Allocator, body: []const u8, isServedModel: *const fn ([]const u8) bool, specials: []const []const u8, format: Format) !Request {
+    return parseImpl(gpa, body, isServedModel, specials, format);
+}
+
+/// Plain user content only. The caller must escape both pieces with its
+/// own chat renderer before encoding them. No Qwen markers or escaping.
+pub fn parseUser(gpa: std.mem.Allocator, body: []const u8, isServedModel: *const fn ([]const u8) bool) !Request {
+    return parseImpl(gpa, body, isServedModel, null, .plain);
+}
+
+fn parseImpl(gpa: std.mem.Allocator, body: []const u8, isServedModel: *const fn ([]const u8) bool, specials: ?[]const []const u8, format: Format) !Request {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -154,13 +164,13 @@ pub fn parse(gpa: std.mem.Allocator, body: []const u8, isServedModel: *const fn 
     var prefix: std.ArrayList(u8) = .empty;
     switch (format) {
         .plain => {
-            try prefix.appendSlice(a, prefix_head);
+            try prefix.appendSlice(a, if (specials != null) prefix_head else user_head);
             try appendText(a, &prefix, state, specials);
             try prefix.appendSlice(a, prefix_tail);
         },
         .yev => {
             try prefix.appendSlice(a, yev_head ++ "{\"state\": ");
-            try appendPyText(a, &prefix, state, specials);
+            try appendPyText(a, &prefix, state, specials.?);
             // The space goes with the question: ` "` is one token, and
             // prefix and suffix are tokenized apart.
             try prefix.appendSlice(a, ", \"question\":");
@@ -173,7 +183,7 @@ pub fn parse(gpa: std.mem.Allocator, body: []const u8, isServedModel: *const fn 
     while (it.next()) |entry| : (i += 1) {
         out[i] = switch (format) {
             .plain => try parseQuestion(a, entry.key_ptr.*, entry.value_ptr.*, specials),
-            .yev => |temperatures| try yevQuestion(a, entry.key_ptr.*, entry.value_ptr.*, specials, temperatures),
+            .yev => |temperatures| try yevQuestion(a, entry.key_ptr.*, entry.value_ptr.*, specials.?, temperatures),
         };
     }
     return .{ .arena = arena, .prefix = prefix.items, .questions = out };
@@ -293,7 +303,7 @@ fn appendPyText(a: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value
     try qwen4_chat.appendPyJson(a, out, .{ .string = escaped.items });
 }
 
-fn parseQuestion(a: std.mem.Allocator, name: []const u8, value: std.json.Value, specials: []const []const u8) !Question {
+fn parseQuestion(a: std.mem.Allocator, name: []const u8, value: std.json.Value, specials: ?[]const []const u8) !Question {
     const q = switch (value) {
         .object => |o| o,
         else => return error.InvalidDecisionQuestion,
@@ -388,7 +398,7 @@ fn parseQuestion(a: std.mem.Allocator, name: []const u8, value: std.json.Value, 
     for (options.items, 0..) |o, n| for (options.items[0..n]) |earlier| {
         if (std.mem.eql(u8, o.key, earlier.key)) return error.DuplicateDecisionOption;
     };
-    try s.appendSlice(a, suffix_tail);
+    if (specials != null) try s.appendSlice(a, suffix_tail);
     return .{ .name = name, .kind = kind, .suffix = s.items, .options = options.items };
 }
 
@@ -409,14 +419,15 @@ fn checkLine(text: []const u8) !void {
 
 /// appendText for a value that must stay on one line. A non-string renders
 /// as JSON, which escapes line breaks.
-fn appendLine(a: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value, specials: []const []const u8) !void {
+fn appendLine(a: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value, specials: ?[]const []const u8) !void {
     if (v == .string) try checkLine(v.string);
     try appendText(a, out, v, specials);
 }
 
 /// `text` with a backslash after the first byte of every control token in
 /// it, as qwen_escape writes `<\|im_`, so none of it encodes as one.
-fn appendEscaped(a: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, specials: []const []const u8) !void {
+fn appendEscaped(a: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, controls: ?[]const []const u8) !void {
+    const specials = controls orelse return out.appendSlice(a, text);
     // Reject ordinary bytes once instead of testing every added token
     // at every byte of a long document. Added tokens need not start with '<'.
     var starts = [_]bool{false} ** 256;
@@ -442,7 +453,7 @@ fn appendEscaped(a: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8
 
 /// A string as itself, anything else as compact JSON, escaped for the
 /// chat template.
-fn appendText(a: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value, specials: []const []const u8) !void {
+fn appendText(a: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value, specials: ?[]const []const u8) !void {
     const text = switch (v) {
         .string => |t| t,
         else => blk: {

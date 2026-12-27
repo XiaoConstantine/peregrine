@@ -37,6 +37,7 @@ pub const Settings = struct {
     draft: []const u8 = "off",
     dflash_streams: usize = 0,
     systemone: []const u8 = "off",
+    systemone_max_tokens: ?usize = null,
     prefix_cache_tokens: usize,
     prefix_cache_disk_bytes: u64 = 0,
     metal_bytes_at_start: u64,
@@ -102,6 +103,11 @@ pub fn start(server: *net.Server, s: Settings) !Status {
         \\  Metal     {d:.2} GiB at startup   {s} lookup
         \\
     , .{ s.name, s.model, s.max_total_tokens, s.max_new_tokens, s.batch_limit, @as(f64, @floatFromInt(s.metal_bytes_at_start)) / (1 << 30), s.lookup });
+    if (s.systemone_max_tokens) |limit| {
+        if (limit == 0) {
+            std.debug.print("  Decisions Off (no spare KV memory)\n", .{});
+        } else std.debug.print("  Decisions /v1/systemone   Up to {d} tokens per question including state\n", .{limit});
+    }
     if (s.glimmer_decode) |mode| std.debug.print("  Decode    {s}   Change with --glimmer-decode\n", .{mode});
     if (s.dflash_streams != 0) {
         std.debug.print("  Draft     {s}   Up to {d} stream{s}   Disable with --no-dflash\n", .{ s.draft, s.dflash_streams, if (s.dflash_streams == 1) "" else "s" });
@@ -227,6 +233,8 @@ test "inspection uses effective settings and counts only inference requests" {
         .default_new_tokens = 4096,
         .max_new_tokens = 4096,
         .max_thinking_tokens = 2048,
+        .systemone = "plain",
+        .systemone_max_tokens = 6144,
         .batch_limit = 3,
         .max_active_connections = 32,
         .lookup = "GPU",
@@ -244,6 +252,7 @@ test "inspection uses effective settings and counts only inference requests" {
     defer parsed.deinit();
     const root = parsed.value.object;
     try std.testing.expect(root.get("ready").?.bool);
+    try std.testing.expectEqual(6144, root.get("settings").?.object.get("systemone_max_tokens").?.integer);
     try std.testing.expectEqual(4096, root.get("settings").?.object.get("default_new_tokens").?.integer);
     try std.testing.expectEqual(2048, root.get("settings").?.object.get("max_thinking_tokens").?.integer);
     try std.testing.expectEqual(2048, root.get("settings").?.object.get("prefix_cache_tokens").?.integer);

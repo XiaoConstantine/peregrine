@@ -71,6 +71,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("model", type=Path)
     p.add_argument("draft", nargs="?", type=Path)
+    p.add_argument("--tokenizer-only", action="store_true",
+                   help="read only chat_template.jinja and tokenizer.json, skip weight inspection")
     args = p.parse_args()
     model = args.model.resolve()
     repo = Path(__file__).resolve().parents[1]
@@ -85,7 +87,8 @@ def main():
         binary = Path(tmp) / "inputs"
         subprocess.run(["zig", "build-exe", "src/glimmer_inputs.zig", "src/model/tokenizer.m",
                         "-lc", "-framework", "Foundation", f"-femit-bin={binary}"], cwd=repo, check=True)
-        subprocess.run([binary, "inspect", model] + ([args.draft.resolve()] if args.draft else []), check=True)
+        if not args.tokenizer_only:
+            subprocess.run([binary, "inspect", model] + ([args.draft.resolve()] if args.draft else []), check=True)
         expected, files = [], []
         for i, case in enumerate(fixtures()):
             path = Path(tmp) / f"{i}.json"

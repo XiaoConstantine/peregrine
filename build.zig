@@ -206,6 +206,7 @@ pub fn build(b: *std.Build) void {
         "scripts/bench-glimmer-code",
         "scripts/check-glimmer",
         "scripts/check-glimmer-inputs",
+        "scripts/check-glimmer-systemone",
         "src/model/glimmer/testdata/assistant.py",
         "src/model/glimmer/testdata/golden.py",
         "scripts/check-qwen4-spec",

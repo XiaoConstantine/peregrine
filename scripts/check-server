@@ -85,19 +85,23 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_defaul
     assert initial["object"] == "metrics.snapshot"
     assert initial["history"]["capacity"] == 256
     assert get("/v1/metrics")["requests_total"] == initial["requests_total"]
-    q4 = s["systemone"] != "off"
+    decisions = s["systemone"] != "off"
+    glimmer = bool(s.get("glimmer_decode"))
+    q4 = decisions and not glimmer
+    if glimmer:
+        assert (s["systemone_max_tokens"] > 0) == decisions
     if q4:
         assert initial["prefix_cache"]["max_cache_tokens"] == s["prefix_cache_tokens"], s
     if expect_dflash_streams is not None:
         assert s["dflash_streams"] == expect_dflash_streams, s
     thinking_limit = s["max_thinking_tokens"]
     if thinking_limit is not None:
-        assert q4 and 0 < thinking_limit <= 1048576
+        assert (q4 or glimmer) and 0 < thinking_limit <= 1048576
         assert f"Up to {thinking_limit:,} tokens".encode() in status
     assert 0 <= s["dflash_streams"] <= min(8, s["batch_limit"])
     assert bool(s["dflash_streams"]) == (s["draft"] == "DFlash2") == (b"--no-dflash" in status)
     if s["dflash_streams"]:
-        assert q4 and s["lookup"] == "GPU"
+        assert (q4 or glimmer) and s["lookup"] == "GPU"
         assert s["dflash_streams"] in (1, s["batch_limit"])
     if fresh:
         # A startup warm-up must be invisible to clients.
@@ -111,6 +115,8 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_defaul
 
     payload = {"messages": [{"role": "user", "content": "Write a single greeting."}],
                "max_tokens": min(16, s["max_new_tokens"])}
+    if glimmer:
+        payload.update(temperature=0, enable_thinking=False)
     path = "/v1/chat/completions"
     answer = json.loads(request(path, data=payload)[0])
     expected = answer["choices"][0]["message"]["content"]
@@ -140,7 +146,7 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_defaul
     metrics, headers = request("/metrics")
     assert headers.get_content_type() == "text/plain"
     assert f"peregrine_batch_limit {s['batch_limit']}\n".encode() in metrics
-    if q4:
+    if decisions:
         body = {"state": {"ticket": "Charged twice for one order"},
                 "questions": {"team": {"type": "choice", "criteria": {"billing": None, "shipping": None}}}}
         for _ in range(2):
@@ -151,7 +157,7 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_defaul
         raw, headers = request("/v1/metrics/history")
         history = json.loads(raw)
         rows = [r for r in history["records"] if r["request_id"] > initial["requests_total"]]
-        if len(rows) >= generations + (2 if q4 else 0):
+        if len(rows) >= generations + (2 if decisions else 0):
             break
         time.sleep(.01)
     assert headers["connection"] == "close" and headers["cache-control"] == "no-store"
@@ -198,8 +204,7 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_defaul
         if q4:
             assert 1 <= r["batch_size"] <= s["batch_limit"] and r["queue_ms"] >= 0
             assert r["mode"] == "greedy" and r["attempted"] == 0
-    if q4:
-        assert ("systemone", False) in served
+    if q4 or glimmer:
         assert snapshot["batch"]["limit"] == s["batch_limit"]
         assert snapshot["dflash_enabled"] == (s["draft"] == "DFlash2")
         if probe:
@@ -210,15 +215,20 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_defaul
         if probe and s["systemone"] == "plain":
             assert chats[3]["generated_tokens"] == 1 and chats[3]["attempted"] == 0
         assert snapshot["recent"]["mtp_acceptance"] is None
+    if decisions:
+        assert ("systemone", False) in served
         scores = [r for r in rows if r["mode"] == "systemone" and r["ok"]]
         assert len(scores) >= 2 and snapshot["systemone"]["requests"] >= 2
         for r in scores[:2]:
             assert r["prompt_tokens"] == r["computed_tokens"] + r["reuse_tokens"] == result["usage"]["input_tokens"]
             assert r["questions"] == 1 and r["generated_tokens"] == 0
             assert r["ttft_ms"] is None and r["tok_s"] is None and r["prefix_hit_ratio"] is None
+            if glimmer:
+                assert not r["cached_questions"] and r["decision_prefill_tokens"] == r["prompt_tokens"]
             if r["cached_questions"]:
                 assert r["computed_tokens"] == 0
 
+    if q4 or glimmer:
         before = get("/status")
         before_cache = get("/v1/metrics")["prefix_cache"]
         before_history = get("/v1/metrics/history")["records"]

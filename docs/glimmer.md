@@ -18,6 +18,11 @@ The launcher fetches the assistant by default. Use `--no-dflash` to skip it, `--
 
 ## Requests
 
+[System One](systemone.md#glimmer) uses the loaded Glimmer target to score
+questions at `POST /v1/systemone`. Chat and decisions can run together.
+See `settings.systemone_max_tokens` in `/status` for the per-question limit,
+including the shared state.
+
 Chat Completions, Responses and Messages use the same engine. This example streams a direct, greedy code reply.
 
 ```sh

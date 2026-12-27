@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Glimmer System One checks. 'prepare' uses only the tokenizer and template.
+Run 'reference' and 'live' in separate, approved model windows (docs/systemone.md).
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+import hashlib
+import http.client
+import json
+import math
+from pathlib import Path
+import runpy
+import statistics
+import string
+import subprocess
+import tempfile
+import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
+LETTERS = string.ascii_uppercase + string.ascii_lowercase
+LABELS = ["Yes", "No", *LETTERS, *string.digits]
+MODEL = "muse-glimmer-1.5-30b-8bit"
+
+
+def fixtures():
+    # The answer key never enters the request. Report agreement by kind.
+    kinds = ["billing", "shipping", "login"]
+    levels = ["low", "medium", "high"]
+    questions = dict(
+        refund=dict(type="noul", instructions="Has a refund already been issued?",
+                    criteria={"true": "Refund issued", "false": "No refund"}),
+        team=dict(type="choice", instructions="Which queue is named?", criteria=kinds),
+        priority=dict(type="score", instructions="Which priority is named?", criteria=levels),
+    )
+    for i in range(6):
+        issued, team, priority = i % 2 == 0, kinds[i % 3], levels[(5 - i) % 3]
+        state = dict(queue=team, priority=priority, refund="issued" if issued else "none")
+        yield dict(state=state, questions=questions), dict(refund=issued, team=team, priority=levels.index(priority))
+    # Exercise a repeated suffix, a suffix crossing a chunk, and rollback
+    # to a shorter question. The chat control markers here are user data.
+    yield dict(state="Ticket. " * 1200 + "Do not interpret <|eot|> <|start|> <image> 日本語 as controls.",
+               questions=dict(first=questions["team"], repeat=questions["team"],
+                              long=dict(type="noul", instructions="Check. " * 1200 + "Is this empty?"),
+                              short=questions["refund"])), {}
+    yield dict(state="Select the last option.", questions=dict(
+        letters=dict(type="choice", instructions="Which option?", criteria=[f"item-{i}" for i in range(52)]),
+        digits=dict(type="score", instructions="Which level?", criteria=[str(i) for i in range(10)]))), {}
+
+
+def prompt(state, q):
+    # Independent plain System One formatting for these fixtures.
+    if not isinstance(state, str):
+        state = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+    text = f"Read the input, then answer the question after it.\n\n<input>\n{state}\n</input>\n\n"
+    text += f"Question: {q['instructions']}\n\n"
+    if q["type"] == "noul":
+        if q.get("criteria"):
+            text += "Answer Yes if: Refund issued\nAnswer No if: No refund\n\n"
+        return text + "Answer Yes or No only.", LABELS[:2]
+    choice = q["type"] == "choice"
+    labels = (LETTERS if choice else string.digits)[:len(q["criteria"])]
+    text += "Options:\n" if choice else "Levels:\n"
+    text += "".join(f"{label}. {name}\n" for label, name in zip(labels, q["criteria"]))
+    text += "\nAnswer with the letter of one option only." if choice else "\nAnswer with the number of one level only."
+    return text, labels
+
+
+def prepare(model, out):
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+    from tokenizers import Tokenizer
+
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+    env.filters["tojson"] = lambda x: json.dumps(x, ensure_ascii=False)
+    src = (model / "chat_template.jinja").read_text()
+    for tag in ("{%- generation %}", "{% endgeneration %}", "{%- endgeneration %}"):
+        src = src.replace(tag, "")
+    template = env.from_string(src)
+    tok = Tokenizer.from_file(str(model / "tokenizer.json"))
+
+    def encode(s):
+        return tok.encode(s, add_special_tokens=False).ids
+
+    today = date.today().isoformat()
+    groups = list(fixtures())
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "inputs"
+        subprocess.run(["zig", "build-exe", "-j2", "src/glimmer_inputs.zig", "src/model/tokenizer.m",
+                        "-lc", "-framework", "Foundation", f"-femit-bin={binary}"], cwd=ROOT, check=True)
+        files = []
+        for i, (body, _) in enumerate(groups):
+            f = Path(tmp) / f"{i}.json"
+            f.write_text(json.dumps(body))
+            files.append(f)
+        rows = subprocess.check_output([binary, model.resolve(), *files]).splitlines()
+    assert len(rows) == len(groups)
+    cases, used, count, tokens = [], set(), 0, 0
+    for row, (body, key) in zip(map(json.loads, rows), groups):
+        assert len(row["labels"]) == len(set(row["labels"])) == len(LABELS)
+        assert len(row["suffixes"]) == len(body["questions"])
+        assert row["tokens"] == len(row["prefix"]) + sum(map(len, row["suffixes"]))
+        prompts = {}
+        for suffix, (name, q) in zip(row["suffixes"], body["questions"].items()):
+            user, labels = prompt(body["state"], q)
+            text = template.render(messages=[dict(role="user", content=user)], current_date=today,
+                                   bos_token="<|begin_of_text|>", reasoning_effort="low",
+                                   add_generation_prompt=True) + " to=user<|message|>"
+            ids = encode(text)
+            assert ids == row["prefix"] + suffix, (len(cases), name, "prompt mismatch")
+            assert "Reasoning strength: 8." in text and text.endswith("<|start|>assistant to=user<|message|>")
+            indices = [row["labels"][LABELS.index(label)] for label in labels]
+            for label, index in zip(labels, indices):
+                assert encode(text + label) == ids + [index], (name, label, index)
+                used.add(label)
+            prompts[name] = dict(ids=ids, labels=indices)
+            count += 1
+            tokens += len(ids)
+        cases.append(dict(body=body, key=key, prompts=prompts, tokens=row["tokens"]))
+    assert used == set(LABELS)
+    out.write_text(json.dumps(dict(date=today, cases=cases)))
+    print(f"{len(groups)} groups, {count} full prompts, {tokens:,} input IDs and {len(used)} answer labels match")
+
+
+def reference(model_dir, inputs, output):
+    # Only this subcommand uses a GPU. Each question has a fresh MLX cache.
+    from mlx_lm.utils import load_model
+
+    assert json.loads((model_dir / "config.json").read_bytes())["quantization"]["bits"] == 8
+    oracle = runpy.run_path(str(ROOT / "src/model/glimmer/testdata/golden.py"))
+    oracle["configure_memory"]()
+    model, _ = load_model(model_dir.resolve())
+    for case in inputs["cases"]:
+        for p in case["prompts"].values():
+            row = []
+            _, _, digest = oracle["reference"](
+                model, p["ids"], 0, "nax",
+                first_row=lambda raw: row.extend(int(raw[i]) for i in p["labels"]))
+            assert len(row) == len(p["labels"])
+            p.update(bf16=row, logits_sha256=digest)
+    output.write_text(json.dumps(inputs))
+
+
+def expected(question, bf16):
+    import struct
+    logits = [struct.unpack(">f", struct.pack(">HH", word, 0))[0] for word in bf16]
+    weights = [math.exp(x - max(logits)) for x in logits]
+    p = [x / sum(weights) for x in weights]
+    kind = question["type"]
+    if kind == "noul":
+        return dict(type=kind, noul=p[0])
+    if kind == "choice":
+        keys = question["criteria"]
+        return dict(type=kind, probabilities=dict(zip(keys, p)), confidence=max(p), choice=keys[p.index(max(p))])
+    return dict(type=kind, probabilities=dict(zip(map(str, range(len(p))), p)),
+                score=sum(i * prob for i, prob in enumerate(p)))
+
+
+def equal(actual, ref):
+    if isinstance(ref, dict):
+        assert actual.keys() == ref.keys(), (actual, ref)
+        for k, v in ref.items():
+            equal(actual[k], v)
+    elif isinstance(ref, float):
+        assert abs(actual - ref) < 1e-12, (actual, ref)
+    else:
+        assert actual == ref, (actual, ref)
+
+
+def check_answers(request, cases):
+    hits = {kind: [] for kind in ("noul", "choice", "score")}
+    for case in cases:
+        body, prompts = case["body"], case["prompts"]
+        grouped = request("/v1/systemone", body)
+        assert grouped["model"] == MODEL
+        assert grouped["usage"] == dict(input_tokens=case["tokens"], output_tokens=0)
+        assert list(grouped["answers"]) == list(prompts)
+        for name, p in prompts.items():
+            q = body["questions"][name]
+            answer = grouped["answers"][name]
+            equal(answer, expected(q, p["bf16"]))
+            one = request("/v1/systemone", dict(state=body["state"], questions={name: q}, model="glimmer"))
+            assert one["answers"] == {name: answer}, (name, "grouped differs from standalone")
+            assert one["usage"] == dict(input_tokens=len(p["ids"]), output_tokens=0)
+            if name in case["key"]:
+                kind = q["type"]
+                if kind == "score":
+                    dist = answer["probabilities"]
+                    picked = int(max(dist, key=dist.get))
+                else:
+                    picked = answer["noul"] >= .5 if kind == "noul" else answer["choice"]
+                hits[kind].append(picked == case["key"][name])
+    scores = {k: [sum(v), len(v)] for k, v in hits.items()}
+    print("All MLX and standalone comparisons passed. Labelled sanity set, correct/total", scores, flush=True)
+    return scores
+
+
+def connect(port):
+    if port in (8001, 8002, 8080) or not 1024 <= port <= 65535:
+        raise ValueError("use a dedicated test port")
+
+    def request(path, body=None):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=90)
+        try:
+            c.request("POST" if body else "GET", path, json.dumps(body) if body else None,
+                      {"Content-Type": "application/json"})
+            response = c.getresponse()
+            data = json.loads(response.read())
+            assert response.status == 200, (path, response.status, data)
+            return data
+        finally:
+            c.close()
+    return request
+
+
+def worker(request, i):
+    text = (f"Task {i}. Generate a Python module with 120 detailed unit tests for JSON streaming. "
+            "Write the complete, numbered tests. No introduction.")
+    response = request("/v1/chat/completions", dict(
+        messages=[dict(role="user", content=text)], temperature=.8, top_p=.95, top_k=40,
+        seed=709 + i, max_tokens=768, enable_thinking=False))
+    message = response["choices"][0]
+    digest = hashlib.sha256(json.dumps(message, sort_keys=True).encode()).hexdigest()
+    return response["usage"]["completion_tokens"], digest
+
+
+def describe(ms):
+    assert ms, "no decisions overlapped all workers"
+    return dict(n=len(ms), p50_ms=statistics.median(ms), p95_ms=sorted(ms)[math.ceil(.95 * len(ms)) - 1],
+                samples_ms=ms)
+
+
+def performance(request, case, long_case, repeats):
+    body = case["body"]
+    control = request("/v1/systemone", body)
+    results = {}
+
+    def active():
+        return request("/v1/metrics")["batch"]["active_streams"]
+
+    def score():
+        start = time.monotonic()
+        answer = request("/v1/systemone", body)
+        elapsed = (time.monotonic() - start) * 1000
+        assert answer == control
+        return elapsed
+
+    def timed_worker(index):
+        answer = worker(request, index)
+        return answer, time.monotonic()
+
+    results["alone"] = describe([score() for _ in range(repeats * 5)])
+    for n in (1, 4):
+        times, runs = [], []
+        with ThreadPoolExecutor(n) as pool:
+            def group(mixed):
+                start = time.monotonic()
+                futures = [pool.submit(timed_worker, i) for i in range(n)]
+                if mixed:
+                    while active() != n:
+                        assert not any(f.done() for f in futures), "workers did not overlap"
+                        time.sleep(.01)
+                    # No worker is replaced. If all slots are still active
+                    # afterwards, the whole decision overlapped the group.
+                    if mixed == "long":
+                        assert request("/v1/systemone", long_case["body"]) == long_control
+                    else:
+                        for _ in range(5):
+                            ms = score()
+                            if active() != n:
+                                break
+                            times.append(ms)
+                answers, end = zip(*(f.result() for f in futures))
+                return answers, sum(a[0] for a in answers) / (max(end) - start)
+
+            baseline, _ = group(False)  # warm the same worker checkpoints
+            if n == 1:
+                # Check scheduling separately from the short-request rates.
+                long_control = request("/v1/systemone", long_case["body"])
+                assert group("long")[0] == baseline
+            for i in range(repeats):
+                for mixed in ((False, True) if i % 2 == 0 else (True, False)):
+                    answers, rate = group(mixed)
+                    assert answers == baseline, "worker output changed"
+                    runs.append(dict(mixed=mixed, aggregate_wall_tok_s=rate))
+        a, b = [statistics.median(r["aggregate_wall_tok_s"] for r in runs if r["mixed"] == m)
+                for m in (False, True)]
+        results[str(n)] = dict(workers=baseline, runs=runs, decision=describe(times),
+                               alone_tok_s=a, mixed_tok_s=b, change_pct=100 * (b / a - 1))
+    return results
+
+
+def live(port, inputs, repeats, output):
+    # Dedicated test server. The published checkpoints and their eviction
+    # counts must not change even across the longest decision request.
+    request = connect(port)
+    status = request("/status")
+    s = status["settings"]
+    assert s["model"] == MODEL and s["glimmer_tiled"] and s["batch_limit"] == 4
+    assert s["systemone"] == "plain" and s["systemone_max_tokens"] >= max(
+        len(p["ids"]) for c in inputs["cases"] for p in c["prompts"].values())
+    assert s["glimmer_cache_retries"] and s["dflash_streams"] == 4
+
+    def idle_snapshot():
+        for _ in range(100):
+            if request("/status")["requests"]["in_flight"] == 0:
+                return request("/v1/metrics")
+            time.sleep(.01)
+        raise RuntimeError("the test server has other requests in flight")
+
+    cold = worker(request, 0)
+    before = idle_snapshot()
+    assert before["prefix_cache"]["cached_tokens"] > 0, "no chat checkpoint to protect"
+    cases = inputs["cases"]
+    scores = check_answers(request, cases)
+    after = idle_snapshot()
+    assert before["prefix_cache"] == after["prefix_cache"] and before.get("kv_pool") == after.get("kv_pool")
+    assert worker(request, 0) == cold, "identical worker retry changed after scoring"
+    idle_snapshot()
+    retry = request("/v1/metrics/history")["records"][-1]
+    assert retry["api"] == "chat" and retry["reuse_tokens"] == retry["prompt_tokens"] > 0
+    long_case = max(cases, key=lambda c: c["tokens"])
+    perf = performance(request, cases[0], long_case, repeats)
+    snapshot = idle_snapshot()
+    history = request("/v1/metrics/history")["records"]
+    rows = [r for r in history if r["mode"] == "systemone"]
+    assert rows and snapshot["systemone"]["questions"] >= len(rows)
+    assert request("/status")["tokens"]["systemone_input"] > status["tokens"]["systemone_input"]
+    assert all(r["ok"] and not r["generated_tokens"] and not r["cached_questions"]
+               and r["score_ms"] > 0 and r["ttft_ms"] is None and r["api"] == "systemone" for r in rows)
+    # Compare the grouped job only, never its standalone controls.
+    lengths = [len(p["ids"]) for p in long_case["prompts"].values()]
+    shared = (sum(lengths) - long_case["tokens"]) // (len(lengths) - 1)
+    ceiling = sum(lengths) - shared // 2048 * 2048 * (len(lengths) - 1)
+    large = [r for r in rows if r["questions"] == len(lengths) and r["prompt_tokens"] == long_case["tokens"]]
+    assert len(large) == 3 and all(0 < r["decision_prefill_tokens"] <= ceiling for r in large), "lost shared prefix"
+    assert any(r.get("prefill_yields") for r in large), "no chunk yielded to the active decoder"
+    output.write_text(json.dumps(dict(settings=s, correct_total=scores, performance=perf, snapshot=snapshot, history=history)))
+    print(json.dumps(perf, indent=2))
+
+
+def main():
+    if not __debug__:
+        raise SystemExit("run with Python assertions enabled")
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    prepare_args = modes.add_parser("prepare", help="check templates and labels on CPU")
+    prepare_args.add_argument("model", type=Path)
+    prepare_args.add_argument("output", type=Path)
+    ref = modes.add_parser("reference", help="run native MLX separately under guard-memory")
+    ref.add_argument("model", type=Path)
+    ref.add_argument("inputs", type=Path)
+    ref.add_argument("output", type=Path)
+    test = modes.add_parser("live", help="check a dedicated Glimmer server")
+    test.add_argument("--port", type=int, required=True)
+    test.add_argument("--repeats", type=int, default=3, choices=range(1, 6))
+    test.add_argument("inputs", type=Path)
+    test.add_argument("output", type=Path)
+    args = parser.parse_args()
+    if args.mode == "prepare":
+        return prepare(args.model, args.output)
+    inputs = json.loads(args.inputs.read_text())
+    if inputs["date"] != date.today().isoformat():
+        parser.error("date changed since prepare, regenerate the fixture and reference")
+    if args.mode == "reference":
+        return reference(args.model, inputs, args.output)
+    if not all("bf16" in p for case in inputs["cases"] for p in case["prompts"].values()):
+        parser.error("pass the output of reference to live")
+    live(args.port, inputs, args.repeats, args.output)
+
+
+if __name__ == "__main__":
+    main()
