@@ -38,7 +38,6 @@ pub const Config = struct {
 pub const Prefill = struct {
     reused: usize = 0,
     shared: usize = 0,
-    fused_markers: usize = 0,
     saved: usize = 0,
     // Never advance the token cursor or publish the partial chunk.
     // This continuation belongs to the calling request, not the slot.
@@ -349,7 +348,6 @@ pub const Model = struct {
     const LayerSpan = struct {
         start: usize = 0,
         end: usize = c.layers,
-        markers: usize = 0,
 
         // Short decisions often occupy an entire 52-layer forward on
         // one ticket. With decoders waiting, yield near halfway, after
@@ -406,16 +404,6 @@ pub const Model = struct {
         origin: usize = 0,
         shared: usize = 0,
         terminal: bool = false,
-        fuse: bool = false,
-
-        /// Never pay for an extra matrix tile merely to fuse the
-        /// verifier. Longer forwards get diminishing returns from
-        /// sharing one tile and use the normal two-stage path.
-        pub fn canFuse(b: *const DecisionBlock) bool {
-            if (b.terminal or b.count == 0 or b.count > 4) return false;
-            const rows = b.physicalRows();
-            return rows + b.count <= 256 and gpu.div(rows, 64) == gpu.div(rows + b.count, 64);
-        }
 
         pub fn append(b: *DecisionBlock, s: *const State, ids: []const u32) bool {
             if (ids.len <= 129 or b.count == c.proposals or ids.len > s.capacity - b.starts[b.count]) return false;
@@ -478,13 +466,11 @@ pub const Model = struct {
         }
     };
 
-    /// By default markers get their own verifier pass. On the fused
-    /// path, they occupy the first physical rows through layer 50, then
-    /// run the last layer alone. Only private activations survive yields.
+    /// One pass for all remaining prompt rows, followed on a new ticket
+    /// by a batched verifier for the message markers. Activation buffers
+    /// belong to the private state across yields, never to the workspace.
     pub fn decisionTurn(self: *Model, s: *State, b: *DecisionBlock, first: bool, result: *Prefill, competing: bool) !bool {
-        if (!s.decision or self.bits != .q8 or self.kernels.decode != .nax or b.count == 0) return error.InvalidBlock;
-        if (b.fuse and (!b.canFuse() or self.kernels.markers == null)) return error.InvalidBlock;
-        const markers = if (b.fuse) b.count else 0;
+        if (!s.decision or self.bits != .q8 or self.kernels.decode != .nax or b.count < 2) return error.InvalidBlock;
         const start = clock.monotonicNowNs();
         const gpu_start = self.gpu_ns;
         errdefer s.invalidate();
@@ -505,13 +491,10 @@ pub const Model = struct {
             result.shared = b.shared;
         }
         var pieces: [c.proposals]Piece = undefined;
-        for (pieces[0 .. markers + b.count], 0..) |*piece, j| {
-            const marker = j < markers;
-            const i = if (marker) j else j - markers;
-            const ids = b.prompt(i);
-            const n = if (marker) ids.len - 1 else b.consumed(i);
-            const active = if (marker) ids[n..] else b.pending(i);
-            std.debug.assert(marker or b.terminal or active.len >= 9);
+        for (pieces[0..b.count], 0..) |*piece, i| {
+            const n = b.consumed(i);
+            const active = b.pending(i);
+            std.debug.assert(b.terminal or active.len >= 9);
             piece.* = .{
                 .s = s,
                 .kv_start = b.starts[i],
@@ -520,18 +503,8 @@ pub const Model = struct {
                 .rows = active.len,
             };
         }
-        var span = LayerSpan.prompt(result.layer, b.physicalRows() + markers, competing and !b.terminal, true);
-        span.markers = markers;
-        const mark = ws.scratchMark();
-        try self.forwardPieces(&ws, pieces[0 .. markers + b.count], if (b.terminal) .verify else .prefill, null, span);
-        if (markers > 0 and span.end == c.layers) {
-            // The prompt KV-only finish does not change x or norm.
-            // Reuse their leading rows with the ordinary last layer.
-            ws.barrier();
-            ws.resetReusableScratchTo(mark);
-            try self.forwardPieces(&ws, pieces[0..markers], .verify, null, .{ .start = c.layers - 1 });
-            result.fused_markers = markers;
-        }
+        const span = LayerSpan.prompt(result.layer, b.physicalRows(), competing and !b.terminal, true);
+        try self.forwardPieces(&ws, pieces[0..b.count], if (b.terminal) .verify else .prefill, null, span);
         submitted = true;
         try self.wait(&ws);
         result.elapsed_ns += clock.monotonicNowNs() - start;
@@ -542,7 +515,7 @@ pub const Model = struct {
             return false;
         }
         result.layer = 0;
-        if (!b.terminal and !b.fuse) {
+        if (!b.terminal) {
             b.terminal = true;
             return false;
         }
@@ -582,10 +555,7 @@ pub const Model = struct {
         std.debug.assert(pieces.len >= 1 and pieces.len <= (if (decisions) @as(usize, c.proposals) else c.max_streams));
         std.debug.assert(pieces.len == 1 or path == .verify or decisions);
         const k = &self.kernels;
-        const markers = span.markers;
-        const prompt = pieces[markers..];
-        const vector = path == .verify or prompt[0].rows <= 2;
-        std.debug.assert(markers == 0 or (decisions and !vector and markers == prompt.len));
+        const vector = path == .verify or pieces[0].rows <= 2;
         var segments: [c.proposals]Segment = undefined;
         const streams = segments[0..pieces.len];
         var rows: usize = 0;
@@ -593,10 +563,9 @@ pub const Model = struct {
         for (pieces, streams) |piece, *seg| {
             const pos = piece.pos;
             seg.* = .{ .piece = piece, .start = rows, .absolute = try gpu.val(ws, pos.length) };
-            if (vector or rows < markers) {
-                const how: gpu.Path = if (rows < markers) .verify else path;
-                seg.full = try gpu.Attention.init(k, ws, how, rows, piece.rows, blocks, pos.length, null, piece.depth);
-                seg.local = try gpu.Attention.init(k, ws, how, rows, piece.rows, blocks, @min(pos.length, c.window - 1), pos.rotation, piece.depth);
+            if (vector) {
+                seg.full = try gpu.Attention.init(k, ws, path, rows, piece.rows, blocks, pos.length, null, piece.depth);
+                seg.local = try gpu.Attention.init(k, ws, path, rows, piece.rows, blocks, @min(pos.length, c.window - 1), pos.rotation, piece.depth);
                 blocks += piece.rows * @max(seg.full.vectorBlocks(), seg.local.vectorBlocks());
             }
             rows += piece.rows;
@@ -605,18 +574,16 @@ pub const Model = struct {
         if (wide and (k.wide == null or rows > c.wide_rows or (streams.len == 1 and !self.long_copy))) return error.InvalidBlock;
         const pitch = if (wide) c.wide_rows else rows;
         const partial = span.start != 0 or span.end != c.layers;
-        const finish_markers = partial and path == .verify and pieces[0].s.decision;
-        std.debug.assert(!finish_markers or (span.start == c.layers - 1 and span.end == c.layers and markers == 0));
-        std.debug.assert(!partial or finish_markers or (path == .prefill and (streams.len == 1 or decisions) and head == null));
+        std.debug.assert(!partial or (path == .prefill and (streams.len == 1 or decisions) and head == null));
         // Use the same scratch slot order for every prefill. Switching
         // order when a decoder joins can grow two full MLP temporaries.
-        const saved = if (path == .prefill or finish_markers) pieces[0].s.activations else null;
+        const saved = if (path == .prefill) pieces[0].s.activations else null;
         if (partial and saved == null) return error.InvalidBlock;
         const x = if (saved) |b| b.x else try ws.scratch(rows * c.dim * 2);
         const norm = if (saved) |b| b.norm else try ws.scratch(pitch * c.dim * 2);
         const branch = try ws.scratch(rows * c.dim * 2);
         const qg = try ws.scratch(rows * 2 * c.q * 2);
-        const kv = try ws.scratch((rows - markers) * 2 * c.kv * 2);
+        const kv = try ws.scratch(rows * 2 * c.kv * 2);
         const q = try ws.scratch(pitch * c.q * 2);
         const attn = try ws.scratch(rows * c.q * 2);
         // Restored prompts can leave as few as 9 physical rows. Every
@@ -625,8 +592,8 @@ pub const Model = struct {
         // The first cold chunk and every other member of a packed
         // group have the same split class. The group is bounded so
         // increasing the physical row count never changes that class.
-        const cold = prompt[0].pos.length % c.chunk + prompt[0].rows;
-        const logical = if (path == .prefill) @max(cold, rows - markers) else rows;
+        const cold = pieces[0].pos.length % c.chunk + pieces[0].rows;
+        const logical = if (path == .prefill) @max(cold, rows) else rows;
         if (decisions and path == .prefill) {
             std.debug.assert(logical > 128 and logical <= c.chunk);
             std.debug.assert((logical <= State.decision_rows) == (cold <= State.decision_rows));
@@ -635,7 +602,6 @@ pub const Model = struct {
         const act = try ws.scratch(pitch * c.mlp * 2);
         const partials = try ws.scratch(@max(16, c.q * blocks * 2));
         const stats = try ws.scratch(@max(16, c.nq * blocks * 8));
-        const marker_kv = if (markers == 0) kv else try ws.scratch(markers * 2 * c.kv * 2);
         if (span.start == 0) {
             for (streams) |seg| try self.embedAt(ws, seg.piece.ids, x, seg.start, seg.piece.rows);
             ws.barrier();
@@ -668,34 +634,26 @@ pub const Model = struct {
             const local = c.local(i);
             const last = i + 1 == c.layers;
             const finish = last and path == .prefill;
-            if (!finish) {
-                if (markers > 0) {
-                    try k.decisionLinear(ws, l.qg, norm, rows, qg, markers);
-                    try k.linear(ws, l.kv, norm, markers, marker_kv, .verify);
-                } else try k.linearShaped(ws, l.qg, norm, 0, rows, qg, path, logical);
-            }
-            try k.linearShaped(ws, l.kv, norm, markers, rows - markers, kv, path, logical);
+            if (!finish) try k.linearShaped(ws, l.qg, norm, 0, rows, qg, path, logical);
+            try k.linearShaped(ws, l.kv, norm, 0, rows, kv, path, logical);
             ws.barrier();
             for (streams) |*seg| {
                 const pos = seg.piece.pos;
-                const marker = seg.start < markers;
-                if (marker and finish) continue;
-                const kv_off = (if (marker) seg.start else seg.start - markers) * 2;
                 const write = seg.piece.cache(i).skip(if (local) pos.cursor else pos.length, c.kv);
                 const off = seg.start * 2;
                 const mode = if (finish) kv_only else if (!local) no else if (seg.piece.depth != null) mapped else yes;
-                try gpu.dispatch(ws, k.get(.qk), &.{ qg, if (marker) marker_kv else kv, q, write.keys, write.values, seg.absolute, mode, seg.piece.depth orelse no }, &.{
-                    off * (2 * c.q), kv_off * (2 * c.kv), off * c.q, write.k, write.v,
+                try gpu.dispatch(ws, k.get(.qk), &.{ qg, kv, q, write.keys, write.values, seg.absolute, mode, seg.piece.depth orelse no }, &.{
+                    off * (2 * c.q), off * (2 * c.kv), off * c.q, write.k, write.v,
                 }, .{ seg.piece.rows * (if (finish) @as(usize, c.nk) else c.nq + c.nk), 1, 1 }, .{ 32, 1, 1 });
             }
-            if (decisions and path == .prefill and prompt.len > 1 and prompt[1].pos.length > prompt[0].pos.length) {
+            if (decisions and path == .prefill and pieces.len > 1 and pieces[1].pos.length > pieces[0].pos.length) {
                 // The K/V rows are causal. Copy only the complete
                 // common prefix after this layer writes it and before
                 // any branch attends to it, including the final KV-only
                 // layer that the verifier consumes on its next ticket.
                 ws.barrier();
-                const from = prompt[0].cache(i);
-                for (prompt[1..]) |piece| {
+                const from = pieces[0].cache(i);
+                for (pieces[1..]) |piece| {
                     const to = piece.cache(i);
                     const bytes = piece.pos.length * c.kv * 2;
                     try k.copy(ws, from.keys, to.keys, from.k, to.k, bytes, 0, 0, 1);
@@ -710,7 +668,7 @@ pub const Model = struct {
                 const pos = seg.piece.pos;
                 const previous = if (local) @min(pos.length, c.window - 1) else pos.length;
                 const read = seg.piece.cache(i).skip(if (local) pos.cursor - previous else 0, c.kv);
-                if (vector or seg.start < markers) {
+                if (vector) {
                     const plan = if (local) &seg.local else &seg.full;
                     if (streams.len > 1 and self.bits == .q8) {
                         try attention.issue(plan, k, ws, q, read, attn, partials, stats);
@@ -733,18 +691,11 @@ pub const Model = struct {
                 }
             }
             ws.barrier();
-            if (markers > 0) {
-                try k.decisionLinear(ws, l.out, attn, rows, branch, markers);
-            } else try k.linearShaped(ws, l.out, if (wide) q else attn, 0, rows, branch, path, logical);
+            try k.linearShaped(ws, l.out, if (wide) q else attn, 0, rows, branch, path, logical);
             ws.barrier();
             try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post, l.pre_ff, norm, mlp_layout }, rows * 1024, 1024);
             ws.barrier();
-            if (markers > 0) {
-                std.debug.assert(gu == null);
-                try k.decisionLinear(ws, l.mlp.gate_up, norm, rows, act, markers);
-                ws.barrier();
-                try k.decisionLinear(ws, l.mlp.down, act, rows, branch, markers);
-            } else try k.mlpShaped(ws, l.mlp, norm, branch, gu, act, rows, path, logical);
+            try k.mlpShaped(ws, l.mlp, norm, branch, gu, act, rows, path, logical);
             ws.barrier();
             const next = if (last) self.target.norm else self.target.layers[i + 1].pre;
             try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post_ff, next, norm, if (last) logit_layout else next_layout }, rows * 1024, 1024);
@@ -1154,22 +1105,6 @@ test "cold Glimmer decision forks publish shared KV exactly once and before ever
         try T.expectEqualSlices(u32, b.prompt(i), kv[b.starts[i]..b.starts[i + 1]]);
     }
     try T.expectEqual(3, b.physicalRows());
-}
-
-test "decision marker trial declines a fifth row, extra tiles and terminal passes" {
-    var b: Model.DecisionBlock = .{};
-    try std.testing.expect(!b.canFuse());
-    for (1..c.proposals + 1) |count| {
-        b.count = count;
-        for (9 * count..301) |rows| {
-            b.starts[count] = rows + count;
-            const ok = count <= 4 and rows + count <= 256 and (rows - 1) / 64 == (rows + count - 1) / 64;
-            try std.testing.expectEqual(ok, b.canFuse());
-            b.terminal = true;
-            try std.testing.expect(!b.canFuse());
-            b.terminal = false;
-        }
-    }
 }
 
 test "a fresh document extends the header once for the whole decision group" {

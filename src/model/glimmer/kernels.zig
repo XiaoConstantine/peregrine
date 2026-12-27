@@ -109,7 +109,6 @@ pub const Kernels = struct {
     mlp8: ?P = null,
     half_mma: ?P = null,
     tiles: ?Tiles = null,
-    markers: ?struct { matrix: P, mlp: P } = null,
     wide: ?Wide = null,
 
     pub fn init(a: std.mem.Allocator, device: *m.Device, lib: m.Library, bits: c.Bits, draft: bool, decode: c.Decode) !Kernels {
@@ -220,14 +219,6 @@ pub const Kernels = struct {
         self.compact = .{
             .narrow = try self.add(device, lib, "glimmer_tile_narrow"),
             .panels = try self.add(device, lib, "glimmer_tile_panels"),
-        };
-    }
-
-    pub fn enableMarkers(self: *Kernels, device: *m.Device, lib: m.Library) !void {
-        if (self.tiles == null or self.decode != .nax) return error.RequiresTiledGlimmer;
-        self.markers = .{
-            .matrix = try self.add(device, lib, "glimmer_decision_matrix"),
-            .mlp = try self.add(device, lib, "glimmer_decision_mlp"),
         };
     }
 
@@ -386,20 +377,6 @@ pub const Kernels = struct {
                 try ws.cmd.dispatch1D(self.accum, &.{ buffers[4], out, try val(ws, s.parts), buffers[9], buffers[6] }, stride);
             },
         }
-    }
-
-    /// Only single-K-part tiled prompt projections can use this path.
-    /// Marker rows always precede the prompt rows in the input and output.
-    pub fn decisionLinear(self: *const Kernels, ws: *W, l: Linear, x: B, rows: usize, out: B, markers: usize) !void {
-        const kernels = self.markers orelse return error.MissingGlimmerPipeline;
-        const gate_up = l.n == 2 * c.mlp;
-        if (!l.tiled or l.bits != .q8 or l.k < 1024 or l.k % 128 != 0 or
-            (l.n != 2 * c.q and l.n != c.dim and !gate_up) or markers == 0 or markers > 4 or
-            rows <= markers or rows > c.chunk) return error.InvalidTiledShape;
-        const n = if (gate_up) c.mlp else l.n;
-        std.debug.assert(x.length >= rows * l.k * 2 and out.length >= rows * n * 2);
-        const groups = if (gate_up) n / 32 else n / 64;
-        try dispatch(ws, if (gate_up) kernels.mlp else kernels.matrix, &.{ l.weight, x, out, try val(ws, l.k), try val(ws, n), try val(ws, rows), try val(ws, markers) }, &.{}, .{ groups, div(rows, 64), 1 }, .{ 5 * 32, 1, 1 });
     }
 
     pub fn norm(self: *const Kernels, ws: *W, x: B, weight: B, y: B, mode: u32, rows: usize) !void {
@@ -1470,76 +1447,5 @@ test "Glimmer multi-stream reductions isolate partials with unequal KV, tree and
         }
         try ws.commitAndWait();
         try std.testing.expectEqualSlices(u16, ref.slice(u16), together.slice(u16));
-    }
-}
-
-// A marker cannot use a normal prompt GEMM. Compare every BF16 word
-// against the pre-existing independent passes, including the BF16 pair
-// roundings before SiLU. A ragged last K stripe catches wrap mistakes.
-test "Glimmer decision tiles preserve both verifier and prefill projections" {
-    var dev = m.Device.create() catch |err| switch (err) {
-        error.DeviceUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer dev.destroy();
-    if (!Family.of(&dev).nax()) return error.SkipZigTest;
-    var queue = try dev.createQueue();
-    defer queue.destroy();
-    var lib = try dev.loadDefaultLibrary();
-    defer lib.destroy();
-    var k = try Kernels.init(std.testing.allocator, &dev, lib, .q8, false, .nax);
-    defer k.deinit();
-    try k.enableTiles(&dev, lib);
-    try k.enableMarkers(&dev, lib);
-    var pool: m.ScratchPool = .{};
-    defer pool.deinit();
-    var rng = std.Random.DefaultPrng.init(10517);
-    const K = 1536;
-    for ([_]bool{ false, true }) |paired| {
-        const n: usize = if (paired) c.mlp else 2 * c.q;
-        const width = if (paired) 2 * n else n;
-        var w = try dev.createSharedBuffer(width * K / 64 * 68);
-        defer w.destroy();
-        const l: Linear = .{ .weight = w, .scales = w, .biases = w, .k = K, .n = width, .bits = .q8, .tiled = true };
-        const words = w.slice(u32);
-        for (0..words.len / 1088) |i| {
-            const tile = words[i * 1088 ..][0..1088];
-            rng.random().bytes(std.mem.sliceAsBytes(tile[0..1024]));
-            for (tile[1024..]) |*word| {
-                // BF16 scale near 1/1024 and offset near -1/8.
-                word.* = 0xbe00_3a80 | (rng.random().int(u32) & 0x000f_000f);
-            }
-        }
-        for ([_]usize{ 54, 11, 162, 128 }, 1..) |rows, mcnt| {
-            var x = try dev.createSharedBuffer(rows * K * 2);
-            defer x.destroy();
-            var a = try dev.createSharedBuffer(mcnt * K * 2);
-            defer a.destroy();
-            var control = try dev.createSharedBuffer(rows * n * 2);
-            defer control.destroy();
-            var mixed = try dev.createSharedBuffer(control.length + 16);
-            defer mixed.destroy();
-            @memset(mixed.slice(u16), 0x7fff);
-            for (0..rows) |r| for (0..K) |i| {
-                const val16 = 0x3c00 | (rng.random().int(u16) & 0x81ff);
-                x.slice(u16)[if (paired) (i / 16 * rows + r) * 16 + i % 16 else r * K + i] = val16;
-                if (r < mcnt) a.slice(u16)[r * K + i] = val16;
-            };
-            var ws = try W.beginConcurrentWithScratchPool(&dev, &queue, &pool);
-            try k.decisionLinear(&ws, l, x, rows, mixed, mcnt);
-            if (paired) {
-                try dispatch(&ws, k.tiles.?.mlp, &.{ w, w, w, x, control, try val(&ws, K), try val(&ws, n), try val(&ws, rows) }, &.{}, .{ n / 32, div(rows, 64), 1 }, .{ 128, 1, 1 });
-            } else try k.linearShaped(&ws, l, x, 0, rows, control, .prefill, 213);
-            ws.barrier();
-            if (paired) {
-                const gu = try ws.scratch(mcnt * width * 2);
-                try k.linear(&ws, l, a, mcnt, gu, .verify);
-                ws.barrier();
-                try ws.cmd.dispatch1D(k.get(.swiglu), &.{ gu, control }, mcnt * n);
-            } else try k.linear(&ws, l, a, mcnt, control, .verify);
-            try ws.commitAndWait();
-            try std.testing.expectEqualSlices(u16, control.slice(u16), mixed.slice(u16)[0 .. rows * n]);
-            try std.testing.expect(std.mem.allEqual(u16, mixed.slice(u16)[rows * n ..], 0x7fff));
-        }
     }
 }

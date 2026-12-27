@@ -171,8 +171,6 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
                    help="Share a global BF16 KV budget on 8-bit Glimmer (multiples of 2048, off by default).")
     g.add_argument("--glimmer-share-prefix", action="store_true",
                    help="copy matching Q8 prompt tiles across Glimmer slots (off, M5)")
-    g.add_argument("--glimmer-fuse-decisions", action="store_true",
-                   help="Share short decision marker passes (experimental, requires --glimmer-tiled and --glimmer-pack-decisions).")
     g.add_argument("--glimmer-pack-decisions", action="store_true",
                    help="Pack up to 16 compatible System One questions (experimental, 8-bit M5, default off).")
     g.add_argument("--glimmer-cache-retries", action="store_true",
@@ -390,8 +388,6 @@ def status(args):
         print(f"  KV pool   {s['glimmer_kv_pool_tokens']} global BF16 positions")
     if s.get("glimmer_share_prefix"):
         print("  Prefix    Copy matching prompt tiles between slots")
-    if s.get("glimmer_fuse_decisions"):
-        print("  Markers   Shared decision passes (experimental)")
     if s.get("glimmer_pack_decisions"):
         print("  Decisions Pack compatible questions (experimental)")
     if s.get("glimmer_cache_retries"):
@@ -568,7 +564,7 @@ def serve_flags(name, args):
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
     glimmer = ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_tiled",
-               "glimmer_combined_draft", "glimmer_share_prefix", "glimmer_cache_retries", "glimmer_pack_decisions", "glimmer_fuse_decisions", "glimmer_kv_pool_tokens")
+               "glimmer_combined_draft", "glimmer_share_prefix", "glimmer_cache_retries", "glimmer_pack_decisions", "glimmer_kv_pool_tokens")
     batching = glimmer + ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
                 "max_thinking_tokens", "thinking_transition", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
     prewarm = ("prefill_chunk_tokens", "prefill_chunk_group", "prewarm_prompt_file",
@@ -621,8 +617,6 @@ def serve_flags(name, args):
     else:
         default_total = 128 * 1024
     total = args.max_total_tokens or default_total
-    if args.glimmer_fuse_decisions and not (args.glimmer_pack_decisions and args.glimmer_tiled):
-        raise setup.SetupError("--glimmer-fuse-decisions requires --glimmer-tiled and --glimmer-pack-decisions.")
     if args.glimmer_pack_decisions and args.glimmer_decode == "mlx":
         raise setup.SetupError("--glimmer-pack-decisions requires native nax decode.")
     for key in ("glimmer_share_prefix", "glimmer_cache_retries", "glimmer_pack_decisions"):

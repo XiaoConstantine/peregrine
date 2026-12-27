@@ -41,7 +41,6 @@ pub const Options = struct {
     tiled: bool = false,
     cache_retries: bool = false,
     pack_decisions: bool = false,
-    fuse_decisions: bool = false,
     combined_draft: bool = false,
     share_prefix: bool = false,
     kv_pool_tokens: ?usize = null,
@@ -122,7 +121,7 @@ const Context = struct {
         const a = parsed.arena.allocator();
         const input = try decision.prepare(a, self.tok, self.prompt_template, parsed, self.options.max_total_tokens, null);
         metric.record.setup_ms = ms(now() -| metric.record.started_mono_ns);
-        var target = scoring.Target{ .model = self.model, .socket = socket, .pack = self.options.pack_decisions, .fuse = self.options.fuse_decisions };
+        var target = scoring.Target{ .model = self.model, .socket = socket, .pack = self.options.pack_decisions };
         const timing = self.decisions.run(&self.batch, &target, parsed.questions, input) catch |err| switch (err) {
             error.BufferCreateFailed => return error.DecisionCapacity,
             else => return err,
@@ -136,7 +135,6 @@ const Context = struct {
         // Usage charges the input exactly once. Physical work can include
         // a recomputed partial tile or a repeated question's cached logits.
         metric.record.decision_prefill_tokens = @intCast(timing.forwarded);
-        metric.record.decision_fused_questions = @intCast(timing.fused);
         metric.setPromptStats(@intCast(input.input_tokens), 0, @intCast(timing.reused), @intCast(input.input_tokens - timing.reused));
         self.publication.lockUncancelable(self.io);
         metric.setCacheSnapshot(self.snapshot());
@@ -377,7 +375,6 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         std.log.err("--glimmer-pack-decisions needs native M5 8-bit decode and room for 1024 decision tokens.", .{});
         return error.InvalidServerOptions;
     }
-    if (options.fuse_decisions) try model.kernels.enableMarkers(&model.device, model.lib);
     const share = options.share_prefix and model.kernels.native;
     if (options.share_prefix and !share)
         std.log.warn("Sharing Glimmer prompt tiles needs native M5 prefill. Using private checkpoints.", .{});
@@ -446,7 +443,6 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .glimmer_tiled = cfg.tile_q8,
             .glimmer_cache_retries = cfg.cache_retries,
             .glimmer_pack_decisions = options.pack_decisions,
-            .glimmer_fuse_decisions = options.fuse_decisions,
             .glimmer_combined_draft = combined,
             .glimmer_batch_rows = if (combined) (if (cfg.wide_verifier) config.wide_rows else config.proposals) else null,
             .glimmer_share_prefix = share,

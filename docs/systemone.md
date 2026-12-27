@@ -82,14 +82,6 @@ the group is too large or would change a reduction, it splits the group
 or scores individual questions. Check `batch_size` in the history for the
 widest group that ran. A complete answer hit has width zero.
 
-`--glimmer-fuse-decisions` is a separate experiment, off by default.
-It requires `--glimmer-tiled` and `--glimmer-pack-decisions`. For one
-to four questions with at most 256 physical rows, it can reuse the
-prompt's weight loads for the final answer markers when they fit the
-same tiles. Larger or incompatible groups keep separate passes. History
-includes `decision_fused_questions` only when the server used this path.
-Check score parity on your device before relying on the trial.
-
 `/status` reports `settings.systemone_max_tokens` after reserving chat
 memory. The limit includes the state, template and longest question.
 Exceeding the context returns HTTP 400. Insufficient spare memory returns

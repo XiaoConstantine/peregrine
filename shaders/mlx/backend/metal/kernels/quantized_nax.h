@@ -1164,8 +1164,7 @@ template <
     typename Epilogue = void,
     bool striped_input = false,
     bool fetch_pair = false,
-    bool tile_q8 = false,
-    typename Side = void>
+    bool tile_q8 = false>
 METAL_FUNC void qmm_t_nax_staged_impl(
     const device uint32_t* w,
     const device T* scales,
@@ -1183,8 +1182,7 @@ METAL_FUNC void qmm_t_nax_staged_impl(
     uint simd_lid [[thread_index_in_simdgroup]],
     // Peregrine: token-indexed activation rows and a bounded tail store.
     const device uint* row_ids = nullptr,
-    const int output_cols = BN,
-    const thread Side* side = nullptr) {
+    const int output_cols = BN) {
   static_assert(BK == 64 && BN == 64, "64-column tiles");
   static_assert(SM > 0 && SM % 16 == 0 && BM % SM == 0, "Whole row fragments");
   static_assert(
@@ -1216,17 +1214,12 @@ METAL_FUNC void qmm_t_nax_staged_impl(
   constexpr int weight_rows = paired ? BN / 2 : BN;
   const int y_col = tid.x * weight_rows;
 
-  // An optional extra SIMD group consumes the two staged weight
-  // panels with the Glimmer marker reduction. It never loads another
-  // tile or writes a prompt row. All other specializations are unchanged.
-  constexpr bool paired_pass = !metal::is_same<Side, void>::value;
-  const bool extra = paired_pass && simd_gid == BM / SM;
   loader_w_t loader_w(
       (const device uint8_t*)w + (tile_q8 ? y_col / 32 * (34 * K_w) : y_col * K_w),
       scales + y_col * K_g,
       biases + y_col * K_g,
       K,
-      extra ? 0 : simd_gid,
+      simd_gid,
       simd_lid,
       weight_rows);
 
@@ -1257,10 +1250,8 @@ METAL_FUNC void qmm_t_nax_staged_impl(
   vec<T, 4> a_cur[BK / 16][TM][2];
   vec<T, 4> a_next[BK / 16][TM][2];
 
-  if (!extra) {
-    loader_w.fetch(0);
-    loader_w.store(Ws);
-  }
+  loader_w.fetch(0);
+  loader_w.store(Ws);
   if (rows > 0) {
     STEEL_PRAGMA_UNROLL
     for (short s = 0; s < BK / 16; s++) {
@@ -1275,7 +1266,7 @@ METAL_FUNC void qmm_t_nax_staged_impl(
 
   for (int k = 0, it = 0; k < k_end; k += BK, it++) {
     const bool more = k + BK < k_end;
-    if (more && !extra) {
+    if (more) {
       loader_w.fetch(k + BK);
     }
     if (rows > 0) {
@@ -1338,14 +1329,7 @@ METAL_FUNC void qmm_t_nax_staged_impl(
         }
       }
     }
-    if constexpr (paired_pass) {
-      if ((it & 1) && tid.y == 0) {
-        if (extra) side->accumulate(x, Ws, k - BK, K, M);
-        // Do not overwrite the first panel until both have been read.
-        if (more) threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-    }
-    if (more && !extra) {
+    if (more) {
       loader_w.store(Ws + ((it + 1) & 1) * tile_size);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1353,9 +1337,6 @@ METAL_FUNC void qmm_t_nax_staged_impl(
 
   if (rows <= 0) {
     return;
-  }
-  if constexpr (paired_pass) {
-    if (tid.y == 0 && simd_gid == 0) side->finish(Dtile);
   }
   y += (y_row + sm) * static_cast<int64_t>(N) + y_col;
   if constexpr (paired) {
