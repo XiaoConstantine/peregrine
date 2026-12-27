@@ -359,7 +359,19 @@ pub const Model = struct {
         }
     };
 
-    pub const Piece = struct { s: *State, pos: Position, ids: B, rows: usize, depth: ?B = null };
+    pub const Piece = struct {
+        s: *State,
+        pos: Position,
+        ids: B,
+        rows: usize,
+        depth: ?B = null,
+        // A physical fork must never shift RoPE or causal coordinates.
+        kv_start: usize = 0,
+
+        fn cache(self: Piece, layer: usize) gpu.KV {
+            return self.s.kv(layer).skip(self.kv_start, c.kv);
+        }
+    };
     const Segment = struct {
         piece: Piece,
         start: usize,
@@ -367,6 +379,110 @@ pub const Model = struct {
         full: gpu.Attention = undefined,
         local: gpu.Attention = undefined,
     };
+
+    /// Pack only prompts whose serial forwards would use this very
+    /// checkpoint. Every suffix keeps its own attention keys, logical
+    /// position and final verifier row. Never pad with real token IDs.
+    pub const DecisionBlock = struct {
+        ids: [State.decision_rows]u32 = undefined,
+        starts: [c.max_streams + 1]usize = @splat(0),
+        count: usize = 0,
+        shared: usize = 0,
+        terminal: bool = false,
+
+        pub fn append(b: *DecisionBlock, s: *const State, ids: []const u32) bool {
+            if (ids.len <= 129 or b.count == c.max_streams or ids.len > State.decision_rows - b.starts[b.count]) return false;
+            const rows = ids[0 .. ids.len - 1];
+            const n = s.decisionReuse(rows);
+            if (n == 0) return false;
+            if (b.count > 0) {
+                if (n != b.shared) return false;
+                // A serial second question might share more of the
+                // first question than it shares with the warm state.
+                const prior = b.prompt(b.count - 1);
+                if (State.commonDecisionRows(prior[0 .. prior.len - 1], rows) > n) return false;
+            }
+            const start = b.starts[b.count];
+            @memcpy(b.ids[start..][0..ids.len], ids);
+            b.count += 1;
+            b.starts[b.count] = start + ids.len;
+            b.shared = n;
+            return true;
+        }
+
+        pub fn prompt(b: *const DecisionBlock, i: usize) []const u32 {
+            return b.ids[b.starts[i]..b.starts[i + 1]];
+        }
+
+        fn consumed(b: *const DecisionBlock, i: usize) usize {
+            return if (b.terminal) b.prompt(i).len - 1 else b.shared;
+        }
+
+        fn pending(b: *const DecisionBlock, i: usize) []const u32 {
+            const ids = b.prompt(i);
+            return ids[b.consumed(i)..if (b.terminal) ids.len else ids.len - 1];
+        }
+
+        fn physicalRows(b: *const DecisionBlock) usize {
+            return if (b.terminal) b.count else b.starts[b.count] - b.count * (b.shared + 1);
+        }
+    };
+
+    /// One pass for all remaining prompt rows, followed on a new ticket
+    /// by a batched verifier for the message markers. Activation buffers
+    /// belong to the private state across yields, never to the workspace.
+    pub fn decisionTurn(self: *Model, s: *State, b: *DecisionBlock, first: bool, result: *Prefill, competing: bool) !bool {
+        if (!s.decision or self.bits != .q8 or self.kernels.decode != .nax or b.count < 2) return error.InvalidBlock;
+        const start = clock.monotonicNowNs();
+        const gpu_start = self.gpu_ns;
+        errdefer s.invalidate();
+        var ws = try self.begin();
+        var submitted = false;
+        errdefer if (!submitted) ws.abort();
+        if (first) {
+            std.debug.assert(!b.terminal and result.layer == 0);
+            for (b.ids[0..b.starts[b.count]]) |id| if (id >= c.vocab) return error.InvalidToken;
+            s.invalidate();
+            for (b.starts[1..b.count]) |base| try s.forkDecision(&self.kernels, &ws, base, b.shared);
+            ws.barrier();
+            result.reused = b.shared;
+        }
+        var pieces: [c.max_streams]Piece = undefined;
+        for (pieces[0..b.count], 0..) |*piece, i| {
+            const n = b.consumed(i);
+            const active = b.pending(i);
+            std.debug.assert(b.terminal or active.len >= 9);
+            piece.* = .{
+                .s = s,
+                .kv_start = b.starts[i],
+                .pos = .{ .length = n, .cursor = n, .rotation = n },
+                .ids = try tokens(&ws, active),
+                .rows = active.len,
+            };
+        }
+        const span = LayerSpan.next(result.layer, b.physicalRows(), competing and !b.terminal);
+        try self.forwardPieces(&ws, pieces[0..b.count], if (b.terminal) .verify else .prefill, null, span);
+        submitted = true;
+        try self.wait(&ws);
+        result.elapsed_ns += clock.monotonicNowNs() - start;
+        result.gpu_ns += self.gpu_ns - gpu_start;
+        if (span.end < c.layers) {
+            result.layer = span.end;
+            result.yields += 1;
+            return false;
+        }
+        result.layer = 0;
+        if (!b.terminal) {
+            b.terminal = true;
+            return false;
+        }
+        // Only the first range is rooted at zero. Publishing a later
+        // range here would mix its IDs with the first question's KV.
+        const ids = b.prompt(0);
+        s.keepDecision(ids[0 .. ids.len - 1]);
+        s.pos = pieces[0].pos.advanced(1, .verify);
+        return true;
+    }
 
     /// Consume the workspace even on error. Start the GPU on proposals
     /// and the first four layers while encoding the remaining target.
@@ -393,7 +509,8 @@ pub const Model = struct {
     /// making the reduction of a row depend on its neighbors.
     fn forwardPieces(self: *Model, ws: *W, pieces: []const Piece, path: gpu.Path, head: ?*?m.PendingCommandBuffer, span: LayerSpan) !void {
         std.debug.assert(pieces.len >= 1 and pieces.len <= c.max_streams);
-        std.debug.assert(pieces.len == 1 or path == .verify);
+        const decisions = pieces.len > 1 and pieces[0].s.decision;
+        std.debug.assert(pieces.len == 1 or path == .verify or decisions);
         const k = &self.kernels;
         const vector = path == .verify or pieces[0].rows <= 2;
         var segments: [c.max_streams]Segment = undefined;
@@ -414,7 +531,7 @@ pub const Model = struct {
         if (wide and (k.wide == null or rows > c.wide_rows or (streams.len == 1 and !self.long_copy))) return error.InvalidBlock;
         const pitch = if (wide) c.wide_rows else rows;
         const partial = span.start != 0 or span.end != c.layers;
-        std.debug.assert(!partial or (path == .prefill and streams.len == 1 and head == null));
+        std.debug.assert(!partial or (path == .prefill and (streams.len == 1 or decisions) and head == null));
         // Use the same scratch slot order for every prefill. Switching
         // order when a decoder joins can grow two full MLP temporaries.
         const saved = if (path == .prefill) pieces[0].s.activations else null;
@@ -430,6 +547,10 @@ pub const Model = struct {
         // projection and the fused MLP must use the cold chunk's shape
         // for pipeline selection and K partitions. Allocate actual rows.
         const logical = if (path == .prefill) pieces[0].pos.length % c.chunk + rows else rows;
+        // Every packed prefill, including each piece when cold, lies in
+        // the 129..1024 class. The narrow KV product has four K parts
+        // throughout this interval. All other projections have one.
+        if (decisions and path == .prefill) std.debug.assert(logical > 128 and logical <= State.decision_rows);
         const gu = if (k.fusedMlp(path, logical)) null else try ws.scratch(rows * 2 * c.mlp * 2);
         const act = try ws.scratch(pitch * c.mlp * 2);
         const partials = try ws.scratch(@max(16, c.q * blocks * 2));
@@ -471,7 +592,7 @@ pub const Model = struct {
             ws.barrier();
             for (streams) |*seg| {
                 const pos = seg.piece.pos;
-                const write = seg.piece.s.kv(i).skip(if (local) pos.cursor else pos.length, c.kv);
+                const write = seg.piece.cache(i).skip(if (local) pos.cursor else pos.length, c.kv);
                 const off = seg.start * 2;
                 const mode = if (finish) kv_only else if (!local) no else if (seg.piece.depth != null) mapped else yes;
                 try gpu.dispatch(ws, k.get(.qk), &.{ qg, kv, q, write.keys, write.values, seg.absolute, mode, seg.piece.depth orelse no }, &.{
@@ -485,7 +606,7 @@ pub const Model = struct {
             for (streams) |*seg| {
                 const pos = seg.piece.pos;
                 const previous = if (local) @min(pos.length, c.window - 1) else pos.length;
-                const read = seg.piece.s.kv(i).skip(if (local) pos.cursor - previous else 0, c.kv);
+                const read = seg.piece.cache(i).skip(if (local) pos.cursor - previous else 0, c.kv);
                 if (vector) {
                     const plan = if (local) &seg.local else &seg.full;
                     if (streams.len > 1 and self.bits == .q8) {
@@ -494,7 +615,7 @@ pub const Model = struct {
                         gated = true;
                     } else try plan.encode(k, ws, q, read, attn, partials, stats);
                 } else {
-                    try k.multiAttention(ws, q, read, attn, rows, previous, if (local) .sliding else .full);
+                    try k.multiAttentionAt(ws, q, read, attn, seg.start, seg.piece.rows, previous, if (local) .sliding else .full, null);
                 }
             }
             if (!gated) {
@@ -542,6 +663,10 @@ pub const Model = struct {
             try k.linear(ws, self.target.head, norm, rows, logits, .verify);
             ws.barrier();
             try ws.cmd.dispatch1D(k.get(.logits), &.{logits}, rows * c.vocab);
+            // Decision rows already occupy independent consecutive
+            // positions in one readback. They never use an argmax or
+            // publish to chat slots (which would overwrite row zero).
+            if (s.decision) return;
             try k.select(ws, logits, best, rows);
             if (streams.len > 1) {
                 ws.barrier();
@@ -700,4 +825,82 @@ test "Glimmer retry storage is bounded and independent of context and verifier w
         cfg.cache_retries = false;
         try std.testing.expectEqual(disabled, memory(123, draft, cfg).total());
     }
+}
+
+test "packed decisions keep the same logical tokens and causal ranges at both stages" {
+    const T = std.testing;
+    var prefix = [_]u32{1} ** State.decision_rows;
+    var s: State = undefined;
+    s.capacity = prefix.len;
+    s.decision = true;
+    s.prefix = &prefix;
+    s.checkpoint = 213;
+    s.retry = null;
+    var b: Model.DecisionBlock = .{};
+    var input = [_]u32{1} ** 640;
+    // Reuse the same scratch, as Input.prompt does. The middle
+    // question leaves exactly nine rows, the last fills the pool.
+    for ([_]usize{ 214, 170, 640 }, 0..) |len, i| {
+        input[162] = @intCast(i + 2);
+        input[len - 1] = @intCast(i + 80);
+        try T.expect(b.append(&s, input[0..len]));
+        input[len - 1] = 1;
+    }
+    @memset(&input, 99);
+    try T.expectEqual(160, b.shared);
+    try T.expectEqual(3, b.count);
+    try T.expectEqual(State.decision_rows, b.starts[b.count]);
+    try T.expectEqual(9, b.pending(1).len);
+    try T.expect(!b.append(&s, input[0..170]));
+    for ([_]bool{ false, true }) |terminal| {
+        b.terminal = terminal;
+        var total: usize = 0;
+        for (0..b.count) |i| {
+            const already = b.consumed(i);
+            const active = b.pending(i);
+            const piece: Model.Piece = .{ .s = &s, .kv_start = b.starts[i], .pos = .{ .length = already }, .rows = active.len, .ids = undefined };
+            if (terminal) {
+                try T.expectEqual(1, active.len);
+                try T.expectEqual(80 + i, active[0]);
+            } else {
+                try T.expectEqual(160, already);
+                try T.expectEqual(2 + i, active[2]);
+            }
+            try T.expectEqual(b.starts[i + 1], piece.kv_start + already + active.len + @intFromBool(!terminal));
+            for (0..c.layers) |layer| {
+                const origin = s.kv(layer);
+                const branch = piece.cache(layer);
+                try T.expectEqual(origin.k + b.starts[i] * c.kv * 2, branch.k);
+                try T.expectEqual(origin.v + b.starts[i] * c.kv * 2, branch.v);
+            }
+            total += active.len;
+        }
+        try T.expectEqual(total, b.physicalRows());
+    }
+}
+
+test "decision packing declines cold prompts, different prefixes and better serial hits" {
+    const T = std.testing;
+    var prefix = [_]u32{1} ** State.decision_rows;
+    var s: State = undefined;
+    s.capacity = prefix.len;
+    s.decision = true;
+    s.prefix = &prefix;
+    s.checkpoint = 0;
+    var b: Model.DecisionBlock = .{};
+    var input = [_]u32{1} ** 230;
+    input[162] = 2;
+    try T.expect(!b.append(&s, &input));
+    s.checkpoint = 213;
+    try T.expect(!b.append(&s, input[0..129]));
+    try T.expect(b.append(&s, &input));
+    input[210] = 3; // would reuse 192 rows on the serial path
+    try T.expect(!b.append(&s, &input));
+    input[162] = 1; // shares 192 rows with the saved state instead
+    try T.expect(!b.append(&s, &input));
+    input[32] = 5;
+    try T.expect(!b.append(&s, &input));
+    try T.expectEqual(1, b.count);
+    try T.expectEqual(230, b.starts[1]);
+    try T.expectEqual(1, b.prompt(0)[210]);
 }

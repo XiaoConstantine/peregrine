@@ -608,9 +608,22 @@ pub const State = struct {
 
     pub fn decisionReuse(self: *const State, rows: []const u32) usize {
         std.debug.assert(self.decision and rows.len < self.capacity);
-        const n = TailPlan.fine.compatible(self.checkpoint, rows.len);
-        const common = std.mem.findDiff(u32, self.prefix[0..n], rows[0..n]) orelse n;
+        return commonDecisionRows(self.prefix[0..self.checkpoint], rows);
+    }
+
+    pub fn commonDecisionRows(saved: []const u32, rows: []const u32) usize {
+        const n = TailPlan.fine.compatible(saved.len, rows.len);
+        const common = std.mem.findDiff(u32, saved[0..n], rows[0..n]) orelse n;
         return TailPlan.fine.aligned(common);
+    }
+
+    /// Fork the immutable prefix into an adjacent range. All destinations
+    /// must be disjoint from each other and the original prefix. The caller
+    /// fences once after copying every branch.
+    pub fn forkDecision(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, start: usize, n: usize) !void {
+        std.debug.assert(self.decision and n != 0 and start >= n and start + n <= self.capacity);
+        try k.copy(ws, self.local, self.local, 0, start * row_bytes, n * row_bytes, self.slotBytes(), self.slotBytes(), planes);
+        for (self.global) |g| try k.copy(ws, g, g, 0, start * row_bytes, n * row_bytes, 0, 0, 1);
     }
 
     pub fn restore(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32) !usize {

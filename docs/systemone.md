@@ -59,6 +59,12 @@ the current request’s names and logical usage. For no cross-request
 decision reuse, set `--prefix-cache-tokens 1` and omit
 `--glimmer-cache-retries` and `--glimmer-share-prefix`.
 
+`--glimmer-pack-decisions` is experimental and off by default. On native
+8-bit M5 it can combine short questions sharing a compatible warm prefix.
+It keeps separate attention ranges for each question and uses the ordinary
+serial path for incompatible shapes. Check `batch_size` in the history
+for the widest group that ran. A complete answer hit has width zero.
+
 `/status` reports `settings.systemone_max_tokens` after reserving chat
 memory. The limit includes the state, template and longest question.
 Exceeding the context returns HTTP 400. Insufficient spare memory returns

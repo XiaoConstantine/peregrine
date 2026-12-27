@@ -423,10 +423,10 @@ pub const Kernels = struct {
         return self.multiAttentionAt(ws, q, kv, out, 0, rows, prev, kind, null);
     }
 
-    // Only the draft packs independent query blocks in the same buffer.
-    // Its attention is either vector or fused, never split or unfused.
+    // Packed decisions always leave at least nine rows per question.
+    // This keeps them on the offset-aware fused attention path.
     pub fn multiAttentionAt(self: *const Kernels, ws: *W, q: B, kv: KV, out: B, start: usize, rows: usize, prev: usize, kind: AttentionKind, batch: ?*AttentionBatch) !void {
-        std.debug.assert(start == 0 or kind == .draft);
+        std.debug.assert(start == 0 or kind == .draft or tailKind(rows, prev, kind) == .fused);
         const keys = rows + prev;
         const split = tailKind(rows, prev, kind);
         // Four query heads share each draft KV head. Up to eight rows

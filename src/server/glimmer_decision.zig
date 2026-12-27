@@ -123,8 +123,10 @@ pub const Lane = struct {
             target.close(complete);
         }
 
-        for (work, 0..) |i, at| {
-            const ids = input.prompt(i);
+        var at: usize = 0;
+        while (at < work.len) {
+            const width = target.plan(input, work[at..]);
+            const ids = input.prompt(work[at]);
             var p: gl.Prefill = .{};
             var first = true;
             while (true) {
@@ -138,12 +140,16 @@ pub const Lane = struct {
             }
             timing.score_ns += p.elapsed_ns;
             timing.yields += p.yields;
-            timing.forwarded += ids.len - p.reused;
-            // Charge the shared prefix once, even when several
-            // questions reuse the same KV rows inside this request.
-            timing.reused += if (at == 0) p.reused else p.reused -| input.prefix_tokens;
+            timing.width = @max(timing.width, width);
             if (!target.connected()) return error.ConnectionResetByPeer;
-            try decision.score(questions[i], &self.labels, target.row(), input.probabilities[i]);
+            for (work[at..][0..width], 0..) |i, row| {
+                timing.forwarded += input.prefix_tokens + input.suffixes[i].len - p.reused;
+                // Charge the shared prefix once, even when several
+                // questions reuse the same KV rows inside this request.
+                timing.reused += if (at + row == 0) p.reused else p.reused -| input.prefix_tokens;
+                try decision.score(questions[i], &self.labels, target.row(row), input.probabilities[i]);
+            }
+            at += width;
         }
         complete = true;
         // A failed or disconnected group never publishes partial results.
@@ -160,6 +166,7 @@ pub const Timing = struct {
     queue_ns: u64 = 0,
     score_ns: u64 = 0,
     forwarded: usize = 0,
+    width: usize = 0,
     cached: usize = 0,
     reused: usize = 0,
     yields: usize = 0,
@@ -170,6 +177,8 @@ pub const Target = struct {
     socket: std.posix.fd_t,
     temporary: gl.State = undefined,
     state: *gl.State = undefined,
+    pack: bool = false,
+    block: gl.Model.DecisionBlock = .{},
 
     fn connected(self: *Target) bool {
         return Batch.connected(self.socket);
@@ -200,12 +209,22 @@ pub const Target = struct {
         } else if (!complete) self.state.invalidate();
     }
 
+    fn plan(self: *Target, input: decision.Input, pending: []const usize) usize {
+        self.block = .{};
+        if (!self.pack or !self.state.decision or pending.len < 2) return 1;
+        for (pending) |i| {
+            if (!self.block.append(self.state, input.prompt(i))) break;
+        }
+        return @max(self.block.count, 1);
+    }
+
     fn turn(self: *Target, ids: []const u32, first: bool, result: *gl.Prefill, competing: bool) !bool {
+        if (self.block.count >= 2) return self.model.decisionTurn(self.state, &self.block, first, result, competing);
         return self.model.prefillTurn(self.state, ids, first, result, &.{}, competing);
     }
 
-    fn row(self: *Target) []const u16 {
-        return self.state.row(0);
+    fn row(self: *Target, i: usize) []const u16 {
+        return self.state.row(i);
     }
 };
 
@@ -241,6 +260,10 @@ const Synthetic = struct {
         self.closes += 1;
     }
 
+    fn plan(_: *Synthetic, _: decision.Input, _: []const usize) usize {
+        return 1;
+    }
+
     fn turn(self: *Synthetic, ids: []const u32, first: bool, p: *gl.Prefill, competing: bool) !bool {
         self.turns += 1;
         if (first) {
@@ -267,7 +290,8 @@ const Synthetic = struct {
         return true;
     }
 
-    fn row(self: *Synthetic) []const u16 {
+    fn row(self: *Synthetic, i: usize) []const u16 {
+        std.debug.assert(i == 0);
         return &self.logits;
     }
 };
@@ -471,4 +495,34 @@ test "Glimmer answer reuse honors the opt-out, memory boundary and cancellation"
     // Admission checks still run when all answers would be hits.
     lane.limit = 1;
     try testing.expectError(error.DecisionCapacity, lane.run(&batch, &fake, req.questions[0..2], input));
+}
+
+test "a packed decision skips the cached middle question and snapshots the original storage" {
+    var prefix = [_]u32{7} ** gl.State.decision_rows;
+    var state: gl.State = undefined;
+    state.prefix = &prefix;
+    state.checkpoint = 213;
+    state.capacity = prefix.len;
+    state.decision = true;
+    var target = Target{ .state = &state, .model = undefined, .socket = -1 };
+    var storage = [_]u32{7} ** 184;
+    var tails = [_][16]u32{ @splat(1), @splat(2), @splat(3) };
+    const input = decision.Input{
+        .storage = &storage,
+        .prefix_tokens = 168,
+        .suffixes = &.{ &tails[0], &tails[1], &tails[2] },
+        .input_tokens = 216,
+        .probabilities = &.{},
+    };
+    try testing.expectEqual(1, target.plan(input, &.{ 0, 2 }));
+    target.pack = true;
+    try testing.expectEqual(2, target.plan(input, &.{ 0, 2 }));
+    _ = input.prompt(1);
+    try testing.expectEqual(160, target.block.shared);
+    try testing.expectEqualSlices(u32, &tails[0], target.block.prompt(0)[168..]);
+    try testing.expectEqualSlices(u32, &tails[2], target.block.prompt(1)[168..]);
+    try testing.expectEqual(1, target.plan(input, &.{1}));
+    try testing.expectEqual(0, target.block.count);
+    state.decision = false;
+    try testing.expectEqual(1, target.plan(input, &.{ 0, 1, 2 }));
 }

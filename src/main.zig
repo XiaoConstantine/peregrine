@@ -115,6 +115,8 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
             out.options.glimmer_kv_pool_tokens = try nextInt(usize, argv, &i, problem);
         } else if (cli.eq(argv[i], "--glimmer-share-prefix")) {
             out.options.glimmer_share_prefix = true;
+        } else if (cli.eq(argv[i], "--glimmer-pack-decisions")) {
+            out.options.glimmer_pack_decisions = true;
         } else if (cli.eq(argv[i], "--glimmer-cache-retries")) {
             out.options.glimmer_cache_retries = true;
         } else if (cli.eq(argv[i], "--glimmer-tiled")) {
@@ -371,6 +373,11 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     try std.testing.expect((try parseServe(&(fork ++ .{"--no-dflash"}))).options.glimmer_share_prefix);
     try std.testing.expectError(error.Usage, parseServe(&(fork ++ .{ "--prefix-cache-tokens", "2047" })));
     try std.testing.expectError(error.Usage, parseServe(&(fork ++ .{ "--max-context", "2048", "--max-new-tokens", "1" })));
+    const decisions = [_][]const u8{ "peregrine", "serve", "/tmp/glimmer", "--glimmer-pack-decisions" };
+    try std.testing.expect(!(try parseServe(decisions[0..3])).options.glimmer_pack_decisions);
+    try std.testing.expect((try parseServe(&decisions)).options.glimmer_pack_decisions);
+    try std.testing.expectError(error.Usage, parseServe(&(decisions ++ .{ "--glimmer-decode", "mlx" })));
+    try std.testing.expectError(error.Usage, parseServe(&(decisions ++ .{ "--prefix-cache-tokens", "1" })));
     const retries = [_][]const u8{ "peregrine", "serve", "/tmp/glimmer", "--glimmer-cache-retries" };
     try std.testing.expect(!(try parseServe(retries[0..3])).options.glimmer_cache_retries);
     try std.testing.expect((try parseServe(&retries)).options.glimmer_cache_retries);

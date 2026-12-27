@@ -59,6 +59,7 @@ pub const Options = struct {
     glimmer_max_batch: ?usize = null,
     glimmer_tiled: bool = false,
     glimmer_cache_retries: bool = false,
+    glimmer_pack_decisions: bool = false,
     glimmer_combined_draft: bool = false,
     glimmer_share_prefix: bool = false,
     glimmer_kv_pool_tokens: ?usize = null,
@@ -131,11 +132,12 @@ pub const Options = struct {
                 return "--glimmer-kv-pool-tokens must be a multiple of 2048 covering one context through all configured slots";
         }
         if (self.glimmer_share_prefix and (self.glimmer_max_batch orelse 1) < 2) return "--glimmer-share-prefix needs --glimmer-max-batch 2 or higher";
-        if (self.glimmer_cache_retries or self.glimmer_share_prefix) {
+        if (self.glimmer_cache_retries or self.glimmer_share_prefix or self.glimmer_pack_decisions) {
             const cap = self.tokenCaps(.glimmer_q8).max_total;
             if (cap <= glimmer_config.chunk or (self.prefix_cache_tokens orelse cap) < glimmer_config.chunk)
                 return "Glimmer cache options need a context above 2048 tokens and at least 2048 prefix cache tokens";
         }
+        if (self.glimmer_pack_decisions and self.glimmer_decode == .mlx) return "--glimmer-pack-decisions requires native nax decode";
         if (self.glimmer_tiled and self.glimmer_decode == .mlx) return "--glimmer-tiled requires native nax decode";
         if (self.glimmer_combined_draft) {
             if ((self.glimmer_max_batch orelse 1) < 2) return "--glimmer-combined-draft needs --glimmer-max-batch 2 or higher";
@@ -262,6 +264,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         log.err("--glimmer-share-prefix requires 8-bit Glimmer", .{});
         return error.InvalidServerOptions;
     }
+    if (options.glimmer_pack_decisions and kind != .glimmer_q8) {
+        log.err("--glimmer-pack-decisions requires 8-bit Glimmer", .{});
+        return error.InvalidServerOptions;
+    }
     if (options.glimmer_cache_retries and kind != .glimmer_q8) {
         log.err("--glimmer-cache-retries requires 8-bit Glimmer", .{});
         return error.InvalidServerOptions;
@@ -325,6 +331,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .batch_limit = options.glimmer_max_batch orelse 1,
         .tiled = options.glimmer_tiled,
         .cache_retries = options.glimmer_cache_retries,
+        .pack_decisions = options.glimmer_pack_decisions,
         .combined_draft = options.glimmer_combined_draft,
         .share_prefix = options.glimmer_share_prefix,
         .kv_pool_tokens = options.glimmer_kv_pool_tokens,
