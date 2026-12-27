@@ -49,7 +49,7 @@ An edit near a chunk or matrix boundary can cause a longer reread.
 
 The server allocates these checkpoints on demand within its existing
 decision memory allowance, up to 1,280 MiB combined. The short slot uses
-under 85 MiB. Each document is limited to the smaller of 65,536 tokens,
+under 85 MiB without packing. Each document is limited to the smaller of 65,536 tokens,
 the prefix setting and the admitted context. Longer inputs can still be
 scored up to the advertised limit. They release the checkpoints first.
 Chat slots and their KV pool are separate. Decisions yield to active
@@ -71,10 +71,12 @@ decision reuse, set `--prefix-cache-tokens 1` and omit
 `--glimmer-cache-retries`, `--glimmer-share-prefix` and `--glimmer-pack-decisions`.
 
 `--glimmer-pack-decisions` is experimental and off by default. On native
-8-bit M5 it can combine short questions sharing a compatible warm prefix.
-It keeps separate attention ranges for each question and uses the ordinary
-serial path for incompatible shapes. Check `batch_size` in the history
-for the widest group that ran. A complete answer hit has width zero.
+8-bit M5 it can evaluate up to 16 compatible questions together. Each
+question keeps an independent attention range. The server can grow a
+private slot to 8,192 positions within the same memory allowance. When
+the group is too large or would change a reduction, it splits the group
+or scores individual questions. Check `batch_size` in the history for the
+widest group that ran. A complete answer hit has width zero.
 
 `/status` reports `settings.systemone_max_tokens` after reserving chat
 memory. The limit includes the state, template and longest question.

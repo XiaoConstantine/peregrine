@@ -100,7 +100,7 @@ pub const Lane = struct {
         // Only allocation, destruction and actual forwards need GPU
         // tickets. The lane mutex exclusively owns any retained state.
         // A hit need not wait behind a decoder merely to bind it.
-        const checkpoint = target.checkpoint(self, input.prompt(work[0]), input.storage.len);
+        const checkpoint = target.checkpoint(self, input.prompt(work[0]), input.storage.len, work.len);
         const retained = blk: {
             const allocate = checkpoint == null or !checkpoint.?.ready;
             if (allocate) batch.beginChunk();
@@ -187,9 +187,11 @@ pub const Target = struct {
         return Batch.connected(self.socket);
     }
 
-    fn checkpoint(self: *const Target, lane: *const Lane, ids: []const u32, longest: usize) ?Checkpoints.Plan {
+    fn checkpoint(self: *const Target, lane: *const Lane, ids: []const u32, longest: usize, count: usize) ?Checkpoints.Plan {
         if (!self.model.kernels.native or self.model.bits != .q8) return null;
-        return lane.checkpoints.plan(ids, longest);
+        const p = lane.checkpoints.plan(ids, longest) orelse return null;
+        if (!self.pack or count < 2 or longest > gl.State.flat_limit / 2) return p;
+        return lane.checkpoints.forGroup(p, longest * count);
     }
 
     fn open(self: *Target, lane: *Lane, plan_slot: ?Checkpoints.Plan, size: usize, budget: usize) !bool {
@@ -262,7 +264,7 @@ const Synthetic = struct {
         return if (self.disconnect_after) |n| self.turns < n else true;
     }
 
-    fn checkpoint(self: *const Synthetic, _: *const Lane, _: []const u32, longest: usize) ?Checkpoints.Plan {
+    fn checkpoint(self: *const Synthetic, _: *const Lane, _: []const u32, longest: usize, _: usize) ?Checkpoints.Plan {
         if (!self.simulate_retention or longest > gl.State.decision_rows) return null;
         return .{ .index = 0, .capacity = gl.State.decision_rows, .ready = self.retained };
     }

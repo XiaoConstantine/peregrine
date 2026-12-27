@@ -394,19 +394,29 @@ pub const Model = struct {
     /// checkpoint. Every suffix keeps its own attention keys, logical
     /// position and final verifier row. Never pad with real token IDs.
     pub const DecisionBlock = struct {
-        ids: [State.decision_rows]u32 = undefined,
-        starts: [c.max_streams + 1]usize = @splat(0),
+        // Fixed storage for at most one verifier tile. The full IDs
+        // live here because the request overwrites its one suffix buffer.
+        ids: [State.flat_limit]u32 = undefined,
+        starts: [c.proposals + 1]usize = @splat(0),
         count: usize = 0,
         shared: usize = 0,
         terminal: bool = false,
 
         pub fn append(b: *DecisionBlock, s: *const State, ids: []const u32) bool {
-            if (ids.len <= 129 or b.count == c.max_streams or ids.len > State.decision_rows - b.starts[b.count]) return false;
+            if (ids.len <= 129 or b.count == c.proposals or ids.len > s.capacity - b.starts[b.count]) return false;
             const rows = ids[0 .. ids.len - 1];
             const n = s.decisionReuse(rows);
-            if (n == 0) return false;
+            // Each branch needs one cold-compatible final prefill
+            // chunk followed by one verifier row. Never span a chunk
+            // boundary or mix the narrow KV projection's two K splits.
+            const logical = rows.len - n / c.chunk * c.chunk;
+            if (n == 0 or logical <= 128 or logical > c.chunk or rows.len - n < 9) return false;
             if (b.count > 0) {
                 if (n != b.shared) return false;
+                const narrow = logical <= State.decision_rows;
+                if (narrow != (b.coldRows() <= State.decision_rows)) return false;
+                const cap: usize = if (narrow) State.decision_rows else c.chunk;
+                if (b.physicalRows() + (rows.len - n) > cap) return false;
                 // A serial second question might share more of the
                 // first question than it shares with the warm state.
                 const prior = b.prompt(b.count - 1);
@@ -433,6 +443,10 @@ pub const Model = struct {
             return ids[b.consumed(i)..if (b.terminal) ids.len else ids.len - 1];
         }
 
+        fn coldRows(b: *const DecisionBlock) usize {
+            return b.prompt(0).len - 1 - b.shared / c.chunk * c.chunk;
+        }
+
         fn physicalRows(b: *const DecisionBlock) usize {
             return if (b.terminal) b.count else b.starts[b.count] - b.count * (b.shared + 1);
         }
@@ -457,7 +471,7 @@ pub const Model = struct {
             ws.barrier();
             result.reused = b.shared;
         }
-        var pieces: [c.max_streams]Piece = undefined;
+        var pieces: [c.proposals]Piece = undefined;
         for (pieces[0..b.count], 0..) |*piece, i| {
             const n = b.consumed(i);
             const active = b.pending(i);
@@ -465,7 +479,7 @@ pub const Model = struct {
             piece.* = .{
                 .s = s,
                 .kv_start = b.starts[i],
-                .pos = .{ .length = n, .cursor = n, .rotation = n },
+                .pos = .{ .length = n, .cursor = n, .rotation = @min(n, c.window) % c.window },
                 .ids = try tokens(&ws, active),
                 .rows = active.len,
             };
@@ -518,12 +532,12 @@ pub const Model = struct {
     /// several independent sequences without ever mixing their KV or
     /// making the reduction of a row depend on its neighbors.
     fn forwardPieces(self: *Model, ws: *W, pieces: []const Piece, path: gpu.Path, head: ?*?m.PendingCommandBuffer, span: LayerSpan) !void {
-        std.debug.assert(pieces.len >= 1 and pieces.len <= c.max_streams);
         const decisions = pieces.len > 1 and pieces[0].s.decision;
+        std.debug.assert(pieces.len >= 1 and pieces.len <= (if (decisions) @as(usize, c.proposals) else c.max_streams));
         std.debug.assert(pieces.len == 1 or path == .verify or decisions);
         const k = &self.kernels;
         const vector = path == .verify or pieces[0].rows <= 2;
-        var segments: [c.max_streams]Segment = undefined;
+        var segments: [c.proposals]Segment = undefined;
         const streams = segments[0..pieces.len];
         var rows: usize = 0;
         var blocks: usize = 0;
@@ -556,11 +570,15 @@ pub const Model = struct {
         // Restored prompts can leave as few as 9 physical rows. Every
         // projection and the fused MLP must use the cold chunk's shape
         // for pipeline selection and K partitions. Allocate actual rows.
-        const logical = if (path == .prefill) pieces[0].pos.length % c.chunk + rows else rows;
-        // Every packed prefill, including each piece when cold, lies in
-        // the 129..1024 class. The narrow KV product has four K parts
-        // throughout this interval. All other projections have one.
-        if (decisions and path == .prefill) std.debug.assert(logical > 128 and logical <= State.decision_rows);
+        // The first cold chunk and every other member of a packed
+        // group have the same split class. The group is bounded so
+        // increasing the physical row count never changes that class.
+        const cold = pieces[0].pos.length % c.chunk + pieces[0].rows;
+        const logical = if (path == .prefill) @max(cold, rows) else rows;
+        if (decisions and path == .prefill) {
+            std.debug.assert(logical > 128 and logical <= c.chunk);
+            std.debug.assert((logical <= State.decision_rows) == (cold <= State.decision_rows));
+        }
         const gu = if (k.fusedMlp(path, logical)) null else try ws.scratch(rows * 2 * c.mlp * 2);
         const act = try ws.scratch(pitch * c.mlp * 2);
         const partials = try ws.scratch(@max(16, c.q * blocks * 2));
@@ -934,4 +952,72 @@ test "short decisions yield to live decoders without splitting reductions or del
         }
         try T.expectEqual(c.layers, layer);
     }
+}
+
+test "Glimmer packs sixteen independent 214-token decisions into a single verifier" {
+    const T = std.testing;
+    var saved = [_]u32{1} ** 4096;
+    var s: State = undefined;
+    s.decision = true;
+    s.prefix = &saved;
+    s.capacity = saved.len;
+    s.checkpoint = 213;
+    var b: Model.DecisionBlock = .{};
+    var ids = [_]u32{1} ** 214;
+    for (0..16) |i| {
+        ids[168] = @intCast(i + 2);
+        try T.expect(b.append(&s, &ids));
+    }
+    try T.expect(!b.append(&s, &ids));
+    try T.expectEqual(160, b.shared);
+    try T.expectEqual(848, b.physicalRows());
+    try T.expectEqual(3424, b.starts[16]);
+    try T.expectEqual(213, b.coldRows());
+    for (0..16) |i| {
+        try T.expectEqual(i + 2, b.pending(i)[8]);
+        try T.expectEqual(53, b.pending(i).len);
+    }
+    b.terminal = true;
+    try T.expectEqual(16, b.physicalRows());
+    try T.expectEqual(1, b.pending(15).len);
+}
+
+test "Glimmer packs only one cold split class across a document boundary" {
+    const T = std.testing;
+    var saved = [_]u32{1} ** State.flat_limit;
+    var s: State = undefined;
+    s.decision = true;
+    s.prefix = &saved;
+    s.capacity = saved.len;
+    s.checkpoint = 1024;
+    var ids = [_]u32{1} ** State.flat_limit;
+    var b: Model.DecisionBlock = .{};
+    ids[164] = 2;
+    try T.expect(b.append(&s, ids[0..1025]));
+    ids[164] = 3;
+    try T.expect(!b.append(&s, ids[0..1026])); // two K partitions, not four
+    try T.expect(!b.append(&s, ids[0..500])); // would cross physical row 1024
+    try T.expect(!b.append(&s, ids[0..2365])); // would span a chunk
+    b = .{};
+    s.checkpoint = saved.len - 1;
+    try T.expect(b.append(&s, ids[0..1100]));
+    ids[164] = 4;
+    try T.expect(b.append(&s, ids[0..1200]));
+    ids[164] = 5;
+    try T.expect(!b.append(&s, ids[0..1100]));
+    try T.expectEqual(1978, b.physicalRows());
+    b = .{};
+    ids[164] = 1;
+    s.checkpoint = 2389;
+    ids[2350] = 2;
+    try T.expect(b.append(&s, ids[0..2390]));
+    ids[2350] = 3;
+    try T.expect(b.append(&s, ids[0..2390]));
+    try T.expectEqual(2336, b.shared);
+    try T.expectEqual(341, b.coldRows());
+    try T.expectEqual(106, b.physicalRows());
+    try T.expectEqual(2390, b.starts[1]);
+    ids[2350] = 1;
+    b = .{};
+    try T.expect(!b.append(&s, ids[0 .. c.chunk + 1])); // marker only
 }

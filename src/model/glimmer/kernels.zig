@@ -708,7 +708,8 @@ const VectorReduction = struct {
 /// through finish. Fence the output before consuming it.
 pub const AttentionBatch = struct {
     const Reduction = union(enum) { tile: *const Tile, vector: VectorReduction };
-    pending: [c.max_streams]Reduction = undefined,
+    // A decision can verify one marker per question in a full tile.
+    pending: [c.proposals]Reduction = undefined,
     count: usize = 0,
 
     fn add(batch: *AttentionBatch, reduction: Reduction) void {

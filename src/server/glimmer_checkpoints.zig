@@ -70,6 +70,17 @@ pub fn plan(self: *const Self, ids: []const u32, longest: usize) ?Plan {
     return .{ .index = index, .capacity = capacity, .ready = false };
 }
 
+/// Group packing may use a larger private plane. Only grow on demand
+/// and before the first forward. Keep a valuable document hit even when
+/// a larger allocation could fit more suffixes.
+pub fn forGroup(self: *const Self, p: Plan, wanted: usize) Plan {
+    if (p.capacity >= wanted or p.capacity >= State.flat_limit) return p;
+    if (p.ready and p.index != short) return p;
+    const n = @min(self.limit, State.flat_limit, std.math.ceilPowerOfTwoAssert(usize, wanted));
+    if (n <= p.capacity or cost(n) > self.budget) return p;
+    return .{ .index = p.index, .capacity = n, .ready = false };
+}
+
 fn drop(self: *Self, i: usize) void {
     if (self.entries[i]) |*s| s.deinit();
     self.entries[i] = null;
@@ -181,4 +192,19 @@ test "every reachable private decision allocation fits before allocation, or fal
             try T.expect(after <= docs.budget and docs.budget <= budget);
         }
     }
+}
+
+test "Glimmer group planes obey the same memory and context budgets" {
+    var ids = [_]u32{2} ** 214;
+    var docs = init(max_tokens, max_tokens, max_bytes);
+    const first = docs.plan(&ids, 214).?;
+    try T.expectEqual(1024, docs.forGroup(first, 3 * 214).capacity);
+    try T.expectEqual(4096, docs.forGroup(first, 16 * 214).capacity);
+    docs.entries[1] = fake(4096, &ids);
+    const ready = Plan{ .index = 1, .capacity = 4096, .ready = true };
+    try T.expectEqual(ready, docs.forGroup(ready, 7200));
+    docs.budget = cost(4096) - 1;
+    try T.expectEqual(first, docs.forGroup(first, 16 * 214));
+    docs.limit = 2048;
+    try T.expectEqual(2048, docs.forGroup(first, 16 * 214).capacity);
 }
