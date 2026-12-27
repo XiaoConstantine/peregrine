@@ -1,4 +1,4 @@
-//! One temporary target-only state for an entire System One request.
+//! One private target-only state, shared only by System One requests.
 //! Its memory comes from headroom above the full chat reservation. It is
 //! never a batch slot, a prefix lender or a consumer of the chat KV pool.
 const std = @import("std");
@@ -19,17 +19,26 @@ pub const Lane = struct {
     // This lane never outlives its loaded model and template. Keys use
     // the full rendered IDs, including the date, not the request JSON.
     answers: Cache = .{},
+    keep_short: bool = false,
+    short: ?gl.State = null,
 
     const answer_slots = max_questions;
 
     pub fn initCache(self: *Lane, a: std.mem.Allocator, context: usize, budget: usize, reserved: usize, recommended: u64) void {
         // Never trade admitted chat or decision capacity for RAM hits.
-        if (budget < c.chunk or self.limit == 0 or
-            capacity(context, reserved + Cache.bytesFor(answer_slots), recommended) < self.limit) return;
+        if (budget < c.chunk or self.limit == 0) return;
+        self.keep_short = self.limit >= gl.State.decision_rows;
+        if (capacity(context, reserved + Cache.bytesFor(answer_slots), recommended) < self.limit) return;
         self.answers = Cache.initCount(a, answer_slots) catch .{};
     }
 
+    fn dropShort(self: *Lane) void {
+        if (self.short) |*s| s.deinit();
+        self.short = null;
+    }
+
     pub fn deinit(self: *Lane, a: std.mem.Allocator) void {
+        self.dropShort();
         self.answers.deinit(a);
     }
 
@@ -105,15 +114,16 @@ pub const Lane = struct {
             // by the same cold-equivalent rules used for ordinary chat.
             const edge = input.prefix_tokens / c.chunk * c.chunk;
             const budget = if (multiple) @max(c.chunk, edge + c.chunk - 1) else 0;
-            try target.open(size, budget);
+            try target.open(self, input.storage.len, size, budget);
         }
+        var complete = false;
         defer {
             batch.beginChunk();
             defer batch.leave();
-            target.close();
+            target.close(complete);
         }
 
-        for (work) |i| {
+        for (work, 0..) |i, at| {
             const ids = input.prompt(i);
             var p: gl.Prefill = .{};
             var first = true;
@@ -129,9 +139,13 @@ pub const Lane = struct {
             timing.score_ns += p.elapsed_ns;
             timing.yields += p.yields;
             timing.forwarded += ids.len - p.reused;
+            // Charge the shared prefix once, even when several
+            // questions reuse the same KV rows inside this request.
+            timing.reused += if (at == 0) p.reused else p.reused -| input.prefix_tokens;
             if (!target.connected()) return error.ConnectionResetByPeer;
             try decision.score(questions[i], &self.labels, target.row(), input.probabilities[i]);
         }
+        complete = true;
         // A failed or disconnected group never publishes partial results.
         for (work) |i| {
             var ids: [systemone.max_choice_options]u32 = undefined;
@@ -154,28 +168,40 @@ pub const Timing = struct {
 pub const Target = struct {
     model: *gl.Model,
     socket: std.posix.fd_t,
-    state: gl.State = undefined,
+    temporary: gl.State = undefined,
+    state: *gl.State = undefined,
 
     fn connected(self: *Target) bool {
         return Batch.connected(self.socket);
     }
 
-    fn open(self: *Target, size: usize, budget: usize) !void {
+    fn open(self: *Target, lane: *Lane, longest: usize, size: usize, budget: usize) !void {
         const m = self.model;
+        if (lane.keep_short and m.kernels.native and m.bits == .q8 and longest <= gl.State.decision_rows) {
+            if (lane.short == null) lane.short = try gl.State.initDecision(m.a, &m.device);
+            self.state = &lane.short.?;
+            return;
+        }
+        // Never hold the short checkpoint alongside the worst-case
+        // private allocation. Admission reserved a single lane.
+        lane.dropShort();
         // No assistant taps, draft KV, logits for wider trees or sparse
         // mappings. Neither the draft nor its sampler runs for decisions.
         const fine = m.kernels.native and m.bits == .q8;
-        self.state = try gl.State.init(m.a, &m.device, size, budget, false, false, fine, null);
+        self.temporary = try gl.State.init(m.a, &m.device, size, budget, false, false, fine, null);
+        self.state = &self.temporary;
         errdefer self.state.deinit();
         if (size > 256) try self.state.keepActivations();
     }
 
-    fn close(self: *Target) void {
-        self.state.deinit();
+    fn close(self: *Target, complete: bool) void {
+        if (!self.state.decision) {
+            self.state.deinit();
+        } else if (!complete) self.state.invalidate();
     }
 
     fn turn(self: *Target, ids: []const u32, first: bool, result: *gl.Prefill, competing: bool) !bool {
-        return self.model.prefillTurn(&self.state, ids, first, result, &.{}, competing);
+        return self.model.prefillTurn(self.state, ids, first, result, &.{}, competing);
     }
 
     fn row(self: *Target) []const u16 {
@@ -202,7 +228,7 @@ const Synthetic = struct {
         return if (self.disconnect_after) |n| self.turns < n else true;
     }
 
-    fn open(self: *Synthetic, size: usize, budget: usize) !void {
+    fn open(self: *Synthetic, _: *Lane, _: usize, size: usize, budget: usize) !void {
         if (self.fail_open) return error.BufferCreateFailed;
         self.opens += 1;
         self.state.prefix = &self.prefix;
@@ -211,7 +237,7 @@ const Synthetic = struct {
         self.state.retry = null;
     }
 
-    fn close(self: *Synthetic) void {
+    fn close(self: *Synthetic, _: bool) void {
         self.closes += 1;
     }
 

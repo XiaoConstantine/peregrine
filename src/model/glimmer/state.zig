@@ -116,6 +116,7 @@ pub const State = struct {
     best: B,
     frozen: ?B,
     frozen_features: ?B,
+    decision: bool = false,
     prefix: []u32,
     checkpoint: usize = 0,
     retry: ?Retry = null,
@@ -145,11 +146,35 @@ pub const State = struct {
     }
 
     pub fn init(a: A, dev: *m.Device, capacity: usize, budget: usize, capture: bool, long_copy: bool, cache_retries: bool, mapping_queue: ?*m.Queue) !State {
+        return allocateState(a, dev, capacity, budget, capture, long_copy, if (cache_retries) .retry else .normal, mapping_queue);
+    }
+
+    // A short decision never decodes or wraps a sliding window. Keep
+    // just the contiguous rows. There is no undo bank or frozen copy.
+    pub const decision_rows = 1024;
+    const Layout = enum { normal, retry, decision };
+
+    fn planeRows(layout: Layout) usize {
+        return switch (layout) {
+            .normal => slots,
+            .retry => slots + extra_slots,
+            .decision => decision_rows,
+        };
+    }
+
+    pub fn initDecision(a: A, dev: *m.Device) !State {
+        var s = try allocateState(a, dev, decision_rows, 0, false, false, .decision, null);
+        errdefer s.deinit();
+        try s.keepActivations();
+        return s;
+    }
+
+    fn allocateState(a: A, dev: *m.Device, capacity: usize, budget: usize, capture: bool, long_copy: bool, layout: Layout, mapping_queue: ?*m.Queue) !State {
         if (capacity == 0 or capacity > c.context) return error.InvalidContext;
         const max_tokens = @min(budget, capacity - 1);
-        const retain = cache_retries and max_tokens >= c.chunk;
+        const retain = layout == .retry and max_tokens >= c.chunk;
         const limit = if (retain) max_tokens else max_tokens / c.chunk * c.chunk;
-        const pitch = slots + @as(usize, if (retain) extra_slots else 0);
+        const pitch = planeRows(if (layout == .retry and !retain) .normal else layout);
         var owns: std.ArrayList(B) = .empty;
         try owns.ensureTotalCapacity(a, 2 * globals + 6);
         errdefer {
@@ -192,7 +217,8 @@ pub const State = struct {
             .best = best,
             .frozen = frozen,
             .frozen_features = frozen_features,
-            .prefix = try a.alloc(u32, limit),
+            .decision = layout == .decision,
+            .prefix = try a.alloc(u32, if (layout == .decision) capacity else limit),
             .limit = limit,
             .retry = if (retain) .{} else null,
             .owns = owns,
@@ -208,7 +234,7 @@ pub const State = struct {
     }
 
     fn slotBytes(self: *const State) usize {
-        return (slots + @as(usize, if (self.retry != null) extra_slots else 0)) * row_bytes;
+        return planeRows(if (self.retry != null) .retry else if (self.decision) .decision else .normal) * row_bytes;
     }
 
     pub fn invalidate(self: *State) void {
@@ -332,6 +358,10 @@ pub const State = struct {
     /// For a prompt shorter than a complete chunk, the
     /// sliding window starts at position zero without a frozen prefix.
     pub fn saveTail(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32, pos: Position) !void {
+        if (self.decision) {
+            self.keepDecision(ids[0..pos.length]);
+            return;
+        }
         const rows = pos.length % c.chunk;
         if (rows <= 128 or pos.length > self.limit) return;
         const base = pos.length - rows;
@@ -568,8 +598,31 @@ pub const State = struct {
         self.retry.?.terminal = .{ .pos = pos, .best = self.greedy(0) };
     }
 
+    // Only nonterminal rows belong in this prefix. The last input
+    // takes a different matrix reduction, even for a one-token reply.
+    pub fn keepDecision(self: *State, rows: []const u32) void {
+        std.debug.assert(self.decision and rows.len < self.capacity);
+        @memcpy(self.prefix[0..rows.len], rows);
+        self.checkpoint = rows.len;
+    }
+
+    pub fn decisionReuse(self: *const State, rows: []const u32) usize {
+        std.debug.assert(self.decision and rows.len < self.capacity);
+        const n = TailPlan.fine.compatible(self.checkpoint, rows.len);
+        const common = std.mem.findDiff(u32, self.prefix[0..n], rows[0..n]) orelse n;
+        return TailPlan.fine.aligned(common);
+    }
+
     pub fn restore(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32) !usize {
         self.pending_path = null;
+        if (self.decision) {
+            const n = self.decisionReuse(ids[0 .. ids.len - 1]);
+            // All layers still have [0,n) at its original address. From
+            // this point a cancellation must not expose overwritten KV.
+            self.invalidate();
+            self.pos = .{ .length = n, .cursor = n, .rotation = n };
+            return n;
+        }
         const n = self.reusable(ids);
         const exact = n != 0 and n == ids.len;
         self.epoch +%= 1;
@@ -1092,4 +1145,66 @@ test "Glimmer undo keeps the current frozen window on a partial trim and refuses
     try expect(0, s.reusable(now[0..8192]));
     s.retainStripes(3);
     try expect(0, s.resident());
+}
+
+test "short Glimmer decisions reuse only cold-compatible prefill rows and invalidate before overwrite" {
+    const T = std.testing;
+    var prefix: [State.decision_rows]u32 = undefined;
+    var s: State = undefined;
+    s.capacity = prefix.len;
+    s.decision = true;
+    s.prefix = &prefix;
+    s.checkpoint = 0;
+    s.retry = null;
+    s.limit = 0;
+    var input = [_]u32{20} ** State.decision_rows;
+    s.keepDecision(input[0..213]);
+    try T.expectEqual(192, s.decisionReuse(input[0..213]));
+    try T.expectEqual(0, s.decisionReuse(input[0..128]));
+    try T.expectEqual(96, s.decisionReuse(input[0..136]));
+    try T.expectEqual(128, s.decisionReuse(input[0..137]));
+    input[162] = 44;
+    try T.expectEqual(160, s.decisionReuse(input[0..512]));
+    var k: gpu.Kernels = undefined;
+    var ws: m.Workspace = undefined;
+    // Compact restore must not issue any command, including a KV copy.
+    try T.expectEqual(160, try s.restore(&k, &ws, input[0..214]));
+    try T.expectEqual(Position{ .cursor = 160, .length = 160, .rotation = 160 }, s.pos);
+    try T.expectEqual(0, s.checkpoint);
+    try T.expectEqual(0, s.decisionReuse(input[0..213]));
+    try s.saveTail(&k, &ws, input[0..214], .{ .length = 213, .cursor = 213 });
+    try T.expectEqual(213, s.checkpoint);
+    input[12] = 5; // Rendered date changed.
+    try T.expectEqual(0, s.decisionReuse(input[0..213]));
+    s.keepDecision(input[0..128]);
+    try T.expectEqual(0, s.decisionReuse(input[0..512]));
+    s.keepDecision(input[0 .. input.len - 1]);
+    for (1..input.len) |n| {
+        const restored = s.decisionReuse(input[0..n]);
+        try T.expectEqual(TailPlan.fine.compatible(input.len - 1, n), restored);
+        if (restored != 0) {
+            try T.expectEqual(0, restored % 32);
+            try T.expect(n - restored >= 9);
+        }
+    }
+}
+
+test "compact decision KV offsets and activation storage fit the reserved private state" {
+    const T = std.testing;
+    const n = State.decision_rows;
+    var s: State = undefined;
+    s.decision = true;
+    s.retry = null;
+    s.local.length = n * planes * row_bytes;
+    try T.expectEqual(n * row_bytes, s.slotBytes());
+    try T.expectEqual(s.local.length, s.kv(c.layers - 2).v + n * row_bytes);
+    const activations = State.activationBytes(n);
+    const compact = n * per_token + s.local.length + c.proposals * (c.vocab * 2 + 4) + activations;
+    try T.expect(compact <= bytes(n, true, false) + retryBytes(false) + activations);
+    try T.expect(compact < 85 << 20);
+    s.decision = false;
+    for ([_]usize{ slots, slots + extra_slots }) |pitch| {
+        s.retry = if (pitch == slots) null else .{};
+        try T.expectEqual(pitch * row_bytes, s.slotBytes());
+    }
 }

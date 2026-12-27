@@ -39,9 +39,12 @@ uncalibrated, with temperature 1 for each type. Ask up to 16 questions.
 Labels are `Yes` and `No`, `A`–`Z` then `a`–`z` for 2–52 choices, and
 `0`–`9` for 2–10 ordered levels. Scores are zero-based expectations.
 
-One decision request runs at a time. Its private state reuses matching
-prompt tiles across questions and is released before the response. Long
-prefills yield to chat workers. Chat checkpoints stay in place. Usage
+One decision request at a time owns the scoring workspace. On native
+8-bit M5 prefill, prompts up to 1,024 tokens can also reuse the last
+short decision’s complete 32-token tiles. The checkpoint includes the
+template date and needs under 85 MiB. A longer request releases it
+before allocating its own state. Long prefills yield to chat workers.
+Chat checkpoints stay in place. Usage
 counts the shared state once and each question once. In `/v1/metrics/history`,
 `decision_prefill_tokens` counts actual work, including any partial tile
 recomputed. `cached_questions` counts exact answer hits. A full hit skips
