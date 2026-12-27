@@ -422,13 +422,13 @@ pub const Model = struct {
             const rows = ids[0 .. ids.len - 1];
             const hit = s.decisionReuse(rows);
             var n = hit;
-            if (b.count != 0 and b.origin == 0) {
-                // Submit the first question in full. All other branches
-                // start at a compatible tile of THAT question, not a
-                // partially overwritten checkpoint or another suffix.
+            if (b.count != 0) {
+                // The first branch may extend a warm header with a much
+                // longer document. Siblings consume the whole matching
+                // tile of that branch, including rows written this turn.
                 const first = b.prompt(0);
                 n = State.commonDecisionRows(first[0 .. first.len - 1], rows);
-                if (hit > n or n == 0) return false;
+                if (n == 0 or n < b.origin or hit > n) return false;
             }
             // Each branch needs one cold-compatible final prefill
             // chunk followed by one verifier row. Never span a chunk
@@ -436,7 +436,7 @@ pub const Model = struct {
             const logical = rows.len - n / c.chunk * c.chunk;
             if (logical <= 128 or logical > c.chunk or rows.len - n < 9) return false;
             if (b.count > 0) {
-                if ((b.count > 1 or b.origin != 0) and n != b.shared) return false;
+                if (b.count > 1 and n != b.shared) return false;
                 const narrow = logical <= State.decision_rows;
                 if (narrow != (b.coldRows() <= State.decision_rows)) return false;
                 const cap: usize = if (narrow) State.decision_rows else c.chunk;
@@ -495,7 +495,9 @@ pub const Model = struct {
             std.debug.assert(!b.terminal and result.layer == 0);
             for (b.ids[0..b.starts[b.count]]) |id| if (id >= c.vocab) return error.InvalidToken;
             s.invalidate();
-            if (b.origin > 0) {
+            // An extended prefix is copied per layer after QK. Copy
+            // here only when every shared row was ready at entry.
+            if (b.origin > 0 and b.shared == b.origin and b.count > 1) {
                 for (b.starts[1..b.count]) |base| try s.forkDecision(&self.kernels, &ws, base, b.origin);
                 ws.barrier();
             }
@@ -686,7 +688,7 @@ pub const Model = struct {
                     off * (2 * c.q), kv_off * (2 * c.kv), off * c.q, write.k, write.v,
                 }, .{ seg.piece.rows * (if (finish) @as(usize, c.nk) else c.nq + c.nk), 1, 1 }, .{ 32, 1, 1 });
             }
-            if (decisions and path == .prefill and prompt.len > 1 and prompt[0].pos.length == 0) {
+            if (decisions and path == .prefill and prompt.len > 1 and prompt[1].pos.length > prompt[0].pos.length) {
                 // The K/V rows are causal. Copy only the complete
                 // common prefix after this layer writes it and before
                 // any branch attends to it, including the final KV-only
@@ -987,7 +989,7 @@ test "packed decisions keep the same logical tokens and causal ranges at both st
     }
 }
 
-test "decision packing declines different prefixes and better serial hits" {
+test "decision packing extends a warm prefix but declines conflicting hits" {
     const T = std.testing;
     var prefix = [_]u32{1} ** State.decision_rows;
     var s: State = undefined;
@@ -1006,8 +1008,17 @@ test "decision packing declines different prefixes and better serial hits" {
     s.checkpoint = 213;
     try T.expect(!b.append(&s, input[0..129]));
     try T.expect(b.append(&s, &input));
-    input[210] = 3; // would reuse 192 rows on the serial path
-    try T.expect(!b.append(&s, &input));
+    input[210] = 3; // share as much as a serial second question
+    try T.expect(b.append(&s, &input));
+    try T.expectEqual(160, b.origin);
+    try T.expectEqual(192, b.shared);
+    try T.expectEqual(69 + 37, b.physicalRows());
+    try T.expectEqual(2, b.prompt(1)[162]);
+    // A deeper hit with the original state would require a different fork.
+    b = .{};
+    input[210] = 1;
+    try T.expect(b.append(&s, &input));
+    input[210] = 3;
     input[162] = 1; // shares 192 rows with the saved state instead
     try T.expect(!b.append(&s, &input));
     input[32] = 5;
@@ -1158,5 +1169,36 @@ test "decision marker trial declines a fifth row, extra tiles and terminal passe
             try std.testing.expect(!b.canFuse());
             b.terminal = false;
         }
+    }
+}
+
+test "a fresh document extends the header once for the whole decision group" {
+    var saved = [_]u32{1} ** 4096;
+    var s: State = undefined;
+    s.prefix = &saved;
+    s.capacity = saved.len;
+    s.checkpoint = 1800;
+    s.decision = true;
+    var b: Model.DecisionBlock = .{};
+    var ids = [_]u32{1} ** 1144;
+    ids[165] = 9;
+    for (0..3) |i| {
+        ids[1109] = @intCast(2 + i);
+        try std.testing.expect(b.append(&s, &ids));
+    }
+    try std.testing.expectEqual(160, b.origin);
+    try std.testing.expectEqual(1088, b.shared);
+    try std.testing.expectEqual(983 + 2 * 55, b.physicalRows());
+    var keys = [_]u32{0} ** 4096;
+    @memcpy(keys[0..b.origin], saved[0..b.origin]);
+    for (0..b.count) |i| {
+        const start = b.starts[i] + b.consumed(i);
+        @memcpy(keys[start..][0..b.pending(i).len], b.pending(i));
+    }
+    for (1..b.count) |i|
+        @memcpy(keys[b.starts[i]..][0..b.shared], keys[0..b.shared]);
+    for (0..b.count) |i| {
+        try std.testing.expectEqualSlices(u32, b.prompt(i)[0..1143], keys[b.starts[i]..][0..1143]);
+        try std.testing.expectEqual(0, keys[b.starts[i] + 1143]);
     }
 }
