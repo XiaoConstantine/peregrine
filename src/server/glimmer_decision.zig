@@ -1,4 +1,4 @@
-//! One private target-only state, shared only by System One requests.
+//! One private scoring lane, shared only by System One requests.
 //! Its memory comes from headroom above the full chat reservation. It is
 //! never a batch slot, a prefix lender or a consumer of the chat KV pool.
 const std = @import("std");
@@ -9,6 +9,7 @@ const decision = @import("../model/glimmer/decision.zig");
 const systemone = @import("../systemone.zig");
 const Batch = @import("glimmer_batch.zig");
 const Cache = @import("decision_cache.zig");
+const Checkpoints = @import("glimmer_checkpoints.zig");
 const max_questions = systemone.max_questions;
 const now = @import("../runtime/time.zig").monotonicNowNs;
 
@@ -19,26 +20,20 @@ pub const Lane = struct {
     // This lane never outlives its loaded model and template. Keys use
     // the full rendered IDs, including the date, not the request JSON.
     answers: Cache = .{},
-    keep_short: bool = false,
-    short: ?gl.State = null,
+    checkpoints: Checkpoints = .{},
 
     const answer_slots = max_questions;
 
     pub fn initCache(self: *Lane, a: std.mem.Allocator, context: usize, budget: usize, reserved: usize, recommended: u64) void {
         // Never trade admitted chat or decision capacity for RAM hits.
         if (budget < c.chunk or self.limit == 0) return;
-        self.keep_short = self.limit >= gl.State.decision_rows;
+        self.checkpoints = Checkpoints.init(self.limit, budget, reservation(context, self.limit));
         if (capacity(context, reserved + Cache.bytesFor(answer_slots), recommended) < self.limit) return;
         self.answers = Cache.initCount(a, answer_slots) catch .{};
     }
 
-    fn dropShort(self: *Lane) void {
-        if (self.short) |*s| s.deinit();
-        self.short = null;
-    }
-
     pub fn deinit(self: *Lane, a: std.mem.Allocator) void {
-        self.dropShort();
+        self.checkpoints.clear();
         self.answers.deinit(a);
     }
 
@@ -71,8 +66,12 @@ pub const Lane = struct {
     /// The model's reservation includes every worker, draft, workspace
     /// and the entire sparse pool, including stripes not mapped yet.
     /// Reserve the worst private window, retry bank and layer yields.
+    fn reservation(context: usize, tokens: usize) usize {
+        return states.bytes(tokens, true, false) + states.retryBytes(false) + gl.State.activationBytes(context);
+    }
+
     pub fn capacity(context: usize, reserved: usize, recommended: u64) usize {
-        const fixed = states.bytes(0, true, false) + states.retryBytes(false) + gl.State.activationBytes(context);
+        const fixed = reservation(context, 0);
         const free = recommended -| reserved -| fixed;
         return @min(context, free / states.per_token);
     }
@@ -100,9 +99,10 @@ pub const Lane = struct {
 
         // Only allocation, destruction and actual forwards need GPU
         // tickets. The lane mutex exclusively owns any retained state.
-        // A short hit need not wait behind a decoder merely to bind it.
-        {
-            const allocate = self.short == null or input.storage.len > gl.State.decision_rows;
+        // A hit need not wait behind a decoder merely to bind it.
+        const checkpoint = target.checkpoint(self, input.prompt(work[0]), input.storage.len);
+        const retained = blk: {
+            const allocate = checkpoint == null or !checkpoint.?.ready;
             if (allocate) batch.beginChunk();
             defer if (allocate) batch.leave();
             if (!target.connected()) return error.ConnectionResetByPeer;
@@ -116,11 +116,11 @@ pub const Lane = struct {
             // by the same cold-equivalent rules used for ordinary chat.
             const edge = input.prefix_tokens / c.chunk * c.chunk;
             const budget = if (multiple) @max(c.chunk, edge + c.chunk - 1) else 0;
-            try target.open(self, input.storage.len, size, budget);
-        }
+            break :blk try target.open(self, checkpoint, size, budget);
+        };
         var complete = false;
         defer {
-            const destroy = self.short == null;
+            const destroy = !retained;
             if (destroy) batch.beginChunk();
             defer if (destroy) batch.leave();
             target.close(complete);
@@ -187,19 +187,25 @@ pub const Target = struct {
         return Batch.connected(self.socket);
     }
 
-    fn open(self: *Target, lane: *Lane, longest: usize, size: usize, budget: usize) !void {
+    fn checkpoint(self: *const Target, lane: *const Lane, ids: []const u32, longest: usize) ?Checkpoints.Plan {
+        if (!self.model.kernels.native or self.model.bits != .q8) return null;
+        return lane.checkpoints.plan(ids, longest);
+    }
+
+    fn open(self: *Target, lane: *Lane, plan_slot: ?Checkpoints.Plan, size: usize, budget: usize) !bool {
         const m = self.model;
-        if (longest <= gl.State.decision_rows) {
-            if (lane.short == null and lane.keep_short and m.kernels.native and m.bits == .q8)
-                lane.short = try gl.State.initDecision(m.a, &m.device);
-            if (lane.short) |*s| {
-                self.state = s;
-                return;
+        if (plan_slot) |slot| {
+            if (lane.checkpoints.acquire(m, slot)) |state| {
+                self.state = state;
+                return true;
+            } else |err| switch (err) {
+                // A larger reusable allocation is optional. Try the
+                // admitted one-shot shape after releasing the cache.
+                error.OutOfMemory, error.BufferCreateFailed => {},
+                else => return err,
             }
         }
-        // Never hold the short checkpoint alongside the worst-case
-        // private allocation. Admission reserved a single lane.
-        lane.dropShort();
+        lane.checkpoints.clear();
         // No assistant taps, draft KV, logits for wider trees or sparse
         // mappings. Neither the draft nor its sampler runs for decisions.
         const fine = m.kernels.native and m.bits == .q8;
@@ -207,10 +213,11 @@ pub const Target = struct {
         self.state = &self.temporary;
         errdefer self.state.deinit();
         if (size > 256) try self.state.keepActivations();
+        return false;
     }
 
     fn close(self: *Target, complete: bool) void {
-        if (!self.state.decision) {
+        if (self.state == &self.temporary) {
             self.state.deinit();
         } else if (!complete) self.state.invalidate();
     }
@@ -249,12 +256,18 @@ const Synthetic = struct {
     disconnect_after: ?u32 = null,
     fail_open: bool = false,
     simulate_retention: bool = false,
+    retained: bool = false,
 
     fn connected(self: *Synthetic) bool {
         return if (self.disconnect_after) |n| self.turns < n else true;
     }
 
-    fn open(self: *Synthetic, lane: *Lane, longest: usize, size: usize, budget: usize) !void {
+    fn checkpoint(self: *const Synthetic, _: *const Lane, _: []const u32, longest: usize) ?Checkpoints.Plan {
+        if (!self.simulate_retention or longest > gl.State.decision_rows) return null;
+        return .{ .index = 0, .capacity = gl.State.decision_rows, .ready = self.retained };
+    }
+
+    fn open(self: *Synthetic, _: *Lane, plan_slot: ?Checkpoints.Plan, size: usize, budget: usize) !bool {
         if (self.fail_open) return error.BufferCreateFailed;
         self.opens += 1;
         self.state.prefix = &self.prefix;
@@ -262,7 +275,8 @@ const Synthetic = struct {
         self.state.limit = @min(size - 1, budget);
         self.state.retry = null;
         // Represent ownership only. This test state never owns Metal buffers.
-        if (self.simulate_retention) lane.short = if (longest <= gl.State.decision_rows) self.state else null;
+        self.retained = plan_slot != null;
+        return self.retained;
     }
 
     fn close(self: *Synthetic, _: bool) void {
@@ -559,5 +573,16 @@ test "retained decisions take tickets only for real forwards and allocation chan
     _ = try lane.run(&batch, &fake, q, input);
     try testing.expectEqual(9, batch.issued); // replace, two forwards, destroy
     try testing.expectEqual(batch.issued, batch.serving);
-    try testing.expect(lane.short == null);
+    try testing.expect(!fake.retained);
+}
+
+test "a rejected decision invalidates only the borrowed document checkpoint" {
+    var state: gl.State = undefined;
+    state.checkpoint = 4096;
+    state.retry = null;
+    var target = Target{ .state = &state, .model = undefined, .socket = -1 };
+    target.close(true);
+    try testing.expectEqual(4096, state.checkpoint);
+    target.close(false);
+    try testing.expectEqual(0, state.checkpoint);
 }

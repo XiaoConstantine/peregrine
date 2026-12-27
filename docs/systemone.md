@@ -39,14 +39,24 @@ uncalibrated, with temperature 1 for each type. Ask up to 16 questions.
 Labels are `Yes` and `No`, `A`–`Z` then `a`–`z` for 2–52 choices, and
 `0`–`9` for 2–10 ordered levels. Scores are zero-based expectations.
 
-One decision request at a time owns the scoring workspace. On native
-8-bit M5 prefill, prompts up to 1,024 tokens can also reuse the last
-short decision’s complete 32-token tiles. The checkpoint includes the
-template date and needs under 85 MiB. A longer request releases it
-before allocating its own state. With live decoders, even a short prefill
-of more than 64 new rows yields to chat between groups of layers. Chat
-checkpoints stay in place. Usage counts the shared state once and each
-question once. In `/v1/metrics/history`,
+One decision request at a time owns the scoring workspace. With native
+8-bit M5 prefill and at least 2,048 prefix tokens enabled, Glimmer can
+reuse one short prompt and up to two recent documents across requests.
+For example, send the same `state` with a new question to skip rereading
+the matching text. Reuse requires identical rendered tokens, including
+the date, and compatible 32-token tiles within each 2,048-token chunk.
+An edit near a chunk or matrix boundary can cause a longer reread.
+
+The server allocates these checkpoints on demand within its existing
+decision memory allowance, up to 1,280 MiB combined. The short slot uses
+under 85 MiB. Each document is limited to the smaller of 65,536 tokens,
+the prefix setting and the admitted context. Longer inputs can still be
+scored up to the advertised limit. They release the checkpoints first.
+Chat slots and their KV pool are separate. Decisions yield to active
+decoders between groups of layers on long forwards.
+
+Usage counts the shared state once and each question once.
+In `/v1/metrics/history`,
 `decision_prefill_tokens` counts actual work, including any partial tile
 recomputed. `cached_questions` counts exact answer hits. A full hit skips
 the GPU and reports zero score time and zero forwarded tokens.

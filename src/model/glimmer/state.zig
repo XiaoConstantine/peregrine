@@ -149,21 +149,38 @@ pub const State = struct {
         return allocateState(a, dev, capacity, budget, capture, long_copy, if (cache_retries) .retry else .normal, mapping_queue);
     }
 
-    // A short decision never decodes or wraps a sliding window. Keep
-    // just the contiguous rows. There is no undo bank or frozen copy.
+    // A decision never decodes. Below the size of a sliding state
+    // with a frozen window, keep all local rows in place. It costs
+    // less, needs no KV copies and can rewind through any full chunk.
     pub const decision_rows = 1024;
+    pub const flat_limit = slots + c.window;
+
+    pub fn decisionBytes(capacity: usize) usize {
+        const readback = c.proposals * (c.vocab * 2 + 4);
+        const kv_bytes = capacity * (per_token + planes * row_bytes);
+        return activationBytes(capacity) + if (capacity <= flat_limit)
+            kv_bytes + readback
+        else
+            bytes(capacity, true, false) + retryBytes(false);
+    }
+
     const Layout = enum { normal, retry, decision };
 
-    fn planeRows(layout: Layout) usize {
+    fn planeRows(layout: Layout, capacity: usize) usize {
         return switch (layout) {
             .normal => slots,
             .retry => slots + extra_slots,
-            .decision => decision_rows,
+            .decision => capacity,
         };
     }
 
-    pub fn initDecision(a: A, dev: *m.Device) !State {
-        var s = try allocateState(a, dev, decision_rows, 0, false, false, .decision, null);
+    pub fn initDecision(a: A, dev: *m.Device, capacity: usize) !State {
+        // For documents larger than four chunks use the regular
+        // bounded sliding window and its exact fine-tail restoration.
+        var s = if (capacity <= flat_limit)
+            try allocateState(a, dev, capacity, 0, false, false, .decision, null)
+        else
+            try init(a, dev, capacity, capacity - 1, false, false, true, null);
         errdefer s.deinit();
         try s.keepActivations();
         return s;
@@ -174,7 +191,7 @@ pub const State = struct {
         const max_tokens = @min(budget, capacity - 1);
         const retain = layout == .retry and max_tokens >= c.chunk;
         const limit = if (retain) max_tokens else max_tokens / c.chunk * c.chunk;
-        const pitch = planeRows(if (layout == .retry and !retain) .normal else layout);
+        const pitch = planeRows(if (layout == .retry and !retain) .normal else layout, capacity);
         var owns: std.ArrayList(B) = .empty;
         try owns.ensureTotalCapacity(a, 2 * globals + 6);
         errdefer {
@@ -234,7 +251,7 @@ pub const State = struct {
     }
 
     fn slotBytes(self: *const State) usize {
-        return planeRows(if (self.retry != null) .retry else if (self.decision) .decision else .normal) * row_bytes;
+        return planeRows(if (self.retry != null) .retry else if (self.decision) .decision else .normal, self.capacity) * row_bytes;
     }
 
     pub fn invalidate(self: *State) void {
@@ -293,6 +310,10 @@ pub const State = struct {
 
     pub fn prepare(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, n: usize) !Position {
         if (n == 0 or n > c.chunk or n > self.capacity - self.pos.length) return error.ContextExceeded;
+        if (self.decision) {
+            std.debug.assert(self.pos.cursor == self.pos.length and self.sparse == null);
+            return self.pos;
+        }
         try self.mapThrough(self.pos.length + n);
         // An accepted alternate path is a contiguous run after the
         // main proposal. Move only its accepted rows. Copy forward in
@@ -612,9 +633,14 @@ pub const State = struct {
     }
 
     pub fn commonDecisionRows(saved: []const u32, rows: []const u32) usize {
-        const n = TailPlan.fine.compatible(saved.len, rows.len);
+        const n = @min(saved.len, rows.len);
         const common = std.mem.findDiff(u32, saved[0..n], rows[0..n]) orelse n;
-        return TailPlan.fine.aligned(common);
+        // Complete chunks have identical shape. Apply the split-K and
+        // minimum tail checks to the FIRST differing chunk, even for
+        // a cut that goes several chunks back. Never reuse the marker.
+        const base = common / c.chunk * c.chunk;
+        const compatible = TailPlan.fine.compatible(@min(c.chunk, saved.len - base), @min(c.chunk, rows.len - base));
+        return base + @min(compatible, TailPlan.fine.aligned(common - base));
     }
 
     /// Fork the immutable prefix into an adjacent range. All destinations
@@ -633,7 +659,7 @@ pub const State = struct {
             // All layers still have [0,n) at its original address. From
             // this point a cancellation must not expose overwritten KV.
             self.invalidate();
-            self.pos = .{ .length = n, .cursor = n, .rotation = n };
+            self.pos = .{ .length = n, .cursor = n, .rotation = @min(n, c.window) % c.window };
             return n;
         }
         const n = self.reusable(ids);
@@ -1208,6 +1234,7 @@ test "compact decision KV offsets and activation storage fit the reserved privat
     var s: State = undefined;
     s.decision = true;
     s.retry = null;
+    s.capacity = n;
     s.local.length = n * planes * row_bytes;
     try T.expectEqual(n * row_bytes, s.slotBytes());
     try T.expectEqual(s.local.length, s.kv(c.layers - 2).v + n * row_bytes);
@@ -1220,4 +1247,45 @@ test "compact decision KV offsets and activation storage fit the reserved privat
         s.retry = if (pitch == slots) null else .{};
         try T.expectEqual(pitch * row_bytes, s.slotBytes());
     }
+}
+
+test "Glimmer decisions use the original cold chunk and K partitions on a long edit" {
+    const T = std.testing;
+    var saved = [_]u32{7} ** State.flat_limit;
+    var ids = saved;
+    // Push a mismatch back through more than one full chunk, or
+    // change the logical width of just the final partial chunk.
+    for ([_]usize{ 0, c.chunk, 2 * c.chunk, 3 * c.chunk }) |base| {
+        for ([_]usize{ 1, 128, 129, 136, 137, 512, 1024, 1025, 2032, 2048 }) |before| {
+            for ([_]usize{ 1, 128, 129, 136, 137, 512, 1024, 1025, 2032, 2048 }) |after| {
+                const exact = before == c.chunk and after == c.chunk;
+                const fine = if (exact) c.chunk else TailPlan.fine.compatible(before, after);
+                try T.expectEqual(base + fine, State.commonDecisionRows(saved[0 .. base + before], ids[0 .. base + after]));
+            }
+        }
+        ids[base + 1167] = 1;
+        try T.expectEqual(base + 1152, State.commonDecisionRows(&saved, &ids));
+        ids[base + 1167] = 7;
+    }
+    var s: State = undefined;
+    s.decision = true;
+    s.prefix = &saved;
+    s.capacity = State.flat_limit;
+    s.checkpoint = 6699;
+    s.retry = null;
+    s.sparse = null;
+    var k: gpu.Kernels = undefined;
+    var ws: m.Workspace = undefined;
+    ids[6659] = 6;
+    const n = try s.restore(&k, &ws, ids[0..6721]);
+    try T.expectEqual(6656, n);
+    try T.expectEqual(0, s.checkpoint);
+    try T.expectEqual(Position{ .length = n, .cursor = n, .rotation = 0 }, try s.prepare(&k, &ws, 64));
+    try T.expectError(error.ContextExceeded, s.prepare(&k, &ws, State.flat_limit - n + 1));
+    const extent = State.flat_limit * row_bytes;
+    try T.expectEqual(planes * extent, s.kv(c.layers - 2).v + extent);
+    try T.expectEqual(State.flat_limit * per_token + planes * extent + c.proposals * (c.vocab * 2 + 4) +
+        State.activationBytes(State.flat_limit), State.decisionBytes(State.flat_limit));
+    try T.expectEqual(bytes(State.flat_limit + 1, true, false) + retryBytes(false) +
+        State.activationBytes(State.flat_limit + 1), State.decisionBytes(State.flat_limit + 1));
 }
