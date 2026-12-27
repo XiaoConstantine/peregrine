@@ -98,11 +98,13 @@ pub const Lane = struct {
             return timing;
         }
 
-        // Keep allocation and destruction on a GPU ticket too. Metal's
-        // allocation accounting and the forward scratch pool are shared.
+        // Only allocation, destruction and actual forwards need GPU
+        // tickets. The lane mutex exclusively owns any retained state.
+        // A short hit need not wait behind a decoder merely to bind it.
         {
-            batch.beginChunk();
-            defer batch.leave();
+            const allocate = self.short == null or input.storage.len > gl.State.decision_rows;
+            if (allocate) batch.beginChunk();
+            defer if (allocate) batch.leave();
             if (!target.connected()) return error.ConnectionResetByPeer;
             timing.queue_ns = now() -| queued;
             const multiple = work.len > 1;
@@ -118,8 +120,9 @@ pub const Lane = struct {
         }
         var complete = false;
         defer {
-            batch.beginChunk();
-            defer batch.leave();
+            const destroy = self.short == null;
+            if (destroy) batch.beginChunk();
+            defer if (destroy) batch.leave();
             target.close(complete);
         }
 
@@ -186,10 +189,13 @@ pub const Target = struct {
 
     fn open(self: *Target, lane: *Lane, longest: usize, size: usize, budget: usize) !void {
         const m = self.model;
-        if (lane.keep_short and m.kernels.native and m.bits == .q8 and longest <= gl.State.decision_rows) {
-            if (lane.short == null) lane.short = try gl.State.initDecision(m.a, &m.device);
-            self.state = &lane.short.?;
-            return;
+        if (longest <= gl.State.decision_rows) {
+            if (lane.short == null and lane.keep_short and m.kernels.native and m.bits == .q8)
+                lane.short = try gl.State.initDecision(m.a, &m.device);
+            if (lane.short) |*s| {
+                self.state = s;
+                return;
+            }
         }
         // Never hold the short checkpoint alongside the worst-case
         // private allocation. Admission reserved a single lane.
@@ -242,18 +248,21 @@ const Synthetic = struct {
     turns: u32 = 0,
     disconnect_after: ?u32 = null,
     fail_open: bool = false,
+    simulate_retention: bool = false,
 
     fn connected(self: *Synthetic) bool {
         return if (self.disconnect_after) |n| self.turns < n else true;
     }
 
-    fn open(self: *Synthetic, _: *Lane, _: usize, size: usize, budget: usize) !void {
+    fn open(self: *Synthetic, lane: *Lane, longest: usize, size: usize, budget: usize) !void {
         if (self.fail_open) return error.BufferCreateFailed;
         self.opens += 1;
         self.state.prefix = &self.prefix;
         self.state.checkpoint = 0;
         self.state.limit = @min(size - 1, budget);
         self.state.retry = null;
+        // Represent ownership only. This test state never owns Metal buffers.
+        if (self.simulate_retention) lane.short = if (longest <= gl.State.decision_rows) self.state else null;
     }
 
     fn close(self: *Synthetic, _: bool) void {
@@ -525,4 +534,30 @@ test "a packed decision skips the cached middle question and snapshots the origi
     try testing.expectEqual(0, target.block.count);
     state.decision = false;
     try testing.expectEqual(1, target.plan(input, &.{ 0, 1, 2 }));
+}
+
+test "retained decisions take tickets only for real forwards and allocation changes" {
+    var req = try fixture();
+    defer req.deinit();
+    var batch = Batch{ .io = testing.io, .slots = &.{} };
+    var lane = testLane(2 * c.chunk);
+    var fake: Synthetic = .{ .simulate_retention = true };
+    var storage = [_]u32{7} ** (gl.State.decision_rows + 1);
+    var values: [2]f64 = undefined;
+    var input = decision.Input{ .storage = storage[0..2], .prefix_tokens = 1, .input_tokens = 2, .suffixes = &.{&.{11}}, .probabilities = &.{&values} };
+    const q = req.questions[0..1];
+    _ = try lane.run(&batch, &fake, q, input);
+    try testing.expectEqual(2, batch.issued); // allocate, forward
+    _ = try lane.run(&batch, &fake, q, input);
+    try testing.expectEqual(3, batch.issued); // forward only
+    batch.decoders = 1;
+    _ = try lane.run(&batch, &fake, q, input);
+    try testing.expectEqual(5, batch.issued); // both halves of a yield
+    input.storage = &storage;
+    input.prefix_tokens = storage.len - 1;
+    input.input_tokens = storage.len;
+    _ = try lane.run(&batch, &fake, q, input);
+    try testing.expectEqual(9, batch.issued); // replace, two forwards, destroy
+    try testing.expectEqual(batch.issued, batch.serving);
+    try testing.expect(lane.short == null);
 }
