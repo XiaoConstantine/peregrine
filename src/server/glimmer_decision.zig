@@ -8,12 +8,56 @@ const states = @import("../model/glimmer/state.zig");
 const decision = @import("../model/glimmer/decision.zig");
 const systemone = @import("../systemone.zig");
 const Batch = @import("glimmer_batch.zig");
+const Cache = @import("decision_cache.zig");
+const max_questions = systemone.max_questions;
 const now = @import("../runtime/time.zig").monotonicNowNs;
 
 pub const Lane = struct {
     limit: usize,
     labels: decision.Labels,
     mutex: std.Io.Mutex = .init,
+    // This lane never outlives its loaded model and template. Keys use
+    // the full rendered IDs, including the date, not the request JSON.
+    answers: Cache = .{},
+
+    const answer_slots = max_questions;
+
+    pub fn initCache(self: *Lane, a: std.mem.Allocator, context: usize, budget: usize, reserved: usize, recommended: u64) void {
+        // Never trade admitted chat or decision capacity for RAM hits.
+        if (budget < c.chunk or self.limit == 0 or
+            capacity(context, reserved + Cache.bytesFor(answer_slots), recommended) < self.limit) return;
+        self.answers = Cache.initCount(a, answer_slots) catch .{};
+    }
+
+    pub fn deinit(self: *Lane, a: std.mem.Allocator) void {
+        self.answers.deinit(a);
+    }
+
+    fn key(self: *const Lane, q: systemone.Question, input: decision.Input, i: usize, ids: *[systemone.max_choice_options]u32) Cache.Key {
+        for (q.options, 0..) |option, j| ids[j] = self.labels[systemone.labelIndex(option.label)];
+        return .{
+            .prefix = std.mem.sliceAsBytes(input.storage[0..input.prefix_tokens]),
+            .suffix = std.mem.sliceAsBytes(input.suffixes[i]),
+            .labels = ids[0..q.options.len],
+            .temperature = decision.temperatures.get(q.kind),
+        };
+    }
+
+    fn misses(self: *Lane, io: std.Io, questions: []const systemone.Question, input: decision.Input, indices: *[max_questions]usize, timing: *Timing) []const usize {
+        var count: usize = 0;
+        for (questions, 0..) |q, i| {
+            var ids: [systemone.max_choice_options]u32 = undefined;
+            if (self.answers.lookup(io, self.key(q, input, i, &ids), input.probabilities[i], null) != null) {
+                timing.cached += 1;
+                timing.reused += input.suffixes[i].len;
+            } else {
+                indices[count] = i;
+                count += 1;
+            }
+        }
+        if (count == 0) timing.reused += input.prefix_tokens;
+        return indices[0..count];
+    }
 
     /// The model's reservation includes every worker, draft, workspace
     /// and the entire sparse pool, including stripes not mapped yet.
@@ -28,18 +72,31 @@ pub const Lane = struct {
         if (input.storage.len > self.limit) return error.DecisionCapacity;
         const queued = now();
         if (!target.connected()) return error.ConnectionResetByPeer;
-        self.mutex.lockUncancelable(batch.io);
+        var indices: [max_questions]usize = undefined;
+        var timing: Timing = .{};
+        // Hits can bypass a long score in progress. If anything was
+        // missing, recheck under the lane lock after the owner publishes.
+        if (!self.mutex.tryLock()) {
+            if (self.misses(batch.io, questions, input, &indices, &timing).len == 0) return timing;
+            timing = .{};
+            self.mutex.lockUncancelable(batch.io);
+        }
         defer self.mutex.unlock(batch.io);
+        if (!target.connected()) return error.ConnectionResetByPeer;
+        const work = self.misses(batch.io, questions, input, &indices, &timing);
+        if (work.len == 0) {
+            timing.queue_ns = now() -| queued;
+            return timing;
+        }
 
         // Keep allocation and destruction on a GPU ticket too. Metal's
         // allocation accounting and the forward scratch pool are shared.
-        var timing: Timing = .{};
         {
             batch.beginChunk();
             defer batch.leave();
             if (!target.connected()) return error.ConnectionResetByPeer;
             timing.queue_ns = now() -| queued;
-            const multiple = questions.len > 1;
+            const multiple = work.len > 1;
             // A cacheable terminal row needs a following slot. Leave it
             // room unless the request itself fills the reservation.
             const size = if (multiple) @min(self.limit, @max(input.storage.len, c.chunk) + 1) else input.storage.len;
@@ -56,7 +113,7 @@ pub const Lane = struct {
             target.close();
         }
 
-        for (questions, input.probabilities, 0..) |q, probabilities, i| {
+        for (work) |i| {
             const ids = input.prompt(i);
             var p: gl.Prefill = .{};
             var first = true;
@@ -73,7 +130,13 @@ pub const Lane = struct {
             timing.yields += p.yields;
             timing.forwarded += ids.len - p.reused;
             if (!target.connected()) return error.ConnectionResetByPeer;
-            try decision.score(q, &self.labels, target.row(), probabilities);
+            try decision.score(questions[i], &self.labels, target.row(), input.probabilities[i]);
+        }
+        // A failed or disconnected group never publishes partial results.
+        for (work) |i| {
+            var ids: [systemone.max_choice_options]u32 = undefined;
+            const k = self.key(questions[i], input, i, &ids);
+            self.answers.put(batch.io, k, input.probabilities[i], .{ .prefix = input.prefix_tokens, .suffix = input.suffixes[i].len });
         }
         return timing;
     }
@@ -83,6 +146,8 @@ pub const Timing = struct {
     queue_ns: u64 = 0,
     score_ns: u64 = 0,
     forwarded: usize = 0,
+    cached: usize = 0,
+    reused: usize = 0,
     yields: usize = 0,
 };
 
@@ -290,4 +355,94 @@ test "Glimmer decision admission leaves room for every chat slot, draft and pool
         try testing.expectEqual(n, Lane.capacity(context, reserved, total));
     }
     try testing.expectEqual(context, Lane.capacity(context, reserved, 96 << 30));
+}
+
+test "Glimmer answer hits skip the GPU even while another decision holds the lane" {
+    var req = try fixture();
+    defer req.deinit();
+    var batch = Batch{ .io = testing.io, .slots = &.{} };
+    var lane = testLane(4096);
+    lane.initCache(testing.allocator, 4096, c.chunk, 0, 2 << 30);
+    defer lane.deinit(testing.allocator);
+
+    var ids = [_]u32{ 12, 27, 0, 0 };
+    var suffix = [_]u32{ 13, 95 };
+    const suffixes = [_][]const u32{ &.{11}, &suffix, &.{28} };
+    var values: [3][3]f64 = @splat(@splat(0));
+    const input = decision.Input{
+        .storage = &ids,
+        .prefix_tokens = 2,
+        .suffixes = &suffixes,
+        .probabilities = &.{ values[0][0..2], &values[1], values[2][0..req.questions[2].options.len] },
+        .input_tokens = 6,
+    };
+    var fake: Synthetic = .{};
+    const cold = try lane.run(&batch, &fake, req.questions, input);
+    try testing.expectEqual(0, cold.cached);
+    try testing.expectEqual(10, cold.forwarded);
+    const original = values;
+    const before = batch.issued;
+    values = @splat(@splat(0));
+    const warm = blk: {
+        lane.mutex.lockUncancelable(batch.io);
+        defer lane.mutex.unlock(batch.io);
+        break :blk try lane.run(&batch, &fake, req.questions, input);
+    };
+    try testing.expectEqualDeep(original, values);
+    try testing.expectEqual(3, warm.cached);
+    try testing.expectEqual(6, warm.reused);
+    try testing.expectEqual(0, warm.forwarded);
+    try testing.expectEqual(0, warm.score_ns);
+    try testing.expectEqual(before, batch.issued);
+    try testing.expectEqual(1, fake.opens);
+
+    // A changed suffix must run. Its neighbors still come from RAM.
+    suffix[0] += 1;
+    const mixed = try lane.run(&batch, &fake, req.questions, input);
+    try testing.expectEqual(2, mixed.cached);
+    try testing.expectEqual(2, mixed.reused);
+    try testing.expectEqual(4, mixed.forwarded);
+    try testing.expectEqualDeep(original[0], values[0]);
+    try testing.expectEqualDeep(original[2], values[2]);
+    // A date token changed in the immutable prefix.
+    ids[1] += 1;
+    const tomorrow = try lane.run(&batch, &fake, req.questions, input);
+    try testing.expectEqual(0, tomorrow.cached);
+    try testing.expectEqual(cold.forwarded, tomorrow.forwarded);
+    // No hit after a model reload, even with the very same rendered IDs.
+    var other = testLane(4096);
+    other.initCache(testing.allocator, 4096, c.chunk, 0, 2 << 30);
+    defer other.deinit(testing.allocator);
+    try testing.expectEqual(0, (try other.run(&batch, &fake, req.questions, input)).cached);
+}
+
+test "Glimmer answer reuse honors the opt-out, memory boundary and cancellation" {
+    const context = 4096;
+    var lane = testLane(context);
+    defer lane.deinit(testing.allocator);
+    const need = states.bytes(context, true, false) + states.retryBytes(false) +
+        gl.State.activationBytes(context) + Cache.bytesFor(Lane.answer_slots);
+    lane.initCache(testing.allocator, context, 1, 0, need);
+    try testing.expectEqual(0, lane.answers.entries.len);
+    lane.initCache(testing.allocator, context, c.chunk, 0, need - 1);
+    try testing.expectEqual(0, lane.answers.entries.len);
+    lane.initCache(testing.allocator, context, c.chunk, 0, need);
+    try testing.expectEqual(Lane.answer_slots, lane.answers.entries.len);
+    var batch = Batch{ .io = testing.io, .slots = &.{} };
+    var req = try fixture();
+    defer req.deinit();
+    var ids = [_]u32{ 17, 0 };
+    var scores: [2][3]f64 = undefined;
+    const input = decision.Input{ .storage = &ids, .prefix_tokens = 1, .input_tokens = 3, .suffixes = &.{ &.{21}, &.{22} }, .probabilities = &.{ scores[0][0..2], &scores[1] } };
+    var fake = Synthetic{ .disconnect_after = 2 };
+    try testing.expectError(error.ConnectionResetByPeer, lane.run(&batch, &fake, req.questions[0..2], input));
+    try testing.expectEqual(0, lane.answers.used);
+    try testing.expectEqual(batch.issued, batch.serving);
+    fake.disconnect_after = null;
+    const clean = try lane.run(&batch, &fake, req.questions[0..2], input);
+    try testing.expectEqual(0, clean.cached);
+    try testing.expectEqual(2, lane.answers.used);
+    // Admission checks still run when all answers would be hits.
+    lane.limit = 1;
+    try testing.expectError(error.DecisionCapacity, lane.run(&batch, &fake, req.questions[0..2], input));
 }

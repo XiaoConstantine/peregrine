@@ -149,8 +149,9 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_defaul
     if decisions:
         body = {"state": {"ticket": "Charged twice for one order"},
                 "questions": {"team": {"type": "choice", "criteria": {"billing": None, "shipping": None}}}}
-        for _ in range(2):
-            result = json.loads(request("/v1/systemone", data=body)[0])
+        results = [json.loads(request("/v1/systemone", data=body)[0]) for _ in range(2)]
+        result = results[0]
+        assert result == results[1]
 
     # A response can reach the client just before the server records its end.
     for _ in range(100):
@@ -224,7 +225,9 @@ def check(port, webui, *, fresh=False, expect_dflash_streams=None, expect_defaul
             assert r["questions"] == 1 and r["generated_tokens"] == 0
             assert r["ttft_ms"] is None and r["tok_s"] is None and r["prefix_hit_ratio"] is None
             if glimmer:
-                assert not r["cached_questions"] and r["decision_prefill_tokens"] == r["prompt_tokens"]
+                assert r["decision_prefill_tokens"] == r["computed_tokens"]
+                if r["cached_questions"]:
+                    assert r["cached_questions"] == 1 and r["score_ms"] == 0
             if r["cached_questions"]:
                 assert r["computed_tokens"] == 0
 

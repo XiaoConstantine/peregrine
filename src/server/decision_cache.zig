@@ -53,7 +53,10 @@ const Entry = struct {
     }
 };
 
-pub const bytes = capacity * @sizeOf(Entry);
+pub const bytes = bytesFor(capacity);
+pub fn bytesFor(count: usize) usize {
+    return count * @sizeOf(Entry);
+}
 entries: []Entry = &.{},
 used: usize = 0,
 tick: u64 = 0,
@@ -84,7 +87,11 @@ pub fn release(self: *Cache, io: Io, owner: *Pending) void {
 }
 
 pub fn init(gpa: std.mem.Allocator) !Cache {
-    return .{ .entries = try gpa.alloc(Entry, capacity) };
+    return initCount(gpa, capacity);
+}
+
+pub fn initCount(gpa: std.mem.Allocator, count: usize) !Cache {
+    return .{ .entries = try gpa.alloc(Entry, count) };
 }
 
 pub fn deinit(self: *Cache, gpa: std.mem.Allocator) void {

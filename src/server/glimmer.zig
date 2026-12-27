@@ -125,15 +125,16 @@ const Context = struct {
             error.BufferCreateFailed => return error.DecisionCapacity,
             else => return err,
         };
-        self.afterWork();
+        if (timing.forwarded != 0) self.afterWork();
         metric.record.queue_ms = ms(timing.queue_ns);
         metric.record.prefill_ms = ms(timing.score_ns);
         metric.record.prefill_yields = @intCast(timing.yields);
-        metric.record.batch_size = 1;
+        metric.record.batch_size = @intFromBool(timing.forwarded != 0);
+        metric.record.cached_questions = @intCast(timing.cached);
         // Usage charges the input exactly once. Physical work can include
         // a recomputed partial tile or a repeated question's cached logits.
         metric.record.decision_prefill_tokens = @intCast(timing.forwarded);
-        metric.setPromptStats(@intCast(input.input_tokens), 0, 0, @intCast(input.input_tokens));
+        metric.setPromptStats(@intCast(input.input_tokens), 0, @intCast(timing.reused), @intCast(input.input_tokens - timing.reused));
         self.publication.lockUncancelable(self.io);
         metric.setCacheSnapshot(self.snapshot());
         self.publication.unlock(self.io);
@@ -449,6 +450,8 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .metal_budget_bytes = model.device.recommendedWorkingSet(),
         }),
     };
+    ctx.decisions.initCache(a, cfg.capacity, cfg.cache_tokens, model.limits.total(), model.device.recommendedWorkingSet());
+    defer ctx.decisions.deinit(a);
     const thread = if (idle != null) try std.Thread.spawn(.{}, Context.standby, .{&ctx}) else null;
     defer if (thread) |t| ctx.stopStandby(t);
     ctx.afterWork();

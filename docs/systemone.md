@@ -44,7 +44,17 @@ prompt tiles across questions and is released before the response. Long
 prefills yield to chat workers. Chat checkpoints stay in place. Usage
 counts the shared state once and each question once. In `/v1/metrics/history`,
 `decision_prefill_tokens` counts actual work, including any partial tile
-recomputed. There is no cross-request answer cache.
+recomputed. `cached_questions` counts exact answer hits. A full hit skips
+the GPU and reports zero score time and zero forwarded tokens.
+
+When at least 2,048 prefix tokens are enabled and spare memory permits,
+Glimmer keeps up to 16 recent answers in RAM (about 4 MiB). A hit needs
+the same model, complete rendered token IDs including the date, ordered
+answer labels and temperature. Prompts over 65,536 tokens bypass this cache.
+A renamed question can reuse its probabilities. The response always uses
+the current request’s names and logical usage. For no cross-request
+decision reuse, set `--prefix-cache-tokens 1` and omit
+`--glimmer-cache-retries` and `--glimmer-share-prefix`.
 
 `/status` reports `settings.systemone_max_tokens` after reserving chat
 memory. The limit includes the state, template and longest question.

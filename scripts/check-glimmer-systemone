@@ -169,9 +169,11 @@ def equal(actual, ref):
 
 def check_answers(request, cases):
     hits = {kind: [] for kind in ("noul", "choice", "score")}
-    for case in cases:
+    # Check every group before submitting the isolated prompts in the
+    # same order. This working set is larger than the answer cache.
+    grouped_replies = [request("/v1/systemone", case["body"]) for case in cases]
+    for case, grouped in zip(cases, grouped_replies):
         body, prompts = case["body"], case["prompts"]
-        grouped = request("/v1/systemone", body)
         assert grouped["model"] == MODEL
         assert grouped["usage"] == dict(input_tokens=case["tokens"], output_tokens=0)
         assert list(grouped["answers"]) == list(prompts)
@@ -232,24 +234,38 @@ def describe(ms):
 
 def performance(request, case, long_case, repeats):
     body = case["body"]
+    long_control = request("/v1/systemone", long_case["body"])
     control = request("/v1/systemone", body)
     results = {}
+    ticket = 0
 
     def active():
         return request("/v1/metrics")["batch"]["active_streams"]
 
-    def score():
+    def score(repeat=False):
+        nonlocal ticket
+        if not repeat:
+            ticket += 1
+        # Distinguish an exact replay from a fresh state. Change only
+        # this synthetic worker fixture, never the labelled prompts.
+        sent = body if repeat else dict(body, state=dict(body["state"], ticket=ticket))
         start = time.monotonic()
-        answer = request("/v1/systemone", body)
+        answer = request("/v1/systemone", sent)
         elapsed = (time.monotonic() - start) * 1000
-        assert answer == control
+        if repeat:
+            assert answer == control
+        else:
+            assert list(answer["answers"]) == list(body["questions"]) and answer["usage"]["output_tokens"] == 0
         return elapsed
 
     def timed_worker(index):
         answer = worker(request, index)
         return answer, time.monotonic()
 
-    results["alone"] = describe([score() for _ in range(repeats * 5)])
+    results["repeat"] = describe([score(True) for _ in range(5)])
+    # At least six distinct three-question states displace the long
+    # control, so the concurrent test must really score that request.
+    results["alone"] = describe([score() for _ in range(max(6, repeats * 5))])
     for n in (1, 4):
         times, runs = [], []
         with ThreadPoolExecutor(n) as pool:
@@ -276,7 +292,6 @@ def performance(request, case, long_case, repeats):
             baseline, _ = group(False)  # warm the same worker checkpoints
             if n == 1:
                 # Check scheduling separately from the short-request rates.
-                long_control = request("/v1/systemone", long_case["body"])
                 assert group("long")[0] == baseline
             for i in range(repeats):
                 for mixed in ((False, True) if i % 2 == 0 else (True, False)):
@@ -326,14 +341,20 @@ def live(port, inputs, repeats, output):
     rows = [r for r in history if r["mode"] == "systemone"]
     assert rows and snapshot["systemone"]["questions"] >= len(rows)
     assert request("/status")["tokens"]["systemone_input"] > status["tokens"]["systemone_input"]
-    assert all(r["ok"] and not r["generated_tokens"] and not r["cached_questions"]
-               and r["score_ms"] > 0 and r["ttft_ms"] is None and r["api"] == "systemone" for r in rows)
+    assert all(r["ok"] and not r["generated_tokens"] and r["ttft_ms"] is None
+               and r["api"] == "systemone" and 0 <= r["cached_questions"] <= r["questions"] for r in rows)
+    for r in rows:
+        if r["cached_questions"] == r["questions"]:
+            assert r["score_ms"] == 0 and r["decision_prefill_tokens"] == 0
+        else:
+            assert r["score_ms"] > 0 and r["decision_prefill_tokens"] > 0
     # Compare the grouped job only, never its standalone controls.
     lengths = [len(p["ids"]) for p in long_case["prompts"].values()]
     shared = (sum(lengths) - long_case["tokens"]) // (len(lengths) - 1)
     ceiling = sum(lengths) - shared // 2048 * 2048 * (len(lengths) - 1)
     large = [r for r in rows if r["questions"] == len(lengths) and r["prompt_tokens"] == long_case["tokens"]]
-    assert len(large) == 3 and all(0 < r["decision_prefill_tokens"] <= ceiling for r in large), "lost shared prefix"
+    assert len(large) == 3 and all(r["decision_prefill_tokens"] <= ceiling for r in large), "lost shared prefix"
+    assert large[0]["decision_prefill_tokens"] > 0 and not large[-1]["cached_questions"]
     assert any(r.get("prefill_yields") for r in large), "no chunk yielded to the active decoder"
     output.write_text(json.dumps(dict(settings=s, correct_total=scores, performance=perf, snapshot=snapshot, history=history)))
     print(json.dumps(perf, indent=2))
