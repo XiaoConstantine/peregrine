@@ -60,6 +60,7 @@ pub const Options = struct {
     glimmer_tiled: bool = false,
     glimmer_cache_retries: bool = false,
     glimmer_pack_decisions: bool = false,
+    glimmer_fuse_decisions: bool = false,
     glimmer_combined_draft: bool = false,
     glimmer_share_prefix: bool = false,
     glimmer_kv_pool_tokens: ?usize = null,
@@ -137,6 +138,8 @@ pub const Options = struct {
             if (cap <= glimmer_config.chunk or (self.prefix_cache_tokens orelse cap) < glimmer_config.chunk)
                 return "Glimmer cache options need a context above 2048 tokens and at least 2048 prefix cache tokens";
         }
+        if (self.glimmer_fuse_decisions and (!self.glimmer_tiled or !self.glimmer_pack_decisions))
+            return "--glimmer-fuse-decisions requires --glimmer-tiled and --glimmer-pack-decisions";
         if (self.glimmer_pack_decisions and self.glimmer_decode == .mlx) return "--glimmer-pack-decisions requires native nax decode";
         if (self.glimmer_tiled and self.glimmer_decode == .mlx) return "--glimmer-tiled requires native nax decode";
         if (self.glimmer_combined_draft) {
@@ -332,6 +335,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .tiled = options.glimmer_tiled,
         .cache_retries = options.glimmer_cache_retries,
         .pack_decisions = options.glimmer_pack_decisions,
+        .fuse_decisions = options.glimmer_fuse_decisions,
         .combined_draft = options.glimmer_combined_draft,
         .share_prefix = options.glimmer_share_prefix,
         .kv_pool_tokens = options.glimmer_kv_pool_tokens,

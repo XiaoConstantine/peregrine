@@ -143,6 +143,7 @@ pub const Lane = struct {
             }
             timing.score_ns += p.elapsed_ns;
             timing.yields += p.yields;
+            timing.fused += p.fused_markers;
             timing.width = @max(timing.width, width);
             if (!target.connected()) return error.ConnectionResetByPeer;
             for (work[at..][0..width], 0..) |i, row| {
@@ -171,6 +172,7 @@ pub const Timing = struct {
     score_ns: u64 = 0,
     forwarded: usize = 0,
     width: usize = 0,
+    fused: usize = 0,
     cached: usize = 0,
     reused: usize = 0,
     yields: usize = 0,
@@ -182,6 +184,7 @@ pub const Target = struct {
     temporary: gl.State = undefined,
     state: *gl.State = undefined,
     pack: bool = false,
+    fuse: bool = false,
     block: gl.Model.DecisionBlock = .{},
 
     fn connected(self: *Target) bool {
@@ -227,15 +230,16 @@ pub const Target = struct {
 
     fn plan(self: *Target, input: decision.Input, pending: []const usize) usize {
         self.block = .{};
-        if (!self.pack or !self.state.decision or pending.len < 2) return 1;
+        if (!self.pack or !self.state.decision or (!self.fuse and pending.len < 2)) return 1;
         for (pending) |i| {
             if (!self.block.append(self.state, input.prompt(i))) break;
         }
+        self.block.fuse = self.fuse and self.block.canFuse();
         return @max(self.block.count, 1);
     }
 
     fn turn(self: *Target, ids: []const u32, first: bool, result: *gl.Prefill, competing: bool) !bool {
-        if (self.block.count >= 2) return self.model.decisionTurn(self.state, &self.block, first, result, competing);
+        if (self.block.count >= 2 or self.block.fuse) return self.model.decisionTurn(self.state, &self.block, first, result, competing);
         return self.model.prefillTurn(self.state, ids, first, result, &.{}, competing);
     }
 
@@ -549,6 +553,11 @@ test "a packed decision skips the cached middle question and snapshots the origi
     try testing.expectEqualSlices(u32, &tails[2], target.block.prompt(1)[168..]);
     try testing.expectEqual(1, target.plan(input, &.{1}));
     try testing.expectEqual(0, target.block.count);
+    target.fuse = true;
+    try testing.expectEqual(1, target.plan(input, &.{1}));
+    try testing.expect(target.block.fuse);
+    try testing.expectEqual(2, target.plan(input, &.{ 0, 2 }));
+    try testing.expect(target.block.fuse);
     state.decision = false;
     try testing.expectEqual(1, target.plan(input, &.{ 0, 1, 2 }));
 }

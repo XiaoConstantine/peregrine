@@ -138,6 +138,7 @@ pub const RequestMetricsRecord = struct {
     questions: u32 = 0,
     cached_questions: u32 = 0,
     decision_prefill_tokens: ?u32 = null,
+    decision_fused_questions: u32 = 0,
     queue_ms: f64 = 0,
     prefill_ms: f64,
     setup_ms: f64,
@@ -744,6 +745,7 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
         try out.print(gpa, "\"queue_ms\":{d:.3},\"batch_size\":{d},", .{ r.queue_ms, r.batch_size });
     }
     if (r.mode == .systemone) {
+        if (r.decision_fused_questions != 0) try out.print(gpa, "\"decision_fused_questions\":{d},", .{r.decision_fused_questions});
         if (r.decision_prefill_tokens) |n| try out.print(gpa, "\"decision_prefill_tokens\":{d},", .{n});
         try out.print(gpa, "\"questions\":{d},\"cached_questions\":{d},", .{ r.questions, r.cached_questions });
         try out.appendSlice(gpa, "\"ttft_ms\":null,\"decode_ms\":null,\"tok_s\":null,\"itl_ms\":null,\"emit_tok_s\":null,");
@@ -975,6 +977,7 @@ test "Glimmer decisions expose scoring work without adding generated tokens or c
     request.record.batch_size = 1;
     request.record.prefill_ms = 8.125;
     request.record.decision_prefill_tokens = 4321;
+    request.record.decision_fused_questions = 1;
     request.setPromptStats(4096, 0, 0, 4096);
     request.finish();
 
@@ -987,6 +990,7 @@ test "Glimmer decisions expose scoring work without adding generated tokens or c
     try std.testing.expectEqualStrings("systemone", row.get("api").?.string);
     try std.testing.expectEqual(4096, row.get("prompt_tokens").?.integer);
     try std.testing.expectEqual(4321, row.get("decision_prefill_tokens").?.integer);
+    try std.testing.expectEqual(1, row.get("decision_fused_questions").?.integer);
     try std.testing.expectEqual(8.125, row.get("score_ms").?.float);
     try std.testing.expectEqual(0, row.get("generated_tokens").?.integer);
     try std.testing.expect(row.get("ttft_ms").? == .null);

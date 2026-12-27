@@ -24,6 +24,7 @@ pub const Settings = struct {
     glimmer_tiled: ?bool = null,
     glimmer_cache_retries: ?bool = null,
     glimmer_pack_decisions: ?bool = null,
+    glimmer_fuse_decisions: ?bool = null,
     glimmer_combined_draft: ?bool = null,
     glimmer_batch_rows: ?usize = null,
     glimmer_share_prefix: ?bool = null,
@@ -116,6 +117,7 @@ pub fn start(server: *net.Server, s: Settings) !Status {
     if (s.max_thinking_tokens) |n| std.debug.print("  Thinking  Up to {d} tokens, subject to the output limit\n", .{n});
     if (s.glimmer_kv_pool_tokens) |tokens| std.debug.print("  KV pool   {d} global BF16 positions across {d} slots\n", .{ tokens, s.batch_limit });
     if (s.glimmer_share_prefix orelse false) std.debug.print("  Prefix    Copy matching prompt tiles between slots\n", .{});
+    if (s.glimmer_fuse_decisions orelse false) std.debug.print("  Markers   Shared decision passes (experimental)\n", .{});
     if (s.glimmer_pack_decisions orelse false) std.debug.print("  Decisions Pack compatible questions (experimental)\n", .{});
     if (s.glimmer_cache_retries orelse false) std.debug.print("  Retries   Reuse unsampled logits for identical prompts\n", .{});
     if (s.glimmer_tiled orelse false) std.debug.print("  Layout    Tiled 8-bit projections (experimental)\n", .{});
