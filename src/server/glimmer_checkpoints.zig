@@ -27,6 +27,7 @@ pub const Plan = struct {
     index: usize,
     capacity: usize,
     ready: bool,
+    transfer: bool = false,
 };
 
 fn cost(n: usize) usize {
@@ -34,8 +35,19 @@ fn cost(n: usize) usize {
 }
 
 fn reuse(s: *const State, ids: []const u32) usize {
-    if (s.decision) return s.decisionReuse(ids[0 .. ids.len - 1]);
+    if (s.decision) return State.commonDecisionRows(s.prefix[0..s.checkpoint], ids[0 .. ids.len - 1]);
     return s.reusable(ids);
+}
+
+// A copy is optional. Count both buffers, including the old readback,
+// activation pair and every peer. Never evict a peer for a transfer.
+fn fitsAlongside(self: *const Self, n: usize) bool {
+    if (n > State.flat_limit) return false;
+    var needed = cost(n);
+    for (&self.entries) |*entry| if (entry.*) |*s| {
+        needed += cost(s.capacity);
+    };
+    return needed <= self.budget;
 }
 
 /// Select from token comparisons only. No allocations or queue tickets.
@@ -50,24 +62,27 @@ pub fn plan(self: *const Self, ids: []const u32, longest: usize) ?Plan {
     if (cost(capacity) > self.budget) return null;
 
     var index: usize = short;
+    var transfer = false;
     if (longest > State.decision_rows) {
         const other = slots - self.recent;
         index = if (self.entries[self.recent] == null) self.recent else other;
         var best: usize = 0;
         for ([_]usize{ other, self.recent }) |i| {
             const s = if (self.entries[i]) |*state| state else continue;
-            if (s.capacity < longest or s.checkpoint == 0) continue;
+            if (s.checkpoint == 0) continue;
+            if (s.capacity < longest and (!s.decision or !self.fitsAlongside(capacity))) continue;
             const n = reuse(s, ids);
             if (n > best and n >= @min(c.chunk, ids.len / 2)) {
                 index = i;
                 best = n;
+                transfer = s.capacity < longest;
             }
         }
     }
     if (self.entries[index]) |*s| {
         if (s.capacity >= longest) return .{ .index = index, .capacity = s.capacity, .ready = true };
     }
-    return .{ .index = index, .capacity = capacity, .ready = false };
+    return .{ .index = index, .capacity = capacity, .ready = false, .transfer = transfer };
 }
 
 /// Group packing may use a larger private plane. Only grow on demand
@@ -75,10 +90,10 @@ pub fn plan(self: *const Self, ids: []const u32, longest: usize) ?Plan {
 /// a larger allocation could fit more suffixes.
 pub fn forGroup(self: *const Self, p: Plan, wanted: usize) Plan {
     if (p.capacity >= wanted or p.capacity >= State.flat_limit) return p;
-    if (p.ready and p.index != short) return p;
     const n = @min(self.limit, State.flat_limit, std.math.ceilPowerOfTwoAssert(usize, wanted));
     if (n <= p.capacity or cost(n) > self.budget) return p;
-    return .{ .index = p.index, .capacity = n, .ready = false };
+    if ((p.ready or p.transfer) and !self.fitsAlongside(n)) return p;
+    return .{ .index = p.index, .capacity = n, .ready = false, .transfer = p.ready or p.transfer };
 }
 
 fn drop(self: *Self, i: usize) void {
@@ -94,7 +109,7 @@ pub fn clear(self: *Self) void {
 /// first displaces the older document, then the short slot if necessary.
 fn victims(self: *const Self, p: Plan) [slots]bool {
     var evict: [slots]bool = @splat(false);
-    if (p.ready) return evict;
+    if (p.ready or p.transfer) return evict;
     evict[p.index] = true;
     var total = cost(p.capacity);
     for (&self.entries, 0..) |*entry, i| {
@@ -114,7 +129,22 @@ fn victims(self: *const Self, p: Plan) [slots]bool {
 }
 
 pub fn acquire(self: *Self, model: *gl.Model, p: Plan) !*State {
-    if (!p.ready) {
+    if (p.transfer) {
+        std.debug.assert(!p.ready and self.fitsAlongside(p.capacity));
+        const old = &self.entries[p.index].?;
+        var next = try State.initDecision(model.a, &model.device, p.capacity);
+        errdefer next.deinit();
+        if (old.checkpoint > 0) {
+            var ws = try model.begin();
+            next.copyDecision(&model.kernels, &ws, old) catch |err| {
+                ws.abort();
+                return err;
+            };
+            try model.wait(&ws);
+        }
+        self.drop(p.index);
+        self.entries[p.index] = next;
+    } else if (!p.ready) {
         for (self.victims(p), 0..) |evict, i| if (evict) self.drop(i);
         self.entries[p.index] = try State.initDecision(model.a, &model.device, p.capacity);
     }
@@ -202,9 +232,33 @@ test "Glimmer group planes obey the same memory and context budgets" {
     try T.expectEqual(4096, docs.forGroup(first, 16 * 214).capacity);
     docs.entries[1] = fake(4096, &ids);
     const ready = Plan{ .index = 1, .capacity = 4096, .ready = true };
+    try T.expectEqual(Plan{ .index = 1, .capacity = 8192, .ready = false, .transfer = true }, docs.forGroup(ready, 7200));
+    docs.budget = cost(4096) + cost(8192) - 1;
     try T.expectEqual(ready, docs.forGroup(ready, 7200));
     docs.budget = cost(4096) - 1;
     try T.expectEqual(first, docs.forGroup(first, 16 * 214));
     docs.limit = 2048;
     try T.expectEqual(2048, docs.forGroup(first, 16 * 214).capacity);
+}
+
+test "growing a private decision slot counts both copies and all peers" {
+    var ids = [_]u32{2} ** 4177;
+    const limit = cost(2048) + cost(4096) + cost(4096) + cost(8192);
+    var docs = init(max_tokens, max_tokens, limit);
+    docs.entries[0] = fake(2048, ids[0..213]);
+    docs.entries[1] = fake(4096, ids[0..4032]);
+    docs.entries[2] = fake(4096, ids[0..500]);
+    const p = docs.plan(&ids, ids.len).?;
+    try T.expectEqual(Plan{ .index = 1, .capacity = 8192, .ready = false, .transfer = true }, p);
+    try T.expectEqual([_]bool{false} ** slots, docs.victims(p));
+    docs.budget -= 1;
+    const fall = docs.plan(&ids, ids.len).?;
+    try T.expect(!fall.transfer);
+    try T.expect(docs.victims(fall)[fall.index]);
+    const short_plan = docs.plan(ids[0..214], 214).?;
+    docs.budget = cost(2048) + 3 * cost(4096);
+    const group = docs.forGroup(short_plan, 16 * 214);
+    try T.expect(group.transfer and !group.ready and group.capacity == 4096);
+    docs.budget -= 1;
+    try T.expectEqual(short_plan, docs.forGroup(short_plan, 16 * 214));
 }

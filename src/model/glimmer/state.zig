@@ -643,6 +643,17 @@ pub const State = struct {
         return base + @min(compatible, TailPlan.fine.aligned(common - base));
     }
 
+    /// Transfer the original nonterminal rows, including the tail used
+    /// to select the compatible split. Do not round down and lose the
+    /// cold shape. The caller publishes only after the GPU has finished.
+    pub fn copyDecision(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, old: *const State) !void {
+        std.debug.assert(self.decision and old.decision and self.capacity > old.capacity);
+        const span = old.checkpoint * row_bytes;
+        try k.copy(ws, old.local, self.local, 0, 0, span, old.slotBytes(), self.slotBytes(), planes);
+        for (old.global, self.global) |src, dst| try k.copy(ws, src, dst, 0, 0, span, 0, 0, 1);
+        self.keepDecision(old.prefix[0..old.checkpoint]);
+    }
+
     /// Fork the immutable prefix into an adjacent range. All destinations
     /// must be disjoint from each other and the original prefix. The caller
     /// fences once after copying every branch.

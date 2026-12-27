@@ -48,10 +48,13 @@ the date, and compatible 32-token tiles within each 2,048-token chunk.
 An edit near a chunk or matrix boundary can cause a longer reread.
 
 The server allocates these checkpoints on demand within its existing
-decision memory allowance, up to 1,280 MiB combined. The short slot uses
-under 85 MiB without packing. Each document is limited to the smaller of 65,536 tokens,
-the prefix setting and the admitted context. Longer inputs can still be
-scored up to the advertised limit. They release the checkpoints first.
+decision memory allowance, up to 1,280 MiB combined. To grow a slot it
+can copy a prefix if both allocations fit alongside the other documents.
+Otherwise it splits the group or rereads the document. The short slot
+uses under 85 MiB without packing. Each document is limited to the
+smallest of 65,536 tokens, the prefix setting and the admitted context.
+Longer inputs can still be scored up to the advertised limit. They
+release the checkpoints first.
 Chat slots and their KV pool are separate. Decisions yield to active
 decoders between groups of layers on long forwards.
 

@@ -116,7 +116,11 @@ pub const Lane = struct {
             // by the same cold-equivalent rules used for ordinary chat.
             const edge = input.prefix_tokens / c.chunk * c.chunk;
             const budget = if (multiple) @max(c.chunk, edge + c.chunk - 1) else 0;
-            break :blk try target.open(self, checkpoint, size, budget);
+            const transfer = checkpoint != null and checkpoint.?.transfer;
+            const start = if (transfer) now() else 0;
+            const keep = try target.open(self, checkpoint, size, budget);
+            if (transfer) timing.score_ns += now() -| start;
+            break :blk keep;
         };
         var complete = false;
         defer {
