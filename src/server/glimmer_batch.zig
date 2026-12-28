@@ -388,10 +388,20 @@ pub fn leave(self: *Self) void {
     self.advance();
 }
 
+/// Finishing a decode round can take us past the preview deadline.
+/// Count that extra time once, up to the duration of this turn. This
+/// leaves at least one turn's worth of time between background operations
+/// and two on average. A long idle period never authorizes a burst.
+fn previewDeadline(previous: u64, start: u64, end: u64) u64 {
+    const cost = end -| start;
+    const credit = if (previous == 0) 0 else @min(cost, start -| previous);
+    return end +| ((cost *| 2) -| credit);
+}
+
 fn advance(self: *Self) void {
     if (self.preview_start) |start| {
         const end = now();
-        self.preview_due = end +| (end -| start) *| 2;
+        self.preview_due = previewDeadline(self.preview_due, start, end);
         self.preview_start = null;
     }
     self.serving +%= 1;
@@ -572,6 +582,29 @@ test "image warm-up sparse admission respects every mapped stripe and releases i
     const smaller = try q.tryPreview(c.chunk - 1, 0);
     try t.expectEqual(2, q.reserved);
     q.release(smaller);
+}
+
+test "preview pacing counts an overlong decode round only once and never banks idle time" {
+    const expect = std.testing.expect;
+    try std.testing.expectEqual(160, previewDeadline(0, 100, 120));
+    try std.testing.expectEqual(220, previewDeadline(160, 167, 187));
+    try std.testing.expectEqual(1040, previewDeadline(220, 1000, 1020));
+    try std.testing.expectEqual(1100, previewDeadline(1040, 1040, 1060));
+    // If there is always a peer, the deadline after n turns must allow
+    // at least twice their cumulative runtime outside the background.
+    const origin = 100;
+    var due: u64 = 0;
+    var total: u64 = 0;
+    for (1..512) |i| {
+        const start = if (due == 0) origin else due + i * 37 % 41;
+        const cost = 1 + i * 17 % 53;
+        total += cost;
+        const end = start + cost;
+        due = previewDeadline(due, start, end);
+        try expect(due >= end + cost);
+        try expect(due >= origin + total * 3);
+    }
+    try std.testing.expectEqual(std.math.maxInt(u64), previewDeadline(1, 2, std.math.maxInt(u64)));
 }
 
 test "a preview adds to seven full stream reservations without touching any active state" {
