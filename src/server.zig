@@ -24,6 +24,7 @@ const api_request = @import("api/request.zig");
 const api_response = @import("api/response.zig");
 const prefix_matching = @import("server/prefix_match.zig");
 const decode_loop = @import("server/decode_loop.zig");
+const connection = @import("server/connection.zig");
 const errors = @import("server/errors.zig");
 const prefix_state_cache = @import("server/prefix_state_cache.zig");
 const prefix_persist = @import("server/prefix_persist.zig");
@@ -488,39 +489,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
 }
 fn connectionWorker(io: Io, stream: net.Stream, ctx: *Context) void {
     defer ctx.connection_slots.post(io);
-    handleConnection(io, stream, ctx) catch |e| errors.logConnectionError(e);
+    connection.serve(io, stream, .fromSeconds(ctx.socket_timeout_seconds), ctx, serveRequest) catch |e| errors.logConnectionError(e);
 }
 
-fn handleConnection(io: Io, stream: net.Stream, ctx: *Context) !void {
-    var s = stream;
-    defer s.close(io);
-    try applyStreamTimeouts(&s, ctx.socket_timeout_seconds);
-    var recv: [16 * 1024]u8 = undefined;
-    var send: [16 * 1024]u8 = undefined;
-    var reader = s.reader(io, &recv);
-    var writer = s.writer(io, &send);
-    var srv = http.Server.init(&reader.interface, &writer.interface);
-
-    while (true) {
-        var request = srv.receiveHead() catch |e| switch (e) {
-            error.HttpConnectionClosing => return,
-            else => return errors.socketError(e, &reader, &writer),
-        };
-        serveRequest(&request, ctx) catch |e| return errors.socketError(e, &reader, &writer);
-    }
-}
-
-fn applyStreamTimeouts(stream: *const net.Stream, seconds: u32) !void {
-    var timeout: std.c.timeval = .{
-        .sec = @intCast(seconds),
-        .usec = 0,
-    };
-    const bytes = std.mem.asBytes(&timeout);
-    try std.posix.setsockopt(stream.socket.handle, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, bytes);
-    try std.posix.setsockopt(stream.socket.handle, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, bytes);
-}
-
-fn serveRequest(req: *http.Server.Request, ctx: *Context) !void {
+fn serveRequest(req: *http.Server.Request, ctx: *Context, _: std.posix.fd_t) !void {
     const t = req.head.target;
     const path = t[0 .. std.mem.indexOfScalar(u8, t, '?') orelse t.len];
 

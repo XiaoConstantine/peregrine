@@ -6,18 +6,12 @@ const http = std.http;
 const api_error = @import("../api/error.zig");
 const Endpoint = @import("../api/agent_input.zig").Endpoint;
 
-/// The generic I/O interfaces return ReadFailed or WriteFailed. Recover the
-/// socket error to distinguish client cancellations from internal failures.
-pub fn socketError(err: anyerror, reader: *const std.Io.net.Stream.Reader, writer: *const std.Io.net.Stream.Writer) anyerror {
-    if (err == error.WriteFailed) return writer.err orelse err;
-    if (err == error.ReadFailed) return reader.err orelse err;
-    return err;
-}
-
 pub fn logConnectionError(err: anyerror) void {
     const log = std.log.scoped(.peregrine_serve);
     switch (err) {
         error.ConnectionResetByPeer, error.SocketUnconnected, error.Timeout => log.info("connection closed ({s})", .{@errorName(err)}),
+        error.RequestReadTimeout => log.warn("connection timed out reading a request", .{}),
+        error.ResponseWriteTimeout => log.warn("connection timed out writing a response", .{}),
         else => log.warn("connection error: {s}", .{@errorName(err)}),
     }
 }

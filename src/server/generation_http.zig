@@ -7,6 +7,7 @@ const api_error = @import("../api/error.zig");
 const api_request = @import("../api/request.zig");
 const api_response = @import("../api/response.zig");
 const dashboard = @import("dashboard.zig");
+const connection = @import("connection.zig");
 const errors = @import("errors.zig");
 const metrics_mod = @import("metrics.zig");
 const log = std.log.scoped(.peregrine_serve);
@@ -37,26 +38,7 @@ pub fn serve(listener: *net.Server, ctx: anytype) !void {
 
 fn connectionWorker(stream: net.Stream, ctx: anytype) void {
     defer ctx.connection_slots.post(ctx.io);
-    handleConnection(stream, ctx) catch |e| errors.logConnectionError(e);
-}
-
-fn handleConnection(stream: net.Stream, ctx: anytype) !void {
-    var s = stream;
-    defer s.close(ctx.io);
-    var timeout: std.c.timeval = .{ .sec = @intCast(ctx.options.socket_timeout_seconds), .usec = 0 };
-    for ([_]u32{ std.c.SO.RCVTIMEO, std.c.SO.SNDTIMEO }) |opt| try std.posix.setsockopt(s.socket.handle, std.c.SOL.SOCKET, opt, std.mem.asBytes(&timeout));
-    var recv: [16 * 1024]u8 = undefined;
-    var send: [16 * 1024]u8 = undefined;
-    var reader = s.reader(ctx.io, &recv);
-    var writer = s.writer(ctx.io, &send);
-    var srv = http.Server.init(&reader.interface, &writer.interface);
-    while (true) {
-        var req = srv.receiveHead() catch |e| switch (e) {
-            error.HttpConnectionClosing => return,
-            else => return errors.socketError(e, &reader, &writer),
-        };
-        serveRequest(&req, ctx, s.socket.handle) catch |e| return errors.socketError(e, &reader, &writer);
-    }
+    connection.serve(ctx.io, stream, .fromSeconds(ctx.options.socket_timeout_seconds), ctx, serveRequest) catch |e| errors.logConnectionError(e);
 }
 
 // Only the built-in chat page needs this. Require a bodyless same-origin
