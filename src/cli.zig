@@ -48,6 +48,7 @@ pub const serve =
     \\  --glimmer-kv-pool-tokens N    Shared 8-bit BF16 global KV budget (off, multiples of 2048)
     \\  --glimmer-share-prefix        Copy matching Q8 prompt tiles between slots (off, M5)
     \\  --glimmer-pack-decisions     Pack up to 16 questions (off, experimental 8-bit M5)
+    \\  --glimmer-vision             Accept inline PNG/JPEG images (8-bit Glimmer, off)
     \\  --glimmer-cache-retries      Reuse unsampled logits on identical prompts (off, 8-bit M5)
     \\  --glimmer-tiled               Experimental Q8 tiles and wider prompt copies on M5 (off)
     \\  --glimmer-combined-draft      Share Q8 DFlash2 projections (off, nax with 2 to 8 streams)

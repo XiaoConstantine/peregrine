@@ -1,6 +1,17 @@
 //! CPU oracle client for scripts/check-glimmer-inputs. Use a fixed template date.
 const std = @import("std");
 const glimmer = @import("glimmer_chat.zig");
+const image = @import("model/glimmer/image.zig");
+
+// The CPU-only oracle generates PNGs with dimensions that are exact
+// multiples of 28. Test rendering independently of Pillow and the encoder.
+fn fixtureGrid(bytes: []const u8, kind: image.Kind) !image.Grid {
+    if (kind != .png or bytes.len < 24) return error.InvalidImage;
+    const width = std.mem.readInt(u32, bytes[16..20], .big);
+    const height = std.mem.readInt(u32, bytes[20..24], .big);
+    if (width % 28 != 0 or height % 28 != 0) return error.InvalidImage;
+    return .{ .width = width, .height = height, .cols = width / 28, .rows = height / 28 };
+}
 const Tokenizer = @import("model/tokenizer.zig").Tokenizer;
 
 const decisions = @import("model/glimmer/decision.zig");
@@ -56,7 +67,9 @@ pub fn main(init: std.process.Init) !void {
             try w.writeByte('\n');
             continue;
         }
-        const prompt = try glimmer.render(a, &root.object, &template, "2026-12-22");
+        var images = image.List{ .a = a, .probe = fixtureGrid };
+        defer images.deinit();
+        const prompt = try glimmer.renderWithImages(a, &root.object, &template, "2026-12-22", &images);
         const ids = try tok.encode(a, prompt.text);
         try std.json.Stringify.value(.{ .text = prompt.text, .ids = ids }, .{}, w);
         try w.writeByte('\n');

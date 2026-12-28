@@ -2,6 +2,7 @@
 
 test {
     _ = @import("server/glimmer.zig");
+    _ = @import("server/glimmer_vision.zig");
     _ = @import("server/glimmer_decision.zig");
     _ = @import("server/glimmer_output.zig");
     _ = @import("server/glimmer_reject.zig");
@@ -21,6 +22,8 @@ test {
     _ = @import("model/glimmer/decision.zig");
     _ = @import("model/glimmer/model.zig");
     _ = @import("model/glimmer/format.zig");
+    _ = @import("model/glimmer/image.zig");
+    _ = @import("model/glimmer/vision.zig");
     _ = @import("model/glimmer/kernels.zig");
     _ = @import("model/glimmer/draft.zig");
     _ = @import("model/glimmer/edits.zig");

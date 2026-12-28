@@ -64,6 +64,8 @@ requires one. The server has no authentication. Keep the default
   [closing paragraph](agent-apis.md#optional-thinking-transition) inside
   the thinking budget on a forced close for repetition or budget. It is
   off by default. Override it per request with `thinking_transition`.
+- For [PNG and JPEG input](glimmer.md#image-input), start 8-bit Glimmer with
+  `--glimmer-vision`. This needs a local Python with MLX, NumPy and Pillow.
 - Glimmer samples by default, including direct answers. See [Glimmer](glimmer.md)
   for the 8-bit defaults, memory requirements and decoding modes.
 - Qwen4 and yev3 use greedy decoding by default. Add `--sample-thinking` to

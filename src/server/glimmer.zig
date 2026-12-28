@@ -1,4 +1,4 @@
-//! Muse Glimmer 1.5 text serving. Each stream owns its KV and draft.
+//! Muse Glimmer 1.5 serving. Each stream owns its KV and draft.
 //! A batch shares one forward workspace, without holding the queue for
 //! tokenization, client I/O, or dashboard reads.
 const std = @import("std");
@@ -12,6 +12,9 @@ const gl = @import("../model/glimmer/model.zig");
 const config = @import("../model/glimmer/config.zig");
 const gen = @import("../model/glimmer/generate.zig");
 const Batch = @import("glimmer_batch.zig");
+const image = @import("../model/glimmer/image.zig");
+const vision = @import("../model/glimmer/vision.zig");
+const ImageCache = @import("glimmer_vision.zig");
 const systemone = @import("../systemone.zig");
 const decision = @import("../model/glimmer/decision.zig");
 const scoring = @import("glimmer_decision.zig");
@@ -39,6 +42,7 @@ pub const Options = struct {
     reject_dir: ?S = null,
     batch_limit: usize,
     tiled: bool = false,
+    vision: bool = false,
     cache_retries: bool = false,
     pack_decisions: bool = false,
     combined_draft: bool = false,
@@ -72,6 +76,7 @@ const Context = struct {
     tok: *const Tokenizer,
     prompt_template: *const Template,
     model: *gl.Model,
+    images: ?*ImageCache,
     batch: Batch,
     decisions: scoring.Lane,
     cache_limit: u32,
@@ -149,7 +154,12 @@ const Context = struct {
     }
 
     pub fn generationDefaults(self: *const Context) request.GenerationDefaults {
-        return .{ .glimmer = self.prompt_template, .max_thinking_tokens = self.options.max_thinking_tokens, .drop_reasoning_history = self.options.drop_reasoning_history };
+        return .{
+            .glimmer = self.prompt_template,
+            .max_thinking_tokens = self.options.max_thinking_tokens,
+            .drop_reasoning_history = self.options.drop_reasoning_history,
+            .image_probe = if (self.images != null) vision.probe else null,
+        };
     }
 
     // Keep the weights resident for a bounded time after use. A typing
@@ -236,7 +246,7 @@ const Context = struct {
         return slot;
     }
 
-    fn prefill(self: *Context, slot: *Batch.Slot, socket: Socket, prompt: []const u32) !gl.Prefill {
+    fn prefill(self: *Context, slot: *Batch.Slot, socket: Socket, prompt: []const u32, keys: []const u32, spans: []const image.Span) !gl.Prefill {
         // Slot addresses are stable for the life of the server. Read
         // their checkpoints only inside a GPU turn, like sparse trimming.
         var peers: [config.max_streams]*const gl.State = undefined;
@@ -248,18 +258,22 @@ const Context = struct {
                 n += 1;
             }
         }
-        var result: gl.Prefill = .{};
+        var result: gl.Prefill = .{ .cache_ids = keys, .images = spans };
         var first = true;
         while (true) {
             const competing = if (n != 0 and result.layer == 0)
-                self.batch.joinPrompt(slot, prompt, first)
+                self.batch.joinPrompt(slot, keys, first)
             else
                 self.batch.beginPrompt();
             var pending: ?gl.State.PendingPrefix = null;
             defer self.batch.leavePrompt(slot, pending);
             if (!Batch.connected(socket)) return error.Canceled;
-            if (try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing)) return result;
-            if (n != 0 and result.layer != 0) pending = slot.stream.state.pendingPrefix(prompt);
+            if (try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing)) {
+                result.images = &.{};
+                result.cache_ids = null;
+                return result;
+            }
+            if (n != 0 and result.layer != 0) pending = slot.stream.state.pendingPrefix(keys);
             first = false;
         }
     }
@@ -339,6 +353,8 @@ test "tiled Glimmer keeps its target layout if the automatic assistant is unavai
 
 pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Server, options: Options) !void {
     api.served = if (options.bits == .q8) api.glimmer_q8 else api.glimmer_q4;
+    if (options.vision) try vision.open(a, io, dir, repo);
+    defer if (options.vision) vision.close();
     var tok = try Tokenizer.loadGlimmer(a, io, dir);
     defer tok.deinit();
     var template = try Template.load(a, io, dir);
@@ -359,6 +375,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         .cache_tokens = options.prefix_cache_tokens,
         .tile_q8 = options.tiled,
         .cache_retries = options.cache_retries,
+        .vision = options.vision,
     };
     configureDraft(&cfg, options.dflash_dir orelse cached, options.combined_draft);
     const model = gl.Model.open(a, io, repo, options.bits, cfg) catch |err| blk: {
@@ -370,7 +387,10 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         break :blk try gl.Model.open(a, io, repo, options.bits, cfg);
     };
     defer model.close();
-    const decision_limit = scoring.Lane.capacity(cfg.capacity, model.limits.total(), model.device.recommendedWorkingSet());
+    if (options.vision) try vision.load(a, repo);
+    const images = if (options.vision) try ImageCache.create(a, io) else null;
+    defer if (images) |cache| cache.destroy();
+    const decision_limit = scoring.Lane.capacity(cfg.capacity, model.limits.total(), model.working_set);
     if (options.pack_decisions and (model.kernels.decode != .nax or decision_limit < gl.State.decision_rows)) {
         std.log.err("--glimmer-pack-decisions needs native M5 8-bit decode and room for 1024 decision tokens.", .{});
         return error.InvalidServerOptions;
@@ -408,6 +428,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
     var ctx: Context = .{
         .rejects = if (rejects) |*store| store else null,
         .revision = snapshotRevision(dir),
+        .images = images,
         .gpa = a,
         .io = io,
         .options = options,
@@ -426,7 +447,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .webui = options.webui,
             .dashboard = options.webui,
             .model = api.served.id,
-            .name = if (options.bits == .q8) "Muse Glimmer 1.5 30B (8-bit text)" else "Muse Glimmer 1.5 30B (4-bit text)",
+            .name = if (options.vision) "Muse Glimmer 1.5 30B (8-bit, images)" else if (options.bits == .q8) "Muse Glimmer 1.5 30B (8-bit text)" else "Muse Glimmer 1.5 30B (4-bit text)",
             .max_total_tokens = options.max_total_tokens,
             .default_new_tokens = options.default_new_tokens,
             .max_new_tokens = options.max_new_tokens,
@@ -441,6 +462,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .systemone_max_tokens = decision_limit,
             .glimmer_decode = @tagName(model.kernels.decode),
             .glimmer_tiled = cfg.tile_q8,
+            .glimmer_vision = options.vision,
             .glimmer_cache_retries = cfg.cache_retries,
             .glimmer_pack_decisions = options.pack_decisions,
             .glimmer_combined_draft = combined,
@@ -452,11 +474,11 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .keep_warm_seconds = if (idle != null) options.keep_warm_seconds else 0,
             .warm_on_type = idle != null and typing,
             .prefix_cache_tokens = cache_limit,
-            .metal_bytes_at_start = model.device.memory.current,
-            .metal_budget_bytes = model.device.recommendedWorkingSet(),
+            .metal_bytes_at_start = model.device.memory.current + @as(usize, if (options.vision) image.weight_bytes else 0),
+            .metal_budget_bytes = model.working_set,
         }),
     };
-    ctx.decisions.initCache(a, cfg.capacity, cfg.cache_tokens, model.limits.total(), model.device.recommendedWorkingSet());
+    ctx.decisions.initCache(a, cfg.capacity, cfg.cache_tokens, model.limits.total(), model.working_set);
     defer ctx.decisions.deinit(a);
     const thread = if (idle != null) try std.Thread.spawn(.{}, Context.standby, .{&ctx}) else null;
     defer if (thread) |t| ctx.stopStandby(t);
@@ -484,17 +506,38 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     var rejected: ?Reject.Entry = null;
     defer if (rejected) |entry| ctx.rejects.?.record(entry);
 
+    var starts: [image.max_images]usize = undefined;
+    const keys = if (params.images.len == 0) prompt else blk: {
+        const cache = ctx.images orelse return error.VisionDisabled;
+        const keys = try a.dupe(u32, prompt);
+        try cache.bind(keys, params.images, starts[0..params.images.len]);
+        break :blk keys;
+    };
     const queued = now();
-    const slot = try ctx.claim(prompt, cap, metric);
+    const slot = try ctx.claim(keys, cap, metric);
     defer ctx.batch.release(slot);
     const started = now();
     metric.record.setup_ms = ms(queued -| metric.record.started_mono_ns);
     metric.record.queue_ms = ms(started -| queued);
     if (!Batch.connected(socket)) return error.ConnectionResetByPeer;
     defer ctx.afterWork();
-    const pre = ctx.prefill(slot, socket, prompt) catch |err| {
-        ctx.publish(slot, null, prompt.len, metric);
-        return if (err == error.Canceled) error.ConnectionResetByPeer else err;
+    const pre = blk: {
+        var prepared: ImageCache.Prepared = if (params.images.len == 0) .{} else ctx.images.?.prepare(&ctx.batch, socket, params.images, starts[0..params.images.len]) catch |err|
+            return if (err == error.Canceled) error.ConnectionResetByPeer else err;
+        defer prepared.deinit(gpa);
+        if (prepared.count > 0) {
+            metric.record.images = @intCast(prepared.count);
+            metric.record.image_cache_hits = prepared.hits;
+            metric.record.image_encode_ms = ms(prepared.work_ns);
+            metric.record.image_max_stage_ms = ms(prepared.max_stage_ns);
+            for (params.images) |im| metric.record.image_tokens += @intCast(im.key.grid.tokens());
+        }
+        var result = ctx.prefill(slot, socket, prompt, keys, prepared.spans[0..prepared.count]) catch |err| {
+            ctx.publish(slot, null, prompt.len, metric);
+            return if (err == error.Canceled) error.ConnectionResetByPeer else err;
+        };
+        result.elapsed_ns += prepared.work_ns;
+        break :blk result;
     };
     metric.record.queue_ms += ms((now() -| started) -| pre.elapsed_ns);
     ctx.publish(slot, pre, prompt.len, metric);

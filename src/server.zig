@@ -59,6 +59,7 @@ pub const Options = struct {
     qwen4_max_batch: ?usize = null,
     glimmer_max_batch: ?usize = null,
     glimmer_tiled: bool = false,
+    glimmer_vision: bool = false,
     glimmer_cache_retries: bool = false,
     glimmer_pack_decisions: bool = false,
     glimmer_combined_draft: bool = false,
@@ -273,6 +274,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         log.err("--glimmer-cache-retries requires 8-bit Glimmer", .{});
         return error.InvalidServerOptions;
     }
+    if (options.glimmer_vision and kind != .glimmer_q8) {
+        log.err("--glimmer-vision requires 8-bit Glimmer", .{});
+        return error.InvalidServerOptions;
+    }
     if (options.glimmer_tiled and kind != .glimmer_q8) {
         log.err("--glimmer-tiled requires 8-bit Glimmer", .{});
         return error.InvalidServerOptions;
@@ -331,6 +336,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .bits = if (kind == .glimmer_q4) .q4 else .q8,
         .batch_limit = options.glimmer_max_batch orelse 1,
         .tiled = options.glimmer_tiled,
+        .vision = options.glimmer_vision,
         .cache_retries = options.glimmer_cache_retries,
         .pack_decisions = options.glimmer_pack_decisions,
         .combined_draft = options.glimmer_combined_draft,

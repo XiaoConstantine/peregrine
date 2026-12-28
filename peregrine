@@ -175,6 +175,8 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
                    help="Pack up to 16 compatible System One questions (experimental, 8-bit M5, default off).")
     g.add_argument("--glimmer-cache-retries", action="store_true",
                    help="Reuse the final prompt state for exact retries (8-bit M5, off by default).")
+    g.add_argument("--glimmer-vision", action="store_true",
+                   help="inline PNG and JPEG images on 8-bit Glimmer (off, needs local MLX, NumPy and Pillow)")
     g.add_argument("--glimmer-tiled", action="store_true",
                    help="Use experimental 8-bit tiles on M5. Verify up to 32 rows for prompt copies or combined drafting (off).")
     g.add_argument("--glimmer-combined-draft", action="store_true",
@@ -392,6 +394,8 @@ def status(args):
         print("  Decisions Pack compatible questions (experimental)")
     if s.get("glimmer_cache_retries"):
         print("  Retries   Reuse unsampled logits for identical prompts")
+    if s.get("glimmer_vision"):
+        print("  Vision    Inline PNG and JPEG (up to 4 images per request)")
     if s.get("glimmer_tiled"):
         print("  Layout    Tiled 8-bit projections (experimental)")
     if s.get("glimmer_combined_draft"):
@@ -563,7 +567,7 @@ def serve_flags(name, args):
     agent = q35 if args.agent is None else args.agent
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
-    glimmer = ("glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_tiled",
+    glimmer = ("glimmer_vision", "glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_tiled",
                "glimmer_combined_draft", "glimmer_share_prefix", "glimmer_cache_retries", "glimmer_pack_decisions", "glimmer_kv_pool_tokens")
     batching = glimmer + ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
                 "max_thinking_tokens", "thinking_transition", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
@@ -578,6 +582,8 @@ def serve_flags(name, args):
     for key in invalid:
         if supplied(getattr(args, key)):
             raise setup.SetupError(f"{flag(key)} does not apply to {name}.")
+    if args.glimmer_vision and name != "glimmer":
+        raise setup.SetupError("--glimmer-vision requires 8-bit Glimmer.")
     if args.glimmer_tiled:
         if name != "glimmer":
             raise setup.SetupError("--glimmer-tiled requires 8-bit Glimmer.")
@@ -739,7 +745,18 @@ def launch(args):
             zig = setup.ensure_tools(offline)
             if not bench:
                 setup.note("Building Peregrine (ReleaseFast)…")
-                setup.run(zig, "build", "-Doptimize=ReleaseFast", cwd=ROOT, hint="Check 'peregrine doctor'.")
+                extra = []
+                if getattr(args, "glimmer_vision", False):
+                    python = Path(os.environ.get("PEREGRINE_VISION_PYTHON", sys.executable)).expanduser().absolute()
+                    check = ("import sys,sysconfig,importlib.machinery as m; "
+                             "p=[sysconfig.get_path('purelib')]; "
+                             "print('ready' if sys.version_info >= (3,11) and all(m.PathFinder.find_spec(n,p) "
+                             "for n in ('mlx','PIL','numpy')) else 'missing')")
+                    if setup.probe(python, "-IB", "-c", check) != "ready":
+                        raise setup.SetupError(f"Image input needs MLX, Pillow and NumPy in {python}. "
+                                               "Set PEREGRINE_VISION_PYTHON to a local Python 3.11+ with these packages.")
+                    extra.append(f"-Dvision-python={python}")
+                setup.run(zig, "build", "-Doptimize=ReleaseFast", *extra, cwd=ROOT, hint="Check 'peregrine doctor'.")
             if not preparing and not bench and not directory and setup.problem(name, setup.cached(name)):
                 if glimmer:
                     setup.check_glimmer_download(name, PROGRAM)

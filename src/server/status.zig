@@ -22,6 +22,7 @@ pub const Settings = struct {
     lookup: []const u8,
     glimmer_decode: ?[]const u8 = null,
     glimmer_tiled: ?bool = null,
+    glimmer_vision: ?bool = null,
     glimmer_cache_retries: ?bool = null,
     glimmer_pack_decisions: ?bool = null,
     glimmer_combined_draft: ?bool = null,
@@ -118,6 +119,7 @@ pub fn start(server: *net.Server, s: Settings) !Status {
     if (s.glimmer_share_prefix orelse false) std.debug.print("  Prefix    Copy matching prompt tiles between slots\n", .{});
     if (s.glimmer_pack_decisions orelse false) std.debug.print("  Decisions Pack compatible questions (experimental)\n", .{});
     if (s.glimmer_cache_retries orelse false) std.debug.print("  Retries   Reuse unsampled logits for identical prompts\n", .{});
+    if (s.glimmer_vision orelse false) std.debug.print("  Vision    Inline PNG and JPEG (up to 4 images per request)\n", .{});
     if (s.glimmer_tiled orelse false) std.debug.print("  Layout    Tiled 8-bit projections (experimental)\n", .{});
     if (s.glimmer_batch_rows) |n| std.debug.print("  Draft     Combined across active streams (up to {d} rows)\n", .{n});
     if (s.glimmer_decode != null) {

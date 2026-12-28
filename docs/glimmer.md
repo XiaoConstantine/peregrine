@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B
 
-Peregrine serves the text model on Apple Silicon. Start with the 8-bit model on an M5 Ultra.
+Peregrine serves Glimmer locally on Apple Silicon. Start with the 8-bit model on an M5 Ultra. [Image input](#image-input) is optional.
 
 ```sh
 ./peregrine serve --model glimmer
@@ -35,8 +35,82 @@ curl -N http://127.0.0.1:8080/v1/responses \
 - Omitted effort selects `xhigh`. Use `low`, `medium` or `high` to reduce thinking. For Chat Completions use `reasoning_effort`. For a direct reply use `"enable_thinking": false` on Chat Completions or `"thinking":{"type":"disabled"}` on Messages. Leave thinking enabled for tools.
 - For [Mu](agent-apis.md), use the Responses endpoint and the model ID above. The 4-bit ID is `muse-glimmer-1.5-30b-4bit`. `./peregrine pi` starts Pi with low effort unless you specify another level.
 - Use `--max-thinking-tokens` or the request field `max_thinking_tokens` to leave room for an answer or tool call. For long code reviews, start with `./peregrine serve --model glimmer --glimmer-max-batch 2 --max-thinking-tokens 2K --max-new-tokens 16K` and set the client’s output cap to 16,384 too. Qwen4’s thinking transition and tool-loop controls are unavailable on Glimmer.
-- Only text input is supported. Function calls use Glimmer's native ATEM format internally and normal API tool events on the wire.
+- Function calls use Glimmer's native ATEM format internally and normal API tool events on the wire.
 - With tools enabled, Peregrine returns calls even if the tool is unknown or arguments are extra or missing. Values that fail type conversion stay as raw strings. Validate calls before execution and send errors back as tool results so the model can retry. Peregrine rejects malformed ATEM and conflicting recipient and function names.
+
+## Image input
+
+Start the 8-bit server with `--glimmer-vision`. The ordinary text build needs no
+Python runtime. The vision build embeds a local Python 3.11+ with development
+headers, MLX, NumPy and Pillow. It uses the same checkpoint's BF16 vision
+weights and `processor_config.json`. No separate vision model is needed.
+
+```sh
+export PEREGRINE_VISION_PYTHON=/absolute/path/to/venv/bin/python
+./peregrine serve --model glimmer --offline --glimmer-vision
+```
+
+The launcher uses its own Python if the variable is unset. For a manual build
+add `-Dvision-python="$PEREGRINE_VISION_PYTHON"` to `zig build`, then pass
+`--glimmer-vision` to the binary. Keep this environment in place while using
+the build. The encoder runs inside the server. `/status` reports
+`settings.glimmer_vision`.
+
+Supply a user message with ordered content parts. For example, to send a PNG
+through Chat Completions from Python, with a local file you choose, use
+
+```python
+import base64, json, urllib.request
+from pathlib import Path
+
+data = base64.b64encode(Path("example.png").read_bytes()).decode()
+parts = [
+    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}},
+    {"type": "text", "text": "What is the release number in the highlighted row?"},
+]
+body = {"model": "muse-glimmer-1.5-30b-8bit", "enable_thinking": False,
+        "messages": [{"role": "user", "content": parts}]}
+req = urllib.request.Request("http://127.0.0.1:8080/v1/chat/completions",
+                             data=json.dumps(body).encode(),
+                             headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req) as reply:
+    print(json.load(reply)["choices"][0]["message"]["content"])
+```
+
+| API | Inline image part |
+|---|---|
+| Chat Completions | `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}` |
+| Responses | `{"type":"input_image","image_url":"data:image/jpeg;base64,..."}` |
+| Messages | `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}` |
+
+All three accept still PNG and JPEG. Remote URLs, paths, video and animations
+are rejected. Limits per request are four images, 8 MiB of decoded file bytes,
+16,777,216 pixels and 8,192 image tokens, with an 8,192-pixel maximum side and
+4,096 image tokens per picture. The image grid and its two delimiters count
+towards context and input usage, including on both token-count routes.
+System One continues to score text.
+
+Startup budgets 3,843,691,520 bytes for vision weights, 3 GiB of encoder
+scratch, one 2,048-row staging buffer and up to 13,312 bytes per projected
+token for four cached images plus each stream's active input. It preserves
+20 GiB of physical memory outside the plan. Reduce context or concurrency
+if the startup check refuses a configuration.
+
+A content digest and image dimensions distinguish screenshots with the same
+token layout. The server keeps up to four projected images in memory across
+requests. Send the same file bytes to reuse an image. The encoder yields
+between layers. `/v1/metrics/history` reports `images`, `image_tokens`,
+`image_cache_hits`, `image_encode_ms` (included in prefill) and
+`image_max_stage_ms` (longest uninterrupted encoder step). No image bytes
+or hashes are written to metrics.
+
+Run `scripts/check-glimmer-vision selftest` with the vision Python to test
+generated screenshots without weights. `scripts/check-glimmer-inputs MODEL
+--tokenizer-only` compares text and image token IDs with the checkpoint's
+Jinja template and tokenizer. To check a fresh, isolated vision server with
+`--glimmer-cache-retries`, use `scripts/check-glimmer-vision api --port PORT`.
+It tests two equal-size screenshots, a repeated request, token counts,
+cache reuse and OCR through all three APIs.
 
 ## Rejected replies
 

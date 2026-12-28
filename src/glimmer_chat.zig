@@ -1,7 +1,8 @@
-//! Text-only adapter for the Muse Glimmer 1.5 conversation format. The
+//! Prompt adapter for the Muse Glimmer 1.5 conversation format. The
 //! checkpoint supplies the instructional prose. No template code is run.
 const std = @import("std");
 const chat = @import("qwen_chat.zig");
+const image = @import("model/glimmer/image.zig");
 const response_format = @import("response_format.zig");
 const appendJson = @import("qwen4_chat.zig").appendPyJson;
 const A = std.mem.Allocator;
@@ -127,6 +128,7 @@ const Renderer = struct {
     a: A,
     out: std.ArrayList(u8) = .empty,
     ids: std.StringHashMapUnmanaged(S) = .empty,
+    images: ?*image.List = null,
 
     fn put(self: *Renderer, text: S) !void {
         try self.out.appendSlice(self.a, text);
@@ -298,8 +300,34 @@ const Renderer = struct {
         if (direct) try r.put(" to=user<|message|>");
     }
 
+    fn userContent(self: *Renderer, parts: []const V) !void {
+        // Escape adjacent text as a single string, so splitting a control
+        // token between parts cannot manufacture an image marker.
+        var run: std.ArrayList(u8) = .empty;
+        for (parts) |part| {
+            if (part != .object) return error.UnsupportedMessageContent;
+            const ty = try optional(part.object, "type");
+            if (eq(ty, "text") or eq(ty, "input_text") or eq(ty, "output_text")) {
+                const text = field(part.object, "text");
+                if (text != .string) return error.UnsupportedMessageContent;
+                try run.appendSlice(self.a, text.string);
+                continue;
+            }
+            try self.escape(run.items);
+            run.clearRetainingCapacity();
+            const list = self.images orelse return error.UnsupportedMessageContent;
+            const tokens = try list.append(part);
+            try self.put("<|image_start|>");
+            for (0..tokens) |_| try self.put("<|patch|>");
+            try self.put("<|image_end|>");
+        }
+        try self.escape(run.items);
+    }
+
     fn turn(self: *Renderer, m: Obj, who: S, has_more: bool) !void {
-        const text = try self.content(field(m, "content"));
+        const value = field(m, "content");
+        const user_parts = eq(who, "user") and value == .array;
+        const text = if (user_parts) "" else try self.content(value);
         if (eq(who, "assistant")) return self.assistant(m, text, has_more);
         if (eq(who, "tool")) {
             var name = try optional(m, "name");
@@ -327,7 +355,7 @@ const Renderer = struct {
                 try self.put("] ");
             }
         }
-        try self.escape(text);
+        if (user_parts) try self.userContent(value.array.items) else try self.escape(text);
         try self.put("<|eot|>");
     }
 };
@@ -337,10 +365,14 @@ extern fn prg_local_date(buf: *[11]u8) bool;
 pub const Prompt = struct { text: []u8, tools: ?[]u8, direct: bool, validation: response_format.Validation };
 
 pub fn render(gpa: A, root: *const Obj, template: *const Template, date_override: ?S) !Prompt {
+    return renderWithImages(gpa, root, template, date_override, null);
+}
+
+pub fn renderWithImages(gpa: A, root: *const Obj, template: *const Template, date_override: ?S, images: ?*image.List) !Prompt {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var r = Renderer{ .a = a };
+    var r = Renderer{ .a = a, .images = images };
     const msgs = field(root.*, "messages");
     if (msgs != .array or msgs.array.items.len == 0) return error.MalformedChatRequest;
     if (field(root.*, "functions") != .null) return error.UnsupportedAgentTool;

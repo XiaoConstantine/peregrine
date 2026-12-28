@@ -102,7 +102,11 @@ fn serveRequest(req: *http.Server.Request, ctx: anytype, socket: std.posix.fd_t)
     if (req.head.method != .POST) return errors.respondMethodNotAllowed(gpa, req);
     // A full 1M-token chat routinely exceeds 1 MiB of UTF-8 and JSON.
     const ep = endpoint orelse .chat;
-    const max_body = @max(1 << 20, 16 * ctx.options.max_total_tokens);
+    const inline_limit: usize = if (Ctx.template == .glimmer and !decision and ctx.options.vision)
+        @import("../model/glimmer/image.zig").body_limit
+    else
+        0;
+    const max_body = @max(1 << 20, 16 * ctx.options.max_total_tokens, inline_limit);
     if (req.head.content_length) |cl| if (cl > max_body) return errors.respondRequestBodyTooLarge(gpa, req, ep);
     var body_buf: [64 * 1024]u8 = undefined;
     const reader = try req.readerExpectContinue(&body_buf);

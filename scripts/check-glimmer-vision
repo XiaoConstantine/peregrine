@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Synthetic Glimmer screenshot checks. No network without the explicit api command."""
+import argparse
+import base64
+import http.client
+import io
+import json
+from pathlib import Path
+import struct
+import zlib
+
+from PIL import Image, ImageDraw, ImageFont
+
+MODEL = "muse-glimmer-1.5-30b-8bit"
+QUESTION = "Read the release number in the highlighted row. Return only its six digits."
+
+
+def screenshot(number, fmt="PNG"):
+    im = Image.new("RGB", (1920, 1080), "#f4f6fa")
+    d = ImageDraw.Draw(im)
+    d.rectangle((0, 0, 1919, 104), fill="#142439")
+    d.text((70, 27), "Release manager", font=ImageFont.load_default(36), fill="white")
+    font = ImageFont.load_default(18)
+    for row, fields in enumerate([("Service", "Release number", "Environment"),
+                                  ("gateway", "503942", "staging"), ("search", number, "production"),
+                                  ("index", "525701", "development")]):
+        y = 210 + 75 * row
+        d.rectangle((68, y, 1850, y + 72), fill="#ffdf76" if row == 2 else "white")
+        for col, field in enumerate(fields):
+            d.text((95 + 560 * col, y + 20), field, font=font, fill="#1c2734")
+    buf = io.BytesIO()
+    im.save(buf, format=fmt, quality=95)
+    return buf.getvalue()
+
+
+def body(endpoint, data, kind):
+    enc = base64.b64encode(data).decode()
+    url = f"data:image/{kind};base64,{enc}"
+    value = dict(model=MODEL, temperature=0)
+    question = dict(type="text", text=QUESTION)
+    if endpoint == "responses":
+        photo = dict(type="input_image", image_url=url)
+        question["type"] = "input_text"
+        value.update(input=[dict(role="user", content=[photo, question])],
+                     max_output_tokens=32, reasoning=dict(effort="none"))
+    else:
+        if endpoint == "messages":
+            photo = dict(type="image", source=dict(type="base64", media_type="image/" + kind, data=enc))
+            value["thinking"] = dict(type="disabled")
+        else:
+            photo = dict(type="image_url", image_url=dict(url=url))
+            value["enable_thinking"] = False
+        value.update(messages=[dict(role="user", content=[photo, question])], max_tokens=32)
+    return value
+
+
+def check_local():
+    import runpy
+    v = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src/model/glimmer/vision.py"))
+    assert len(v["_shapes"]) == 809
+    for fmt in ("PNG", "JPEG"):
+        data = screenshot("264915", fmt)
+        jpeg = int(fmt == "JPEG")
+        w, h, cols, rows = v["probe"](data, jpeg)
+        assert (w, h) == (1920, 1080)
+        assert 2048 < rows * cols <= 4096
+        patches = v["patches"](data, jpeg, cols, rows)
+        assert patches.shape == (rows * cols * 4, 1176)
+        assert patches.min() >= -1 and patches.max() <= 1
+        assert (patches[:, :588] == patches[:, 588:]).all()
+        for bad, as_jpeg in ((data, 1 - jpeg), (data[:21], jpeg), (data[:len(data)//2], jpeg)):
+            try:
+                v["patches"](bad, as_jpeg, cols, rows)
+            except (OSError, ValueError, SyntaxError):
+                pass
+            else:
+                raise AssertionError("accepted invalid image")
+        print(f"{fmt} {w}x{h}: {cols}x{rows} merged grid, {cols * rows} image tokens")
+    # A fake header must fail before decompression or allocation of full pixels.
+    huge = bytearray(screenshot("555555"))
+    struct.pack_into(">II", huge, 16, 5000, 4096)
+    struct.pack_into(">I", huge, 29, zlib.crc32(huge[12:29]))
+    try:
+        v["probe"](huge, False)
+    except OverflowError:
+        pass
+    else:
+        raise AssertionError("accepted oversized header")
+    frames = [Image.new("RGB", (28, 28), color) for color in ("black", "white")]
+    apng = io.BytesIO()
+    frames[0].save(apng, format="PNG", save_all=True, append_images=frames[1:])
+    try:
+        v["probe"](apng.getvalue(), False)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted animated PNG")
+
+
+def check_live(port):
+    if not 1024 <= port <= 65535 or port == 8080:
+        raise SystemExit("Use an isolated test server on a high port other than 8080.")
+
+    def send(path, data=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+        try:
+            conn.request("POST" if data else "GET", path, json.dumps(data) if data else None,
+                         {"Content-Type": "application/json"})
+            response = conn.getresponse()
+            doc = json.loads(response.read())
+            if response.status != 200:
+                raise RuntimeError(path, response.status, doc.get("error"))
+            return doc
+        finally:
+            conn.close()
+
+    settings = send("/status")["settings"]
+    assert settings.get("glimmer_vision") and settings.get("glimmer_cache_retries")
+    first = screenshot("264915")
+    second = screenshot("739426")
+    jobs = [("chat/completions", first, "png", "264915", 0),
+            ("chat/completions", first, "png", "264915", 1),
+            ("chat/completions", second, "png", "739426", 0),
+            ("responses", first, "png", "264915", 1),
+            ("messages", screenshot("739426", "JPEG"), "jpeg", "739426", 0)]
+    failures = []
+    previous = 0
+    for endpoint, data, mime, target, hit in jobs:
+        path = "/v1/" + endpoint
+        request = body(endpoint, data, mime)
+        count = None
+        if endpoint in ("responses", "messages"):
+            count = send(path + ("/input_tokens" if endpoint == "responses" else "/count_tokens"), request)["input_tokens"]
+        result = send(path, request)
+        if endpoint == "responses":
+            answer = "".join(part.get("text", "") for item in result["output"] if item["type"] == "message"
+                             for part in item["content"])
+        elif endpoint == "messages":
+            answer = "".join(part.get("text", "") for part in result["content"])
+        else:
+            answer = result["choices"][0]["message"]["content"]
+        usage = result["usage"]
+        tokens = usage.get("input_tokens", usage.get("prompt_tokens"))
+        metrics = max(send("/v1/metrics/history")["records"], key=lambda r: r["request_id"])
+        print(json.dumps({k: metrics.get(k) for k in ("request_id", "image_tokens", "image_cache_hits",
+              "reuse_tokens", "computed_tokens", "ttft_ms", "image_encode_ms", "image_max_stage_ms")} |
+              dict(endpoint=endpoint, expected=target, actual=answer, counted=count, tokens=tokens)), flush=True)
+        if (answer.strip() != target or (count is not None and count != tokens)
+                or metrics["image_cache_hits"] != hit or metrics["request_id"] <= previous
+                or metrics["image_tokens"] >= tokens or (not hit and metrics["reuse_tokens"] >= tokens)
+                or (previous and endpoint == "chat/completions" and hit and metrics["reuse_tokens"] != tokens)):
+            failures.append((endpoint, target))
+        previous = metrics["request_id"]
+    if failures:
+        raise SystemExit(f"Failed cases {failures}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    modes.add_parser("selftest")
+    modes.add_parser("api").add_argument("--port", required=True, type=int)
+    args = parser.parse_args()
+    if args.mode == "selftest":
+        check_local()
+    else:
+        check_live(args.port)

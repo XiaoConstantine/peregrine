@@ -186,6 +186,17 @@ fn responseItem(h: *History, o: Object) !void {
         const assistant = eq(role, "assistant");
         if (!assistant and !eq(role, "user") and !eq(role, "system") and !eq(role, "developer")) return error.UnsupportedMessageRole;
         const content = get(o, "content");
+        // Preserve the order of Glimmer's user text and image parts.
+        if (h.glimmer and eq(role, "user") and content == .array) {
+            for (content.array.items) |v| {
+                if (v != .object) return error.UnsupportedMessageContent;
+                const ty = try required(v.object, "type");
+                if (!eq(ty, "input_text") and !eq(ty, "input_image")) return error.UnsupportedMessageContent;
+            }
+            try h.add(role, "");
+            const last = &h.messages.items[h.messages.items.len - 1].object;
+            return last.put(h.a, "content", content);
+        }
         // Easy input messages can also use input_text for assistant text.
         const output = assistant and content == .array and content.array.items.len > 0 and
             content.array.items[0] == .object and eq(try required(content.array.items[0].object, "type"), "output_text");
@@ -286,11 +297,14 @@ fn message(h: *History, o: Object) !void {
     var body: std.ArrayList(u8) = .empty;
     if (assistant) try h.add("assistant", "");
     var has_text = false;
+    var user_parts = Array.init(h.a);
     for (content.array.items) |v| {
         if (v != .object) return error.UnsupportedMessageContent;
         const part = v.object;
         const kind = try required(part, "type");
-        if (eq(kind, "text")) {
+        if (!assistant and h.glimmer and (eq(kind, "text") or eq(kind, "image"))) {
+            try user_parts.append(v);
+        } else if (eq(kind, "text")) {
             has_text = true;
             try body.appendSlice(h.a, try text(get(part, "text")));
         } else if (assistant and eq(kind, "tool_use")) {
@@ -298,7 +312,7 @@ fn message(h: *History, o: Object) !void {
             if (args != .object) return error.InvalidToolArguments;
             try h.call(try required(part, "id"), try required(part, "name"), args);
         } else if (!assistant and eq(kind, "tool_result")) {
-            if (has_text) return error.UnmatchedToolCall;
+            if (has_text or user_parts.items.len != 0) return error.UnmatchedToolCall;
             const value = get(part, "content");
             const result = if (value == .null) "" else try parts(h.a, value, "text", "\n");
             const failed = get(part, "is_error");
@@ -311,6 +325,10 @@ fn message(h: *History, o: Object) !void {
     }
     if (assistant) {
         try (try h.assistant()).put(h.a, "content", string(body.items));
+    } else if (user_parts.items.len != 0) {
+        try h.add("user", "");
+        const last = &h.messages.items[h.messages.items.len - 1].object;
+        try last.put(h.a, "content", .{ .array = user_parts });
     } else if (has_text) try h.add("user", body.items);
 }
 

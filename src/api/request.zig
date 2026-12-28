@@ -16,6 +16,7 @@ const stop_sequences = @import("../stop_sequences.zig");
 pub const WarmupMode = qwen_chat.RenderMode;
 pub const Endpoint = agent_input.Endpoint;
 const glimmer_chat = @import("../glimmer_chat.zig");
+const image = @import("../model/glimmer/image.zig");
 pub const Template = enum { qwen35, qwen4, glimmer };
 
 pub const ChatParams = struct {
@@ -24,6 +25,7 @@ pub const ChatParams = struct {
     endpoint: Endpoint = .chat,
     response_options: agent_input.ResponseOptions = .{},
     prompt: []u8,
+    images: []const image.Image = &.{},
     cache_prefix_prompt: ?[]u8 = null,
     max_new_tokens: u32,
     stream: bool,
@@ -60,6 +62,7 @@ pub const ChatParams = struct {
         gpa.free(self.thinking_transition);
         gpa.free(self.collapsed);
         gpa.free(self.prompt);
+        image.free(gpa, self.images);
         stop_sequences.free(gpa, self.stop);
     }
 
@@ -95,6 +98,7 @@ pub fn parseGeneration(gpa: std.mem.Allocator, body: []const u8, default_new_tok
 
 pub const GenerationDefaults = struct {
     glimmer: ?*const glimmer_chat.Template = null,
+    image_probe: ?image.Probe = null,
     date: ?[]const u8 = null,
     max_thinking_tokens: ?u32 = null,
     thinking_transition: []const u8 = "",
@@ -156,10 +160,12 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
     var tool_loop: ?ToolLoop = null;
     var collapsed: []u8 = &.{};
     errdefer gpa.free(collapsed);
+    var images = image.List{ .a = gpa, .probe = defaults.image_probe };
+    defer images.deinit();
     const rendered: qwen_chat.Prompt = switch (template) {
         .qwen35 => try qwen_chat.renderRequestPrompt(gpa, &root),
         .glimmer => blk: {
-            const p = try glimmer_chat.render(gpa, &root, defaults.glimmer orelse return error.UnsupportedGlimmerTemplate, defaults.date);
+            const p = try glimmer_chat.renderWithImages(gpa, &root, defaults.glimmer orelse return error.UnsupportedGlimmerTemplate, defaults.date, &images);
             tools = p.tools;
             break :blk .{ .text = p.text, .thinking_disabled = p.direct, .response_format_validation = p.validation };
         },
@@ -181,8 +187,11 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
         sampling = model_preset;
         sampling.seed = seed;
     }
+    const inputs = try images.finish();
+    errdefer image.free(gpa, inputs);
     return .{
         .endpoint = endpoint,
+        .images = inputs,
         .response_options = options,
         .prompt = rendered.text,
         .cache_prefix_prompt = rendered.cache_prefix,
@@ -1322,4 +1331,48 @@ test "Glimmer keeps progress and private reasoning between two parallel calls" {
         const i = std.mem.indexOfPos(u8, result.prompt, from, marker) orelse return error.MissingSegment;
         from = i + marker.len;
     }
+}
+
+test "Glimmer image parts use the same inline expansion for generation and counting on all APIs" {
+    const a = std.testing.allocator;
+    const template = glimmer_chat.Template{ .arena = undefined, .tools_intro = "", .tools_examples = "", .recipients = "", .tool_recipient = "", .user_recipient = "" };
+    const probe = struct {
+        fn grid(_: []const u8, _: image.Kind) !image.Grid {
+            return .{ .width = 56, .height = 28, .cols = 2, .rows = 1 };
+        }
+    }.grid;
+    const defaults = GenerationDefaults{ .glimmer = &template, .date = "2026-01-01", .image_probe = probe };
+    // PNG signature only. The injected metadata reader avoids a codec dependency.
+    const chat =
+        \\{"messages":[{"role":"user","content":[{"type":"text","text":"before"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},{"type":"text","text":"after"}]}]}
+    ;
+    const responses =
+        \\{"input":[{"role":"user","content":[{"type":"input_text","text":"before"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="},{"type":"input_text","text":"after"}]}]}
+    ;
+    const messages =
+        \\{"messages":[{"role":"user","content":[{"type":"text","text":"before"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}},{"type":"text","text":"after"}]}]}
+    ;
+    var expected = try parseGenerationWithDefaults(a, chat, 64, 4096, .glimmer, .chat, defaults);
+    defer expected.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, expected.prompt, "before<|image_start|><|patch|><|patch|><|image_end|>after") != null);
+    try std.testing.expectEqual(1, expected.images.len);
+    for ([_]Endpoint{ .responses, .response_tokens, .messages, .message_tokens }) |ep| {
+        const p = try parseGenerationWithDefaults(a, if (ep.anthropic()) messages else responses, 64, 4096, .glimmer, ep, defaults);
+        defer p.deinit(a);
+        try std.testing.expectEqualStrings(expected.prompt, p.prompt);
+        try std.testing.expectEqual(1, p.images.len);
+        try std.testing.expectEqualDeep(expected.images[0], p.images[0]);
+    }
+    try std.testing.expectError(error.VisionDisabled, parseGenerationWithDefaults(a, chat, 64, 4096, .glimmer, .chat, .{ .glimmer = &template, .date = "2026-01-01" }));
+    try std.testing.expectError(error.UnsupportedMessageContent, parseGeneration(a, responses, 64, 4096, .qwen4, .responses));
+    const split =
+        \\{"messages":[{"role":"user","content":[{"type":"text","text":"<"},{"type":"text","text":"|patch|>"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}
+    ;
+    const literal = try parseGenerationWithDefaults(a, split, 64, 4096, .glimmer, .chat, defaults);
+    defer literal.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, literal.prompt, "< |patch|><|image_start|>") != null);
+    const remote =
+        \\{"input":[{"role":"user","content":[{"type":"input_image","image_url":"http://localhost/image.png"}]}]}
+    ;
+    try std.testing.expectError(error.InlineImageRequired, parseGenerationWithDefaults(a, remote, 64, 4096, .glimmer, .responses, defaults));
 }

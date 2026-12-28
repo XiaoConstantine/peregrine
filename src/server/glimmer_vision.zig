@@ -1,0 +1,210 @@
+//! Projected image cache for a single Glimmer server. Metadata probes
+//! never take the model queue. A miss yields the GPU between encoder layers.
+const std = @import("std");
+const image = @import("../model/glimmer/image.zig");
+const vision = @import("../model/glimmer/vision.zig");
+const now = @import("../runtime/time.zig").monotonicNowNs;
+const Io = std.Io;
+const A = std.mem.Allocator;
+const Self = @This();
+
+a: A,
+io: Io,
+lookup: Io.Mutex = .init,
+encoder: Io.Mutex = .init,
+registry: image.Registry = .{},
+cache: [image.cache_capacity]?*Feature = @splat(null),
+
+/// The LRU owns one reference. An admitted request pins its features
+/// through prefill, even if another stream evicts them in the meantime.
+const Feature = struct {
+    key: image.Key,
+    rows: []u8,
+    refs: std.atomic.Value(usize) = .init(1),
+
+    fn create(a: A, key: image.Key) !*Feature {
+        const f = try a.create(Feature);
+        errdefer a.destroy(f);
+        f.* = .{ .key = key, .rows = try a.alloc(u8, key.grid.tokens() * image.feature_bytes) };
+        return f;
+    }
+
+    fn retain(f: *Feature) *Feature {
+        _ = f.refs.fetchAdd(1, .monotonic);
+        return f;
+    }
+
+    fn release(f: *Feature, a: A) void {
+        if (f.refs.fetchSub(1, .acq_rel) != 1) return;
+        a.free(f.rows);
+        a.destroy(f);
+    }
+};
+
+pub fn create(a: A, io: Io) !*Self {
+    const self = try a.create(Self);
+    self.* = .{ .a = a, .io = io };
+    return self;
+}
+
+pub fn destroy(self: *Self) void {
+    for (self.cache) |item| if (item) |f| f.release(self.a);
+    self.a.destroy(self);
+}
+
+pub fn bind(self: *Self, ids: []u32, images: []const image.Image, starts: []usize) !void {
+    self.lookup.lockUncancelable(self.io);
+    defer self.lookup.unlock(self.io);
+    try self.registry.bind(ids, images, starts);
+}
+
+fn get(self: *Self, key: image.Key) ?*Feature {
+    self.lookup.lockUncancelable(self.io);
+    defer self.lookup.unlock(self.io);
+    for (&self.cache, 0..) |item, i| {
+        const f = item orelse return null;
+        if (!std.meta.eql(key, f.key)) continue;
+        std.mem.copyBackwards(?*Feature, self.cache[1..][0..i], self.cache[0..i]);
+        self.cache[0] = f;
+        return f.retain();
+    }
+    return null;
+}
+
+fn remember(self: *Self, f: *Feature) void {
+    self.lookup.lockUncancelable(self.io);
+    const n = self.cache.len - 1;
+    const old = self.cache[n];
+    std.mem.copyBackwards(?*Feature, self.cache[1..], self.cache[0..n]);
+    self.cache[0] = f.retain();
+    self.lookup.unlock(self.io);
+    if (old) |evicted| evicted.release(self.a);
+}
+
+pub const Prepared = struct {
+    refs: [image.max_images]*Feature = undefined,
+    spans: [image.max_images]image.Span = undefined,
+    count: usize = 0,
+    hits: u32 = 0,
+    work_ns: u64 = 0,
+    max_stage_ns: u64 = 0,
+
+    pub fn deinit(self: *Prepared, a: A) void {
+        for (self.refs[0..self.count]) |f| f.release(a);
+        self.count = 0;
+    }
+
+    fn hit(self: *Prepared, f: *Feature) *Feature {
+        self.hits += 1;
+        return f;
+    }
+};
+
+pub fn prepare(self: *Self, batch: anytype, socket: std.posix.fd_t, images: []const image.Image, starts: []const usize) !Prepared {
+    var result: Prepared = .{};
+    errdefer result.deinit(self.a);
+    for (images, starts) |im, start| {
+        const f = try self.project(vision, batch, socket, im, &result);
+        result.refs[result.count] = f;
+        result.spans[result.count] = .{ .start = start, .features = f.rows };
+        result.count += 1;
+    }
+    return result;
+}
+
+fn project(self: *Self, comptime backend: type, batch: anytype, socket: std.posix.fd_t, im: image.Image, stats: *Prepared) !*Feature {
+    if (self.get(im.key)) |f| return stats.hit(f);
+    // A hit on an unrelated image can proceed while this one encodes.
+    // Never wait for the encoder mutex while holding a GPU ticket.
+    self.encoder.lockUncancelable(self.io);
+    defer self.encoder.unlock(self.io);
+    if (self.get(im.key)) |f| return stats.hit(f);
+    const Queue = @TypeOf(batch.*);
+    if (!Queue.connected(socket)) return error.Canceled;
+    const start = now();
+    const result = try Feature.create(self.a, im.key);
+    errdefer result.release(self.a);
+    defer backend.clear();
+    try backend.prepare(im);
+    stats.work_ns += now() - start;
+    for (0..backend.layers + 2) |i| {
+        batch.beginChunk();
+        defer batch.leave();
+        if (!Queue.connected(socket)) return error.Canceled;
+        const acquired = now();
+        try backend.stage(i, result.rows);
+        const ns = now() - acquired;
+        stats.work_ns += ns;
+        stats.max_stage_ns = @max(stats.max_stage_ns, ns);
+    }
+    self.remember(result);
+    return result;
+}
+
+test "Glimmer image misses yield per stage and failures release the queue without publication" {
+    const Fake = struct {
+        const layers = 50;
+        var held = false;
+        var fail = false;
+        var stages: usize = 0;
+        var cleared = false;
+        fn connected(socket: std.posix.fd_t) bool {
+            return socket != -1;
+        }
+        fn beginChunk(_: *@This()) void {
+            std.debug.assert(!held);
+            held = true;
+        }
+        fn leave(_: *@This()) void {
+            std.debug.assert(held);
+            held = false;
+        }
+        fn prepare(_: image.Image) !void {
+            try std.testing.expect(!held);
+            cleared = false;
+            stages = 0;
+        }
+        fn stage(i: usize, dst: []u8) !void {
+            try std.testing.expect(held);
+            try std.testing.expectEqual(stages, i);
+            stages += 1;
+            if (fail and i == 7) return error.ImageEncoderFailed;
+            if (i == layers + 1) @memset(dst, 91);
+        }
+        fn clear() void {
+            std.debug.assert(!held);
+            cleared = true;
+        }
+    };
+    const t = std.testing;
+    const cache = try create(t.allocator, t.io);
+    defer cache.destroy();
+    var b = Fake{};
+    var stats: Prepared = .{};
+    var im: image.Image = .{ .bytes = "", .kind = .png, .key = .{
+        .grid = .{ .width = 28, .height = 28, .cols = 1, .rows = 1 },
+        .digest = @splat(0),
+    } };
+    try t.expectError(error.Canceled, cache.project(Fake, &b, -1, im, &stats));
+    Fake.fail = true;
+    try t.expectError(error.ImageEncoderFailed, cache.project(Fake, &b, 1, im, &stats));
+    try t.expect(Fake.cleared and !Fake.held and cache.get(im.key) == null);
+    Fake.fail = false;
+    const first = try cache.project(Fake, &b, 1, im, &stats);
+    defer first.release(t.allocator);
+    try t.expectEqual(52, Fake.stages);
+    try t.expect(Fake.cleared and !Fake.held);
+    Fake.stages = 0;
+    const second = try cache.project(Fake, &b, 1, im, &stats);
+    second.release(t.allocator);
+    try t.expect(first == second and Fake.stages == 0 and stats.hits == 1);
+    const original = im.key;
+    for (1..image.cache_capacity + 1) |i| {
+        im.key.digest[0] = @intCast(i);
+        const f = try cache.project(Fake, &b, 1, im, &stats);
+        try t.expect(first != f);
+        f.release(t.allocator);
+    }
+    try t.expect(cache.get(original) == null);
+    try t.expectEqual(91, first.rows[0]); // still pinned by the original stream
+}

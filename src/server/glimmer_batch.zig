@@ -452,6 +452,59 @@ test "Glimmer tail checkpoint two-worker affinity uses common IDs and excludes l
     try std.testing.expectEqual(0, slots[1].stream.state.reusable(&changed));
 }
 
+test "Glimmer image keys isolate slot affinity, checkpoints, in-flight joins and terminal loans" {
+    const image = @import("../model/glimmer/image.zig");
+    const State = @import("../model/glimmer/state.zig").State;
+    const t = std.testing;
+    var cache: image.Registry = .{};
+    var starts: [1]usize = undefined;
+    var ids = [_]u32{26} ** 4100;
+    // This image crosses a checkpoint. Both screenshots have identical
+    // model input IDs and dimensions. Only their content hashes differ.
+    ids[1] = image.start_id;
+    @memset(ids[2..2050], image.patch_id);
+    ids[2050] = image.end_id;
+    var im: image.Image = .{ .bytes = "", .kind = .png, .key = .{
+        .digest = @splat(13),
+        .grid = .{ .width = 1792, .height = 896, .cols = 64, .rows = 32 },
+    } };
+    var a = ids;
+    var b = ids;
+    var retry = ids;
+    try cache.bind(&a, &.{im}, &starts);
+    im.key.digest[31] += 1;
+    try cache.bind(&b, &.{im}, &starts);
+    im.key.digest[31] -= 1;
+    try cache.bind(&retry, &.{im}, &starts);
+    var slots: [2]Slot = undefined;
+    for (&slots, 0..) |*slot, i| {
+        slot.* = .{ .stream = undefined, .last = i };
+        const state = &slot.stream.state;
+        state.prefix = if (i == 0) &a else &b;
+        state.limit = ids.len;
+        state.pos = .{};
+        state.retry = .{};
+        state.checkpoint = c.chunk;
+    }
+    const first = &slots[0].stream.state;
+    const other = &slots[1].stream.state;
+    try t.expectEqual(c.chunk, first.reusable(&retry));
+    try t.expectEqual(0, first.reusable(&b));
+    const pending = first.pendingPrefix(&a).?;
+    try t.expect(pending.helps(&retry, 0, first.limit));
+    try t.expect(!pending.helps(&b, 0, first.limit));
+    first.retry.?.terminal = .{ .pos = .{ .length = ids.len }, .best = 29 };
+    try t.expectEqual(ids.len, first.reusable(&retry));
+    try t.expectEqual(0, first.reusable(&b));
+    try t.expect(choose(&slots, &retry).? == &slots[0]);
+    try t.expect(choose(&slots, &b).? == &slots[1]);
+    other.checkpoint = 0;
+    const peers = [_]*const State{first};
+    try t.expect(other.bestPeer(&retry, true, &peers).?.terminal);
+    try t.expectEqual(null, other.bestPeer(&b, true, &peers));
+    try t.expectEqual(null, other.bestPeer(&ids, true, &peers));
+}
+
 test "Glimmer scheduling prefers a full retry to an older matching prefill window" {
     var ids = [_]u32{93} ** 3900;
     var slots: [2]Slot = undefined;

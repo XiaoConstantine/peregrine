@@ -5,6 +5,7 @@ const std = @import("std");
 const m = @import("../../runtime/metal.zig");
 const c = @import("config.zig");
 const weights = @import("weights.zig");
+const image = @import("image.zig");
 const gpu = @import("kernels.zig");
 const states = @import("state.zig");
 const st = @import("../safetensors.zig");
@@ -28,6 +29,7 @@ pub const Config = struct {
     global_tree: bool = false,
     long_copy: bool = false,
     cache_retries: bool = false,
+    vision: bool = false,
     draft_dir: ?S = null,
 
     fn canYield(self: Config) bool {
@@ -36,6 +38,9 @@ pub const Config = struct {
 };
 
 pub const Prefill = struct {
+    // Never send private image tags to the embedding table or the sampler.
+    cache_ids: ?[]const u32 = null,
+    images: []const image.Span = &.{},
     reused: usize = 0,
     shared: usize = 0,
     saved: usize = 0,
@@ -72,10 +77,16 @@ pub fn memory(target: usize, draft: usize, cfg: Config) Limits {
         @as(usize, if (draft != 0) c.draft_bytes else 0) +
         @as(usize, if (cfg.long_copy) (c.wide_rows - c.proposals) * (c.vocab * 2 + 12) else 0);
     return .{
-        .weights = target + draft,
+        .weights = target + draft + @as(usize, if (cfg.vision) image.weight_bytes else 0),
         .states = cfg.streams * each + global * states.per_token,
-        .scratch = (800 << 20) + @as(usize, if (draft != 0) 512 << 20 else 0),
+        .scratch = (800 << 20) + @as(usize, if (draft != 0) 512 << 20 else 0) +
+            (if (cfg.vision) image.scratchBytes(cfg.streams) else 0),
     };
+}
+
+fn visionBudget(physical: u64, recommended: u64) u64 {
+    const available = physical -| (20 << 30);
+    return if (recommended == 0) available else @min(available, recommended);
 }
 
 pub const Model = struct {
@@ -90,6 +101,8 @@ pub const Model = struct {
     kernels: gpu.Kernels,
     pool: *m.ScratchPool,
     limits: Limits,
+    image_stage: ?B,
+    working_set: u64,
     long_copy: bool = false,
     cache_retries: bool = false,
     gpu_ns: u64 = 0,
@@ -123,7 +136,20 @@ pub const Model = struct {
             std.log.err("--glimmer-kv-pool-tokens needs Metal placement sparse buffers on macOS 26.4 or newer. Omit the flag for dense KV.", .{});
             return error.PlacementSparseUnavailable;
         }
-        const room = self.device.recommendedWorkingSet();
+        const metal_room = self.device.recommendedWorkingSet();
+        const room = if (cfg.vision) blk: {
+            if (bits != .q8) return error.RequiresGlimmer8Bit;
+            const ram = try std.process.totalSystemMemory();
+            const budget = visionBudget(ram, metal_room);
+            if (budget == 0 or !self.limits.fits(budget)) {
+                std.log.err("Glimmer vision needs {d:.2} GiB including image weights, features and scratch. Available after reserving 20 GiB is {d:.2} GiB. Reduce context, batch or omit --glimmer-vision.", .{
+                    @as(f64, @floatFromInt(self.limits.total())) / (1 << 30), @as(f64, @floatFromInt(budget)) / (1 << 30),
+                });
+                return error.InsufficientMemory;
+            }
+            break :blk budget;
+        } else metal_room;
+        self.working_set = room;
         if (!self.limits.fits(room)) {
             std.log.err("Glimmer needs {d:.2} GiB for weights, KV and scratch with --max-context {d} and --glimmer-max-batch {d}. Metal recommends {d:.2} GiB. Reduce --max-context or --glimmer-max-batch, use --no-dflash or choose the 4-bit model.", .{
                 @as(f64, @floatFromInt(self.limits.total())) / (1 << 30), cfg.capacity, cfg.streams, @as(f64, @floatFromInt(room)) / (1 << 30),
@@ -149,6 +175,8 @@ pub const Model = struct {
             if (bits != .q8 or self.kernels.decode != .nax) return error.RequiresGlimmer8BitNax;
             try self.kernels.enableTiles(&self.device, self.lib);
         }
+        self.image_stage = if (cfg.vision) try self.device.createSharedBuffer(image.stage_bytes) else null;
+        errdefer if (self.image_stage) |*b| b.destroy();
         self.weights = .{ .a = a, .device = &self.device, .tile_q8 = cfg.tile_q8 };
         errdefer self.weights.deinit();
         try self.weights.load(repo, bits, &self.target);
@@ -161,6 +189,7 @@ pub const Model = struct {
     }
 
     pub fn close(self: *Model) void {
+        if (self.image_stage) |*b| b.destroy();
         self.pool.deinit();
         self.a.destroy(self.pool);
         self.weights.deinit();
@@ -216,7 +245,9 @@ pub const Model = struct {
     /// With a live decoder, yield between groups of layers without
     /// splitting a single projection or changing its reduction shape.
     pub fn prefillTurn(self: *Model, s: *State, ids: []const u32, first: bool, result: *Prefill, peers: []const *const State, competing: bool) !bool {
+        const keys = result.cache_ids orelse ids;
         if (first) {
+            if (keys.len != ids.len or (result.images.len != 0 and (result.cache_ids == null or self.image_stage == null))) return error.ImageTokenMismatch;
             std.debug.assert(result.layer == 0);
             if (ids.len == 0 or ids.len > s.capacity) return error.ContextExceeded;
             for (ids) |id| if (id >= c.vocab) return error.InvalidToken;
@@ -231,8 +262,8 @@ pub const Model = struct {
         // Only borrow at a completed boundary. Partway through a
         // forward, our first layers already own the next KV rows.
         if (share and result.layer == 0) {
-            if (s.bestPeer(ids, first, peers)) |loan| {
-                try s.importPrefix(&self.kernels, &ws, ids, loan);
+            if (s.bestPeer(keys, first, peers)) |loan| {
+                try s.importPrefix(&self.kernels, &ws, keys, loan);
                 submitted = true;
                 try self.wait(&ws);
                 result.shared += loan.through - loan.skip;
@@ -244,7 +275,7 @@ pub const Model = struct {
             }
         }
         if (first) {
-            result.reused = try s.restore(&self.kernels, &ws, ids);
+            result.reused = try s.restore(&self.kernels, &ws, keys);
             if (result.reused == ids.len) {
                 submitted = true;
                 try self.wait(&ws);
@@ -260,7 +291,7 @@ pub const Model = struct {
         const pos = try s.prepare(&self.kernels, &ws, rows);
         const path: gpu.Path = if (last) .verify else .prefill;
         const span = LayerSpan.prompt(result.layer, rows, competing and s.activations != null, s.decision);
-        const piece = Piece{ .s = s, .pos = pos, .ids = try tokens(&ws, ids[from..][0..rows]), .rows = rows };
+        const piece = Piece{ .s = s, .pos = pos, .ids = try tokens(&ws, ids[from..][0..rows]), .rows = rows, .images = result.images };
         try self.forwardPieces(&ws, &.{piece}, path, null, span);
         if (span.end < c.layers) {
             submitted = true;
@@ -279,13 +310,13 @@ pub const Model = struct {
         const offer = share and after.length % c.chunk == 0 and after.length <= s.savePoint(ids.len);
         const retain = last and s.retry != null and ids.len > 1 and ids.len <= s.limit;
         if (retain) {
-            try s.saveTerminal(&self.kernels, &ws, ids, after);
+            try s.saveTerminal(&self.kernels, &ws, keys, after);
         } else if (!last and (after.length == s.savePoint(ids.len) or offer)) {
             ws.barrier();
-            try s.save(&self.kernels, &ws, ids, after);
+            try s.save(&self.kernels, &ws, keys, after);
             result.saved = after.length;
         } else if (!last and after.length + 1 == ids.len and self.bits == .q8 and self.kernels.native) {
-            try s.saveTail(&self.kernels, &ws, ids, after);
+            try s.saveTail(&self.kernels, &ws, keys, after);
             if (s.checkpoint > from / c.chunk * c.chunk) result.saved = s.checkpoint;
         }
         submitted = true;
@@ -375,6 +406,7 @@ pub const Model = struct {
         ids: B,
         rows: usize,
         depth: ?B = null,
+        images: []const image.Span = &.{},
         // A physical fork must never shift RoPE or causal coordinates.
         kv_start: usize = 0,
 
@@ -607,6 +639,20 @@ pub const Model = struct {
             ws.barrier();
             try k.norm(ws, x, self.target.norm, x, 0, rows);
             ws.barrier();
+            // Glimmer replaces *normalized* token embeddings. Prefill
+            // waits for this command buffer before reusing the staging row.
+            if (pieces[0].images.len != 0) {
+                std.debug.assert(pieces.len == 1);
+                const stage = self.image_stage.?;
+                var copied = false;
+                for (pieces[0].images) |im| {
+                    const part = im.overlap(pieces[0].pos.length, rows) orelse continue;
+                    @memcpy(stage.slice(u8)[part.offset..][0..part.bytes.len], part.bytes);
+                    try k.copy(ws, stage, x, part.offset, part.offset, part.bytes.len, 0, 0, 1);
+                    copied = true;
+                }
+                if (copied) ws.barrier();
+            }
             try k.norm(ws, x, self.target.layers[0].pre, norm, if (wide) 3 else 1, rows);
             ws.barrier();
         }
@@ -1136,4 +1182,21 @@ test "a fresh document extends the header once for the whole decision group" {
         try std.testing.expectEqualSlices(u32, b.prompt(i)[0..1143], keys[b.starts[i]..][0..1143]);
         try std.testing.expectEqual(0, keys[b.starts[i] + 1143]);
     }
+}
+
+test "Glimmer vision charges weights, live projections, encoder and staging once" {
+    const cfg = Config{ .capacity = 272 * 1024, .cache_tokens = 272 * 1024, .streams = 8, .kv_pool_tokens = 589824 };
+    const plain = memory(29_597_008_896, 4_300_000_000, cfg);
+    var enabled = cfg;
+    enabled.vision = true;
+    const with_images = memory(29_597_008_896, 4_300_000_000, enabled);
+    try std.testing.expectEqual(plain.weights + image.weight_bytes, with_images.weights);
+    try std.testing.expectEqual(plain.states, with_images.states);
+    const rows = 4 * 4096 + 8 * 8192 + c.chunk;
+    try std.testing.expectEqual(plain.scratch + (3 << 30) + rows * c.dim * 2, with_images.scratch);
+    try std.testing.expect(with_images.fits(visionBudget(96 << 30, 80 << 30)));
+    try std.testing.expect(!with_images.fits(visionBudget(48 << 30, 0)));
+    try std.testing.expectEqual(64 << 30, visionBudget(96 << 30, 64 << 30));
+    try std.testing.expectEqual(76 << 30, visionBudget(96 << 30, 0));
+    try std.testing.expectEqual(0, visionBudget(16 << 30, 0));
 }

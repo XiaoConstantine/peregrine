@@ -64,11 +64,11 @@ pub fn respondRequestError(
         else => if (endpoint.anthropic()) switch (err) {
             error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidRequestJson, error.MalformedChatRequest => "Supply a valid Messages request with text or tool blocks.",
             error.UnsupportedMessageRole => "Use user and assistant roles. Supply system instructions in the top-level system field.",
-            error.UnsupportedMessageContent => "Use text, tool_use and tool_result blocks. Media and signed thinking are unavailable.",
+            error.UnsupportedMessageContent => "Use text, tool_use and tool_result blocks. Only vision-enabled Glimmer accepts image blocks.",
             else => response.message,
         } else switch (err) {
             error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidRequestJson, error.MalformedChatRequest, error.MissingPrompt => "Supply input as a string or a nonempty array of Responses items.",
-            error.UnsupportedMessageContent => "Use input_text for input and output_text for assistant replies. Media is unavailable.",
+            error.UnsupportedMessageContent => "Use input_text for input and output_text for assistant replies. Only vision-enabled Glimmer accepts input_image.",
             else => response.message,
         },
     };
@@ -284,10 +284,16 @@ fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
             .code = "missing_message_content",
             .message = "each chat message must include content",
         },
+        error.VisionDisabled => .{ .status = .bad_request, .code = "vision_disabled", .message = "Image input requires a Glimmer server started with --glimmer-vision." },
+        error.InlineImageRequired => .{ .status = .bad_request, .code = "inline_image_required", .message = "Send an inline base64 PNG or JPEG. Remote images and file paths are not supported." },
+        error.InvalidImage => .{ .status = .bad_request, .code = "invalid_image", .message = "Expected valid base64 and a single PNG or JPEG matching its declared type." },
+        error.UnsupportedImageType => .{ .status = .bad_request, .code = "unsupported_image_type", .message = "Use image/png or image/jpeg." },
+        error.TooManyImages => .{ .status = .bad_request, .code = "too_many_images", .message = "Send at most four images per request." },
+        error.ImageTooLarge => .{ .status = .payload_too_large, .code = "image_too_large", .message = "Images are limited to 8 MiB, 16,777,216 pixels and 8,192 image tokens per request. Maximum side is 8,192 pixels." },
         error.UnsupportedMessageContent => .{
             .status = .bad_request,
             .code = "unsupported_message_content",
-            .message = "chat content must be a string or text parts",
+            .message = "Use text or supported content parts. Inline images require 8-bit Glimmer with --glimmer-vision.",
         },
         error.UnsupportedChatParameter => .{
             .status = .bad_request,
@@ -421,6 +427,9 @@ fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
 
 fn generationErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
     return switch (err) {
+        error.InvalidImage, error.ImageTooLarge => requestErrorResponse(caps, err, msg),
+        error.ImageTokenMismatch => .{ .status = .bad_request, .code = "image_token_mismatch", .message = "Image placeholders do not match the supplied images." },
+        error.ImageEncoderFailed => .{ .status = .internal_server_error, .code = "image_encoder_failed", .message = "The local image encoder could not process this image." },
         error.EmptyPrompt => .{
             .status = .bad_request,
             .code = "empty_prompt",

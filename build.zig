@@ -14,6 +14,15 @@ pub fn build(b: *std.Build) void {
     const metallib_path = b.allocator.dupeZ(u8, b.getInstallPath(.lib, "peregrine.metallib")) catch @panic("oom");
     options.addOption([:0]const u8, "metallib_path", metallib_path);
     options.addOption(bool, "metal_tests", b.option(bool, "metal-tests", "Allow unit tests to open a Metal device (default true)") orelse true);
+    // Text-only builds have no Python dependency. Vision builds use one
+    // explicitly supplied interpreter and its package directory at runtime.
+    const py = if (b.option([]const u8, "vision-python", "Absolute Python executable with MLX, NumPy and Pillow")) |bin|
+        VisionPython.detect(b, bin)
+    else
+        null;
+    options.addOption(bool, "glimmer_vision", py != null);
+    options.addOption([:0]const u8, "vision_home", b.allocator.dupeZ(u8, if (py) |p| p.home else "") catch @panic("oom"));
+    options.addOption([:0]const u8, "vision_packages", b.allocator.dupeZ(u8, if (py) |p| p.packages else "") catch @panic("oom"));
     // Library module (the package surface). It owns the Objective-C Metal
     // bridge and links the Apple frameworks; consumers get them transitively.
     const mod = b.addModule("peregrine", .{
@@ -23,6 +32,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     addMetalRuntime(b, mod, options);
+    if (py) |p| p.link(b, mod);
 
     // The CLI executable.
     const exe_mod = b.createModule(.{
@@ -176,6 +186,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         addMetalRuntime(b, runtime_test_mod, options);
+        if (py) |p| p.link(b, runtime_test_mod);
         const runtime_tests = b.addTest(.{
             .root_module = runtime_test_mod,
         });
@@ -199,6 +210,12 @@ pub fn build(b: *std.Build) void {
     single_check.addFileArg(b.path("scripts/check-glimmer-single"));
     single_check.addArg("selftest");
     script_check_step.dependOn(&single_check.step);
+    if (py) |p| {
+        const images = b.addSystemCommand(&.{ p.executable, "-IB" });
+        images.addFileArg(b.path("scripts/check-glimmer-vision"));
+        images.addArg("selftest");
+        script_check_step.dependOn(&images.step);
+    }
     const guard_test = b.addSystemCommand(&.{ "python3", "-IB" });
     guard_test.addFileArg(b.path("scripts/check-guard-memory"));
     guard_test.addArtifactArg(guard);
@@ -208,6 +225,8 @@ pub fn build(b: *std.Build) void {
         "scripts/check-glimmer",
         "scripts/check-glimmer-inputs",
         "scripts/check-glimmer-systemone",
+        "scripts/check-glimmer-vision",
+        "src/model/glimmer/vision.py",
         "src/model/glimmer/testdata/assistant.py",
         "src/model/glimmer/testdata/golden.py",
         "scripts/check-qwen4-spec",
@@ -232,6 +251,39 @@ pub fn build(b: *std.Build) void {
     ci_step.dependOn(script_check_step);
     ci_step.dependOn(&install_metallib.step);
 }
+
+const VisionPython = struct {
+    executable: []const u8,
+    home: []const u8,
+    packages: []const u8,
+    include: []const u8,
+    libdir: []const u8,
+    library: []const u8,
+
+    fn detect(b: *std.Build, bin: []const u8) VisionPython {
+        if (!std.fs.path.isAbsolute(bin)) @panic("-Dvision-python needs an absolute path");
+        const info = b.run(&.{
+            bin, "-IB", "-c",
+            \\import sys, sysconfig as c
+            \\assert sys.version_info >= (3, 11), "vision requires Python 3.11 or newer"
+            \\print(sys.base_prefix)
+            \\print(c.get_path('purelib'))
+            \\print(c.get_path('include'))
+            \\print(c.get_config_var('LIBDIR'))
+            \\print('python' + c.get_config_var('VERSION') + sys.abiflags)
+        });
+        var it = std.mem.tokenizeScalar(u8, info, '\n');
+        return .{ .executable = bin, .home = it.next().?, .packages = it.next().?, .include = it.next().?, .libdir = it.next().?, .library = it.next().? };
+    }
+
+    fn link(py: VisionPython, b: *std.Build, mod: *std.Build.Module) void {
+        mod.addSystemIncludePath(.{ .cwd_relative = py.include });
+        mod.addLibraryPath(.{ .cwd_relative = py.libdir });
+        mod.addRPath(.{ .cwd_relative = py.libdir });
+        mod.linkSystemLibrary(py.library, .{ .use_pkg_config = .no });
+        mod.addCSourceFile(.{ .file = b.path("src/model/glimmer/vision.c"), .flags = &.{ "-Wall", "-Wextra" } });
+    }
+};
 
 fn addMetalRuntime(b: *std.Build, mod: *std.Build.Module, options: *std.Build.Step.Options) void {
     mod.addIncludePath(b.path("src/runtime"));
