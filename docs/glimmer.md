@@ -152,6 +152,30 @@ work at the next encoder layer or prefill yield. The result reports
 in all cases. A ready prefix can still be reclaimed. Preparation returns
 its own timings and token counts and adds no generation to request history.
 
+### Send a small edit over a prepared frame
+
+`scripts/glimmer-screen` writes a request to stdout for a PNG or JPEG you
+choose. It uses Pillow and never captures a screen or makes a connection.
+By default it sends the current image at full detail. With `--base` it
+can send the **entire previous image**, including information no longer on
+screen, plus a PNG crop and its location. Use this only when both images
+are safe to share. This changes the model input. It may read the old value
+or place a control incorrectly. Omit `--base` when that matters.
+
+```sh
+url=http://127.0.0.1:8080/v1
+scripts/glimmer-screen old.png --warmup | curl --json @- "$url/prefix/warmup"
+scripts/glimmer-screen new.png --base old.png --ask "Which build is selected?" |
+  curl --json @- "$url/chat/completions"
+```
+
+Use the same prepared base until the change is large. A single rectangle
+includes every changed RGB pixel and up to 48 pixels of context on each
+side. If it covers more than one eighth of the screen, the sizes differ,
+the pixels match or the pair would exceed the request limits, the helper
+uses the current frame alone. It reports the choice on stderr. A crop
+only saves model work when the base is cached.
+
 ## Speech input
 
 Glimmer receives a transcript. It has no native audio encoder and cannot

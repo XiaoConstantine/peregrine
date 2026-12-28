@@ -54,10 +54,49 @@ def body(endpoint, data, kind):
     return value
 
 
+def check_changes(screen):
+    def encode(im):
+        out = io.BytesIO()
+        im.save(out, "PNG")
+        return out.getvalue()
+
+    def data(part):
+        return base64.b64decode(part["image_url"]["url"].split(",", 1)[1], validate=True)
+
+    def reconstruct(base, updated):
+        body, info = screen["request"](updated, QUESTION, base=base)
+        parts = body["messages"][0]["content"]
+        assert info["mode"] == "crop" and len(parts) == 4
+        assert data(parts[0]) == base and parts[-1]["text"] == QUESTION
+        frame = screen["pixels"](base)
+        frame.paste(screen["pixels"](data(parts[2])), tuple(info["box"]))
+        assert frame.tobytes() == screen["pixels"](updated).tobytes()
+        warm, _ = screen["request"](updated, None, base=base)
+        assert warm["messages"][0]["content"] == parts[:-1]
+        return info["box"]
+
+    first = screenshot("265104")
+    assert screen["request"](first, QUESTION)[0]["messages"] == body("chat", first, "png")["messages"]
+    box = reconstruct(first, screenshot("265109"))
+    assert box[0] <= 711 < box[2] and box[1] <= 389 < box[3]
+    corner = screen["pixels"](first)
+    corner.putpixel((0, 0), (21, 36, 57))  # One red-channel unit.
+    assert reconstruct(first, encode(corner)) == [0, 0, 49, 49]
+    corner.putpixel((1919, 1079), (244, 246, 249))  # Also one unit of blue.
+    for current, reason in [(first, "unchanged"), (encode(corner), "broad_change"),
+                            (encode(corner.crop((0, 0, 900, 600))), "resized"),
+                            (encode(corner.transpose(Image.Transpose.FLIP_TOP_BOTTOM)), "broad_change")]:
+        value, info = screen["request"](current, QUESTION, base=first)
+        assert info == dict(mode="full", reason=reason)
+        assert value["messages"] == body("chat", current, "png")["messages"]
+    print("PASS changed-region inputs reconstruct every RGB pixel and fall back on broad changes")
+
+
 def check_local():
     import runpy
     v = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src/model/glimmer/vision.py"))
     assert len(v["_shapes"]) == 809
+    check_changes(runpy.run_path(str(Path(__file__).with_name("glimmer-screen"))))
     for fmt in ("PNG", "JPEG"):
         data = screenshot("264915", fmt)
         jpeg = int(fmt == "JPEG")

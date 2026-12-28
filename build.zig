@@ -243,6 +243,7 @@ pub fn build(b: *std.Build) void {
         "scripts/check-glimmer-inputs",
         "scripts/check-glimmer-systemone",
         "scripts/check-glimmer-vision",
+        "scripts/glimmer-screen",
         "scripts/check-glimmer-speech",
         "src/model/glimmer/vision.py",
         "src/model/glimmer/testdata/assistant.py",
