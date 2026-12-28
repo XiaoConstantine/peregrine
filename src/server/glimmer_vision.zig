@@ -1,5 +1,5 @@
 //! Projected image cache for a single Glimmer server. Metadata probes
-//! never take the model queue. A miss yields the GPU between encoder layers.
+//! never take the model queue. Encoder turns are bounded and cancelable.
 const std = @import("std");
 const image = @import("../model/glimmer/image.zig");
 const vision = @import("../model/glimmer/vision.zig");
@@ -199,22 +199,63 @@ fn project(self: *Self, comptime backend: type, batch: anytype, socket: std.posi
     defer backend.clear();
     try backend.prepare(im);
     stats.work_ns += now() - start;
-    for (0..backend.layers + 2) |i| {
+    var stage: usize = 0;
+    while (stage < backend.layers + 2) {
         if (stats.job) |job| try batch.beginPreview(job, socket) else batch.beginChunk();
         defer batch.leave();
-        if (stats.job) |job| try job.check();
-        if (!Queue.connected(socket)) return error.Canceled;
+        const start_stage = stage;
         const acquired = now();
-        try backend.stage(i, result.rows);
-        const ns = now() - acquired;
-        stats.work_ns += ns;
-        stats.max_stage_ns = @max(stats.max_stage_ns, ns);
+        while (true) {
+            if (stats.job) |job| try job.check();
+            if (!Queue.connected(socket)) return error.Canceled;
+            const before = now();
+            try backend.stage(stage, result.rows);
+            stage += 1;
+            const end = now();
+            // An early frame always returns to the back of the queue.
+            if (stats.job != null or !extendTurn(start_stage, stage, im.key.grid.tokens(), end - acquired, end - before)) {
+                const ns = end - acquired;
+                stats.work_ns += ns;
+                stats.max_stage_ns = @max(stats.max_stage_ns, ns);
+                break;
+            }
+        }
     }
     if (stats.job) |job| try job.check() else self.remember(result);
     return result;
 }
 
-test "Glimmer image misses yield per stage and failures release the queue without publication" {
+/// Waiting behind a whole batch of text generation after every short
+/// layer can cost more than the image itself. Estimate one more layer
+/// from the last measured one. The 28 ms target is a scheduling hint,
+/// not a hard deadline. The two work caps also hold on a fast clock.
+/// Stage zero embeds patches, stages 1..50 are layers, 51 projects.
+/// For large grids, keep each global attention layer on its own turn.
+fn extendTurn(start: usize, next: usize, rows: usize, elapsed: u64, last: u64) bool {
+    if (start == 0 or next > vision.layers) return false;
+    const count = next - start + 1;
+    if (count > 8 or rows * count > 6144) return false;
+    if (rows > 1024 and (start % 4 == 0 or next % 4 == 0 or next == vision.layers)) return false;
+    return elapsed +| last <= 28 * std.time.ns_per_ms;
+}
+
+test "foreground encoder turns respect time, work and full attention boundaries" {
+    const ms = std.time.ns_per_ms;
+    const expect = std.testing.expect;
+    try expect(!extendTurn(0, 1, 512, 0, 0));
+    try expect(extendTurn(1, 2, 2691, 12 * ms, 12 * ms));
+    try expect(!extendTurn(1, 2, 2691, 15 * ms, 15 * ms));
+    try expect(!extendTurn(1, 3, 2691, 1, 1));
+    try expect(!extendTurn(3, 4, 2691, 1, 1));
+    try expect(!extendTurn(4, 5, 2691, 1, 1));
+    try expect(!extendTurn(49, 50, 2691, 1, 1));
+    try expect(!extendTurn(50, 51, 64, 1, 1));
+    try expect(extendTurn(1, 8, 512, 21 * ms, 3 * ms));
+    try expect(!extendTurn(1, 9, 512, 0, 0));
+    try expect(!extendTurn(1, 2, 4096, 0, 0));
+}
+
+test "Glimmer image misses yield between turns and failures release the queue without publication" {
     const Fake = struct {
         const layers = 50;
         var held = false;
@@ -222,6 +263,7 @@ test "Glimmer image misses yield per stage and failures release the queue withou
         var foreground: Status = .{ .settings = undefined, .started = 0 };
         var interrupt = false;
         var stages: usize = 0;
+        var turns: usize = 0;
         var cleared = false;
         fn connected(socket: std.posix.fd_t) bool {
             return socket != -1;
@@ -233,6 +275,7 @@ test "Glimmer image misses yield per stage and failures release the queue withou
         fn beginChunk(_: *@This()) void {
             std.debug.assert(!held);
             held = true;
+            turns += 1;
         }
         fn leave(_: *@This()) void {
             std.debug.assert(held);
@@ -242,6 +285,7 @@ test "Glimmer image misses yield per stage and failures release the queue withou
             try std.testing.expect(!held);
             cleared = false;
             stages = 0;
+            turns = 0;
         }
         fn stage(i: usize, dst: []u8) !void {
             try std.testing.expect(held);
@@ -298,6 +342,7 @@ test "Glimmer image misses yield per stage and failures release the queue withou
     const first = cache.get(im.key) orelse return error.MissingPreview;
     defer first.release(t.allocator);
     try t.expectEqual(52, Fake.stages);
+    try t.expectEqual(52, Fake.turns); // background, regardless of grid
     try t.expect(Fake.cleared and !Fake.held);
     Fake.stages = 0;
     stats.job = null;
@@ -311,6 +356,8 @@ test "Glimmer image misses yield per stage and failures release the queue withou
         try t.expect(first != f);
         f.release(t.allocator);
     }
+    try t.expectEqual(52, Fake.stages);
+    try t.expect(Fake.turns >= 9 and Fake.turns <= 52);
     try t.expect(cache.get(original) == null);
     try t.expectEqual(91, first.rows[0]); // still pinned by the original stream
 

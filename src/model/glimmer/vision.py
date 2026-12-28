@@ -2,7 +2,7 @@
 
 Only the server supplies executable code. The bridge passes bounded files as
 bytes and BF16 tensors by validated name. No model code, network or file URLs.
-The scheduler calls one stage per turn to allow other streams to decode.
+The scheduler returns control between short stage groups for text decode.
 """
 
 import io

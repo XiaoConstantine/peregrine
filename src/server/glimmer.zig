@@ -160,8 +160,8 @@ const Context = struct {
         try job.check();
         const slot = try self.batch.tryPreview(prompt.len, self.status.active.load(.monotonic));
         defer self.batch.release(slot);
-        // Only tiled multi-stream configurations have private activation
-        // storage to suspend a background prompt between individual layers.
+        // Very small contexts do not allocate private activations.
+        // Never interrupt a decoder with an unsplittable prompt.
         if (self.batch.activeStreams() != 0 and slot.stream.state.activations == null) return error.PreviewBusy;
         defer self.afterWork();
 

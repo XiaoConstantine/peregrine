@@ -110,8 +110,10 @@ context or concurrency if the startup check refuses a configuration.
 
 A content digest and image dimensions distinguish screenshots with the same
 token layout. The server keeps up to four projected images in memory across
-requests. Send the same file bytes to reuse an image. The encoder yields
-between layers. `/v1/metrics/history` reports `images`, `image_tokens`,
+requests. Send the same file bytes to reuse an image. The encoder groups
+up to eight short foreground layers per GPU turn, targeting 28 ms with
+the last layer’s measured cost. A single slow layer can exceed that target.
+Preparation still yields after each stage. `/v1/metrics/history` reports `images`, `image_tokens`,
 `image_cache_hits`, `image_encode_ms` (included in prefill) and
 `image_max_stage_ms` (longest uninterrupted encoder step). Of the hits,
 `image_prefix_hits` counts images fully covered by an exact checkpoint.
@@ -129,7 +131,7 @@ cache reuse and OCR through all three APIs.
 
 If the screenshot arrives first, send the image without the question to
 `/v1/prefix/warmup`. Preparation can run while other chats are
-decoding if you use `--glimmer-tiled` and a spare batch slot is available.
+decoding if there is a spare batch slot and the server has enough KV space.
 It yields between encoder stages and short groups of language model
 layers. Queued foreground work goes first. A new chat or decision
 interrupts preparation. If the server returns `busy`, send the full request
