@@ -68,18 +68,24 @@ fn serveRequest(req: *http.Server.Request, ctx: anytype, socket: std.posix.fd_t)
     if (req.head.method == .OPTIONS) return api_error.respondOptions(req);
     const model_prefix = "/v1/models/";
     const endpoint = api_request.Endpoint.fromPath(path);
+    const warmup = @hasDecl(Ctx, "serveWarmup") and std.mem.eql(u8, path, "/v1/prefix/warmup");
     if (Ctx.template == .glimmer and std.mem.eql(u8, path, "/v1/audio/transcriptions"))
         return @import("glimmer_speech.zig").serve(gpa, req, ctx.caps(), if (ctx.speech) |s| s.backend() else null);
     if (req.head.method == .GET) {
+        if (warmup) return errors.respondMethodNotAllowed(gpa, req);
         if (try ctx.status.serveGet(gpa, req, path)) return;
         if (try dashboard.serveGet(req, path, gpa, ctx)) return;
         if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/health")) {
             const health_get = "peregrine ok (" ++ (if (Ctx.template == .glimmer) "muse-glimmer-1.5-30b" else "qwen4-35b-a3b") ++ ") - GET /health, /v1/models, /v1/models/{id}, /v1/metrics, /v1/metrics/history";
             const health_post = "; POST /v1/chat/completions, /v1/responses, /v1/responses/input_tokens, /v1/messages, /v1/messages/count_tokens" ++ (if (@hasDecl(Ctx, "serveDecision")) ", /v1/systemone\n" else "\n");
-            const health = if (Ctx.template == .glimmer and ctx.speech != null)
-                (if (ctx.status.settings.dashboard) health_get ++ ", /dashboard" ++ health_post ++ "POST /v1/audio/transcriptions\n" else health_get ++ health_post ++ "POST /v1/audio/transcriptions\n")
-            else if (ctx.status.settings.dashboard) health_get ++ ", /dashboard" ++ health_post else health_get ++ health_post;
-            return req.respond(health, .{ .keep_alive = true, .extra_headers = &health_headers });
+            const health = if (ctx.status.settings.dashboard) health_get ++ ", /dashboard" ++ health_post else health_get ++ health_post;
+            var buf: [512]u8 = undefined;
+            const reply = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{
+                health,
+                if (Ctx.template == .glimmer and ctx.speech != null) "POST /v1/audio/transcriptions\n" else "",
+                if (Ctx.template == .glimmer and ctx.options.vision) "POST /v1/prefix/warmup\n" else "",
+            });
+            return req.respond(reply, .{ .keep_alive = true, .extra_headers = &health_headers });
         }
         const body = if (std.mem.eql(u8, path, "/v1/models"))
             try api_response.buildModelListResponse(gpa, ctx.options.max_total_tokens)
@@ -98,7 +104,7 @@ fn serveRequest(req: *http.Server.Request, ctx: anytype, socket: std.posix.fd_t)
         return req.respond(body, .{ .keep_alive = true, .extra_headers = &api_response.json_ct });
     }
     const decision = @hasDecl(Ctx, "serveDecision") and std.mem.eql(u8, path, "/v1/systemone");
-    if (!decision and endpoint == null) {
+    if (!decision and !warmup and endpoint == null) {
         if (errors.isKnownUnsupportedOpenAIPath(path)) return errors.respondUnsupportedOpenAIEndpoint(gpa, req);
         if (std.mem.startsWith(u8, path, model_prefix)) return errors.respondMethodNotAllowed(gpa, req);
         return errors.respondNotFound(gpa, req);
@@ -120,6 +126,9 @@ fn serveRequest(req: *http.Server.Request, ctx: anytype, socket: std.posix.fd_t)
         else => return e,
     };
     defer gpa.free(body);
+    if (comptime @hasDecl(Ctx, "serveWarmup")) {
+        if (warmup) return ctx.serveWarmup(req, body, socket);
+    }
     const defaults = ctx.generationDefaults();
     if (ep.countOnly()) {
         const params = api_request.parseGenerationWithDefaults(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, Ctx.template, ep, defaults) catch |e|

@@ -12,6 +12,8 @@ a: A,
 io: Io,
 lookup: Io.Mutex = .init,
 encoder: Io.Mutex = .init,
+preview_lock: Io.Mutex = .init,
+latest: std.atomic.Value(u64) = .init(0),
 registry: image.Registry = .{},
 cache: [image.cache_capacity]?*Feature = @splat(null),
 
@@ -81,10 +83,37 @@ fn remember(self: *Self, f: *Feature) void {
     if (old) |evicted| evicted.release(self.a);
 }
 
+/// One best-effort preview for the whole server. Issue the serial before
+/// waiting for the previous preview so bursts can skip intermediate frames.
+/// Foreground requests count themselves before parsing or slot admission.
+pub const Preview = struct {
+    cache: *Self,
+    serial: u64,
+    foreground: *const std.atomic.Value(u64),
+
+    pub fn check(self: Preview) !void {
+        if (self.serial != self.cache.latest.load(.acquire)) return error.PreviewSuperseded;
+        if (self.foreground.load(.monotonic) != 0) return error.PreviewBusy;
+    }
+
+    pub fn lock(self: Preview) void {
+        self.cache.preview_lock.lockUncancelable(self.cache.io);
+    }
+
+    pub fn unlock(self: Preview) void {
+        self.cache.preview_lock.unlock(self.cache.io);
+    }
+};
+
+pub fn preview(self: *Self, foreground: *const std.atomic.Value(u64)) Preview {
+    return .{ .cache = self, .serial = self.latest.fetchAdd(1, .acq_rel) +% 1, .foreground = foreground };
+}
+
 pub const Prepared = struct {
     refs: [image.max_images]*Feature = undefined,
     spans: [image.max_images]image.Span = undefined,
     count: usize = 0,
+    job: ?Preview = null,
     hits: u32 = 0,
     work_ns: u64 = 0,
     max_stage_ns: u64 = 0,
@@ -100,8 +129,8 @@ pub const Prepared = struct {
     }
 };
 
-pub fn prepare(self: *Self, batch: anytype, socket: std.posix.fd_t, images: []const image.Image, starts: []const usize) !Prepared {
-    var result: Prepared = .{};
+pub fn prepare(self: *Self, batch: anytype, socket: std.posix.fd_t, images: []const image.Image, starts: []const usize, job: ?Preview) !Prepared {
+    var result: Prepared = .{ .job = job };
     errdefer result.deinit(self.a);
     for (images, starts) |im, start| {
         const f = try self.project(vision, batch, socket, im, &result);
@@ -113,6 +142,7 @@ pub fn prepare(self: *Self, batch: anytype, socket: std.posix.fd_t, images: []co
 }
 
 fn project(self: *Self, comptime backend: type, batch: anytype, socket: std.posix.fd_t, im: image.Image, stats: *Prepared) !*Feature {
+    if (stats.job) |job| try job.check();
     if (self.get(im.key)) |f| return stats.hit(f);
     // A hit on an unrelated image can proceed while this one encodes.
     // Never wait for the encoder mutex while holding a GPU ticket.
@@ -130,6 +160,7 @@ fn project(self: *Self, comptime backend: type, batch: anytype, socket: std.posi
     for (0..backend.layers + 2) |i| {
         batch.beginChunk();
         defer batch.leave();
+        if (stats.job) |job| try job.check();
         if (!Queue.connected(socket)) return error.Canceled;
         const acquired = now();
         try backend.stage(i, result.rows);
@@ -137,6 +168,7 @@ fn project(self: *Self, comptime backend: type, batch: anytype, socket: std.posi
         stats.work_ns += ns;
         stats.max_stage_ns = @max(stats.max_stage_ns, ns);
     }
+    if (stats.job) |job| try job.check();
     self.remember(result);
     return result;
 }
@@ -146,6 +178,8 @@ test "Glimmer image misses yield per stage and failures release the queue withou
         const layers = 50;
         var held = false;
         var fail = false;
+        var foreground = std.atomic.Value(u64).init(0);
+        var interrupt = false;
         var stages: usize = 0;
         var cleared = false;
         fn connected(socket: std.posix.fd_t) bool {
@@ -168,6 +202,7 @@ test "Glimmer image misses yield per stage and failures release the queue withou
             try std.testing.expect(held);
             try std.testing.expectEqual(stages, i);
             stages += 1;
+            if (interrupt and i == 7) foreground.store(1, .monotonic);
             if (fail and i == 7) return error.ImageEncoderFailed;
             if (i == layers + 1) @memset(dst, 91);
         }
@@ -190,11 +225,23 @@ test "Glimmer image misses yield per stage and failures release the queue withou
     try t.expectError(error.ImageEncoderFailed, cache.project(Fake, &b, 1, im, &stats));
     try t.expect(Fake.cleared and !Fake.held and cache.get(im.key) == null);
     Fake.fail = false;
+    const early = cache.preview(&Fake.foreground);
+    const latest = cache.preview(&Fake.foreground);
+    stats.job = early;
+    try t.expectError(error.PreviewSuperseded, cache.project(Fake, &b, 1, im, &stats));
+    stats.job = latest;
+    Fake.interrupt = true;
+    try t.expectError(error.PreviewBusy, cache.project(Fake, &b, 1, im, &stats));
+    try t.expectEqual(8, Fake.stages);
+    try t.expect(Fake.cleared and !Fake.held and cache.get(im.key) == null);
+    Fake.interrupt = false;
+    Fake.foreground.store(0, .monotonic);
     const first = try cache.project(Fake, &b, 1, im, &stats);
     defer first.release(t.allocator);
     try t.expectEqual(52, Fake.stages);
     try t.expect(Fake.cleared and !Fake.held);
     Fake.stages = 0;
+    stats.job = null;
     const second = try cache.project(Fake, &b, 1, im, &stats);
     second.release(t.allocator);
     try t.expect(first == second and Fake.stages == 0 and stats.hits == 1);

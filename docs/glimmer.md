@@ -93,7 +93,9 @@ System One continues to score text.
 Startup budgets 3,843,691,520 bytes for vision weights, 3 GiB of encoder
 scratch, one 2,048-row staging buffer and up to 13,312 bytes per projected
 token for four cached images plus each stream's active input. It preserves
-20 GiB of physical memory outside the plan. Reduce context or concurrency
+20 GiB of physical memory outside the plan. For preemptible preparation,
+slots that do not already yield between layers add up to 52 MiB each.
+Reduce context or concurrency
 if the startup check refuses a configuration.
 
 A content digest and image dimensions distinguish screenshots with the same
@@ -110,6 +112,37 @@ Jinja template and tokenizer. To check a fresh, isolated vision server with
 `--glimmer-cache-retries`, use `scripts/check-glimmer-vision api --port PORT`.
 It tests two equal-size screenshots, a repeated request, token counts,
 cache reuse and OCR through all three APIs.
+
+### Prepare a frame before the question
+
+If the screenshot arrives first, post the Chat body above with only the
+image part to `/v1/prefix/warmup`. This pays for encoding and prompt
+processing during the wait. It produces no answer. For example, before
+sending the full `body` above, send
+
+```python
+frame = dict(body, messages=[{"role": "user", "content": parts[:1]}])
+warm = urllib.request.Request("http://127.0.0.1:8080/v1/prefix/warmup",
+                              data=json.dumps(frame).encode(),
+                              headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(warm) as reply:
+    print(json.load(reply)["status"])
+```
+
+Send the same image bytes again with the question **after** the image.
+Keep the prefix, tools, reasoning settings and image detail identical.
+Use `--glimmer-cache-retries` for the finest exact reuse. A new question
+only reuses matching aligned rows. It cannot use the earlier prompt's
+final logits. Check `reuse_tokens` in the question's metrics record.
+
+Preparation requires `--glimmer-vision`, at least one inline image and a
+non-streaming request. It uses one empty or replaceable slot, without
+growing the KV pool. Foreground work takes priority. A newer preparation
+supersedes the earlier one, including across clients. A disconnect stops
+work at the next encoder layer or prefill yield. The result reports
+`ready`, `busy`, `no_space` or `superseded`. Send the real request normally
+in all cases. A ready prefix can still be reclaimed. Preparation returns
+its own timings and token counts and adds no generation to request history.
 
 ## Speech input
 

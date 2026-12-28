@@ -21,6 +21,9 @@ pub const Slot = struct {
     stream: gen.Stream,
     busy: bool = false,
     decoding: bool = false,
+    // The single replaceable preview may also serve the question about
+    // its frame. An unrelated foreground prompt makes it private again.
+    preview: ?u32 = null,
     reserved: usize = 0,
     last: u64 = 0,
     // Borrowed only across layer yields, under the queue mutex. The
@@ -45,6 +48,7 @@ mutex: Io.Mutex = .init,
 available: Io.Condition = .init,
 changed: Io.Condition = .init,
 active: u32 = 0,
+warming: bool = false,
 // Measured in 2,048-token stripes. Zero keeps dense admission unchanged.
 pool: usize = 0,
 reserved: usize = 0,
@@ -64,6 +68,8 @@ fn choose(slots: []Slot, ids: []const u32) ?*Slot {
     for (slots) |*s| {
         if (s.busy) continue;
         const n = s.stream.state.reusable(ids);
+        // With no affinity, reclaim a disposable preview before a
+        // conversational checkpoint. Never skip a longer real prefix.
         if (best == null or n > longest or (n == longest and s.last < best.?.last)) {
             best = s;
             longest = n;
@@ -82,8 +88,14 @@ fn take(self: *Self, ids: []const u32, need: usize) *Slot {
     defer self.mutex.unlock(self.io);
     std.debug.assert(need <= self.pool);
     while (true) {
-        if (self.reserved + need <= self.pool) {
+        // A foreground request is already counted in Status. The
+        // preview observes it at the next bounded GPU yield. Wait for
+        // that slot instead of evicting a different worker's checkpoint.
+        if (!self.warming and self.reserved + need <= self.pool) {
             if (choose(self.slots, ids)) |s| {
+                if (s.preview) |tag| {
+                    if (std.mem.indexOfScalar(u32, ids, tag) == null) s.preview = null;
+                }
                 s.busy = true;
                 s.reserved = need;
                 self.reserved += need;
@@ -93,6 +105,39 @@ fn take(self: *Self, ids: []const u32, need: usize) *Slot {
         }
         self.available.waitUncancelable(self.io, &self.mutex);
     }
+}
+
+/// Background work is opportunistic. Do not claim a busy slot, evict an
+/// unrelated checkpoint or trim anyone's mapped stripes to make room.
+/// No producer, consumer, mapping change or standby ticket may be active
+/// while inspecting the idle states. A real request preempts this lease.
+pub fn tryPreview(self: *Self, length: usize) !*Slot {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    if (self.active != 0 or self.issued != self.serving) return error.PreviewBusy;
+    var spare: ?*Slot = null;
+    var mapped: usize = 0;
+    for (self.slots) |*s| {
+        std.debug.assert(!s.busy);
+        const state = &s.stream.state;
+        if (self.pool != 0) mapped += state.mapped.load(.monotonic);
+        if (length > state.limit) continue;
+        if (s.preview != null or (spare == null and state.resident() == 0)) spare = s;
+    }
+    const slot = spare orelse return error.PreviewNoSpace;
+    const state = &slot.stream.state;
+    if (self.pool != 0) {
+        const have = state.mapped.load(.monotonic);
+        const need = @max(have, c.stripes(length));
+        if (mapped - have + need > self.pool) return error.PreviewNoSpace;
+        slot.reserved = need;
+        state.reserved = need;
+        self.reserved = need;
+    }
+    self.warming = true;
+    self.active = 1;
+    slot.busy = true;
+    return slot;
 }
 
 const Charge = struct {
@@ -189,14 +234,19 @@ pub fn release(self: *Self, slot: *Slot) void {
     self.reserved -= slot.reserved;
     slot.reserved = 0;
     self.stamp +%= 1;
-    slot.last = self.stamp;
+    // Losing a speculative slot to an unrelated request is cheaper
+    // than evicting a retained worker, including under sparse pressure.
+    slot.last = if (slot.preview != null) 0 else self.stamp;
     slot.busy = false;
     if (slot.decoding) {
         slot.decoding = false;
         self.decoders -= 1;
         if (self.count > 0 and self.count >= self.decoders) self.ready.set(self.io);
     }
-    self.available.signal(self.io);
+    if (self.warming) {
+        self.warming = false;
+        self.available.broadcast(self.io);
+    } else self.available.signal(self.io);
 }
 
 fn enter(self: *Self) void {
@@ -341,6 +391,78 @@ test "Glimmer scheduling finds the longest idle checkpoint, then the least recen
     q.release(next);
     q.release(fresh);
     try std.testing.expectEqual(0, q.activeStreams());
+}
+
+test "image warm-up never displaces a worker and yields its slot on an unrelated miss" {
+    const t = std.testing;
+    const tag = 0x8000_0013;
+    var ordinary = [_]u32{11} ** 2049;
+    var preview = ordinary;
+    preview[22] = tag;
+    var slots: [8]Slot = @splat(.{ .stream = undefined });
+    for (&slots) |*slot| {
+        const state = &slot.stream.state;
+        state.retry = null;
+        state.limit = 8192;
+        state.prefix = &ordinary;
+        state.checkpoint = 2048;
+        slot.last = 1; // Previously served. Zero denotes unused or disposable.
+    }
+    var q = Self{ .io = t.io, .slots = &slots, .stamp = 1 };
+    try t.expectError(error.PreviewNoSpace, q.tryPreview(2049));
+    slots[7].stream.state.checkpoint = 0;
+    try t.expectError(error.PreviewNoSpace, q.tryPreview(8193));
+    try t.expect(q.tryStandby());
+    try t.expectError(error.PreviewBusy, q.tryPreview(2049));
+    q.leave();
+    const warm = try q.tryPreview(2049);
+    try t.expect(warm == &slots[7] and !q.tryStandby());
+    try t.expectError(error.PreviewBusy, q.tryPreview(2049));
+    warm.preview = tag;
+    warm.stream.state.prefix = &preview;
+    warm.stream.state.checkpoint = 2048;
+    q.release(warm);
+    const original = q.acquire(&ordinary);
+    try t.expect(original != warm);
+    try t.expectError(error.PreviewBusy, q.tryPreview(2049));
+    q.release(original);
+    const question = q.acquire(&preview);
+    try t.expect(question == warm and question.preview == tag);
+    q.release(question);
+    const next = try q.tryPreview(2049);
+    try t.expect(next == warm);
+    q.release(next);
+    const unrelated = q.acquire(&.{99});
+    try t.expect(unrelated == warm and unrelated.preview == null);
+    q.release(unrelated);
+    for (slots[0..7]) |s| try t.expectEqual(2048, s.stream.state.resident());
+    try t.expectEqual(0, q.activeStreams());
+    try t.expectError(error.PreviewNoSpace, q.tryPreview(2049));
+}
+
+test "image warm-up sparse admission respects every mapped stripe and releases its lease" {
+    const t = std.testing;
+    var slots: [2]Slot = @splat(.{ .stream = undefined });
+    for (&slots) |*slot| {
+        const state = &slot.stream.state;
+        state.retry = null;
+        state.limit = 64 * c.chunk;
+        state.mapped = .init(1);
+        state.checkpoint = 0;
+    }
+    slots[0].stream.state.mapped = .init(10);
+    slots[0].stream.state.checkpoint = 2 * c.chunk;
+    var q = Self{ .io = t.io, .slots = &slots, .pool = 12 };
+    try t.expectError(error.PreviewNoSpace, q.tryPreview(2 * c.chunk + 1));
+    const warm = try q.tryPreview(c.chunk + 1);
+    try t.expect(warm == &slots[1] and q.reserved == 2 and warm.stream.state.reserved == 2);
+    q.release(warm);
+    try t.expectEqual(0, q.reserved);
+    try t.expectEqual(10, slots[0].stream.state.mapped.load(.monotonic));
+    slots[1].stream.state.mapped = .init(2);
+    const smaller = try q.tryPreview(c.chunk - 1);
+    try t.expectEqual(2, q.reserved);
+    q.release(smaller);
 }
 
 test "prefill only yields for peers that have entered decoding" {
@@ -503,6 +625,29 @@ test "Glimmer image keys isolate slot affinity, checkpoints, in-flight joins and
     try t.expect(other.bestPeer(&retry, true, &peers).?.terminal);
     try t.expectEqual(null, other.bestPeer(&b, true, &peers));
     try t.expectEqual(null, other.bestPeer(&ids, true, &peers));
+}
+
+test "an early 1080p frame restores the aligned image tail, never its answer logits" {
+    const t = std.testing;
+    const image = @import("../model/glimmer/image.zig");
+    // scripts/check-glimmer-inputs renders these dimensions against the
+    // pinned template. The low-effort question arrives after the image.
+    var preview = [_]u32{17} ** 2845;
+    preview[149] = 0x8000_0016;
+    @memset(preview[150..2841], image.patch_id);
+    preview[2841] = image.end_id;
+    var question = [_]u32{23} ** 2860;
+    @memcpy(question[0..2842], preview[0..2842]);
+    var slot = Slot{ .stream = undefined };
+    const state = &slot.stream.state;
+    state.prefix = &preview;
+    state.checkpoint = preview.len - 1;
+    state.retry = .{};
+    state.retry.?.terminal = .{ .pos = .{ .length = preview.len }, .best = 42 };
+    try t.expectEqual(preview.len, state.reusable(&preview));
+    try t.expectEqual(2816, state.reusable(&question));
+    question[149] += 1;
+    try t.expectEqual(0, state.reusable(&question));
 }
 
 test "Glimmer scheduling prefers a full retry to an older matching prefill window" {

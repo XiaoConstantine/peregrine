@@ -87,6 +87,12 @@ def image_cases():
         parts = [text] + [part(*size) for size in sizes] + [text]
         yield dict(messages=[msg("user", parts)]), [w * h for w, h in sizes]
 
+    # An early frame and its later question must share every image token.
+    photo = part(69, 39)
+    question = dict(type="text", text="Read the release number in the highlighted row. Return only its six digits.")
+    for content in ([photo], [photo, question]):
+        yield dict(messages=[msg("user", content)], reasoning_effort="low"), [69 * 39]
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -133,6 +139,10 @@ def main():
                     x, y = actual[field], ref[field]
                     j = next((k for k, (a, b) in enumerate(zip(x, y)) if a != b), min(len(x), len(y)))
                     raise SystemExit(f"case {i} {field} at {j}, got {x[j:j+5]!r}, want {y[j:j+5]!r}")
+        frame, asked = [json.loads(line)["ids"] for line in rows[-2:]]
+        end = frame.index(200081) + 1
+        assert frame[:end] == asked[:end] and frame[end:] != asked[end:]
+        print(f"prepared {len(frame)} rows matching through image end at {end} of {len(asked)} question rows")
         print(f"{len(rows)} prompts and {sum(len(e['ids']) for e in expected):,} token IDs match")
 
 

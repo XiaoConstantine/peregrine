@@ -33,7 +33,9 @@ pub const Config = struct {
     draft_dir: ?S = null,
 
     fn canYield(self: Config) bool {
-        return self.tile_q8 and self.streams > 1 and self.capacity > 256;
+        // Image warm-ups also yield in a single-slot server so that the
+        // next ordinary request never has to wait for an entire chunk.
+        return (self.vision or (self.tile_q8 and self.streams > 1)) and self.capacity > 256;
     }
 };
 
@@ -1191,7 +1193,10 @@ test "Glimmer vision charges weights, live projections, encoder and staging once
     enabled.vision = true;
     const with_images = memory(29_597_008_896, 4_300_000_000, enabled);
     try std.testing.expectEqual(plain.weights + image.weight_bytes, with_images.weights);
-    try std.testing.expectEqual(plain.states, with_images.states);
+    try std.testing.expectEqual(plain.states + cfg.streams * State.activationBytes(cfg.capacity), with_images.states);
+    enabled.tile_q8 = true;
+    const tiled = memory(29_597_008_896, 4_300_000_000, enabled);
+    try std.testing.expectEqual(tiled.states, with_images.states);
     const rows = 4 * 4096 + 8 * 8192 + c.chunk;
     try std.testing.expectEqual(plain.scratch + (3 << 30) + rows * c.dim * 2, with_images.scratch);
     try std.testing.expect(with_images.fits(visionBudget(96 << 30, 80 << 30)));

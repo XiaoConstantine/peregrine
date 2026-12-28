@@ -107,6 +107,93 @@ const Context = struct {
     pub const template = request.Template.glimmer;
     pub const serveChat = chat;
 
+    const WarmResult = struct {
+        object: S = "prefix.warmup",
+        status: enum { ready, busy, no_space, superseded },
+        prompt_tokens: usize = 0,
+        cached_tokens: usize = 0,
+        computed_tokens: usize = 0,
+        reused_tokens: usize = 0,
+        cached_logits: bool = false,
+        image_tokens: usize = 0,
+        image_cache_hits: u32 = 0,
+        image_encode_ms: f64 = 0,
+        image_max_stage_ms: f64 = 0,
+        prefill_ms: f64 = 0,
+        prefill_yields: usize = 0,
+    };
+
+    /// Accept the Chat envelope so the checkpoint has the same template,
+    /// visual identities and token boundaries as an ordinary prompt.
+    pub fn serveWarmup(self: *Context, req: *Request, body: S, socket: Socket) !void {
+        const cache = self.images orelse return errors.respondRequestError(self.gpa, req, self.caps(), .chat, error.VisionDisabled);
+        var defaults = self.generationDefaults();
+        defaults.speech = null;
+        const params = request.parseGenerationWithDefaults(self.gpa, body, self.options.default_new_tokens, self.options.max_new_tokens, template, .chat, defaults) catch |e|
+            return errors.respondRequestError(self.gpa, req, self.caps(), .chat, e);
+        defer params.deinit(self.gpa);
+        if (params.images.len == 0 or params.stream)
+            return errors.respondRequestError(self.gpa, req, self.caps(), .chat, error.InvalidImageWarmup);
+
+        const report: WarmResult = self.prepareFrame(cache, &params, socket) catch |e| switch (e) {
+            error.PreviewBusy => .{ .status = .busy },
+            error.PreviewSuperseded => .{ .status = .superseded },
+            error.PreviewNoSpace => .{ .status = .no_space },
+            error.Canceled => return error.ConnectionResetByPeer,
+            else => return errors.respondGenError(self.gpa, req, self.caps(), .chat, e),
+        };
+        // A slow reader never keeps a preview lease or GPU ticket.
+        const result = try std.json.Stringify.valueAlloc(self.gpa, report, .{});
+        defer self.gpa.free(result);
+        try req.respond(result, .{ .keep_alive = true, .extra_headers = &api.json_ct });
+    }
+
+    fn prepareFrame(self: *Context, cache: *ImageCache, params: *const request.ChatParams, socket: Socket) !WarmResult {
+        const prompt = try self.tok.encode(self.gpa, params.prompt);
+        defer self.gpa.free(prompt);
+        _ = try effective(prompt.len, 1, self.options.max_total_tokens);
+        if (!Batch.connected(socket)) return error.Canceled;
+        const job = cache.preview(&self.status.active);
+        job.lock();
+        defer job.unlock();
+        try job.check();
+        const slot = try self.batch.tryPreview(prompt.len);
+        defer self.batch.release(slot);
+        defer self.afterWork();
+
+        const keys = try self.gpa.dupe(u32, prompt);
+        defer self.gpa.free(keys);
+        var buf: [image.max_images]usize = undefined;
+        const starts = buf[0..params.images.len];
+        try cache.bind(keys, params.images, starts);
+        var prepared = try cache.prepare(&self.batch, socket, params.images, starts, job);
+        defer prepared.deinit(self.gpa);
+        const pre = self.prefill(slot, socket, prompt, keys, prepared.spans[0..prepared.count], job) catch |e| {
+            // No partially written layer group can survive cancellation.
+            slot.stream.state.invalidate();
+            self.publish(slot, null, 0, null);
+            return e;
+        };
+        slot.preview = keys[starts[starts.len - 1] - 1];
+        self.publish(slot, pre, prompt.len, null);
+        try job.check();
+        var result = WarmResult{
+            .status = .ready,
+            .prompt_tokens = prompt.len,
+            .cached_tokens = slot.published,
+            .computed_tokens = prompt.len - pre.reused,
+            .reused_tokens = pre.reused,
+            .cached_logits = slot.published_logits,
+            .image_cache_hits = prepared.hits,
+            .image_encode_ms = ms(prepared.work_ns),
+            .image_max_stage_ms = ms(prepared.max_stage_ns),
+            .prefill_ms = ms(pre.elapsed_ns),
+            .prefill_yields = pre.yields,
+        };
+        for (params.images) |im| result.image_tokens += im.key.grid.tokens();
+        return result;
+    }
+
     pub fn serveDecision(self: *Context, req: *Request, body: S, socket: Socket, metric: *metrics.Request) !void {
         metric.setMode(.systemone);
         metric.record.stream = false;
@@ -250,12 +337,12 @@ const Context = struct {
         return slot;
     }
 
-    fn prefill(self: *Context, slot: *Batch.Slot, socket: Socket, prompt: []const u32, keys: []const u32, spans: []const image.Span) !gl.Prefill {
+    fn prefill(self: *Context, slot: *Batch.Slot, socket: Socket, prompt: []const u32, keys: []const u32, spans: []const image.Span, job: ?ImageCache.Preview) !gl.Prefill {
         // Slot addresses are stable for the life of the server. Read
         // their checkpoints only inside a GPU turn, like sparse trimming.
         var peers: [config.max_streams]*const gl.State = undefined;
         var n: usize = 0;
-        if (self.status.settings.glimmer_share_prefix orelse false) {
+        if (job == null and (self.status.settings.glimmer_share_prefix orelse false)) {
             for (self.batch.slots) |*other| {
                 if (other == slot) continue;
                 peers[n] = &other.stream.state;
@@ -271,8 +358,9 @@ const Context = struct {
                 self.batch.beginPrompt();
             var pending: ?gl.State.PendingPrefix = null;
             defer self.batch.leavePrompt(slot, pending);
+            if (job) |preview| try preview.check();
             if (!Batch.connected(socket)) return error.Canceled;
-            if (try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing)) {
+            if (try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing or job != null)) {
                 result.images = &.{};
                 result.cache_ids = null;
                 return result;
@@ -282,11 +370,11 @@ const Context = struct {
         }
     }
 
-    fn publish(self: *Context, slot: *Batch.Slot, pre: ?gl.Prefill, count: usize, metric: *metrics.Request) void {
+    fn publish(self: *Context, slot: *Batch.Slot, pre: ?gl.Prefill, count: usize, metric: ?*metrics.Request) void {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
         if (slot.published != 0) {
-            if (pre == null or pre.?.reused == 0) self.stats.evictions += 1;
+            if (metric != null and (pre == null or pre.?.reused == 0)) self.stats.evictions += 1;
             self.cached -= slot.published;
             self.entries -= 1;
         }
@@ -297,12 +385,13 @@ const Context = struct {
         self.logits_entries += @intFromBool(slot.published_logits);
         self.cached += slot.published;
         self.entries += @intFromBool(slot.published != 0);
+        const record = metric orelse return;
         if (pre) |p| {
             if (p.reused > 0) self.stats.hits += 1 else self.stats.misses += 1;
             self.stats.hit_tokens += p.reused;
             self.stats.computed_tokens += count - p.reused;
         }
-        metric.setCacheSnapshot(self.snapshot());
+        record.setCacheSnapshot(self.snapshot());
     }
 
     pub fn dashboardSnapshot(self: *Context) metrics.Live {
@@ -529,7 +618,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     if (!Batch.connected(socket)) return error.ConnectionResetByPeer;
     defer ctx.afterWork();
     const pre = blk: {
-        var prepared: ImageCache.Prepared = if (params.images.len == 0) .{} else ctx.images.?.prepare(&ctx.batch, socket, params.images, starts[0..params.images.len]) catch |err|
+        var prepared: ImageCache.Prepared = if (params.images.len == 0) .{} else ctx.images.?.prepare(&ctx.batch, socket, params.images, starts[0..params.images.len], null) catch |err|
             return if (err == error.Canceled) error.ConnectionResetByPeer else err;
         defer prepared.deinit(gpa);
         if (prepared.count > 0) {
@@ -539,7 +628,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
             metric.record.image_max_stage_ms = ms(prepared.max_stage_ns);
             for (params.images) |im| metric.record.image_tokens += @intCast(im.key.grid.tokens());
         }
-        var result = ctx.prefill(slot, socket, prompt, keys, prepared.spans[0..prepared.count]) catch |err| {
+        var result = ctx.prefill(slot, socket, prompt, keys, prepared.spans[0..prepared.count], null) catch |err| {
             ctx.publish(slot, null, prompt.len, metric);
             return if (err == error.Canceled) error.ConnectionResetByPeer else err;
         };
