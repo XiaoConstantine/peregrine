@@ -112,8 +112,10 @@ token layout. The server keeps up to four projected images in memory across
 requests. Send the same file bytes to reuse an image. The encoder yields
 between layers. `/v1/metrics/history` reports `images`, `image_tokens`,
 `image_cache_hits`, `image_encode_ms` (included in prefill) and
-`image_max_stage_ms` (longest uninterrupted encoder step). No image bytes
-or hashes are written to metrics.
+`image_max_stage_ms` (longest uninterrupted encoder step). Of the hits,
+`image_prefix_hits` counts images fully covered by an exact checkpoint.
+These need no projection even after their individual cache entries expire.
+No image bytes or hashes are written to metrics.
 
 Run `scripts/check-glimmer-vision selftest` with the vision Python to test
 generated screenshots without weights. `scripts/check-glimmer-inputs MODEL --tokenizer-only` compares text and image token IDs with the checkpoint's

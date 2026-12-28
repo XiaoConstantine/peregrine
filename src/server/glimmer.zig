@@ -117,6 +117,7 @@ const Context = struct {
         cached_logits: bool = false,
         image_tokens: usize = 0,
         image_cache_hits: u32 = 0,
+        image_prefix_hits: u32 = 0,
         image_encode_ms: f64 = 0,
         image_max_stage_ms: f64 = 0,
         prefill_ms: f64 = 0,
@@ -166,9 +167,9 @@ const Context = struct {
         var buf: [image.max_images]usize = undefined;
         const starts = buf[0..params.images.len];
         try cache.bind(keys, params.images, starts);
-        var prepared = try cache.prepare(&self.batch, socket, params.images, starts, job);
+        var prepared = try cache.prepare(&self.batch, socket, params.images, starts, slot.stream.state.reusable(keys), job);
         defer prepared.deinit(self.gpa);
-        const pre = self.prefill(slot, socket, prompt, keys, prepared.spans[0..prepared.count], job) catch |e| {
+        const pre = self.prefill(slot, socket, prompt, keys, &prepared) catch |e| {
             // No partially written layer group can survive cancellation.
             slot.stream.state.invalidate();
             self.publish(slot, null, 0, null);
@@ -185,6 +186,7 @@ const Context = struct {
             .reused_tokens = pre.reused,
             .cached_logits = slot.published_logits,
             .image_cache_hits = prepared.hits,
+            .image_prefix_hits = prepared.prefix_hits,
             .image_encode_ms = ms(prepared.work_ns),
             .image_max_stage_ms = ms(prepared.max_stage_ns),
             .prefill_ms = ms(pre.elapsed_ns),
@@ -337,7 +339,8 @@ const Context = struct {
         return slot;
     }
 
-    fn prefill(self: *Context, slot: *Batch.Slot, socket: Socket, prompt: []const u32, keys: []const u32, spans: []const image.Span, job: ?ImageCache.Preview) !gl.Prefill {
+    fn prefill(self: *Context, slot: *Batch.Slot, socket: Socket, prompt: []const u32, keys: []const u32, prepared: *const ImageCache.Prepared) !gl.Prefill {
+        const job = prepared.job;
         // Slot addresses are stable for the life of the server. Read
         // their checkpoints only inside a GPU turn, like sparse trimming.
         var peers: [config.max_streams]*const gl.State = undefined;
@@ -349,7 +352,7 @@ const Context = struct {
                 n += 1;
             }
         }
-        var result: gl.Prefill = .{ .cache_ids = keys, .images = spans };
+        var result: gl.Prefill = .{ .cache_ids = keys, .images = prepared.spans[0..prepared.count] };
         var first = true;
         while (true) {
             const competing = if (n != 0 and result.layer == 0)
@@ -359,6 +362,10 @@ const Context = struct {
             var pending: ?gl.State.PendingPrefix = null;
             defer self.batch.leavePrompt(slot, pending);
             if (job) |preview| try preview.check();
+            // A busy slot is never trimmed. A peer loan can only extend
+            // its restore. Check under the ticket before relying on either.
+            if (first and prepared.through != 0 and slot.stream.state.reusable(keys) < prepared.through)
+                return error.ImageTokenMismatch;
             if (!Batch.connected(socket)) return error.Canceled;
             if (try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing or job != null)) {
                 result.images = &.{};
@@ -618,17 +625,18 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     if (!Batch.connected(socket)) return error.ConnectionResetByPeer;
     defer ctx.afterWork();
     const pre = blk: {
-        var prepared: ImageCache.Prepared = if (params.images.len == 0) .{} else ctx.images.?.prepare(&ctx.batch, socket, params.images, starts[0..params.images.len], null) catch |err|
+        var prepared: ImageCache.Prepared = if (params.images.len == 0) .{} else ctx.images.?.prepare(&ctx.batch, socket, params.images, starts[0..params.images.len], slot.stream.state.reusable(keys), null) catch |err|
             return if (err == error.Canceled) error.ConnectionResetByPeer else err;
         defer prepared.deinit(gpa);
-        if (prepared.count > 0) {
-            metric.record.images = @intCast(prepared.count);
+        if (params.images.len > 0) {
+            metric.record.images = @intCast(params.images.len);
             metric.record.image_cache_hits = prepared.hits;
+            metric.record.image_prefix_hits = prepared.prefix_hits;
             metric.record.image_encode_ms = ms(prepared.work_ns);
             metric.record.image_max_stage_ms = ms(prepared.max_stage_ns);
             for (params.images) |im| metric.record.image_tokens += @intCast(im.key.grid.tokens());
         }
-        var result = ctx.prefill(slot, socket, prompt, keys, prepared.spans[0..prepared.count], null) catch |err| {
+        var result = ctx.prefill(slot, socket, prompt, keys, &prepared) catch |err| {
             ctx.publish(slot, null, prompt.len, metric);
             return if (err == error.Canceled) error.ConnectionResetByPeer else err;
         };

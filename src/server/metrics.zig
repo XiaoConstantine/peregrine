@@ -131,6 +131,7 @@ pub const RequestMetricsRecord = struct {
     images: u32 = 0,
     image_tokens: u32 = 0,
     image_cache_hits: u32 = 0,
+    image_prefix_hits: u32 = 0,
     image_encode_ms: f64 = 0,
     image_max_stage_ms: f64 = 0,
     /// Prompt tokens computed fresh for this request. For a direct fill of an
@@ -726,8 +727,8 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
         });
     }
     if (r.images != 0)
-        try out.print(gpa, "\"images\":{d},\"image_tokens\":{d},\"image_cache_hits\":{d},\"image_encode_ms\":{d:.3},\"image_max_stage_ms\":{d:.3},", .{
-            r.images, r.image_tokens, r.image_cache_hits, r.image_encode_ms, r.image_max_stage_ms,
+        try out.print(gpa, "\"images\":{d},\"image_tokens\":{d},\"image_cache_hits\":{d},\"image_encode_ms\":{d:.3},\"image_max_stage_ms\":{d:.3},\"image_prefix_hits\":{d},", .{
+            r.images, r.image_tokens, r.image_cache_hits, r.image_encode_ms, r.image_max_stage_ms, r.image_prefix_hits,
         });
     if (r.prefill_yields > 0)
         try out.print(gpa, "\"prefill_yields\":{d},", .{r.prefill_yields});
@@ -1051,6 +1052,7 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
         req.record.images = 2;
         req.record.image_tokens = 64;
         req.record.image_cache_hits = 1;
+        req.record.image_prefix_hits = 1;
         req.record.image_encode_ms = 9.75;
         req.record.image_max_stage_ms = 1.25;
         req.record.tool_loop_turns = 7;
@@ -1068,7 +1070,7 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"object\":\"metrics.history\"") != null);
     try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"long_copy_rounds\":2"));
     try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"prefill_yields\":12"));
-    try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"images\":2,\"image_tokens\":64,\"image_cache_hits\":1,\"image_encode_ms\":9.750,\"image_max_stage_ms\":1.250"));
+    try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"images\":2,\"image_tokens\":64,\"image_cache_hits\":1,\"image_encode_ms\":9.750,\"image_max_stage_ms\":1.250,\"image_prefix_hits\":1"));
     try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"shared_prefix_tokens\":"));
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"shared_prefix_tokens\":64,\"reuse_tokens\":80,\"computed_tokens\":20") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"request_id\":1") != null);

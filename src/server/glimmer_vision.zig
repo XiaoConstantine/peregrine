@@ -115,6 +115,10 @@ pub const Prepared = struct {
     count: usize = 0,
     job: ?Preview = null,
     hits: u32 = 0,
+    prefix_hits: u32 = 0,
+    // First row after the last skipped patch. A prefix below this floor
+    // must never enter the embedding path without its projected rows.
+    through: usize = 0,
     work_ns: u64 = 0,
     max_stage_ns: u64 = 0,
 
@@ -129,11 +133,24 @@ pub const Prepared = struct {
     }
 };
 
-pub fn prepare(self: *Self, batch: anytype, socket: std.posix.fd_t, images: []const image.Image, starts: []const usize, job: ?Preview) !Prepared {
+pub fn prepare(self: *Self, batch: anytype, socket: std.posix.fd_t, images: []const image.Image, starts: []const usize, reusable: usize, job: ?Preview) !Prepared {
+    return self.prepareWith(vision, batch, socket, images, starts, reusable, job);
+}
+
+fn prepareWith(self: *Self, comptime backend: type, batch: anytype, socket: std.posix.fd_t, images: []const image.Image, starts: []const usize, reusable: usize, job: ?Preview) !Prepared {
     var result: Prepared = .{ .job = job };
     errdefer result.deinit(self.a);
     for (images, starts) |im, start| {
-        const f = try self.project(vision, batch, socket, im, &result);
+        // Only the acquired slot's own image-tagged checkpoint is stable
+        // before the GPU turn. Never speculate that a peer will lend a row.
+        const end = start + im.key.grid.tokens();
+        if (end <= reusable) {
+            result.hits += 1;
+            result.prefix_hits += 1;
+            result.through = end;
+            continue;
+        }
+        const f = try self.project(backend, batch, socket, im, &result);
         result.refs[result.count] = f;
         result.spans[result.count] = .{ .start = start, .features = f.rows };
         result.count += 1;
@@ -254,4 +271,26 @@ test "Glimmer image misses yield per stage and failures release the queue withou
     }
     try t.expect(cache.get(original) == null);
     try t.expectEqual(91, first.rows[0]); // still pinned by the original stream
+
+    // No projection remains for the first frame. Covering its final
+    // patch avoids all 52 stages, while an uncached later frame still
+    // needs exactly one encode, even when it has the same layout.
+    var old = im;
+    old.key = original;
+    im.key.digest[0] = 32;
+    Fake.stages = 0;
+    var retry = try cache.prepareWith(Fake, &b, 1, &.{old}, &.{13}, 14, null);
+    defer retry.deinit(t.allocator);
+    try t.expect(retry.hits == 1 and retry.prefix_hits == 1 and retry.count == 0 and retry.through == 14);
+    try t.expectEqual(0, Fake.stages);
+    var mixed = try cache.prepareWith(Fake, &b, 1, &.{ old, im }, &.{ 13, 33 }, 33, null);
+    defer mixed.deinit(t.allocator);
+    try t.expect(mixed.prefix_hits == 1 and mixed.count == 1 and mixed.spans[0].start == 33);
+    try t.expectEqual(52, Fake.stages);
+    try t.expect(cache.get(original) == null);
+    Fake.stages = 0;
+    var partial = try cache.prepareWith(Fake, &b, 1, &.{old}, &.{13}, 13, null);
+    defer partial.deinit(t.allocator);
+    try t.expect(partial.prefix_hits == 0 and partial.count == 1 and partial.through == 0);
+    try t.expectEqual(52, Fake.stages);
 }
