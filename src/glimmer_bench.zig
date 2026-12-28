@@ -262,7 +262,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     return ok_draft and ok_ids and ok_logits;
 }
 
-const PrefillMode = enum { separate, interleaved, shared, layered };
+const PrefillMode = enum { separate, interleaved, shared, layered, background };
 const GroupPrefill = struct {
     prompt: usize = 0,
     reused: usize = 0,
@@ -276,7 +276,8 @@ const GroupPrefill = struct {
 /// Start every slot cold. Interleave the same chunk tickets as the HTTP
 /// scheduler, or give each slot its whole prefill before the next.
 fn prefillGroup(model: *gl.Model, streams: []gen.Stream, suite: Suite, indices: []const usize) !GroupPrefill {
-    if (suite.prefill_mode == .layered and !suite.tile_q8) return error.InvalidTestCase;
+    const layered = suite.prefill_mode == .layered or suite.prefill_mode == .background;
+    if (layered and !suite.tile_q8) return error.InvalidTestCase;
     var result: GroupPrefill = .{};
     var peers: [cfg.max_streams]*const gl.State = undefined;
     for (streams, indices, 0..) |*stream, index, i| {
@@ -290,7 +291,7 @@ fn prefillGroup(model: *gl.Model, streams: []gen.Stream, suite: Suite, indices: 
     const available = if (suite.prefill_mode == .shared) peers[0..streams.len] else &.{};
     var first = true;
     var done: [cfg.max_streams]bool = @splat(false);
-    var states: [cfg.max_streams]gl.Prefill = @splat(.{});
+    var states: [cfg.max_streams]gl.Prefill = @splat(.{ .background = suite.prefill_mode == .background });
     var pending = streams.len;
     const start = time.monotonicNowNs();
     while (pending != 0) {
@@ -300,7 +301,7 @@ fn prefillGroup(model: *gl.Model, streams: []gen.Stream, suite: Suite, indices: 
             const p = &states[i];
             if (suite.prefill_mode == .separate) {
                 p.* = try model.prefill(&stream.state, ids);
-            } else if (!try model.prefillTurn(&stream.state, ids, first, p, available, suite.prefill_mode == .layered)) continue;
+            } else if (!try model.prefillTurn(&stream.state, ids, first, p, available, layered)) continue;
             result.yields += p.yields;
             if (p.shared > p.reused or p.reused > ids.len) return error.InvalidCheckpoint;
             if (p.reused == ids.len and (p.shared != ids.len or !suite.cache_retries)) return error.InvalidCheckpoint;

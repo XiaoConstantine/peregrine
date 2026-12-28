@@ -128,11 +128,14 @@ cache reuse and OCR through all three APIs.
 ### Prepare a frame before the question
 
 If the screenshot arrives first, send the image without the question to
-`/v1/prefix/warmup`. Preparation runs only while the server is idle. If
-the server is busy or a foreground request interrupts preparation, the
-endpoint returns `busy`. Send the full request normally in either case.
+`/v1/prefix/warmup`. Preparation can run while other chats are
+decoding if you use `--glimmer-tiled` and a spare batch slot is available.
+It yields between encoder stages and short groups of language model
+layers. Queued foreground work goes first. A new chat or decision
+interrupts preparation. If the server returns `busy`, send the full request
+normally when the question arrives.
 
-On an M5 Ultra, preparing a 1080p screenshot took about **2.5 seconds**.
+On an idle M5 Ultra, preparing a 1080p screenshot took about **2.5 seconds**.
 Once the server returned `ready`, the median wait from asking the question
 to first visible content was 79 ms. Preparation moves work earlier. If you
 already have the question, send it with the image in one request.
@@ -155,8 +158,9 @@ only reuses matching aligned rows. It cannot use the earlier prompt's
 final logits. Check `reuse_tokens` in the question's metrics record.
 
 Preparation requires `--glimmer-vision`, at least one inline image and a
-non-streaming request. It uses one empty or replaceable slot, without
-growing the KV pool. Foreground work takes priority. A newer preparation
+non-streaming request. It uses one empty or replaceable slot and reserves
+room for the full output budgets of running chats. It never evicts a
+worker checkpoint to make space. A newer preparation
 supersedes the earlier one, including across clients. A disconnect stops
 work at the next encoder layer or prefill yield. The endpoint returns
 `no_space` if no slot fits, or `superseded` if a newer frame takes priority.

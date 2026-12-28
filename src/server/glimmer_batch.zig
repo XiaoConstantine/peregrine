@@ -7,6 +7,8 @@ const c = @import("../model/glimmer/config.zig");
 const gen = @import("../model/glimmer/generate.zig");
 const PendingPrefix = @import("../model/glimmer/state.zig").State.PendingPrefix;
 const Self = @This();
+const now = @import("../runtime/time.zig").monotonicNowNs;
+const Preview = @import("glimmer_vision.zig").Preview;
 
 // Darwin reports a read half-close on a socket even when the client
 // still expects a response. Observe the write side without consuming data.
@@ -48,7 +50,12 @@ mutex: Io.Mutex = .init,
 available: Io.Condition = .init,
 changed: Io.Condition = .init,
 active: u32 = 0,
-warming: bool = false,
+// One background lease. It never joins the decoder rendezvous or
+// queues a ticket in front of a foreground operation.
+warming: ?*Slot = null,
+preview_interrupted: bool = false,
+preview_start: ?u64 = null,
+preview_due: u64 = 0,
 // Measured in 2,048-token stripes. Zero keeps dense admission unchanged.
 pool: usize = 0,
 reserved: usize = 0,
@@ -87,11 +94,12 @@ fn take(self: *Self, ids: []const u32, need: usize) *Slot {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     std.debug.assert(need <= self.pool);
+    self.interruptPreview();
     while (true) {
         // A foreground request is already counted in Status. The
         // preview observes it at the next bounded GPU yield. Wait for
         // that slot instead of evicting a different worker's checkpoint.
-        if (!self.warming and self.reserved + need <= self.pool) {
+        if (self.warming == null and self.reserved + need <= self.pool) {
             if (choose(self.slots, ids)) |winner| {
                 var s = winner;
                 if (winner.preview) |tag| {
@@ -120,19 +128,23 @@ fn take(self: *Self, ids: []const u32, need: usize) *Slot {
 
 /// Background work is opportunistic. Do not claim a busy slot, evict an
 /// unrelated checkpoint or trim anyone's mapped stripes to make room.
-/// No producer, consumer, mapping change or standby ticket may be active
-/// while inspecting the idle states. A real request preempts this lease.
-pub fn tryPreview(self: *Self, length: usize) !*Slot {
+/// Only already admitted decoders can coexist with a preview. Exclude
+/// parsing, sparse trimming, prompt loans and decisions. Arrivals after
+/// admission invalidate the preview at its next yield, before take().
+pub fn tryPreview(self: *Self, length: usize, foreground: u64) !*Slot {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    if (self.active != 0 or self.issued != self.serving) return error.PreviewBusy;
+    if (self.warming != null or self.active != self.decoders or self.active != foreground or
+        (self.active == 0 and self.issued != self.serving)) return error.PreviewBusy;
+    if (self.active == self.slots.len) return error.PreviewBusy;
     var spare: ?*Slot = null;
-    var mapped: usize = 0;
+    var committed: usize = 0;
     for (self.slots) |*s| {
-        std.debug.assert(!s.busy);
         const state = &s.stream.state;
-        if (self.pool != 0) mapped += state.mapped.load(.monotonic);
-        if (length > state.limit) continue;
+        // A running stream may grow to its full reservation between
+        // preview turns. Idle physical pages also stay charged.
+        if (self.pool != 0) committed += @max(s.reserved, state.mapped.load(.monotonic));
+        if (s.busy or length > state.limit) continue;
         if (s.preview != null or (spare == null and state.resident() == 0)) spare = s;
     }
     const slot = spare orelse return error.PreviewNoSpace;
@@ -140,13 +152,20 @@ pub fn tryPreview(self: *Self, length: usize) !*Slot {
     if (self.pool != 0) {
         const have = state.mapped.load(.monotonic);
         const need = @max(have, c.stripes(length));
-        if (mapped - have + need > self.pool) return error.PreviewNoSpace;
+        if (committed - have + need > self.pool) return error.PreviewNoSpace;
         slot.reserved = need;
         state.reserved = need;
-        self.reserved = need;
+        self.reserved += need;
     }
-    self.warming = true;
-    self.active = 1;
+    // A previously prepared frame may now be a live conversation.
+    // Only the new background slot can be disposable after it finishes.
+    for (self.slots) |*s| {
+        if (s.busy) s.preview = null;
+    }
+    self.warming = slot;
+    self.preview_interrupted = false;
+    self.preview_due = 0;
+    self.active += 1;
     slot.busy = true;
     return slot;
 }
@@ -225,7 +244,7 @@ pub fn poolUsage(self: *Self) ?@import("metrics.zig").Live.Pool {
 pub fn activeStreams(self: *Self) u32 {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    return self.active;
+    return self.active - @as(u32, @intFromBool(self.warming != null));
 }
 
 pub fn beginDecode(self: *Self, slot: *Slot) gen.Driver {
@@ -254,8 +273,9 @@ pub fn release(self: *Self, slot: *Slot) void {
         self.decoders -= 1;
         if (self.count > 0 and self.count >= self.decoders) self.ready.set(self.io);
     }
-    if (self.warming) {
-        self.warming = false;
+    if (self.warming == slot) {
+        std.debug.assert(self.preview_start == null);
+        self.warming = null;
         self.available.broadcast(self.io);
     } else self.available.signal(self.io);
 }
@@ -264,6 +284,45 @@ fn enter(self: *Self) void {
     const ticket = self.issued;
     self.issued +%= 1;
     while (self.serving != ticket) self.changed.waitUncancelable(self.io, &self.mutex);
+}
+
+// A foreground producer reaching the scheduler always wins, even if
+// its request counter was already visible when the preview started.
+fn interruptPreview(self: *Self) void {
+    if (self.warming == null) return;
+    self.preview_interrupted = true;
+    self.changed.broadcast(self.io);
+}
+
+/// Claim only an empty queue. A preview waiting for a gap never owns a
+/// ticket. Check cancellation on every turn, including while throttled.
+/// Leave about two units of time for decode per unit of background work.
+/// A running kernel can finish, but a queued request always runs first.
+pub fn beginPreview(self: *Self, job: Preview, socket: std.posix.fd_t) !void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    while (true) {
+        if (self.preview_interrupted) return error.PreviewBusy;
+        try job.check();
+        if (!connected(socket)) return error.Canceled;
+        std.debug.assert(self.warming != null);
+        if (self.issued != self.serving) {
+            self.changed.waitUncancelable(self.io, &self.mutex);
+            continue;
+        }
+        const start = now();
+        if (self.decoders == 0 or start >= self.preview_due) {
+            self.issued +%= 1;
+            self.preview_start = start;
+            return;
+        }
+        // A decoder can be blocked writing its response. Don't wait for
+        // its next submission and don't sleep while holding the mutex.
+        const ns = @min(self.preview_due - start, 2 * std.time.ns_per_ms);
+        self.mutex.unlock(self.io);
+        defer self.mutex.lockUncancelable(self.io);
+        try self.io.sleep(.fromNanoseconds(ns), .awake);
+    }
 }
 
 pub fn beginChunk(self: *Self) void {
@@ -275,6 +334,7 @@ pub fn beginChunk(self: *Self) void {
 pub fn beginPrompt(self: *Self) bool {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
+    self.interruptPreview();
     self.enter();
     return self.decoders != 0;
 }
@@ -329,6 +389,11 @@ pub fn leave(self: *Self) void {
 }
 
 fn advance(self: *Self) void {
+    if (self.preview_start) |start| {
+        const end = now();
+        self.preview_due = end +| (end -| start) *| 2;
+        self.preview_start = null;
+    }
     self.serving +%= 1;
     self.changed.broadcast(self.io);
 }
@@ -420,27 +485,27 @@ test "image warm-up never displaces a worker and yields its slot on an unrelated
         slot.last = 1; // Previously served. Zero denotes unused or disposable.
     }
     var q = Self{ .io = t.io, .slots = &slots, .stamp = 1 };
-    try t.expectError(error.PreviewNoSpace, q.tryPreview(2049));
+    try t.expectError(error.PreviewNoSpace, q.tryPreview(2049, 0));
     slots[7].stream.state.checkpoint = 0;
-    try t.expectError(error.PreviewNoSpace, q.tryPreview(8193));
+    try t.expectError(error.PreviewNoSpace, q.tryPreview(8193, 0));
     try t.expect(q.tryStandby());
-    try t.expectError(error.PreviewBusy, q.tryPreview(2049));
+    try t.expectError(error.PreviewBusy, q.tryPreview(2049, 0));
     q.leave();
-    const warm = try q.tryPreview(2049);
+    const warm = try q.tryPreview(2049, 0);
     try t.expect(warm == &slots[7] and !q.tryStandby());
-    try t.expectError(error.PreviewBusy, q.tryPreview(2049));
+    try t.expectError(error.PreviewBusy, q.tryPreview(2049, 0));
     warm.preview = tag;
     warm.stream.state.prefix = &preview;
     warm.stream.state.checkpoint = 2048;
     q.release(warm);
     const original = q.acquire(&ordinary);
     try t.expect(original != warm);
-    try t.expectError(error.PreviewBusy, q.tryPreview(2049));
+    try t.expectError(error.PreviewBusy, q.tryPreview(2049, 0));
     q.release(original);
     const question = q.acquire(&preview);
     try t.expect(question == warm and question.preview == tag);
     q.release(question);
-    const next = try q.tryPreview(2049);
+    const next = try q.tryPreview(2049, 0);
     try t.expect(next == warm);
     q.release(next);
     const unrelated = q.acquire(&.{99});
@@ -448,7 +513,7 @@ test "image warm-up never displaces a worker and yields its slot on an unrelated
     q.release(unrelated);
     for (slots[0..7]) |s| try t.expectEqual(2048, s.stream.state.resident());
     try t.expectEqual(0, q.activeStreams());
-    try t.expectError(error.PreviewNoSpace, q.tryPreview(2049));
+    try t.expectError(error.PreviewNoSpace, q.tryPreview(2049, 0));
 }
 
 test "seven newly arriving text streams leave the prepared eighth slot for its matching question" {
@@ -465,7 +530,7 @@ test "seven newly arriving text streams leave the prepared eighth slot for its m
         s.stream.state.limit = 8192;
     }
     var q = Self{ .io = t.io, .slots = &slots };
-    const warm = try q.tryPreview(2845);
+    const warm = try q.tryPreview(2845, 0);
     warm.preview = tag;
     warm.stream.state.prefix = &frame;
     warm.stream.state.checkpoint = 2844;
@@ -497,16 +562,213 @@ test "image warm-up sparse admission respects every mapped stripe and releases i
     slots[0].stream.state.mapped = .init(10);
     slots[0].stream.state.checkpoint = 2 * c.chunk;
     var q = Self{ .io = t.io, .slots = &slots, .pool = 12 };
-    try t.expectError(error.PreviewNoSpace, q.tryPreview(2 * c.chunk + 1));
-    const warm = try q.tryPreview(c.chunk + 1);
+    try t.expectError(error.PreviewNoSpace, q.tryPreview(2 * c.chunk + 1, 0));
+    const warm = try q.tryPreview(c.chunk + 1, 0);
     try t.expect(warm == &slots[1] and q.reserved == 2 and warm.stream.state.reserved == 2);
     q.release(warm);
     try t.expectEqual(0, q.reserved);
     try t.expectEqual(10, slots[0].stream.state.mapped.load(.monotonic));
     slots[1].stream.state.mapped = .init(2);
-    const smaller = try q.tryPreview(c.chunk - 1);
+    const smaller = try q.tryPreview(c.chunk - 1, 0);
     try t.expectEqual(2, q.reserved);
     q.release(smaller);
+}
+
+test "a preview adds to seven full stream reservations without touching any active state" {
+    const t = std.testing;
+    var slots: [8]Slot = @splat(.{ .stream = undefined });
+    for (&slots) |*slot| {
+        const state = &slot.stream.state;
+        state.mapped = .init(1);
+        state.limit = 8 * c.chunk;
+        state.retry = null;
+        state.checkpoint = 0;
+    }
+    var q = Self{ .io = t.io, .slots = &slots, .pool = 15 };
+    var workers: [7]*Slot = undefined;
+    for (&workers, 0..) |*worker, i| {
+        worker.* = try q.reserve(&.{17}, 2 * c.chunk - 1);
+        try t.expectError(error.PreviewBusy, q.tryPreview(c.chunk, i + 1));
+        _ = q.beginDecode(worker.*);
+    }
+    try t.expectEqual(14, q.reserved);
+    try t.expectError(error.PreviewBusy, q.tryPreview(2800, 8)); // admission or decision
+    try t.expectError(error.PreviewNoSpace, q.tryPreview(2800, 7)); // mapped fits, future growth does not
+    try t.expectEqual(14, q.reserved);
+    q.pool += 1;
+    const warm = try q.tryPreview(2800, 7);
+    try t.expect(warm == &slots[7] and q.warming == warm);
+    try t.expectEqual(7, q.activeStreams());
+    try t.expectEqual(16, q.poolUsage().?.reserved / c.chunk);
+    for (workers) |w| {
+        try t.expectEqual(2, w.reserved);
+        try t.expectEqual(2, w.stream.state.reserved);
+        try t.expect(w.busy and w.decoding);
+        try t.expectEqual(1, w.stream.state.mapped.load(.monotonic));
+    }
+    // A chat can leave before the preview. Its release must neither
+    // wake a new owner into the lease nor clear another slot's charge.
+    q.release(workers[0]);
+    try t.expectEqual(14, q.reserved);
+    try t.expectEqual(6, q.activeStreams());
+    try t.expect(q.warming == warm);
+    try t.expectError(error.PreviewBusy, q.tryPreview(2800, 6));
+    q.release(warm);
+    try t.expect(q.warming == null);
+    try t.expectEqual(12, q.reserved);
+    for (workers[1..]) |worker| q.release(worker);
+    try t.expectEqual(0, q.reserved);
+    try t.expectEqual(0, q.active);
+}
+
+test "a preview cannot borrow a saved worker or any of eight decoding slots" {
+    const t = std.testing;
+    var slots: [8]Slot = @splat(.{ .stream = undefined });
+    var ids = [_]u32{42} ** (c.chunk + 1);
+    for (&slots) |*s| {
+        s.stream.state.limit = 2 * c.chunk;
+        s.stream.state.checkpoint = c.chunk;
+        s.stream.state.retry = null;
+        s.stream.state.prefix = &ids;
+    }
+    var q = Self{ .io = t.io, .slots = &slots };
+    var workers: [8]*Slot = undefined;
+    for (&workers, 0..) |*w, i| {
+        try t.expectError(error.PreviewNoSpace, q.tryPreview(c.chunk, i));
+        w.* = q.acquire(&ids);
+        _ = q.beginDecode(w.*);
+    }
+    try t.expectError(error.PreviewBusy, q.tryPreview(2000, 8));
+    for (workers) |w| {
+        q.release(w);
+        try t.expectEqual(c.chunk, w.stream.state.resident());
+    }
+}
+
+test "foreground arrivals supersede waiting previews even if the active count stays constant" {
+    const t = std.testing;
+    const ImageCache = @import("glimmer_vision.zig");
+    const Status = @import("status.zig");
+    var cache: ImageCache = .{ .io = t.io, .a = t.allocator };
+    var status: Status = .{ .settings = undefined, .started = 0 };
+    var slots: [2]Slot = @splat(.{ .stream = undefined });
+    for (&slots) |*s| {
+        s.stream.state.limit = 2 * c.chunk;
+        s.stream.state.checkpoint = 0;
+        s.stream.state.retry = null;
+    }
+    var q = Self{ .io = t.io, .slots = &slots };
+    var pair: [2]std.posix.fd_t = undefined;
+    try t.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer _ = std.c.close(pair[0]);
+    defer _ = std.c.close(pair[1]);
+
+    status.begin(false);
+    const worker = q.acquire(&.{7});
+    _ = q.beginDecode(worker);
+    q.beginChunk();
+    const job = cache.preview(&status);
+    const warm = try q.tryPreview(2800, 1);
+    const Waiting = struct {
+        batch: *Self,
+        job: Preview,
+        socket: std.posix.fd_t,
+        entered: Io.Event = .unset,
+        rejected: bool = false,
+        fn run(self: *@This()) void {
+            self.entered.set(self.batch.io);
+            self.batch.beginPreview(self.job, self.socket) catch |err| {
+                self.rejected = err == error.PreviewBusy;
+                return;
+            };
+            self.batch.leave();
+        }
+    };
+    var waiter = Waiting{ .batch = &q, .job = job, .socket = pair[0] };
+    const thread = try std.Thread.spawn(.{}, Waiting.run, .{&waiter});
+    waiter.entered.waitUncancelable(t.io);
+    status.end();
+    status.begin(true);
+    q.leave();
+    thread.join();
+    try t.expect(waiter.rejected);
+    try t.expectEqual(1, q.issued);
+    try t.expectEqual(q.serving, q.issued);
+    q.release(warm);
+    q.release(worker);
+    status.end();
+
+    status.begin(false);
+    const next = q.acquire(&.{8});
+    _ = q.beginDecode(next);
+    const second = cache.preview(&status);
+    const spare = try q.tryPreview(2800, 1);
+    try q.beginPreview(second, pair[1]);
+    q.leave();
+    q.release(next);
+    status.end();
+    try second.check(); // Completion alone is not a new request.
+    try q.beginPreview(second, pair[1]);
+    q.leavePrompt(spare, null);
+    status.begin(false);
+    try t.expectError(error.PreviewBusy, q.beginPreview(second, pair[1]));
+    q.release(spare);
+    status.end();
+
+    // Even an arrival already counted by Status must preempt if it
+    // takes a foreground ticket while the preview is running.
+    const idle = cache.preview(&status);
+    const last = try q.tryPreview(2800, 0);
+    q.beginChunk();
+    q.leave();
+    try idle.check();
+    try t.expectError(error.PreviewBusy, q.beginPreview(idle, pair[1]));
+    q.release(last);
+    try t.expect(q.tryStandby());
+    q.leave();
+    try t.expectEqual(q.serving, q.issued);
+}
+
+test "a foreground chat waiting on a preview preempts it without taking a retained checkpoint" {
+    const t = std.testing;
+    var slots: [3]Slot = @splat(.{ .stream = undefined });
+    for (&slots) |*s| {
+        s.stream.state.limit = 2 * c.chunk;
+        s.stream.state.retry = null;
+        s.stream.state.checkpoint = 0;
+    }
+    var q = Self{ .io = t.io, .slots = &slots, .stamp = 7 };
+    const next = struct {
+        fn run(batch: *Self, result: **Slot) void {
+            result.* = batch.acquire(&.{9});
+        }
+    };
+    const worker = q.acquire(&.{7});
+    worker.preview = 0x8000_0001;
+    _ = q.beginDecode(worker);
+    var prior_ids = [_]u32{5} ** c.chunk;
+    slots[1].stream.state.prefix = &prior_ids;
+    slots[1].stream.state.checkpoint = c.chunk;
+    slots[1].last = 1;
+    const frame = try q.tryPreview(2800, 1);
+    try t.expect(frame == &slots[2]);
+    try t.expect(worker.preview == null);
+    frame.preview = 0x8000_0002;
+
+    var owner: *Slot = undefined;
+    const chat = try std.Thread.spawn(.{}, next.run, .{ &q, &owner });
+    q.mutex.lockUncancelable(t.io);
+    while (!q.preview_interrupted) q.changed.waitUncancelable(t.io, &q.mutex);
+    q.mutex.unlock(t.io);
+    q.release(frame);
+    chat.join();
+    try t.expect(owner == frame and owner.preview == null);
+    try t.expectEqual(c.chunk, slots[1].stream.state.checkpoint);
+    try t.expectEqual(1, slots[1].last);
+    try t.expectEqual(2, q.activeStreams());
+    q.release(worker);
+    q.release(owner);
+    try t.expectEqual(0, q.activeStreams());
 }
 
 test "prefill only yields for peers that have entered decoding" {

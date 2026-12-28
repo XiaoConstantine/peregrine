@@ -154,12 +154,15 @@ const Context = struct {
         defer self.gpa.free(prompt);
         _ = try effective(prompt.len, 1, self.options.max_total_tokens);
         if (!Batch.connected(socket)) return error.Canceled;
-        const job = cache.preview(&self.status.active);
+        const job = cache.preview(&self.status);
         job.lock();
         defer job.unlock();
         try job.check();
-        const slot = try self.batch.tryPreview(prompt.len);
+        const slot = try self.batch.tryPreview(prompt.len, self.status.active.load(.monotonic));
         defer self.batch.release(slot);
+        // Only tiled multi-stream configurations have private activation
+        // storage to suspend a background prompt between individual layers.
+        if (self.batch.activeStreams() != 0 and slot.stream.state.activations == null) return error.PreviewBusy;
         defer self.afterWork();
 
         const keys = try self.gpa.dupe(u32, prompt);
@@ -169,15 +172,17 @@ const Context = struct {
         try cache.bind(keys, params.images, starts);
         var prepared = try cache.prepare(&self.batch, socket, params.images, starts, slot.stream.state.reusable(keys), job);
         defer prepared.deinit(self.gpa);
-        const pre = self.prefill(slot, socket, prompt, keys, &prepared) catch |e| {
+        errdefer {
             // No partially written layer group can survive cancellation.
             slot.stream.state.invalidate();
             self.publish(slot, null, 0, null);
-            return e;
-        };
+        }
+        const pre = try self.prefill(slot, socket, prompt, keys, &prepared);
+        if (!Batch.connected(socket)) return error.Canceled;
+        try job.check();
+        prepared.commitPreview();
         slot.preview = keys[starts[starts.len - 1] - 1];
         self.publish(slot, pre, prompt.len, null);
-        try job.check();
         var result = WarmResult{
             .status = .ready,
             .prompt_tokens = prompt.len,
@@ -352,10 +357,13 @@ const Context = struct {
                 n += 1;
             }
         }
-        var result: gl.Prefill = .{ .cache_ids = keys, .images = prepared.spans[0..prepared.count] };
+        var result: gl.Prefill = .{ .cache_ids = keys, .images = prepared.spans[0..prepared.count], .background = job != null };
         var first = true;
         while (true) {
-            const competing = if (n != 0 and result.layer == 0)
+            const competing = if (job) |preview| blk: {
+                try self.batch.beginPreview(preview, socket);
+                break :blk true;
+            } else if (n != 0 and result.layer == 0)
                 self.batch.joinPrompt(slot, keys, first)
             else
                 self.batch.beginPrompt();
@@ -367,7 +375,7 @@ const Context = struct {
             if (first and prepared.through != 0 and slot.stream.state.reusable(keys) < prepared.through)
                 return error.ImageTokenMismatch;
             if (!Batch.connected(socket)) return error.Canceled;
-            if (try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing or job != null)) {
+            if (try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing)) {
                 result.images = &.{};
                 result.cache_ids = null;
                 return result;

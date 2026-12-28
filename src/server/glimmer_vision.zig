@@ -7,6 +7,7 @@ const now = @import("../runtime/time.zig").monotonicNowNs;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Self = @This();
+const Status = @import("status.zig");
 
 a: A,
 io: Io,
@@ -89,11 +90,17 @@ fn remember(self: *Self, f: *Feature) void {
 pub const Preview = struct {
     cache: *Self,
     serial: u64,
-    foreground: *const std.atomic.Value(u64),
+    foreground: *const Status,
+    chats: u64,
+    decisions: u64,
 
     pub fn check(self: Preview) !void {
         if (self.serial != self.cache.latest.load(.acquire)) return error.PreviewSuperseded;
-        if (self.foreground.load(.monotonic) != 0) return error.PreviewBusy;
+        // Existing decoders may finish. Any new foreground request wins,
+        // even if an older one finished and the active count is unchanged.
+        if (self.foreground.chats.load(.monotonic) != self.chats or
+            self.foreground.decisions.load(.monotonic) != self.decisions)
+            return error.PreviewBusy;
     }
 
     pub fn lock(self: Preview) void {
@@ -105,8 +112,14 @@ pub const Preview = struct {
     }
 };
 
-pub fn preview(self: *Self, foreground: *const std.atomic.Value(u64)) Preview {
-    return .{ .cache = self, .serial = self.latest.fetchAdd(1, .acq_rel) +% 1, .foreground = foreground };
+pub fn preview(self: *Self, foreground: *const Status) Preview {
+    return .{
+        .cache = self,
+        .serial = self.latest.fetchAdd(1, .acq_rel) +% 1,
+        .foreground = foreground,
+        .chats = foreground.chats.load(.monotonic),
+        .decisions = foreground.decisions.load(.monotonic),
+    };
 }
 
 pub const Prepared = struct {
@@ -125,6 +138,15 @@ pub const Prepared = struct {
     pub fn deinit(self: *Prepared, a: A) void {
         for (self.refs[0..self.count]) |f| f.release(a);
         self.count = 0;
+    }
+
+    /// A canceled preview never displaces another frame from the LRU.
+    /// The slot stays private until its complete checkpoint is published.
+    pub fn commitPreview(self: *const Prepared) void {
+        const cache = self.job.?.cache;
+        for (self.refs[0..self.count]) |f| {
+            if (cache.get(f.key)) |old| old.release(cache.a) else cache.remember(f);
+        }
     }
 
     fn hit(self: *Prepared, f: *Feature) *Feature {
@@ -161,6 +183,9 @@ fn prepareWith(self: *Self, comptime backend: type, batch: anytype, socket: std.
 fn project(self: *Self, comptime backend: type, batch: anytype, socket: std.posix.fd_t, im: image.Image, stats: *Prepared) !*Feature {
     if (stats.job) |job| try job.check();
     if (self.get(im.key)) |f| return stats.hit(f);
+    if (stats.job != null) {
+        for (stats.refs[0..stats.count]) |f| if (std.meta.eql(im.key, f.key)) return stats.hit(f.retain());
+    }
     // A hit on an unrelated image can proceed while this one encodes.
     // Never wait for the encoder mutex while holding a GPU ticket.
     self.encoder.lockUncancelable(self.io);
@@ -175,7 +200,7 @@ fn project(self: *Self, comptime backend: type, batch: anytype, socket: std.posi
     try backend.prepare(im);
     stats.work_ns += now() - start;
     for (0..backend.layers + 2) |i| {
-        batch.beginChunk();
+        if (stats.job) |job| try batch.beginPreview(job, socket) else batch.beginChunk();
         defer batch.leave();
         if (stats.job) |job| try job.check();
         if (!Queue.connected(socket)) return error.Canceled;
@@ -185,8 +210,7 @@ fn project(self: *Self, comptime backend: type, batch: anytype, socket: std.posi
         stats.work_ns += ns;
         stats.max_stage_ns = @max(stats.max_stage_ns, ns);
     }
-    if (stats.job) |job| try job.check();
-    self.remember(result);
+    if (stats.job) |job| try job.check() else self.remember(result);
     return result;
 }
 
@@ -195,12 +219,16 @@ test "Glimmer image misses yield per stage and failures release the queue withou
         const layers = 50;
         var held = false;
         var fail = false;
-        var foreground = std.atomic.Value(u64).init(0);
+        var foreground: Status = .{ .settings = undefined, .started = 0 };
         var interrupt = false;
         var stages: usize = 0;
         var cleared = false;
         fn connected(socket: std.posix.fd_t) bool {
             return socket != -1;
+        }
+        fn beginPreview(self: *@This(), job: Preview, _: std.posix.fd_t) !void {
+            try job.check();
+            self.beginChunk();
         }
         fn beginChunk(_: *@This()) void {
             std.debug.assert(!held);
@@ -219,7 +247,7 @@ test "Glimmer image misses yield per stage and failures release the queue withou
             try std.testing.expect(held);
             try std.testing.expectEqual(stages, i);
             stages += 1;
-            if (interrupt and i == 7) foreground.store(1, .monotonic);
+            if (interrupt and i == 7) foreground.begin(false);
             if (fail and i == 7) return error.ImageEncoderFailed;
             if (i == layers + 1) @memset(dst, 91);
         }
@@ -252,8 +280,22 @@ test "Glimmer image misses yield per stage and failures release the queue withou
     try t.expectEqual(8, Fake.stages);
     try t.expect(Fake.cleared and !Fake.held and cache.get(im.key) == null);
     Fake.interrupt = false;
-    Fake.foreground.store(0, .monotonic);
-    const first = try cache.project(Fake, &b, 1, im, &stats);
+    Fake.foreground.end();
+    const fresh = cache.preview(&Fake.foreground);
+    {
+        const images = [_]image.Image{ im, im };
+        var unpublished = try cache.prepareWith(Fake, &b, 1, &images, &.{ 1, 4 }, 0, fresh);
+        defer unpublished.deinit(t.allocator);
+        try t.expect(cache.get(im.key) == null);
+        try t.expect(unpublished.hits == 1 and unpublished.refs[0] == unpublished.refs[1]);
+    }
+    try t.expect(cache.get(im.key) == null);
+    {
+        var completed = try cache.prepareWith(Fake, &b, 1, &.{im}, &.{1}, 0, fresh);
+        defer completed.deinit(t.allocator);
+        completed.commitPreview();
+    }
+    const first = cache.get(im.key) orelse return error.MissingPreview;
     defer first.release(t.allocator);
     try t.expectEqual(52, Fake.stages);
     try t.expect(Fake.cleared and !Fake.held);

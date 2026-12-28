@@ -49,6 +49,7 @@ pub const Prefill = struct {
     // Never advance the token cursor or publish the partial chunk.
     // This continuation belongs to the calling request, not the slot.
     layer: usize = 0,
+    background: bool = false,
     yields: usize = 0,
     gpu_ns: u64 = 0,
     elapsed_ns: u64 = 0,
@@ -292,7 +293,10 @@ pub const Model = struct {
         const rows = if (last) 1 else @min(c.chunk - from % c.chunk, ids.len - 1 - from);
         const pos = try s.prepare(&self.kernels, &ws, rows);
         const path: gpu.Path = if (last) .verify else .prefill;
-        const span = LayerSpan.prompt(result.layer, rows, competing and s.activations != null, s.decision);
+        const span = if (result.background and s.activations != null)
+            LayerSpan.background(result.layer, rows)
+        else
+            LayerSpan.prompt(result.layer, rows, competing and s.activations != null, s.decision);
         const piece = Piece{ .s = s, .pos = pos, .ids = try tokens(&ws, ids[from..][0..rows]), .rows = rows, .images = result.images };
         try self.forwardPieces(&ws, &.{piece}, path, null, span);
         if (span.end < c.layers) {
@@ -390,6 +394,16 @@ pub const Model = struct {
             var span = next(layer, rows, competing);
             if (decision and competing and rows > 64) span.end = @min(span.end, layer + 28);
             return span;
+        }
+
+        // A background operation can be canceled by a new request, even
+        // when admitted idle. Bound its GPU turns to ~2,048 token-layers.
+        // Only the submission boundaries change. Persist the exact same
+        // residual and normalized BF16 values in this slot across yields.
+        fn background(layer: usize, rows: usize) LayerSpan {
+            std.debug.assert(layer < c.layers and rows > 0 and rows <= c.chunk);
+            const count = @max(1, c.chunk / rows);
+            return .{ .start = layer, .end = @min(layer + count, c.layers) };
         }
 
         fn next(layer: usize, rows: usize, competing: bool) LayerSpan {
@@ -894,6 +908,20 @@ test "layer yields never split the 52-layer prefill early or repeat a layer" {
         if (rows < 256) try expect(yields == 0);
         if (rows == 512) try expect(yields == 3);
         if (rows == c.chunk) try expect(yields == 12);
+    }
+}
+
+test "a background turn always makes progress and never exceeds one layer of a full chunk" {
+    for (1..c.chunk + 1) |rows| {
+        var layer: usize = 0;
+        while (layer < c.layers) {
+            const step = Model.LayerSpan.background(layer, rows);
+            try std.testing.expectEqual(layer, step.start);
+            try std.testing.expect(step.end > layer and step.end <= c.layers);
+            try std.testing.expect((step.end - layer) * rows <= c.chunk);
+            layer = step.end;
+        }
+        try std.testing.expectEqual(c.layers, layer);
     }
 }
 
