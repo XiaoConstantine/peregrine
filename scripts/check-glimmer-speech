@@ -45,6 +45,17 @@ def selftest(binary):
     print("PASS speech codec: WAV, MP3, resampling, bounds and malformed payloads")
 
 
+def recognize(binary, locale, file, expected):
+    """A locale check alone can succeed even when the transcription path fails."""
+    kind = file.suffix[1:].lower()
+    assert kind in ("wav", "mp3") and 0 < file.stat().st_size <= 8 << 20
+    subprocess.run([binary, "check", locale], check=True, timeout=15)
+    result = subprocess.run([binary, kind, locale], input=file.read_bytes(),
+                            capture_output=True, timeout=95, check=True)
+    assert expected and expected.casefold() in result.stdout.decode().casefold(), "unexpected transcript"
+    print("PASS installed locale and local file transcription")
+
+
 def check_api(port, file, expected):
     """Use an approved, purpose-made clip and one explicit local test port."""
     if not 1024 <= port <= 65535 or port == 8080:
@@ -85,6 +96,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     modes.add_parser("selftest").add_argument("helper", type=Path)
+    local = modes.add_parser("recognize", help="test a local installed recognizer without a Glimmer server")
+    local.add_argument("helper", type=Path)
+    local.add_argument("--locale", required=True)
+    local.add_argument("--test-clip", required=True, type=Path)
+    local.add_argument("--expected", required=True)
     api = modes.add_parser("api")
     api.add_argument("--port", required=True, type=int)
     api.add_argument("--test-clip", required=True, type=Path)
@@ -92,5 +108,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.mode == "selftest":
         selftest(args.helper.resolve())
+    elif args.mode == "recognize":
+        recognize(args.helper.resolve(), args.locale, args.test_clip, args.expected)
     else:
         check_api(args.port, args.test_clip, args.expected)

@@ -135,6 +135,15 @@ transcript becomes part of the model input and can be repeated in a reply.
 The server handles one clip at a time. Concurrent transcription can return
 HTTP 429 with `speech_busy`. Text generation stays available.
 
+To check an installed recognizer without loading Glimmer, use a short
+recording with a known phrase. This tests actual transcription as well as
+the locale check and does not print the transcript.
+
+```sh
+scripts/check-glimmer-speech recognize zig-out/bin/peregrine-speech \
+  --locale en-US --test-clip sample.wav --expected "blue square"
+```
+
 For a transcript only, send a multipart request to `POST /v1/audio/transcriptions`.
 
 ```sh

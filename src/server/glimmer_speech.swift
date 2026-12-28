@@ -120,7 +120,10 @@ private func installed(_ name: String) async throws -> Locale {
 @available(macOS 26.0, *)
 private func transcribe(_ bytes: Data, kind: String, locale: Locale) async throws -> String {
     let transcriber = SpeechTranscriber(locale: locale, preset: .transcription)
-    guard await AssetInventory.status(forModules: [transcriber]) == .installed,
+    // installed() already requires an exact match in installedLocales.
+    // A usable system locale can report .supported in AssetInventory when
+    // this app has no reservation. Never reserve or request an installation.
+    guard !transcriber.selectedLocales.isEmpty,
           let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
     else { throw Failure.unavailable }
     let buffers = try decode(bytes, kind: kind, format: format)
