@@ -167,6 +167,13 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
     const rendered: qwen_chat.Prompt = switch (template) {
         .qwen35 => try qwen_chat.renderRequestPrompt(gpa, &root),
         .glimmer => blk: {
+            // Read from the original envelope on every API, including
+            // count-only requests, before expanding any placeholders.
+            images.budget = switch (parsed.value.object.get("max_image_tokens") orelse .null) {
+                .null => image.max_tokens,
+                .integer => |n| if (n >= 1 and n <= image.max_tokens) @intCast(n) else return error.InvalidImageTokenLimit,
+                else => return error.InvalidImageTokenLimit,
+            };
             if (endpoint == .chat) try audio.normalizeChat(parsed.arena.allocator(), &root, defaults.speech);
             const p = try glimmer_chat.renderWithImages(gpa, &root, defaults.glimmer orelse return error.UnsupportedGlimmerTemplate, defaults.date, &images);
             tools = p.tools;
@@ -1340,8 +1347,8 @@ test "Glimmer image parts use the same inline expansion for generation and count
     const a = std.testing.allocator;
     const template = glimmer_chat.Template{ .arena = undefined, .tools_intro = "", .tools_examples = "", .recipients = "", .tool_recipient = "", .user_recipient = "" };
     const probe = struct {
-        fn grid(_: []const u8, _: image.Kind) !image.Grid {
-            return .{ .width = 56, .height = 28, .cols = 2, .rows = 1 };
+        fn grid(_: []const u8, _: image.Kind, budget: u32) !image.Grid {
+            return .{ .width = 56, .height = 28, .cols = @min(2, budget), .rows = 1 };
         }
     }.grid;
     const defaults = GenerationDefaults{ .glimmer = &template, .date = "2026-01-01", .image_probe = probe };
@@ -1365,6 +1372,28 @@ test "Glimmer image parts use the same inline expansion for generation and count
         try std.testing.expectEqualStrings(expected.prompt, p.prompt);
         try std.testing.expectEqual(1, p.images.len);
         try std.testing.expectEqualDeep(expected.images[0], p.images[0]);
+    }
+    for ([_]Endpoint{ .chat, .responses, .response_tokens, .messages, .message_tokens }) |ep| {
+        const full = if (ep == .chat) chat else if (ep.anthropic()) messages else responses;
+        const body = try std.fmt.allocPrint(a, "{{\"max_image_tokens\":1,{s}", .{full[1..]});
+        defer a.free(body);
+        const small = try parseGenerationWithDefaults(a, body, 64, 4096, .glimmer, ep, defaults);
+        defer small.deinit(a);
+        try std.testing.expectEqual(1, small.images[0].key.grid.tokens());
+        try std.testing.expectEqualDeep(expected.images[0].key.digest, small.images[0].key.digest);
+        try std.testing.expect(std.mem.indexOf(u8, small.prompt, "before<|image_start|><|patch|><|image_end|>after") != null);
+        var registry = image.Registry{};
+        var full_ids = [_]u32{ image.start_id, image.patch_id, image.patch_id, image.end_id };
+        var small_ids = [_]u32{ image.start_id, image.patch_id, image.end_id };
+        var starts: [1]usize = undefined;
+        try registry.bind(&full_ids, expected.images, &starts);
+        try registry.bind(&small_ids, small.images, &starts);
+        try std.testing.expect(full_ids[0] != small_ids[0]);
+    }
+    for ([_][]const u8{ "-1", "0", "4097", "true", "12.0", "\"64\"" }) |value| {
+        const invalid = try std.fmt.allocPrint(a, "{{\"max_image_tokens\":{s},{s}", .{ value, chat[1..] });
+        defer a.free(invalid);
+        try std.testing.expectError(error.InvalidImageTokenLimit, parseGenerationWithDefaults(a, invalid, 64, 4096, .glimmer, .chat, defaults));
     }
     try std.testing.expectError(error.VisionDisabled, parseGenerationWithDefaults(a, chat, 64, 4096, .glimmer, .chat, .{ .glimmer = &template, .date = "2026-01-01" }));
     try std.testing.expectError(error.UnsupportedMessageContent, parseGeneration(a, responses, 64, 4096, .qwen4, .responses));

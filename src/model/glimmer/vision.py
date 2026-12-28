@@ -50,17 +50,26 @@ def full_layer(index):
     return index % 4 == 3 or index == 49
 
 
-def grid(width, height):
-    """Closest aspect ratio among the four neighboring merged grids."""
+def grid(width, height, budget=4096):
+    """Keep the checkpoint grid unchanged when it already fits."""
+    if not 1 <= budget <= 4096:
+        raise ValueError("invalid image token budget")
+    if budget != 4096:
+        cols, rows = grid(width, height)
+        if cols * rows <= budget:
+            return cols, rows
     h, w = height / 28, width / 28
-    if h * w > 4096:
+    if h * w > budget:
         ratio = w / h
-        h = math.sqrt(4096 / ratio)
+        h = math.sqrt(budget / ratio)
         w = h * ratio
     # The processor uses a set of integer pairs to break equal-error ties.
     choices = set(itertools.product((math.floor(h), math.ceil(h)),
                                     (math.floor(w), math.ceil(w))))
-    valid = [(i, j) for i, j in choices if i > 0 and j > 0 and i * j <= 4096]
+    valid = [(i, j) for i, j in choices if i > 0 and j > 0 and i * j <= budget]
+    if not valid:
+        # A very thin image must still have one row and one column.
+        return (budget, 1) if width >= height else (1, budget)
     rows, cols = min(valid, key=lambda p: abs(p[0] / p[1] - height / width))
     return cols, rows
 
@@ -84,16 +93,16 @@ def _open(data, jpeg):
     return image
 
 
-def probe(data, jpeg):
+def probe(data, jpeg, budget=4096):
     with _open(data, jpeg) as im:
         size = im.size
         im.verify()
-    return (*size, *grid(*size))
+    return (*size, *grid(*size, budget))
 
 
-def patches(data, jpeg, cols, rows):
+def patches(data, jpeg, cols, rows, budget=4096):
     with _open(data, jpeg) as im:
-        if grid(*im.size) != (cols, rows):
+        if grid(*im.size, budget) != (cols, rows):
             raise ValueError("image grid changed")
         rgb = im.convert("RGB").resize((cols * 28, rows * 28), Image.Resampling.LANCZOS)
     values = np.asarray(rgb, dtype=np.float32)
@@ -254,9 +263,9 @@ def block(x, index, cos, sin, cuts):
     return x + linear(t, key + "mlp.fc2")
 
 
-def prepare(data, jpeg, cols, rows):
+def prepare(data, jpeg, cols, rows, budget=4096):
     global _current
-    _current = (patches(data, jpeg, cols, rows), rows * 2, cols * 2)
+    _current = (patches(data, jpeg, cols, rows, budget), rows * 2, cols * 2)
 
 
 def begin():

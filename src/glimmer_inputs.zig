@@ -5,7 +5,7 @@ const image = @import("model/glimmer/image.zig");
 
 // The CPU-only oracle generates PNGs with dimensions that are exact
 // multiples of 28. Test rendering independently of Pillow and the encoder.
-fn fixtureGrid(bytes: []const u8, kind: image.Kind) !image.Grid {
+fn fixtureGrid(bytes: []const u8, kind: image.Kind, _: u32) !image.Grid {
     if (kind != .png or bytes.len < 24) return error.InvalidImage;
     const width = std.mem.readInt(u32, bytes[16..20], .big);
     const height = std.mem.readInt(u32, bytes[20..24], .big);

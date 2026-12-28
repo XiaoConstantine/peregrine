@@ -295,6 +295,7 @@ fn requestErrorResponse(caps: TokenCaps, err: anyerror, msg: []u8) Response {
         error.NoSpeech => .{ .status = .unprocessable_entity, .code = "no_speech", .message = "No speech was recognized." },
         error.SpeechBusy => .{ .status = .too_many_requests, .code = "speech_busy", .message = "Local speech is busy. Retry after the current clip." },
         error.SpeechUnavailable, error.SpeechRecognitionFailed => .{ .status = .service_unavailable, .code = "speech_unavailable", .message = "Local speech transcription is unavailable. Check the installed language." },
+        error.InvalidImageTokenLimit => .{ .status = .bad_request, .code = "invalid_max_image_tokens", .message = "max_image_tokens must be an integer from 1 to 4096 per image." },
         error.InvalidImageWarmup => .{ .status = .bad_request, .code = "invalid_image_warmup", .message = "Prefix warmup requires at least one inline image in messages and stream set to false." },
         error.VisionDisabled => .{ .status = .bad_request, .code = "vision_disabled", .message = "Image input requires a Glimmer server started with --glimmer-vision." },
         error.InlineImageRequired => .{ .status = .bad_request, .code = "inline_image_required", .message = "Send an inline base64 PNG or JPEG. Remote images and file paths are not supported." },

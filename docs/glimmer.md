@@ -90,6 +90,14 @@ are rejected. Limits per request are four images, 8 MiB of decoded file bytes,
 towards context and input usage, including on both token-count routes.
 System One continues to score text.
 
+For a quicker overview, set the top-level `max_image_tokens` to an integer
+from 1 to 4,096 on any of the three APIs, token counts or image warmups.
+The limit applies separately to each image and does not relax the byte or
+pixel limits. For example, 256 selects a 21 × 12 grid for 1920 × 1080,
+down from 69 × 39 at full detail. Small text and controls may disappear.
+Omit the field for the checkpoint's default resolution. A different grid
+cannot reuse the old image's features or its prompt rows.
+
 Startup budgets 3,843,691,520 bytes for vision weights, 3 GiB of encoder
 scratch, one 2,048-row staging buffer and up to 13,312 bytes per projected
 token for four cached images plus each stream's active input. It preserves

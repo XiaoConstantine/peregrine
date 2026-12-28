@@ -71,9 +71,9 @@ void prg_vision_deinit(void) {
     Py_FinalizeEx();
 }
 
-int prg_vision_probe(const uint8_t *bytes, size_t len, int jpeg, uint32_t *grid) {
+int prg_vision_probe(const uint8_t *bytes, size_t len, int jpeg, uint32_t budget, uint32_t *grid) {
     PyGILState_STATE state = PyGILState_Ensure();
-    PyObject *out = call("probe", "(y#i)", bytes, (Py_ssize_t)len, jpeg);
+    PyObject *out = call("probe", "(y#iI)", bytes, (Py_ssize_t)len, jpeg, budget);
     int ok = out && PyArg_ParseTuple(out, "IIII", &grid[0], &grid[1], &grid[2], &grid[3]);
     int large = !ok && PyErr_ExceptionMatches(PyExc_OverflowError);
     done(state, out);
@@ -97,9 +97,9 @@ int prg_vision_weight(const char *name, size_t n, uint32_t rows, uint32_t cols,
                             rows, cols, bytes, (Py_ssize_t)len));
 }
 
-int prg_vision_prepare(const uint8_t *bytes, size_t len, int jpeg, uint32_t cols, uint32_t rows) {
+int prg_vision_prepare(const uint8_t *bytes, size_t len, int jpeg, uint32_t cols, uint32_t rows, uint32_t budget) {
     PyGILState_STATE state = PyGILState_Ensure();
-    return done(state, call("prepare", "(y#iII)", bytes, (Py_ssize_t)len, jpeg, cols, rows));
+    return done(state, call("prepare", "(y#iIII)", bytes, (Py_ssize_t)len, jpeg, cols, rows, budget));
 }
 
 int prg_vision_call(const char *stage) {

@@ -67,8 +67,11 @@ pub const Image = struct {
     bytes: S,
     kind: Kind,
     key: Key,
+    // Only the actual grid belongs in the cache key. Two budgets can
+    // select the same grid and therefore exactly the same BF16 rows.
+    budget: u32 = max_tokens,
 };
-pub const Probe = *const fn (S, Kind) anyerror!Grid;
+pub const Probe = *const fn (S, Kind, u32) anyerror!Grid;
 
 pub fn free(a: A, images: []const Image) void {
     for (images) |image| a.free(image.bytes);
@@ -115,6 +118,7 @@ fn encoded(v: V) !Encoded {
 pub const List = struct {
     a: A,
     probe: ?Probe,
+    budget: u32 = max_tokens,
     items: std.ArrayList(Image) = .empty,
     bytes: usize = 0,
     pixels: usize = 0,
@@ -143,14 +147,14 @@ pub const List = struct {
         };
         if (!std.mem.startsWith(u8, bytes, signature)) return error.InvalidImage;
         // Probe reads metadata only. No pixel storage until after admission.
-        const grid = try probe(bytes, src.kind);
+        const grid = try probe(bytes, src.kind, self.budget);
         if (grid.width == 0 or grid.height == 0 or grid.tokens() == 0) return error.InvalidImage;
         const pixels = @as(usize, grid.width) * grid.height;
         if (grid.width > max_side or grid.height > max_side or pixels > max_pixels - self.pixels or
-            grid.tokens() > max_tokens or grid.tokens() > max_total_tokens - self.tokens) return error.ImageTooLarge;
+            grid.tokens() > @min(self.budget, max_tokens) or grid.tokens() > max_total_tokens - self.tokens) return error.ImageTooLarge;
         var key: Key = .{ .digest = undefined, .grid = grid };
         std.crypto.hash.sha2.Sha256.hash(bytes, &key.digest, .{});
-        try self.items.append(self.a, .{ .bytes = bytes, .kind = src.kind, .key = key });
+        try self.items.append(self.a, .{ .bytes = bytes, .kind = src.kind, .key = key, .budget = self.budget });
         self.bytes += n;
         self.pixels += pixels;
         self.tokens += grid.tokens();
@@ -220,7 +224,7 @@ pub const Registry = struct {
 test "Glimmer image bounds and MIME validation happen before any pixel decode" {
     const a = std.testing.allocator;
     const probe = struct {
-        fn grid(bytes: S, _: Kind) !Grid {
+        fn grid(bytes: S, _: Kind, _: u32) !Grid {
             const dim: u32 = if (bytes.len == 9) 5000 else 28;
             return .{ .width = dim, .height = dim, .rows = 1, .cols = 1 };
         }

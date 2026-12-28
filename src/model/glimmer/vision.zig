@@ -13,11 +13,11 @@ pub const layers = 50;
 extern fn prg_vision_init([*:0]const u8, [*:0]const u8, [*:0]const u8) c_int;
 extern fn prg_vision_deinit() void;
 extern fn prg_vision_config([*]const u8, usize, [*]const u8, usize) c_int;
-extern fn prg_vision_probe([*]const u8, usize, c_int, *[4]u32) c_int;
+extern fn prg_vision_probe([*]const u8, usize, c_int, u32, *[4]u32) c_int;
 extern fn prg_vision_mlx(usize) c_int;
 extern fn prg_vision_weight([*]const u8, usize, u32, u32, [*]const u8, usize) c_int;
 extern fn prg_vision_call([*:0]const u8) c_int;
-extern fn prg_vision_prepare([*]const u8, usize, c_int, u32, u32) c_int;
+extern fn prg_vision_prepare([*]const u8, usize, c_int, u32, u32, u32) c_int;
 extern fn prg_vision_layers(u32, u32) c_int;
 extern fn prg_vision_finish([*]u8, usize) c_int;
 
@@ -106,10 +106,10 @@ pub fn close() void {
     if (enabled) prg_vision_deinit();
 }
 
-pub fn probe(bytes: S, kind: image.Kind) !image.Grid {
+pub fn probe(bytes: S, kind: image.Kind, budget: u32) !image.Grid {
     if (!enabled) return error.VisionDisabled;
     var data: [4]u32 = undefined;
-    return switch (prg_vision_probe(bytes.ptr, bytes.len, @intFromBool(kind == .jpeg), &data)) {
+    return switch (prg_vision_probe(bytes.ptr, bytes.len, @intFromBool(kind == .jpeg), budget, &data)) {
         1 => .{ .width = data[0], .height = data[1], .cols = data[2], .rows = data[3] },
         -1 => error.ImageTooLarge,
         else => error.InvalidImage,
@@ -121,7 +121,7 @@ pub fn probe(bytes: S, kind: image.Kind) !image.Grid {
 pub fn prepare(im: image.Image) !void {
     if (!enabled) return error.VisionDisabled;
     const g = im.key.grid;
-    if (prg_vision_prepare(im.bytes.ptr, im.bytes.len, @intFromBool(im.kind == .jpeg), g.cols, g.rows) == 0) return error.InvalidImage;
+    if (prg_vision_prepare(im.bytes.ptr, im.bytes.len, @intFromBool(im.kind == .jpeg), g.cols, g.rows, im.budget) == 0) return error.InvalidImage;
 }
 
 pub fn clear() void {
@@ -146,11 +146,16 @@ test "Glimmer image optional runtime probes and decodes a synthetic PNG without 
     const encoded = "iVBORw0KGgoAAAANSUhEUgAAADkAAAAdCAIAAACfR1PyAAAATElEQVR4nNXOQREAIAzAsFINKEET/jWgYS+uUZC1zyVCOqRDOqRDOqRDOqRDOqRDOqRDOqRDOqRDOqRDOqRDOqRDOqRDOqRDOvwdGHg4HQDkGUXKTwAAAABJRU5ErkJggg==";
     var data: [try std.base64.standard.Decoder.calcSizeForSlice(encoded)]u8 = undefined;
     try std.base64.standard.Decoder.decode(&data, encoded);
-    try std.testing.expectError(error.InvalidImage, probe(&data, .jpeg));
-    const g = try probe(&data, .png);
+    try std.testing.expectError(error.InvalidImage, probe(&data, .jpeg, image.max_tokens));
+    const g = try probe(&data, .png, image.max_tokens);
     try std.testing.expectEqual(image.Grid{ .width = 57, .height = 29, .cols = 2, .rows = 1 }, g);
     try prepare(.{ .kind = .png, .bytes = &data, .key = .{ .grid = g, .digest = undefined } });
     clear();
+    const reduced = try probe(&data, .png, 1);
+    try std.testing.expectEqual(image.Grid{ .width = 57, .height = 29, .cols = 1, .rows = 1 }, reduced);
+    try prepare(.{ .kind = .png, .bytes = &data, .budget = 1, .key = .{ .grid = reduced, .digest = undefined } });
+    clear();
+    try std.testing.expectError(error.InvalidImage, prepare(.{ .kind = .png, .bytes = &data, .budget = 1, .key = .{ .grid = g, .digest = undefined } }));
     data[35] ^= 1;
-    try std.testing.expectError(error.InvalidImage, probe(&data, .png));
+    try std.testing.expectError(error.InvalidImage, probe(&data, .png, image.max_tokens));
 }
