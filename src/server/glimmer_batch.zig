@@ -92,9 +92,20 @@ fn take(self: *Self, ids: []const u32, need: usize) *Slot {
         // preview observes it at the next bounded GPU yield. Wait for
         // that slot instead of evicting a different worker's checkpoint.
         if (!self.warming and self.reserved + need <= self.pool) {
-            if (choose(self.slots, ids)) |s| {
-                if (s.preview) |tag| {
-                    if (std.mem.indexOfScalar(u32, ids, tag) == null) s.preview = null;
+            if (choose(self.slots, ids)) |winner| {
+                var s = winner;
+                if (winner.preview) |tag| {
+                    if (std.mem.indexOfScalar(u32, ids, tag) == null) {
+                        // Even a header-only match can win over an empty
+                        // slot. Keep the early frame while space is free.
+                        for (self.slots) |*idle| {
+                            if (idle != winner and !idle.busy and idle.stream.state.resident() == 0) {
+                                s = idle;
+                                break;
+                            }
+                        }
+                        if (s == winner) s.preview = null;
+                    }
                 }
                 s.busy = true;
                 s.reserved = need;
@@ -438,6 +449,39 @@ test "image warm-up never displaces a worker and yields its slot on an unrelated
     for (slots[0..7]) |s| try t.expectEqual(2048, s.stream.state.resident());
     try t.expectEqual(0, q.activeStreams());
     try t.expectError(error.PreviewNoSpace, q.tryPreview(2049));
+}
+
+test "seven newly arriving text streams leave the prepared eighth slot for its matching question" {
+    const t = std.testing;
+    const tag = 0x8000_0021;
+    var frame = [_]u32{13} ** 2860;
+    // All prompts have the same 149-token header, then diverge.
+    var chat = [_]u32{13} ** 214;
+    frame[149] = tag;
+    var slots: [8]Slot = @splat(.{ .stream = undefined });
+    for (&slots) |*s| {
+        s.stream.state.checkpoint = 0;
+        s.stream.state.retry = null;
+        s.stream.state.limit = 8192;
+    }
+    var q = Self{ .io = t.io, .slots = &slots };
+    const warm = try q.tryPreview(2845);
+    warm.preview = tag;
+    warm.stream.state.prefix = &frame;
+    warm.stream.state.checkpoint = 2844;
+    warm.stream.state.retry = .{};
+    q.release(warm);
+    var workers: [7]*Slot = undefined;
+    for (&workers) |*w| {
+        chat[149] += 1;
+        w.* = q.acquire(&chat);
+        try t.expect(w.* != warm);
+    }
+    const answer = q.acquire(&frame);
+    try t.expect(answer == warm and answer.preview == tag);
+    try t.expectEqual(2816, answer.stream.state.reusable(&frame));
+    q.release(answer);
+    for (workers) |w| q.release(w);
 }
 
 test "image warm-up sparse admission respects every mapped stripe and releases its lease" {
