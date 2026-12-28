@@ -174,10 +174,23 @@ scripts/glimmer-screen new.png --base old.png --ask "Which build is selected?" |
 
 Use the same prepared base until the change is large. A single rectangle
 includes every changed RGB pixel and up to 48 pixels of context on each
-side. If it covers more than one eighth of the screen, the sizes differ,
-the pixels match or the pair would exceed the request limits, the helper
-uses the current frame alone. It reports the choice on stderr. A crop
+side. It falls back to the current frame if the rectangle covers more
+than one eighth of the screen or spans more than three quarters of either
+axis. It also falls back when sizes differ, pixels match or a pair would
+exceed the input limits. It reports the choice on stderr. A crop
 only saves model work when the base is cached.
+
+### Check screen changes
+
+Use `scripts/bench-glimmer-screen fixtures` to check the ten synthetic
+screen pairs locally. Run `scripts/bench-glimmer-screen full --port PORT`
+against a fresh isolated server with vision and cache retries. Replace
+`full` with `prepared`, `changed`, `64`, `256` or `512` for each independent
+run. The output includes every answer, exact-match score, selected crop
+or fallback, first content time, client work, preparation time and server
+counters. Compare prepared answers with the full run byte for byte.
+Report crop and fallback times separately. Preparation moves work before
+the question arrives, so include that time when comparing total costs.
 
 ## Speech input
 

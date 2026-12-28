@@ -239,6 +239,7 @@ pub fn build(b: *std.Build) void {
     script_check_step.dependOn(&guard_test.step);
     for ([_][]const u8{
         "scripts/bench-glimmer-code",
+        "scripts/bench-glimmer-screen",
         "scripts/check-glimmer",
         "scripts/check-glimmer-inputs",
         "scripts/check-glimmer-systemone",

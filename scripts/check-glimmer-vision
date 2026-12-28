@@ -115,6 +115,16 @@ def check_local():
         del scope["mx"]
 
     check_changes(runpy.run_path(str(Path(__file__).with_name("glimmer-screen"))))
+    bench = runpy.run_path(str(Path(__file__).with_name("bench-glimmer-screen")))
+    import contextlib
+    with contextlib.redirect_stdout(io.StringIO()):
+        bench["fixtures"]()
+    events = (b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n'
+              b'data: {"choices":[{"delta":{"content":"42"}}]}\n')
+    parse = bench["consume"]
+    got = parse(io.BytesIO(events + b"data: [DONE]\n"), 0)
+    assert got["complete"] and got["answer"] == "42" and got["first_ms"] is not None
+    assert not parse(io.BytesIO(events), 0)["complete"]
     for fmt in ("PNG", "JPEG"):
         data = screenshot("264915", fmt)
         jpeg = int(fmt == "JPEG")
