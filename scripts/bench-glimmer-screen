@@ -14,8 +14,6 @@ import time
 
 from PIL import Image, ImageDraw, ImageFont
 
-screen = runpy.run_path(str(Path(__file__).with_name("glimmer-screen")))
-request = screen["request"]
 tools = runpy.run_path(str(Path(__file__).with_name("check-glimmer-vision")))
 now = time.perf_counter
 
@@ -55,87 +53,77 @@ def tickets(start):
 
 
 def cases():
-    # Case name, previous frame, current frame, question and required literal.
-    yield "table", tools["screenshot"]("816352"), tools["screenshot"]("816357"), tools["QUESTION"], "816357"
-    for dark, a, b in [(True, "49061", "49161"), (False, "62924", "62925")]:
-        yield ("dark-code" if dark else "code", console(a, dark), console(b, dark),
-               "Read the id argument on line 16 for route_16. Return the five digits only.", b)
+    # Case name, PNG, question and required literal.
+    yield "table", tools["screenshot"]("816357"), tools["QUESTION"], "816357"
+    for dark, number in [(True, "49161"), (False, "62925")]:
+        yield ("dark-code" if dark else "code", console(number, dark),
+               "Read the id argument on line 16 for route_16. Return the five digits only.", number)
 
     im, d = canvas("Deployments")
     for i, text in enumerate(("Dev", "QA", "Prod")):
         x = 135 + 610 * i
         d.rounded_rectangle((x, 380, x + 420, 540), radius=22, fill="#48526b")
         d.text((x + 135, 430), text, fill="white", font=ImageFont.load_default(43))
-    prev = png(im)
     d.rounded_rectangle((1355, 380, 1775, 540), radius=22, fill="#00803c")
     d.text((1490, 430), "Prod", fill="white", font=ImageFont.load_default(43))
-    yield ("button", prev, png(im), "Where is the green button? Return only LEFT, CENTER or RIGHT.", "RIGHT")
+    yield ("button", png(im), "Where is the green button? Return only LEFT, CENTER or RIGHT.", "RIGHT")
 
     im, d = canvas("Team inbox")
     d.text((103, 174), "Pending invitations", font=ImageFont.load_default(28), fill="#25405a")
-    prev = png(im)
     d.rounded_rectangle((692, 337, 1228, 595), radius=17, fill="#213145")
     d.text((727, 385), "Approve 73 invitations?", font=ImageFont.load_default(35), fill="white")
     d.text((730, 512), "Cancel                 Approve", font=ImageFont.load_default(29), fill="#add6f4")
-    yield "dialog", prev, png(im), "How many invitations does the popup ask you to approve? Digits only.", "73"
+    yield "dialog", png(im), "How many invitations does the popup ask you to approve? Digits only.", "73"
 
     im, d = canvas("Recovery code", True)
-    prev = png(im)
     d.text((748, 449), "05819", font=ImageFont.load_default(110), fill="#ebce64")
-    yield "dark-number", prev, png(im), "Read the yellow code. Include all five digits and nothing else.", "05819"
+    yield "dark-number", png(im), "Read the yellow code. Include all five digits and nothing else.", "05819"
 
     im, d = canvas("Background jobs")
-    prev = png(im)
     d.text((1778, 1046), "Retries 412", fill="#112438", font=ImageFont.load_default(18))
-    yield "corner", prev, png(im), "Read Retries at bottom right. Digits only.", "412"
-    im.putpixel((0, 0), (41, 51, 76))  # One unit in one channel across the screen.
-    yield "far-pixel", prev, png(im), "How many retries are shown? Return only digits.", "412"
+    yield "corner", png(im), "Read Retries at bottom right. Digits only.", "412"
+    im.putpixel((0, 0), (41, 51, 76))  # Keep this second corner case distinct for cache checks.
+    yield "far-pixel", png(im), "How many retries are shown? Return only digits.", "412"
 
-    yield ("scroll", tickets(57013), tickets(57013 + 17 * 11),
+    yield ("scroll", tickets(57200),
            "Read the ticket number on the first visible row. Digits only.", "57200")
     im, d = canvas("Build pipeline")
     d.text((90, 400), "Progress", fill="#23425e", font=ImageFont.load_default(42))
     d.rectangle((95, 466, 1702, 493), fill="#dce3eb")
     d.rectangle((95, 466, 935, 493), fill="#208a64")
-    prev = png(im)
     d.text((990, 400), "52%", fill="#23425e", font=ImageFont.load_default(44))
-    yield "progress", prev, png(im), "What percentage is printed? Give the digits without the percent sign.", "52"
+    yield "progress", png(im), "What percentage is printed? Give the digits without the percent sign.", "52"
 
 
 def sha(value):
     return hashlib.sha256(value).hexdigest()
 
 
-def frame(case, arm):
-    _, old, new, question, _ = case
-    if arm == "changed":
-        return request(new, question, base=old)
-    return request(new, question, max_image_tokens=int(arm) if arm.isdecimal() else None)
+def request(image, question, arm="full"):
+    url = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
+    parts = [dict(type="image_url", image_url=dict(url=url))]
+    if question is not None:
+        parts.append(dict(type="text", text=question))
+    body = dict(model=tools["MODEL"], temperature=0, enable_thinking=False,
+                messages=[dict(role="user", content=parts)])
+    if arm.isdecimal():
+        body["max_image_tokens"] = int(arm)
+    return body
 
 
 def fixtures():
     seen = set()
-    for case in cases():
-        key, old, new, question, expected = case
-        assert sha(new) not in seen
-        seen.add(sha(new))
-        full, _ = frame(case, "full")
-        prepared, _ = frame(case, "prepared")
-        early, _ = request(new, None)
-        assert full == prepared
+    for key, image, question, expected in cases():
+        digest = sha(image)
+        assert digest not in seen
+        seen.add(digest)
+        full = request(image, question)
+        assert request(image, question, "prepared") == full
+        early = request(image, None)
         assert early["messages"][0]["content"] == full["messages"][0]["content"][:-1]
-        changed, info = frame(case, "changed")
-        assert (info["mode"] == "full") == (key in ("scroll", "far-pixel")), (key, info)
-        if info["mode"] == "crop":
-            parts = changed["messages"][0]["content"]
-            contents = base64.b64decode(parts[2]["image_url"]["url"].split(",", 1)[1], validate=True)
-            copy = screen["pixels"](old)
-            copy.paste(screen["pixels"](contents), tuple(info["box"]))
-            assert copy.tobytes() == screen["pixels"](new).tobytes()
-        else:
-            assert changed == full
-        print(json.dumps(dict(case=key, previous=sha(old), current=sha(new), expected=expected,
-                              question=question, selection=info)))
+        for limit in ("64", "256", "512"):
+            assert request(image, question, limit) == dict(full, max_image_tokens=int(limit))
+        print(json.dumps(dict(case=key, current=digest, expected=expected, question=question)))
     assert len(seen) == 10
 
 
@@ -198,17 +186,16 @@ def record(port, previous=None):
 
 
 def measure(port, case, arm, result):
-    key, old, new, question, expected = case
-    result.update(case=key, previous=sha(old), current=sha(new), expected=expected)
+    key, image, question, expected = case
+    result.update(case=key, current=sha(image), expected=expected)
     before = record(port).get("request_id", 0)
-    if arm in ("prepared", "changed"):
+    if arm == "prepared":
         start = now()
-        early, _ = request(old if arm == "changed" else new, None)
+        early = request(image, None)
         result["warmup"] = call(port, "/v1/prefix/warmup", encode(early))
         result["preparation_ms"] = elapsed(start)
     start = now()
-    body, info = frame(case, arm)
-    result["selection"] = info
+    body = request(image, question, arm)
     payload = encode(dict(body, stream=True))
     result["client_ms"] = elapsed(start)
     result.update(call(port, "/v1/chat/completions", payload, stream=True))
@@ -217,11 +204,11 @@ def measure(port, case, arm, result):
         result["ask_ms"] = round(result["client_ms"] + result["first_ms"], 3)
         result["total_ms"] = round(result.get("preparation_ms", 0) + result["ask_ms"], 3)
     row = result["metrics"] = record(port, before)
-    if row["request_id"] != before + 1 or row.get("images", 0) != (2 if info["mode"] == "crop" else 1):
+    if row["request_id"] != before + 1 or row.get("images", 0) != 1:
         raise ValueError("extra request or inconsistent image accounting")
     if result.get("warmup", {}).get("status", "ready") != "ready":
         raise ValueError("no spare slot for preparation")
-    if arm == "prepared" or info["mode"] == "crop":
+    if arm == "prepared":
         if row["image_cache_hits"] < 1 or row["reuse_tokens"] < 2048 or row["computed_tokens"] == 0:
             raise ValueError("no reuse or unexpected whole-question hit")
     elif row["image_cache_hits"] or row["reuse_tokens"] >= 2048:
@@ -230,7 +217,7 @@ def measure(port, case, arm, result):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("arm", choices=["fixtures", "full", "prepared", "changed", "64", "256", "512"])
+    p.add_argument("arm", choices=["fixtures", "full", "prepared", "64", "256", "512"])
     p.add_argument("--port", type=int, help="private loopback server, never 8080")
     args = p.parse_args()
     if args.arm == "fixtures":

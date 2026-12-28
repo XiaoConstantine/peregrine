@@ -93,9 +93,10 @@ System One continues to score text.
 For a quicker overview, set the top-level `max_image_tokens` to an integer
 from 1 to 4,096 on any of the three APIs, token counts or image warmups.
 The limit applies separately to each image and does not relax the byte or
-pixel limits. For example, 256 selects a 21 × 12 grid for 1920 × 1080,
-down from 69 × 39 at full detail. Small text and controls may disappear.
-Omit the field for the checkpoint's default resolution. A different grid
+pixel limits. On a 1920 × 1080 screenshot, a limit of 512 selects a 30 × 17
+grid instead of the default 69 × 39. The 512-token setting passed only a
+ten-screen check on synthetic screenshots. Small text and controls can
+disappear at lower resolutions. Omit the field for full detail. A different grid
 cannot reuse the old image's features or its prompt rows.
 
 Startup budgets 3,843,691,520 bytes for vision weights, 3 GiB of encoder
@@ -126,10 +127,17 @@ cache reuse and OCR through all three APIs.
 
 ### Prepare a frame before the question
 
-If the screenshot arrives first, post the Chat body above with only the
-image part to `/v1/prefix/warmup`. This pays for encoding and prompt
-processing during the wait. It produces no answer. For example, before
-sending the full `body` above, send
+If the screenshot arrives first, send the image without the question to
+`/v1/prefix/warmup`. Preparation runs only while the server is idle. If
+the server is busy or a foreground request interrupts preparation, the
+endpoint returns `busy`. Send the full request normally in either case.
+
+On an M5 Ultra, preparing a 1080p screenshot took about **2.5 seconds**.
+Once the server returned `ready`, the median wait from asking the question
+to first visible content was 79 ms. Preparation moves work earlier. If you
+already have the question, send it with the image in one request.
+
+To prepare the screenshot before sending the full `body` above, use
 
 ```python
 frame = dict(body, messages=[{"role": "user", "content": parts[:1]}])
@@ -150,47 +158,22 @@ Preparation requires `--glimmer-vision`, at least one inline image and a
 non-streaming request. It uses one empty or replaceable slot, without
 growing the KV pool. Foreground work takes priority. A newer preparation
 supersedes the earlier one, including across clients. A disconnect stops
-work at the next encoder layer or prefill yield. The result reports
-`ready`, `busy`, `no_space` or `superseded`. Send the real request normally
-in all cases. A ready prefix can still be reclaimed. Preparation returns
-its own timings and token counts and adds no generation to request history.
+work at the next encoder layer or prefill yield. The endpoint returns
+`no_space` if no slot fits, or `superseded` if a newer frame takes priority.
+A ready prefix can still be reclaimed. Preparation returns its own timings
+and token counts and adds no generation to request history.
 
-### Send a small edit over a prepared frame
+### Benchmark screen input
 
-`scripts/glimmer-screen` writes a request to stdout for a PNG or JPEG you
-choose. It uses Pillow and never captures a screen or makes a connection.
-By default it sends the current image at full detail. With `--base` it
-can send the **entire previous image**, including information no longer on
-screen, plus a PNG crop and its location. Use this only when both images
-are safe to share. This changes the model input. It may read the old value
-or place a control incorrectly. Omit `--base` when that matters.
+Run `scripts/bench-glimmer-screen fixtures` with the vision Python to
+check ten synthetic screenshots locally. To measure first visible content,
+run `scripts/bench-glimmer-screen full --port PORT` against a fresh isolated
+server with `--glimmer-vision --glimmer-cache-retries`. Repeat on a fresh
+server for each of `prepared`, `64`, `256` and `512` in place of `full`.
 
-```sh
-url=http://127.0.0.1:8080/v1
-scripts/glimmer-screen old.png --warmup | curl --json @- "$url/prefix/warmup"
-scripts/glimmer-screen new.png --base old.png --ask "Which build is selected?" |
-  curl --json @- "$url/chat/completions"
-```
-
-Use the same prepared base until the change is large. A single rectangle
-includes every changed RGB pixel and up to 48 pixels of context on each
-side. It falls back to the current frame if the rectangle covers more
-than one eighth of the screen or spans more than three quarters of either
-axis. It also falls back when sizes differ, pixels match or a pair would
-exceed the input limits. It reports the choice on stderr. A crop
-only saves model work when the base is cached.
-
-### Check screen changes
-
-Use `scripts/bench-glimmer-screen fixtures` to check the ten synthetic
-screen pairs locally. Run `scripts/bench-glimmer-screen full --port PORT`
-against a fresh isolated server with vision and cache retries. Replace
-`full` with `prepared`, `changed`, `64`, `256` or `512` for each independent
-run. The output includes every answer, exact-match score, selected crop
-or fallback, first content time, client work, preparation time and server
-counters. Compare prepared answers with the full run byte for byte.
-Report crop and fallback times separately. Preparation moves work before
-the question arrives, so include that time when comparing total costs.
+The benchmark records every answer, exact-match result, client time and
+server counters. Compare prepared answers with the full run byte for byte.
+Use `ask_ms` for the wait after asking and `total_ms` to include preparation.
 
 ## Speech input
 
