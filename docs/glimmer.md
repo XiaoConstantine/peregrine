@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B
 
-Peregrine serves Glimmer locally on Apple Silicon. Start with the 8-bit model on an M5 Ultra. [Image input](#image-input) is optional.
+Peregrine serves Glimmer locally on Apple Silicon. Start with the 8-bit model on an M5 Ultra. [Image input](#image-input) and [local speech transcription](#speech-input) are optional.
 
 ```sh
 ./peregrine serve --model glimmer
@@ -105,12 +105,70 @@ between layers. `/v1/metrics/history` reports `images`, `image_tokens`,
 or hashes are written to metrics.
 
 Run `scripts/check-glimmer-vision selftest` with the vision Python to test
-generated screenshots without weights. `scripts/check-glimmer-inputs MODEL
---tokenizer-only` compares text and image token IDs with the checkpoint's
+generated screenshots without weights. `scripts/check-glimmer-inputs MODEL --tokenizer-only` compares text and image token IDs with the checkpoint's
 Jinja template and tokenizer. To check a fresh, isolated vision server with
 `--glimmer-cache-retries`, use `scripts/check-glimmer-vision api --port PORT`.
 It tests two equal-size screenshots, a repeated request, token counts,
 cache reuse and OCR through all three APIs.
+
+## Speech input
+
+Glimmer receives a transcript. It has no native audio encoder and cannot
+identify sounds, tone of voice or speakers from the original waveform.
+
+On macOS 26 or later, specify an **already installed** Apple speech locale
+when starting either Glimmer model. For example, with US English installed, run
+
+```sh
+./peregrine serve --model glimmer --offline --glimmer-speech en-US
+```
+
+A manual build needs `zig build -Dspeech=true`. The launcher adds that option
+for you. You can combine it with `--glimmer-vision` on 8-bit Glimmer. The
+server checks the locale at startup and reports it in `settings.glimmer_speech`.
+
+The local helper uses [Apple SpeechAnalyzer](https://developer.apple.com/videos/play/wwdc2025/277/)
+and `SpeechTranscriber`. It takes file bytes over a pipe, uses no microphone,
+requests no asset installation and has no cloud fallback. Peregrine stores
+neither uploaded clips nor transcripts on disk. As with typed text, the
+transcript becomes part of the model input and can be repeated in a reply.
+The server handles one clip at a time. Concurrent transcription can return
+HTTP 429 with `speech_busy`. Text generation stays available.
+
+For a transcript only, send a multipart request to `POST /v1/audio/transcriptions`.
+
+```sh
+curl http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F model=apple-speech -F language=en -F 'file=@question.wav'
+```
+
+The default response is `{"text":"…"}`. Add `-F response_format=text` for plain
+text. Optional `language` must match the configured locale or its primary
+language. `whisper-1` is accepted as a compatibility name for clients that
+require it. The server uses Apple speech in either case. Streaming transcription,
+translations, timestamps and diarization are unavailable.
+
+For an answer, include an `input_audio` part in a Chat Completions user message.
+Replace `...` with raw base64, without a data URL prefix.
+
+```json
+{
+  "messages": [{
+    "role": "user",
+    "content": [
+      {"type": "text", "text": "Answer this question. "},
+      {"type": "input_audio", "input_audio": {"format": "wav", "data": "..."}}
+    ]
+  }]
+}
+```
+
+Use PCM WAV (`wav`) or MP3 (`mp3`), mono or stereo, 8–96 kHz. Each clip
+can last up to 60 seconds. The limit is 8 MiB of file data per request, one
+file for transcription or up to four clips in Chat. The transcript replaces
+each part in order, with the same escaping, context limit and token accounting
+as user text. For Responses and Messages, transcribe first and pass the result
+as text. Reuse that text in later turns to avoid transcribing the same clip.
 
 ## Rejected replies
 

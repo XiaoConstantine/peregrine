@@ -68,13 +68,17 @@ fn serveRequest(req: *http.Server.Request, ctx: anytype, socket: std.posix.fd_t)
     if (req.head.method == .OPTIONS) return api_error.respondOptions(req);
     const model_prefix = "/v1/models/";
     const endpoint = api_request.Endpoint.fromPath(path);
+    if (Ctx.template == .glimmer and std.mem.eql(u8, path, "/v1/audio/transcriptions"))
+        return @import("glimmer_speech.zig").serve(gpa, req, ctx.caps(), if (ctx.speech) |s| s.backend() else null);
     if (req.head.method == .GET) {
         if (try ctx.status.serveGet(gpa, req, path)) return;
         if (try dashboard.serveGet(req, path, gpa, ctx)) return;
         if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/health")) {
             const health_get = "peregrine ok (" ++ (if (Ctx.template == .glimmer) "muse-glimmer-1.5-30b" else "qwen4-35b-a3b") ++ ") - GET /health, /v1/models, /v1/models/{id}, /v1/metrics, /v1/metrics/history";
             const health_post = "; POST /v1/chat/completions, /v1/responses, /v1/responses/input_tokens, /v1/messages, /v1/messages/count_tokens" ++ (if (@hasDecl(Ctx, "serveDecision")) ", /v1/systemone\n" else "\n");
-            const health = if (ctx.status.settings.dashboard) health_get ++ ", /dashboard" ++ health_post else health_get ++ health_post;
+            const health = if (Ctx.template == .glimmer and ctx.speech != null)
+                (if (ctx.status.settings.dashboard) health_get ++ ", /dashboard" ++ health_post ++ "POST /v1/audio/transcriptions\n" else health_get ++ health_post ++ "POST /v1/audio/transcriptions\n")
+            else if (ctx.status.settings.dashboard) health_get ++ ", /dashboard" ++ health_post else health_get ++ health_post;
             return req.respond(health, .{ .keep_alive = true, .extra_headers = &health_headers });
         }
         const body = if (std.mem.eql(u8, path, "/v1/models"))
@@ -102,8 +106,9 @@ fn serveRequest(req: *http.Server.Request, ctx: anytype, socket: std.posix.fd_t)
     if (req.head.method != .POST) return errors.respondMethodNotAllowed(gpa, req);
     // A full 1M-token chat routinely exceeds 1 MiB of UTF-8 and JSON.
     const ep = endpoint orelse .chat;
-    const inline_limit: usize = if (Ctx.template == .glimmer and !decision and ctx.options.vision)
-        @import("../model/glimmer/image.zig").body_limit
+    const inline_limit: usize = if (Ctx.template == .glimmer and !decision)
+        @as(usize, if (ctx.options.vision) @import("../model/glimmer/image.zig").body_limit else 0) +
+            @as(usize, if (ctx.speech != null and ep == .chat) 12 << 20 else 0)
     else
         0;
     const max_body = @max(1 << 20, 16 * ctx.options.max_total_tokens, inline_limit);

@@ -3,6 +3,7 @@
 test {
     _ = @import("server/glimmer.zig");
     _ = @import("server/glimmer_vision.zig");
+    _ = @import("server/glimmer_speech.zig");
     _ = @import("server/glimmer_decision.zig");
     _ = @import("server/glimmer_output.zig");
     _ = @import("server/glimmer_reject.zig");
@@ -14,6 +15,7 @@ test {
     _ = @import("server/repetition.zig");
     _ = @import("server/web.zig");
     _ = @import("api/request.zig");
+    _ = @import("api/audio.zig");
     _ = @import("api/response.zig");
     _ = @import("api/responses.zig");
     _ = @import("api/messages.zig");

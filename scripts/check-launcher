@@ -157,6 +157,12 @@ class Launcher(unittest.TestCase):
         self.assertIn("8-bit", self.cli(*args, "--model", "glimmer-4bit", retries, fails=True))
         self.assertIn("does not apply", self.cli(*args, "--model", "qwen4", retries, fails=True))
         self.assertIn("2048", self.cli(*args, *pack, retries, "--prefix-cache-tokens", "1", fails=True))
+        speech = "--glimmer-speech"
+        self.assertNotIn(speech, self.cli(*args, *pack))
+        for name in ("glimmer", "glimmer-4bit"):
+            self.assertIn(speech + " en-US", self.cli(*args, "--model", name, speech, "en-US"))
+        self.assertIn("locale", self.cli(*args, "--model", "glimmer", speech, "en/../../x", fails=True))
+        self.assertIn("does not apply", self.cli(*args, "--model", "qwen4", speech, "en-US", fails=True))
         vision = "--glimmer-vision"
         self.assertNotIn(vision, self.cli(*args, *pack))
         self.assertIn(vision, self.cli(*args, "--model", "glimmer", vision, "--no-dflash"))

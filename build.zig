@@ -14,6 +14,16 @@ pub fn build(b: *std.Build) void {
     const metallib_path = b.allocator.dupeZ(u8, b.getInstallPath(.lib, "peregrine.metallib")) catch @panic("oom");
     options.addOption([:0]const u8, "metallib_path", metallib_path);
     options.addOption(bool, "metal_tests", b.option(bool, "metal-tests", "Allow unit tests to open a Metal device (default true)") orelse true);
+    const speech = b.option(bool, "speech", "Build the local Apple speech helper for Glimmer (macOS 26+)") orelse false;
+    const speech_helper = if (speech) blk: {
+        const swift = b.addSystemCommand(&.{ "xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "6", "-O", "-parse-as-library", "-module-name", "PeregrineSpeech" });
+        swift.addFileArg(b.path("src/server/glimmer_speech.swift"));
+        swift.addArg("-o");
+        const helper = swift.addOutputFileArg("peregrine-speech");
+        b.getInstallStep().dependOn(&b.addInstallBinFile(helper, "peregrine-speech").step);
+        break :blk helper;
+    } else null;
+    options.addOption([]const u8, "speech_helper", if (speech) b.getInstallPath(.bin, "peregrine-speech") else "");
     // Text-only builds have no Python dependency. Vision builds use one
     // explicitly supplied interpreter and its package directory at runtime.
     const py = if (b.option([]const u8, "vision-python", "Absolute Python executable with MLX, NumPy and Pillow")) |bin|
@@ -216,6 +226,13 @@ pub fn build(b: *std.Build) void {
         images.addArg("selftest");
         script_check_step.dependOn(&images.step);
     }
+    if (speech_helper) |helper| {
+        const audio = b.addSystemCommand(&.{ "python3", "-IB" });
+        audio.addFileArg(b.path("scripts/check-glimmer-speech"));
+        audio.addArg("selftest");
+        audio.addFileArg(helper);
+        script_check_step.dependOn(&audio.step);
+    }
     const guard_test = b.addSystemCommand(&.{ "python3", "-IB" });
     guard_test.addFileArg(b.path("scripts/check-guard-memory"));
     guard_test.addArtifactArg(guard);
@@ -226,6 +243,7 @@ pub fn build(b: *std.Build) void {
         "scripts/check-glimmer-inputs",
         "scripts/check-glimmer-systemone",
         "scripts/check-glimmer-vision",
+        "scripts/check-glimmer-speech",
         "src/model/glimmer/vision.py",
         "src/model/glimmer/testdata/assistant.py",
         "src/model/glimmer/testdata/golden.py",

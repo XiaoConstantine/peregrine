@@ -101,6 +101,12 @@ Qwen4, yev3 and Qwen3.5 start in greedy mode.
 | `/v1/messages` | Send `messages` with optional `system` text or text blocks. Use `max_tokens` to cap generation. Streams use `message_start`, content block events, `message_delta` and `message_stop`. |
 | `/v1/messages/count_tokens` | Count the rendered messages and tools without `max_tokens`. Returns `input_tokens`. |
 
+With [Glimmer vision](glimmer.md#image-input) enabled, user messages can
+include inline PNG or JPEG images on all three APIs. With
+[local speech](glimmer.md#speech-input) enabled, Chat accepts `input_audio`.
+For the other APIs, send the clip to `POST /v1/audio/transcriptions` first
+and use the transcript as text.
+
 All three generation APIs accept requests without an output limit.
 Use `--default-new-tokens` to set a lower limit for those requests only.
 

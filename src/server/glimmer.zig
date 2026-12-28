@@ -15,6 +15,7 @@ const Batch = @import("glimmer_batch.zig");
 const image = @import("../model/glimmer/image.zig");
 const vision = @import("../model/glimmer/vision.zig");
 const ImageCache = @import("glimmer_vision.zig");
+const Speech = @import("glimmer_speech.zig");
 const systemone = @import("../systemone.zig");
 const decision = @import("../model/glimmer/decision.zig");
 const scoring = @import("glimmer_decision.zig");
@@ -43,6 +44,7 @@ pub const Options = struct {
     batch_limit: usize,
     tiled: bool = false,
     vision: bool = false,
+    speech_locale: ?S = null,
     cache_retries: bool = false,
     pack_decisions: bool = false,
     combined_draft: bool = false,
@@ -77,6 +79,7 @@ const Context = struct {
     prompt_template: *const Template,
     model: *gl.Model,
     images: ?*ImageCache,
+    speech: ?*Speech,
     batch: Batch,
     decisions: scoring.Lane,
     cache_limit: u32,
@@ -159,6 +162,7 @@ const Context = struct {
             .max_thinking_tokens = self.options.max_thinking_tokens,
             .drop_reasoning_history = self.options.drop_reasoning_history,
             .image_probe = if (self.images != null) vision.probe else null,
+            .speech = if (self.speech) |backend| backend.backend() else null,
         };
     }
 
@@ -353,6 +357,7 @@ test "tiled Glimmer keeps its target layout if the automatic assistant is unavai
 
 pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Server, options: Options) !void {
     api.served = if (options.bits == .q8) api.glimmer_q8 else api.glimmer_q4;
+    var speech = if (options.speech_locale) |locale| try Speech.start(a, io, locale) else null;
     if (options.vision) try vision.open(a, io, dir, repo);
     defer if (options.vision) vision.close();
     var tok = try Tokenizer.loadGlimmer(a, io, dir);
@@ -429,6 +434,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         .rejects = if (rejects) |*store| store else null,
         .revision = snapshotRevision(dir),
         .images = images,
+        .speech = if (speech) |*backend| backend else null,
         .gpa = a,
         .io = io,
         .options = options,
@@ -463,6 +469,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .glimmer_decode = @tagName(model.kernels.decode),
             .glimmer_tiled = cfg.tile_q8,
             .glimmer_vision = options.vision,
+            .glimmer_speech = options.speech_locale,
             .glimmer_cache_retries = cfg.cache_retries,
             .glimmer_pack_decisions = options.pack_decisions,
             .glimmer_combined_draft = combined,

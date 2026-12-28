@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Check Glimmer speech file decoding offline, or probe an isolated server with a test clip."""
+import argparse
+import base64
+import http.client
+import io
+import json
+from pathlib import Path
+import subprocess
+import wave
+
+
+def silence(seconds=1, rate=16000, channels=1):
+    data = io.BytesIO()
+    with wave.open(data, "wb") as output:
+        output.setnchannels(channels)
+        output.setsampwidth(2)
+        output.setframerate(rate)
+        output.writeframes(bytes(seconds * rate * channels * 2))
+    return data.getvalue()
+
+
+def selftest(binary):
+    """Exercise the production codec without loading a speech recognizer."""
+    def decode(audio, kind="wav", expected=0):
+        result = subprocess.run([binary, "decode", kind], input=audio, capture_output=True, timeout=10)
+        if result.returncode != expected or (expected and result.stdout):
+            raise RuntimeError(f"{kind} {len(audio)} bytes, expected exit {expected}, got {result.returncode}")
+        if expected == 0:
+            return int(result.stdout)
+
+    assert decode(silence()) == 16000
+    assert decode(silence(rate=48000, channels=2)) == 16000
+    assert decode(silence(60)) == 60 * 16000
+    # Silent MPEG-1 Layer III frames at 44.1 kHz, 128 kb/s.
+    mp3 = (b"\xff\xfb\x90\0" + bytes(413)) * 39
+    assert 15000 < decode(mp3, "mp3") < 17000
+    decode(silence(61), expected=66)
+    decode(silence(channels=3), expected=65)
+    decode(silence(), "mp3", 65)
+    decode(mp3, "wav", 65)
+    decode(b"ID3" + bytes(60), "mp3", 65)
+    decode(b"RIFF" + bytes(4) + b"WAVE" + bytes(8), expected=65)
+    decode(bytes((8 << 20) + 1), expected=66)
+    print("PASS speech codec: WAV, MP3, resampling, bounds and malformed payloads")
+
+
+def check_api(port, file, expected):
+    """Use an approved, purpose-made clip and one explicit local test port."""
+    if not 1024 <= port <= 65535 or port == 8080:
+        raise SystemExit("Use an isolated test server on a high port other than 8080.")
+
+    def post(path, data, mime):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+        try:
+            conn.request("POST", path, data, {"Content-Type": mime})
+            response = conn.getresponse()
+            assert response.status == 200, (path, response.status)
+            return json.loads(response.read())
+        finally:
+            conn.close()
+
+    data = file.read_bytes()
+    kind = file.suffix[1:].lower()
+    assert kind in ("wav", "mp3") and len(data) <= 8 << 20
+    fields = (b'--test\r\nContent-Disposition: form-data; name="model"\r\n\r\napple-speech\r\n'
+              b'--test\r\nContent-Disposition: form-data; name="file"; filename="test"\r\n\r\n'
+              + data + b'\r\n--test--\r\n')
+    text = post("/v1/audio/transcriptions", fields, "multipart/form-data; boundary=test")["text"]
+    assert expected.casefold() in text.casefold(), "transcription did not contain the expected phrase"
+
+    def answer(part):
+        user = [{"type": "text", "text": "Repeat this verbatim. "}, part]
+        payload = dict(temperature=0, enable_thinking=False, max_tokens=80,
+                       messages=[dict(role="user", content=user)])
+        result = post("/v1/chat/completions", json.dumps(payload), "application/json")
+        return result["choices"][0]["message"]["content"], result["usage"]["prompt_tokens"]
+
+    spoken = dict(type="input_audio", input_audio=dict(format=kind, data=base64.b64encode(data).decode()))
+    assert answer(spoken) == answer(dict(type="text", text=text)), "inline and typed prompts differ"
+    print("PASS local transcription, equivalent Chat answers and input counts")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    modes.add_parser("selftest").add_argument("helper", type=Path)
+    api = modes.add_parser("api")
+    api.add_argument("--port", required=True, type=int)
+    api.add_argument("--test-clip", required=True, type=Path)
+    api.add_argument("--expected", required=True)
+    args = parser.parse_args()
+    if args.mode == "selftest":
+        selftest(args.helper.resolve())
+    else:
+        check_api(args.port, args.test_clip, args.expected)
