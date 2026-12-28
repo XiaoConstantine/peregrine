@@ -268,9 +268,18 @@ def prepare(data, jpeg, cols, rows, budget=4096):
     _current = (patches(data, jpeg, cols, rows, budget), rows * 2, cols * 2)
 
 
+def scratch_cache_bytes(h, w):
+    # One 1080p BF16 hidden plane is ~32 MiB. The 64 MiB idle limit
+    # evicts both MLP intermediates before the next block can reuse them.
+    # Keep 24 planes while encoding, within the existing 3 GiB scratch
+    # allowance. The largest accepted grid caps this at 1,152 MiB.
+    return max(64 << 20, h * w * 1536 * 2 * 24)
+
+
 def begin():
     global _current
     features, h, w = _current
+    mx.set_cache_limit(scratch_cache_bytes(h, w))
     table = _weights["vision_tower.patch_embedder.position_embedding_table.weight"]
     indices, coefficients = position_grid(h, w)
     pos = mx.sum(table[mx.array(indices)] * mx.array(coefficients)[..., None], axis=0)
@@ -316,6 +325,11 @@ def finish():
 def clear():
     global _current
     _current = None
+    # Called outside the GPU ticket on completion, failure or cancellation.
+    # This interpreter is private to the encoder. Projected images live in Zig.
+    if "mx" in globals():
+        mx.set_cache_limit(64 << 20)
+        mx.clear_cache()
 
 
 def close():

@@ -96,6 +96,24 @@ def check_local():
     import runpy
     v = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src/model/glimmer/vision.py"))
     assert len(v["_shapes"]) == 809
+    assert v["scratch_cache_bytes"](2, 2) == 64 << 20
+    assert v["scratch_cache_bytes"](128, 128) == 1152 << 20
+    calls = []
+    class MockAllocator:
+        def set_cache_limit(self, limit):
+            calls.append(limit)
+
+        def clear_cache(self):
+            calls.append("clear")
+
+    scope = v["clear"].__globals__
+    scope["mx"] = MockAllocator()
+    try:
+        v["clear"]()
+        assert calls == [64 << 20, "clear"]
+    finally:
+        del scope["mx"]
+
     check_changes(runpy.run_path(str(Path(__file__).with_name("glimmer-screen"))))
     for fmt in ("PNG", "JPEG"):
         data = screenshot("264915", fmt)

@@ -103,8 +103,9 @@ scratch, one 2,048-row staging buffer and up to 13,312 bytes per projected
 token for four cached images plus each stream's active input. It preserves
 20 GiB of physical memory outside the plan. For preemptible preparation,
 slots that do not already yield between layers add up to 52 MiB each.
-Reduce context or concurrency
-if the startup check refuses a configuration.
+The encoder reuses temporary buffers within its existing scratch budget
+and clears that pool when each image finishes or is canceled. Reduce
+context or concurrency if the startup check refuses a configuration.
 
 A content digest and image dimensions distinguish screenshots with the same
 token layout. The server keeps up to four projected images in memory across
