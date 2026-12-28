@@ -578,7 +578,8 @@ pub fn renderMetricsSnapshot(
     if (live.qwen4) |q| {
         try out.print(gpa, "\"batch\":{{\"active_streams\":{d},\"limit\":{d}}},\"dflash_enabled\":{},", .{ q.active_streams, q.batch_limit, q.dflash_enabled });
     }
-    if (live.qwen4 != null or live.glimmer != null) {
+    const has_systemone = live.qwen4 != null or live.glimmer != null;
+    if (has_systemone) {
         try out.print(gpa, "\"systemone\":{{\"requests\":{d},\"questions\":{d},\"cached_questions\":{d}}},", .{ totals.decisions, totals.questions, totals.cached_questions });
     }
 
@@ -595,9 +596,8 @@ pub fn renderMetricsSnapshot(
     try writeNullableF64(out, gpa, "mtp_acceptance", recent_aggr.mtp_acceptance, true);
     if (live.qwen4 != null or live.glimmer != null)
         try writeNullableF64(out, gpa, "dflash_acceptance", recent_aggr.dflash_acceptance, true);
-    if (live.qwen4 != null) {
+    if (has_systemone)
         try writeNullableF64(out, gpa, "systemone_ms_avg", recent_aggr.systemone_ms_avg, true);
-    }
     try writeNullableF64(out, gpa, "tokens_per_step", recent_aggr.tokens_per_step, false);
     try out.appendSlice(gpa, "},\"prefix_cache\":");
 
@@ -1003,6 +1003,9 @@ test "Glimmer decisions expose scoring work without adding generated tokens or c
     try std.testing.expectEqual(1, stats.get("requests").?.integer);
     try std.testing.expectEqual(3, stats.get("questions").?.integer);
     try std.testing.expectEqual(0, stats.get("cached_questions").?.integer);
+    const recent = snapshot.value.object.get("recent").?.object;
+    const average = recent.get("systemone_ms_avg") orelse return error.MissingSystemOneAverage;
+    try std.testing.expectEqual(row.get("duration_ms").?.float, average.float);
     try std.testing.expectEqual(4, snapshot.value.object.get("batch").?.object.get("active_streams").?.integer);
 }
 
