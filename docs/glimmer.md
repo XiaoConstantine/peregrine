@@ -204,6 +204,11 @@ The benchmark records every answer, exact-match result, client time and
 server counters. Compare `prepared` with `full` and `prepared-512` with `512`
 byte for byte. Both requests in `prepared-512` set `max_image_tokens` to 512.
 Use `ask_ms` for the wait after asking and `total_ms` to include preparation.
+For a question that arrives before preparation finishes, run
+`scripts/bench-glimmer-screen prepared-512 --lead-ms 200 --port PORT`.
+This starts a second connection without waiting for `ready`. A `busy`
+preview remains in the results. Total time uses the actual lead plus
+the question wait so overlapping work counts once.
 
 ## Speech input
 

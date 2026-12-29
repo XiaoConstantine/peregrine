@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import io
@@ -188,34 +189,57 @@ def record(port, previous=None):
         time.sleep(.01)
 
 
-def measure(port, case, arm, result):
+def measure(port, case, arm, result, lead_ms=None):
     key, image, question, expected = case
     result.update(case=key, current=sha(image), expected=expected)
     before = record(port).get("request_id", 0)
     prepared = arm in ("prepared", "prepared-512")
-    if prepared:
+
+    def prepare():
         start = now()
         early = request(image, None, arm)
-        result["warmup"] = call(port, "/v1/prefix/warmup", encode(early))
-        result["preparation_ms"] = elapsed(start)
-    start = now()
-    body = request(image, question, arm)
-    payload = encode(dict(body, stream=True))
-    result["client_ms"] = elapsed(start)
-    result.update(call(port, "/v1/chat/completions", payload, stream=True))
+        reply = call(port, "/v1/prefix/warmup", encode(early))
+        return reply, elapsed(start)
+
+    def ask():
+        start = now()
+        body = request(image, question, arm)
+        payload = encode(dict(body, stream=True))
+        result["client_ms"] = elapsed(start)
+        result.update(call(port, "/v1/chat/completions", payload, stream=True))
+
+    if lead_ms is None:
+        if prepared:
+            result["warmup"], result["preparation_ms"] = prepare()
+        ask()
+    else:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            start = now()
+            pending = worker.submit(prepare)
+            time.sleep(max(0, lead_ms / 1000 - (now() - start)))
+            result.update(lead_ms=lead_ms, actual_lead_ms=elapsed(start))
+            ask()
+            result["warmup"], result["preparation_ms"] = pending.result()
+
     result["correct"] = result["complete"] and result["answer"].strip() == expected
     if result["first_ms"] is not None:
         result["ask_ms"] = round(result["client_ms"] + result["first_ms"], 3)
-        result["total_ms"] = round(result.get("preparation_ms", 0) + result["ask_ms"], 3)
+        # An interrupted preview may finish after the question starts.
+        prior = result.get("actual_lead_ms", result.get("preparation_ms", 0))
+        result["total_ms"] = round(prior + result["ask_ms"], 3)
     row = result["metrics"] = record(port, before)
     if row["request_id"] != before + 1 or row.get("images", 0) != 1:
         raise ValueError("extra request or inconsistent image accounting")
-    if result.get("warmup", {}).get("status", "ready") != "ready":
-        raise ValueError("no spare slot for preparation")
+    status = result.get("warmup", {}).get("status")
+    if prepared and status != "ready" and not (lead_ms is not None and status == "busy"):
+        raise ValueError("unexpected preparation status")
     if arm.endswith("512") and not 0 < row["image_tokens"] <= 512:
         raise ValueError("unexpected image token count")
     minimum = 2048 if not arm.endswith("512") else row["image_tokens"]
-    if prepared:
+    if prepared and status == "busy":
+        if row["computed_tokens"] == 0:
+            raise ValueError("unexpected whole-question hit")
+    elif prepared:
         if row["image_cache_hits"] < 1 or row["reuse_tokens"] < minimum or row["computed_tokens"] == 0:
             raise ValueError("no reuse or unexpected whole-question hit")
     elif row["image_cache_hits"] or row["reuse_tokens"] >= minimum:
@@ -226,7 +250,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("arm", choices=["fixtures", "full", "prepared", "64", "256", "512", "prepared-512"])
     p.add_argument("--port", type=int, help="private loopback server, never 8080")
+    p.add_argument("--lead-ms", type=int,
+                   help="send the question this many ms after starting prepared-512, even if still preparing")
     args = p.parse_args()
+    if args.lead_ms is not None and (args.arm != "prepared-512" or not 0 <= args.lead_ms <= 60000):
+        p.error("--lead-ms requires prepared-512 and a delay of 0 to 60000 ms")
     if args.arm == "fixtures":
         fixtures()
         return
@@ -239,7 +267,7 @@ def main():
     for case in cases():
         result = dict(arm=args.arm)
         try:
-            measure(args.port, case, args.arm, result)
+            measure(args.port, case, args.arm, result, args.lead_ms)
         except (ValueError, KeyError, OSError, http.client.HTTPException) as exc:
             errors += 1
             result.update(error=str(exc))
