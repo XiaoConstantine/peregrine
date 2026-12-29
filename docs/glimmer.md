@@ -177,10 +177,11 @@ Run `scripts/bench-glimmer-screen fixtures` with the vision Python to
 check ten synthetic screenshots locally. To measure first visible content,
 run `scripts/bench-glimmer-screen full --port PORT` against a fresh isolated
 server with `--glimmer-vision --glimmer-cache-retries`. Repeat on a fresh
-server for each of `prepared`, `64`, `256` and `512` in place of `full`.
+server for each of `prepared`, `64`, `256`, `512` and `prepared-512` in place of `full`.
 
 The benchmark records every answer, exact-match result, client time and
-server counters. Compare prepared answers with the full run byte for byte.
+server counters. Compare `prepared` with `full` and `prepared-512` with `512`
+byte for byte. Both requests in `prepared-512` set `max_image_tokens` to 512.
 Use `ask_ms` for the wait after asking and `total_ms` to include preparation.
 
 ## Speech input

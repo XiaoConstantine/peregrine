@@ -106,8 +106,9 @@ def request(image, question, arm="full"):
         parts.append(dict(type="text", text=question))
     body = dict(model=tools["MODEL"], temperature=0, enable_thinking=False,
                 messages=[dict(role="user", content=parts)])
-    if arm.isdecimal():
-        body["max_image_tokens"] = int(arm)
+    limit = arm.removeprefix("prepared-")
+    if limit.isdecimal():
+        body["max_image_tokens"] = int(limit)
     return body
 
 
@@ -121,6 +122,8 @@ def fixtures():
         assert request(image, question, "prepared") == full
         early = request(image, None)
         assert early["messages"][0]["content"] == full["messages"][0]["content"][:-1]
+        assert request(image, None, "prepared-512") == dict(early, max_image_tokens=512)
+        assert request(image, question, "prepared-512") == request(image, question, "512")
         for limit in ("64", "256", "512"):
             assert request(image, question, limit) == dict(full, max_image_tokens=int(limit))
         print(json.dumps(dict(case=key, current=digest, expected=expected, question=question)))
@@ -189,9 +192,10 @@ def measure(port, case, arm, result):
     key, image, question, expected = case
     result.update(case=key, current=sha(image), expected=expected)
     before = record(port).get("request_id", 0)
-    if arm == "prepared":
+    prepared = arm in ("prepared", "prepared-512")
+    if prepared:
         start = now()
-        early = request(image, None)
+        early = request(image, None, arm)
         result["warmup"] = call(port, "/v1/prefix/warmup", encode(early))
         result["preparation_ms"] = elapsed(start)
     start = now()
@@ -208,16 +212,19 @@ def measure(port, case, arm, result):
         raise ValueError("extra request or inconsistent image accounting")
     if result.get("warmup", {}).get("status", "ready") != "ready":
         raise ValueError("no spare slot for preparation")
-    if arm == "prepared":
-        if row["image_cache_hits"] < 1 or row["reuse_tokens"] < 2048 or row["computed_tokens"] == 0:
+    if arm.endswith("512") and not 0 < row["image_tokens"] <= 512:
+        raise ValueError("unexpected image token count")
+    minimum = 2048 if not arm.endswith("512") else row["image_tokens"]
+    if prepared:
+        if row["image_cache_hits"] < 1 or row["reuse_tokens"] < minimum or row["computed_tokens"] == 0:
             raise ValueError("no reuse or unexpected whole-question hit")
-    elif row["image_cache_hits"] or row["reuse_tokens"] >= 2048:
+    elif row["image_cache_hits"] or row["reuse_tokens"] >= minimum:
         raise ValueError("frame was already cached")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("arm", choices=["fixtures", "full", "prepared", "64", "256", "512"])
+    p.add_argument("arm", choices=["fixtures", "full", "prepared", "64", "256", "512", "prepared-512"])
     p.add_argument("--port", type=int, help="private loopback server, never 8080")
     args = p.parse_args()
     if args.arm == "fixtures":
