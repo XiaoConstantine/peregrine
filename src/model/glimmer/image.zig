@@ -171,10 +171,11 @@ pub const List = struct {
 /// Issued tags are outside the vocabulary and never recycled. Forgetting a
 /// mapping can only cost a cache hit, even with a live checkpoint or loan.
 pub const Registry = struct {
+    pub const first_tag: u32 = 1 << 31;
     const Entry = struct { key: Key, tag: u32 };
     entries: [256]Entry = undefined,
     len: usize = 0,
-    next: u32 = 1 << 31,
+    next: u32 = first_tag,
 
     fn intern(self: *Registry, key: Key) !u32 {
         for (self.entries[0..self.len], 0..) |entry, i| {

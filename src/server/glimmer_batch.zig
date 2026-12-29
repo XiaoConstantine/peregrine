@@ -9,6 +9,7 @@ const PendingPrefix = @import("../model/glimmer/state.zig").State.PendingPrefix;
 const Self = @This();
 const now = @import("../runtime/time.zig").monotonicNowNs;
 const Preview = @import("glimmer_vision.zig").Preview;
+const ImageRegistry = @import("../model/glimmer/image.zig").Registry;
 
 // Darwin reports a read half-close on a socket even when the client
 // still expects a response. Observe the write side without consuming data.
@@ -87,6 +88,27 @@ fn choose(slots: []Slot, ids: []const u32) ?*Slot {
     return best;
 }
 
+// When a disposable preview wins a header tie, keep it for its own
+// question. Before falling back to an empty slot, look for a previous
+// screen with exactly the same instructions up to the changed image.
+// A text session sharing just the aligned header is not a replacement.
+fn previousFrame(slots: []Slot, ids: []const u32, matched: usize) ?*Slot {
+    if (matched == 0 or matched >= ids.len) return null;
+    var best: ?*Slot = null;
+    for (slots) |*slot| {
+        if (slot.busy or slot.preview != null) continue;
+        if (best) |prior| if (slot.last >= prior.last) continue;
+        const state = &slot.stream.state;
+        const end = @min(ids.len, state.checkpoint);
+        if (matched >= end or state.reusable(ids) != matched) continue;
+        const suffix = ids[matched..end];
+        const saved = state.prefix[matched..end];
+        const diff = std.mem.findDiff(u32, suffix, saved) orelse continue;
+        if (suffix[diff] >= ImageRegistry.first_tag and saved[diff] >= ImageRegistry.first_tag) best = slot;
+    }
+    return best;
+}
+
 pub fn acquire(self: *Self, ids: []const u32) *Slot {
     std.debug.assert(self.pool == 0);
     return self.take(ids, 0);
@@ -110,7 +132,7 @@ fn take(self: *Self, ids: []const u32, need: usize) *Slot {
                         // slot. Keep the early frame while space is free.
                         for (self.slots) |*idle| {
                             if (idle != winner and !idle.busy and idle.stream.state.resident() == 0) {
-                                s = idle;
+                                s = previousFrame(self.slots, ids, winner.stream.state.reusable(ids)) orelse idle;
                                 break;
                             }
                         }
@@ -552,6 +574,56 @@ test "image warm-up never displaces a worker and yields its slot on an unrelated
     for (slots[0..7]) |s| try t.expectEqual(2048, s.stream.state.resident());
     try t.expectEqual(0, q.activeStreams());
     try t.expectError(error.PreviewNoSpace, q.tryPreview(2049, 0));
+}
+
+test "another compact frame uses an equally good image header without losing the prepared frame" {
+    const t = std.testing;
+    // 149 header tokens, then the per-image tag and 510 patches.
+    var frame = [_]u32{17} ** 682;
+    frame[149] = 0x8000_0001;
+    @memset(frame[150..660], @import("../model/glimmer/image.zig").patch_id);
+    var older = frame;
+    older[149] += 1;
+    var incoming = frame;
+    incoming[149] += 2;
+    var question = frame;
+    question[667] += 1;
+    var text = [_]u32{17} ** 682;
+    text[149] = 11;
+
+    var slots: [4]Slot = @splat(.{ .stream = undefined });
+    for (&slots, 0..) |*s, i| {
+        s.stream.state.retry = .{};
+        s.stream.state.limit = 4096;
+        s.stream.state.checkpoint = if (i == 3) 0 else frame.len - 1;
+        s.last = i;
+    }
+    slots[0].preview = frame[149];
+    slots[0].stream.state.prefix = &frame;
+    slots[1].stream.state.prefix = &text;
+    slots[2].stream.state.prefix = &older;
+    var q = Self{ .io = t.io, .slots = &slots, .stamp = 10 };
+    for (slots[0..3]) |*s| try t.expectEqual(128, s.stream.state.reusable(&incoming));
+    const replacement = q.acquire(&incoming);
+    try t.expect(replacement == &slots[2]);
+    try t.expectEqual(128, replacement.stream.state.reusable(&incoming));
+    // With the matching image checkpoint busy, keep the unrelated
+    // text conversation and let the fourth slot handle a new screen.
+    const spare = q.acquire(&incoming);
+    try t.expect(spare == &slots[3]);
+    const same = q.acquire(&question);
+    try t.expect(same == &slots[0] and same.preview == frame[149]);
+    try t.expectEqual(640, same.stream.state.reusable(&question));
+    q.release(same);
+    q.release(replacement);
+
+    // No empty slot remains. The disposable preview still goes first.
+    const full = q.acquire(&incoming);
+    try t.expect(full == &slots[0] and full.preview == null);
+    try t.expectEqual(128, full.stream.state.reusable(&incoming));
+    q.release(full);
+    q.release(spare);
+    try t.expectEqual(0, q.activeStreams());
 }
 
 test "seven newly arriving text streams leave the prepared eighth slot for its matching question" {
