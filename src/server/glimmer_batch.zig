@@ -36,6 +36,17 @@ pub const Slot = struct {
     // Only updated under Context.publication, never read in choose().
     published: u32 = 0,
     published_logits: bool = false,
+
+    // Called between finished GPU turns, never on a failed command
+    // buffer. Only state saved by a completed prefill is restorable.
+    // A layer yield may leave newer live rows beyond this checkpoint.
+    pub fn retainPreview(self: *Slot, keys: []const u32, tag_index: usize) bool {
+        const state = &self.stream.state;
+        const n = state.resident();
+        if (n <= tag_index or n > keys.len or !std.mem.eql(u32, state.prefix[0..n], keys[0..n])) return false;
+        self.preview = keys[tag_index];
+        return true;
+    }
 };
 
 const Ticket = struct {
@@ -527,6 +538,36 @@ test "Glimmer scheduling finds the longest idle checkpoint, then the least recen
     q.release(next);
     q.release(fresh);
     try std.testing.expectEqual(0, q.activeStreams());
+}
+
+test "an interrupted frame exposes only its own completed prompt checkpoint" {
+    const t = std.testing;
+    const i = 1647;
+    var keys = [_]u32{11} ** (c.chunk + 230);
+    keys[i] = ImageRegistry.first_tag;
+    @memset(keys[i + 1 ..][0..504], @import("../model/glimmer/image.zig").patch_id);
+    var saved = keys;
+    var slot: Slot = .{ .stream = undefined };
+    const state = &slot.stream.state;
+    state.prefix = &saved;
+    state.retry = .{};
+    state.checkpoint = 0;
+    state.pos = .{ .length = 1632 };
+    try t.expect(!slot.retainPreview(&keys, i));
+    try t.expect(slot.preview == null);
+    state.checkpoint = c.chunk;
+    state.pos = .{ .length = c.chunk };
+    // Later layers may already have touched the live rows, but the
+    // next question can only restore the frozen, committed chunk.
+    saved[c.chunk + 1] += 1;
+    try t.expect(slot.retainPreview(&keys, i));
+    try t.expectEqual(keys[i], slot.preview);
+    try t.expectEqual(c.chunk, state.reusable(&keys));
+    try t.expect(!slot.retainPreview(keys[0 .. c.chunk - 1], i));
+    try t.expect(!slot.retainPreview(&keys, c.chunk));
+    keys[i] += 2;
+    try t.expect(!slot.retainPreview(&keys, i));
+    try t.expectEqual(0, state.reusable(&keys));
 }
 
 test "image warm-up never displaces a worker and yields its slot on an unrelated miss" {

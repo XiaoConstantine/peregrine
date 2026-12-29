@@ -148,7 +148,9 @@ releases the GPU and slot first and allows up to 80 ms for the incoming
 request to claim the work. The file bytes and grid must match. A different
 image starts fresh. The question's `image_resumed_stages` and
 `image_resumed_ms` report the work done ahead of time when this happens.
-`image_encode_ms` includes only the question's own work.
+`image_encode_ms` includes only the question's own work. A completed
+prompt checkpoint that covers the image tag can also survive the interruption.
+Incomplete layers never count as cached tokens.
 
 On an idle M5 Ultra, preparing a 1080p screenshot took about **2.5 seconds**.
 Once the server returned `ready`, the median wait from asking the question

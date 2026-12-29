@@ -174,9 +174,9 @@ const Context = struct {
         var prepared = try cache.prepare(&self.batch, socket, params.images, starts, slot.stream.state.reusable(keys), job);
         defer prepared.deinit(self.gpa);
         errdefer |err| {
-            if (err == error.PreviewBusy and Batch.connected(socket)) prepared.offerProjection();
-            // No partially written layer group can survive cancellation.
-            slot.stream.state.invalidate();
+            const interrupted = err == error.PreviewBusy and job.transfer and Batch.connected(socket);
+            if (interrupted) prepared.offerProjection();
+            if (!interrupted or !slot.retainPreview(keys, starts[0] - 1)) slot.stream.state.invalidate();
             self.publish(slot, null, 0, null);
         }
         const pre = try self.prefill(slot, socket, prompt, keys, &prepared);
