@@ -135,9 +135,11 @@ If the screenshot arrives first, send the image without the question to
 `/v1/prefix/warmup`. Preparation can run while other chats are
 decoding if there is a spare batch slot and the server has enough KV space.
 It checks for cancellation after each encoder stage and yields between
-short groups of language model layers. Queued foreground work goes first. A new chat or decision
-interrupts preparation. If the server returns `busy`, send the full request
-normally when the question arrives.
+short groups of language model layers. For requests with up to 512 image
+tokens in total, the decoder can wait up to 300 µs for a scheduled preview
+to claim an empty queue. Queued foreground work goes first. A new chat or
+decision interrupts preparation. If the server returns `busy`, send the
+full request normally when the question arrives.
 
 On an idle M5 Ultra, preparing a 1080p screenshot took about **2.5 seconds**.
 Once the server returned `ready`, the median wait from asking the question

@@ -56,6 +56,8 @@ warming: ?*Slot = null,
 preview_interrupted: bool = false,
 preview_start: ?u64 = null,
 preview_due: u64 = 0,
+preview_waiting: bool = false,
+preview_woke: Io.Event = .unset,
 // Measured in 2,048-token stripes. Zero keeps dense admission unchanged.
 pool: usize = 0,
 reserved: usize = 0,
@@ -315,7 +317,10 @@ pub fn beginPreview(self: *Self, job: Preview, socket: std.posix.fd_t) !void {
         if (!connected(socket)) return error.Canceled;
         std.debug.assert(self.warming != null);
         if (self.issued != self.serving) {
+            self.preview_waiting = job.compact;
             self.changed.waitUncancelable(self.io, &self.mutex);
+            self.preview_waiting = false;
+            if (job.compact) self.preview_woke.set(self.io);
             continue;
         }
         const start = now();
@@ -416,6 +421,20 @@ fn advance(self: *Self) void {
     self.changed.broadcast(self.io);
 }
 
+// Only the decoder that collects a batch may wait, and a preview
+// can have only one waiter because preparation holds preview_lock.
+// A decoder with no host gap can repeatedly take the next turn
+// before the preview woken by advance() can reacquire the mutex.
+// Allow one bounded wake-up only at an empty queue, after pacing.
+// The preview still owns no ticket and must recheck cancellation.
+fn yieldToPreview(self: *Self) void {
+    if (!self.preview_waiting or self.preview_interrupted or self.issued != self.serving or now() < self.preview_due) return;
+    self.preview_woke.reset();
+    self.mutex.unlock(self.io);
+    defer self.mutex.lockUncancelable(self.io);
+    self.preview_woke.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMicroseconds(300) } }) catch {};
+}
+
 fn submit(ptr: *anyopaque, step: gen.Step) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(ptr));
     return self.submitWith(step, gen.batchWithPolicy);
@@ -434,6 +453,7 @@ fn submitWith(self: *Self, step: gen.Step, comptime run: fn ([]const gen.Step, g
         // frame and owns the stream's model state until the GPU finishes.
         while (!item.done) self.changed.waitUncancelable(self.io, &self.mutex);
     } else {
+        self.yieldToPreview();
         self.enter();
         if (self.count < self.decoders) {
             // Peers may still be emitting a previous block. Bound the
@@ -686,6 +706,44 @@ test "a preview cannot borrow a saved worker or any of eight decoding slots" {
     }
 }
 
+test "a decode group yields once only to a due compact preview on an empty queue" {
+    const t = std.testing;
+    const Fake = struct {
+        fn decode(items: []const gen.Step, _: gen.BatchPolicy) !void {
+            try t.expectEqual(1, items.len);
+        }
+    };
+    var q = Self{ .io = t.io, .slots = &.{}, .decoders = 1 };
+    // A stale wake from the previous turn must survive all of these
+    // skips, but cannot satisfy the next eligible wait.
+    q.preview_woke.set(q.io);
+    {
+        q.mutex.lockUncancelable(q.io);
+        defer q.mutex.unlock(q.io);
+        q.yieldToPreview();
+        try t.expect(q.preview_woke.isSet());
+        q.preview_waiting = true;
+        q.preview_interrupted = true;
+        q.yieldToPreview();
+        try t.expect(q.preview_woke.isSet());
+        q.preview_interrupted = false;
+        q.issued = 1;
+        q.yieldToPreview();
+        try t.expect(q.preview_woke.isSet());
+        q.serving = 1;
+        q.preview_due = std.math.maxInt(u64);
+        q.yieldToPreview();
+        try t.expect(q.preview_woke.isSet());
+        q.preview_due = 0;
+    }
+    // An unscheduled waiter cannot stall decode indefinitely.
+    try q.submitWith(.{ .seq = undefined, .wanted = 1 }, Fake.decode);
+    try t.expect(!q.preview_woke.isSet());
+    try t.expectEqual(2, q.issued);
+    try t.expectEqual(q.issued, q.serving);
+    try t.expectEqual(0, q.count);
+}
+
 test "foreground arrivals supersede waiting previews even if the active count stays constant" {
     const t = std.testing;
     const ImageCache = @import("glimmer_vision.zig");
@@ -708,16 +766,15 @@ test "foreground arrivals supersede waiting previews even if the active count st
     const worker = q.acquire(&.{7});
     _ = q.beginDecode(worker);
     q.beginChunk();
-    const job = cache.preview(&status);
-    const warm = try q.tryPreview(2800, 1);
+    var job = cache.preview(&status);
+    job.compact = true;
+    const warm = try q.tryPreview(680, 1);
     const Waiting = struct {
         batch: *Self,
         job: Preview,
         socket: std.posix.fd_t,
-        entered: Io.Event = .unset,
         rejected: bool = false,
         fn run(self: *@This()) void {
-            self.entered.set(self.batch.io);
             self.batch.beginPreview(self.job, self.socket) catch |err| {
                 self.rejected = err == error.PreviewBusy;
                 return;
@@ -727,12 +784,22 @@ test "foreground arrivals supersede waiting previews even if the active count st
     };
     var waiter = Waiting{ .batch = &q, .job = job, .socket = pair[0] };
     const thread = try std.Thread.spawn(.{}, Waiting.run, .{&waiter});
-    waiter.entered.waitUncancelable(t.io);
+    // Hold the ticket until the preview is actually asleep. Starting
+    // its thread alone does not exercise the wake and recheck.
+    const deadline = now() + 5 * std.time.ns_per_s;
+    var waiting = false;
+    while (!waiting and now() < deadline) {
+        q.mutex.lockUncancelable(t.io);
+        waiting = q.preview_waiting;
+        q.mutex.unlock(t.io);
+        if (!waiting) std.Thread.yield() catch {};
+    }
     status.end();
     status.begin(true);
     q.leave();
     thread.join();
-    try t.expect(waiter.rejected);
+    try t.expect(waiting and waiter.rejected);
+    try t.expect(!q.preview_waiting and q.preview_woke.isSet());
     try t.expectEqual(1, q.issued);
     try t.expectEqual(q.serving, q.issued);
     q.release(warm);

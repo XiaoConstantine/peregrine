@@ -93,6 +93,7 @@ pub const Preview = struct {
     foreground: *const Status,
     chats: u64,
     decisions: u64,
+    compact: bool = false,
 
     pub fn check(self: Preview) !void {
         if (self.serial != self.cache.latest.load(.acquire)) return error.PreviewSuperseded;
@@ -164,10 +165,13 @@ pub fn prepare(self: *Self, batch: anytype, socket: std.posix.fd_t, images: []co
 fn prepareWith(self: *Self, comptime backend: type, batch: anytype, socket: std.posix.fd_t, images: []const image.Image, starts: []const usize, reusable: usize, job: ?Preview) !Prepared {
     var result: Prepared = .{ .job = job };
     errdefer result.deinit(self.a);
+    // Decide once, before the first encoder stage. Count even cached
+    // rows so the same preview gets the same policy during prefill.
+    for (images) |im| result.image_rows += im.key.grid.tokens();
+    if (result.job) |*p| p.compact = result.image_rows <= compact_rows;
     for (images, starts) |im, start| {
         // Only the acquired slot's own image-tagged checkpoint is stable
         // before the GPU turn. Never speculate that a peer will lend a row.
-        result.image_rows += im.key.grid.tokens();
         const end = start + im.key.grid.tokens();
         if (end <= reusable) {
             result.hits += 1;
@@ -378,12 +382,26 @@ test "Glimmer image misses yield between turns and failures release the queue wi
         defer unpublished.deinit(t.allocator);
         try t.expect(cache.get(im.key) == null);
         try t.expect(unpublished.hits == 1 and unpublished.refs[0] == unpublished.refs[1]);
+        try t.expect(unpublished.job.?.compact);
     }
     try t.expect(cache.get(im.key) == null);
     {
         var completed = try cache.prepareWith(Fake, &b, 1, &.{im}, &.{1}, 0, fresh);
         defer completed.deinit(t.allocator);
         completed.commitPreview();
+    }
+    {
+        // Even a fully cached frame makes the foreground/preview
+        // distinction at prefill. Sum image rows across the request.
+        var screen = im;
+        screen.key.grid.cols = 32;
+        screen.key.grid.rows = 16;
+        var small = try cache.prepareWith(Fake, &b, 1, &.{screen}, &.{1}, 513, fresh);
+        defer small.deinit(t.allocator);
+        try t.expect(small.job.?.compact and small.prefix_hits == 1);
+        var large = try cache.prepareWith(Fake, &b, 1, &.{ screen, im }, &.{ 1, 515 }, 516, fresh);
+        defer large.deinit(t.allocator);
+        try t.expect(!large.job.?.compact and large.prefix_hits == 2);
     }
     const first = cache.get(im.key) orelse return error.MissingPreview;
     defer first.release(t.allocator);
