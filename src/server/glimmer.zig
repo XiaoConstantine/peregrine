@@ -375,7 +375,17 @@ const Context = struct {
             if (first and prepared.through != 0 and slot.stream.state.reusable(keys) < prepared.through)
                 return error.ImageTokenMismatch;
             if (!Batch.connected(socket)) return error.Canceled;
-            if (try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing)) {
+            const before = result.elapsed_ns;
+            var done = try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing);
+            // Keep the scalar tail on a short image turn. It still uses
+            // its own verify pass. Peers must rejoin at every boundary.
+            if (!done and competing and n == 0 and job == null and
+                finishImagePrompt(prepared.image_rows, prompt.len, slot.stream.state.pos.length, result.layer, result.elapsed_ns - before))
+            {
+                if (!Batch.connected(socket)) return error.Canceled;
+                done = try self.model.prefillTurn(&slot.stream.state, prompt, false, &result, &.{}, true);
+            }
+            if (done) {
                 result.images = &.{};
                 result.cache_ids = null;
                 return result;
@@ -429,6 +439,26 @@ fn snapshotRevision(dir: S) ?S {
     if (name.len != 40 or !std.mem.eql(u8, std.fs.path.basename(std.fs.path.dirname(dir) orelse return null), "snapshots")) return null;
     for (name) |ch| if (!std.ascii.isHex(ch)) return null;
     return name;
+}
+
+// The last token takes a separate weight sweep. Only admit it when
+// a short prompt has finished every other row in a short GPU turn.
+fn finishImagePrompt(rows: usize, len: usize, position: usize, layer: usize, elapsed: u64) bool {
+    return rows != 0 and rows <= ImageCache.compact_rows and len <= config.chunk and
+        layer == 0 and position + 1 == len and elapsed <= 48 * std.time.ns_per_ms;
+}
+
+test "short image prefill may finish one scalar row on the same turn" {
+    const t = std.testing;
+    const limit = 48 * std.time.ns_per_ms;
+    try t.expect(finishImagePrompt(510, 682, 681, 0, limit));
+    try t.expect(finishImagePrompt(512, config.chunk, config.chunk - 1, 0, 1));
+    try t.expect(!finishImagePrompt(510, 682, 681, 0, limit + 1));
+    try t.expect(!finishImagePrompt(510, 682, 681, 48, 1));
+    try t.expect(!finishImagePrompt(510, 682, 680, 0, 1));
+    try t.expect(!finishImagePrompt(510, config.chunk + 1, config.chunk, 0, 1));
+    try t.expect(!finishImagePrompt(0, 682, 681, 0, 1));
+    try t.expect(!finishImagePrompt(513, 682, 681, 0, 1));
 }
 
 // Also called on the automatic fallback. A failed draft must leave

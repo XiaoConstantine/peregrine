@@ -129,6 +129,8 @@ pub const Prepared = struct {
     job: ?Preview = null,
     hits: u32 = 0,
     prefix_hits: u32 = 0,
+    // Include image rows restored from the prompt cache.
+    image_rows: usize = 0,
     // First row after the last skipped patch. A prefix below this floor
     // must never enter the embedding path without its projected rows.
     through: usize = 0,
@@ -165,6 +167,7 @@ fn prepareWith(self: *Self, comptime backend: type, batch: anytype, socket: std.
     for (images, starts) |im, start| {
         // Only the acquired slot's own image-tagged checkpoint is stable
         // before the GPU turn. Never speculate that a peer will lend a row.
+        result.image_rows += im.key.grid.tokens();
         const end = start + im.key.grid.tokens();
         if (end <= reusable) {
             result.hits += 1;
@@ -206,14 +209,16 @@ fn project(self: *Self, comptime backend: type, batch: anytype, socket: std.posi
         const start_stage = stage;
         const acquired = now();
         while (true) {
-            if (stats.job) |job| try job.check();
+            if (stats.job) |job| {
+                try job.check();
+                if (stage != start_stage) try batch.checkPreview();
+            }
             if (!Queue.connected(socket)) return error.Canceled;
             const before = now();
             try backend.stage(stage, result.rows);
             stage += 1;
             const end = now();
-            // An early frame always returns to the back of the queue.
-            if (stats.job != null or !extendTurn(start_stage, stage, im.key.grid.tokens(), end - acquired, end - before)) {
+            if (!extendTurn(start_stage, stage, im.key.grid.tokens(), stats.job != null, end - acquired, end - before)) {
                 const ns = end - acquired;
                 stats.work_ns += ns;
                 stats.max_stage_ns = @max(stats.max_stage_ns, ns);
@@ -225,15 +230,24 @@ fn project(self: *Self, comptime backend: type, batch: anytype, socket: std.posi
     return result;
 }
 
-/// Waiting behind a whole batch of text generation after every short
-/// layer can cost more than the image itself. Estimate one more layer
-/// from the last measured one. The 28 ms target is a scheduling hint,
-/// not a hard deadline. The two work caps also hold on a fast clock.
+pub const compact_rows = 512;
+
+/// A 512-row screenshot takes only a few ms per stage. Waiting for a
+/// whole decode round after every short group costs more than the image.
+/// Bound consecutive stages even on a fast clock. Use the previous stage
+/// to estimate the next one, checking for cancellation between the two.
 /// Stage zero embeds patches, stages 1..50 are layers, 51 projects.
-/// For large grids, keep each global attention layer on its own turn.
-fn extendTurn(start: usize, next: usize, rows: usize, elapsed: u64, last: u64) bool {
-    if (start == 0 or next > vision.layers) return false;
+fn extendTurn(start: usize, next: usize, rows: usize, background: bool, elapsed: u64, last: u64) bool {
     const count = next - start + 1;
+    if (rows <= compact_rows) {
+        if (next >= vision.layers + 2) return false;
+        if (background) return count <= 4 and elapsed +| last <= 17 * std.time.ns_per_ms;
+        return count <= 16 and elapsed +| last <= 64 * std.time.ns_per_ms;
+    }
+    // Larger previews always yield. Keep global attention on separate
+    // turns for grids above 1,024 rows.
+    if (background) return false;
+    if (start == 0 or next > vision.layers) return false;
     if (count > 8 or rows * count > 6144) return false;
     if (rows > 1024 and (start % 4 == 0 or next % 4 == 0 or next == vision.layers)) return false;
     return elapsed +| last <= 28 * std.time.ns_per_ms;
@@ -242,17 +256,46 @@ fn extendTurn(start: usize, next: usize, rows: usize, elapsed: u64, last: u64) b
 test "foreground encoder turns respect time, work and full attention boundaries" {
     const ms = std.time.ns_per_ms;
     const expect = std.testing.expect;
-    try expect(!extendTurn(0, 1, 512, 0, 0));
-    try expect(extendTurn(1, 2, 2691, 12 * ms, 12 * ms));
-    try expect(!extendTurn(1, 2, 2691, 15 * ms, 15 * ms));
-    try expect(!extendTurn(1, 3, 2691, 1, 1));
-    try expect(!extendTurn(3, 4, 2691, 1, 1));
-    try expect(!extendTurn(4, 5, 2691, 1, 1));
-    try expect(!extendTurn(49, 50, 2691, 1, 1));
-    try expect(!extendTurn(50, 51, 64, 1, 1));
-    try expect(extendTurn(1, 8, 512, 21 * ms, 3 * ms));
-    try expect(!extendTurn(1, 9, 512, 0, 0));
-    try expect(!extendTurn(1, 2, 4096, 0, 0));
+    try expect(!extendTurn(0, 1, 513, false, 0, 0));
+    try expect(extendTurn(1, 2, 2691, false, 12 * ms, 12 * ms));
+    try expect(!extendTurn(1, 2, 2691, false, 15 * ms, 15 * ms));
+    try expect(!extendTurn(1, 3, 2691, false, 1, 1));
+    try expect(!extendTurn(3, 4, 2691, false, 1, 1));
+    try expect(!extendTurn(4, 5, 2691, false, 1, 1));
+    try expect(!extendTurn(49, 50, 2691, false, 1, 1));
+    try expect(!extendTurn(50, 51, 513, false, 1, 1));
+    try expect(extendTurn(1, 8, 513, false, 21 * ms, 3 * ms));
+    try expect(!extendTurn(1, 9, 513, false, 0, 0));
+    try expect(!extendTurn(1, 2, 4096, false, 0, 0));
+}
+
+test "short image turns bound preview work and stop after projection" {
+    const ms = std.time.ns_per_ms;
+    const expect = std.testing.expect;
+    try expect(extendTurn(0, 1, 510, false, 3 * ms, 3 * ms));
+    try expect(extendTurn(0, 15, 512, false, 60 * ms, 4 * ms));
+    try expect(!extendTurn(0, 16, 512, false, 0, 0));
+    try expect(!extendTurn(0, 13, 510, false, 60 * ms, 5 * ms));
+    try expect(extendTurn(48, 51, 512, true, 12 * ms, 5 * ms));
+    try expect(!extendTurn(48, 51, 512, true, 13 * ms, 5 * ms));
+    try expect(!extendTurn(1, 5, 1, true, 0, 0));
+    try expect(!extendTurn(1, 2, 513, true, 0, 0));
+    try expect(!extendTurn(51, 52, 512, false, 0, 0));
+    try expect(!extendTurn(51, 52, 512, true, 0, 0));
+
+    // With uniform four-ms stages a 30 x 17 frame needs four
+    // foreground turns or thirteen lower-priority preview turns.
+    for ([_]bool{ false, true }, [_]usize{ 4, 13 }) |background, expected| {
+        var first: usize = 0;
+        var turns: usize = 0;
+        for (1..53) |next| {
+            if (extendTurn(first, next, 510, background, (next - first) * 4 * ms, 4 * ms)) continue;
+            turns += 1;
+            first = next;
+        }
+        try std.testing.expectEqual(expected, turns);
+        try std.testing.expectEqual(52, first);
+    }
 }
 
 test "Glimmer image misses yield between turns and failures release the queue without publication" {
@@ -271,6 +314,9 @@ test "Glimmer image misses yield between turns and failures release the queue wi
         fn beginPreview(self: *@This(), job: Preview, _: std.posix.fd_t) !void {
             try job.check();
             self.beginChunk();
+        }
+        fn checkPreview(_: *@This()) !void {
+            std.debug.assert(held);
         }
         fn beginChunk(_: *@This()) void {
             std.debug.assert(!held);
@@ -291,7 +337,7 @@ test "Glimmer image misses yield between turns and failures release the queue wi
             try std.testing.expect(held);
             try std.testing.expectEqual(stages, i);
             stages += 1;
-            if (interrupt and i == 7) foreground.begin(false);
+            if (interrupt and i == 6) foreground.begin(false); // mid-turn
             if (fail and i == 7) return error.ImageEncoderFailed;
             if (i == layers + 1) @memset(dst, 91);
         }
@@ -321,7 +367,7 @@ test "Glimmer image misses yield between turns and failures release the queue wi
     stats.job = latest;
     Fake.interrupt = true;
     try t.expectError(error.PreviewBusy, cache.project(Fake, &b, 1, im, &stats));
-    try t.expectEqual(8, Fake.stages);
+    try t.expectEqual(7, Fake.stages);
     try t.expect(Fake.cleared and !Fake.held and cache.get(im.key) == null);
     Fake.interrupt = false;
     Fake.foreground.end();
@@ -342,7 +388,7 @@ test "Glimmer image misses yield between turns and failures release the queue wi
     const first = cache.get(im.key) orelse return error.MissingPreview;
     defer first.release(t.allocator);
     try t.expectEqual(52, Fake.stages);
-    try t.expectEqual(52, Fake.turns); // background, regardless of grid
+    try t.expect(Fake.turns >= 13 and Fake.turns <= 52);
     try t.expect(Fake.cleared and !Fake.held);
     Fake.stages = 0;
     stats.job = null;
@@ -357,7 +403,7 @@ test "Glimmer image misses yield between turns and failures release the queue wi
         f.release(t.allocator);
     }
     try t.expectEqual(52, Fake.stages);
-    try t.expect(Fake.turns >= 9 and Fake.turns <= 52);
+    try t.expect(Fake.turns >= 4 and Fake.turns <= 52);
     try t.expect(cache.get(original) == null);
     try t.expectEqual(91, first.rows[0]); // still pinned by the original stream
 
@@ -370,10 +416,12 @@ test "Glimmer image misses yield between turns and failures release the queue wi
     Fake.stages = 0;
     var retry = try cache.prepareWith(Fake, &b, 1, &.{old}, &.{13}, 14, null);
     defer retry.deinit(t.allocator);
+    try t.expectEqual(1, retry.image_rows);
     try t.expect(retry.hits == 1 and retry.prefix_hits == 1 and retry.count == 0 and retry.through == 14);
     try t.expectEqual(0, Fake.stages);
     var mixed = try cache.prepareWith(Fake, &b, 1, &.{ old, im }, &.{ 13, 33 }, 33, null);
     defer mixed.deinit(t.allocator);
+    try t.expectEqual(2, mixed.image_rows);
     try t.expect(mixed.prefix_hits == 1 and mixed.count == 1 and mixed.spans[0].start == 33);
     try t.expectEqual(52, Fake.stages);
     try t.expect(cache.get(original) == null);

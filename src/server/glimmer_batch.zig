@@ -294,6 +294,14 @@ fn interruptPreview(self: *Self) void {
     self.changed.broadcast(self.io);
 }
 
+/// A foreground producer can have been counted before the preview
+/// started but only now reach the queue. Recheck between grouped stages.
+pub fn checkPreview(self: *Self) !void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    if (self.preview_interrupted) return error.PreviewBusy;
+}
+
 /// Claim only an empty queue. A preview waiting for a gap never owns a
 /// ticket. Check cancellation on every turn, including while throttled.
 /// Leave about two units of time for decode per unit of background work.
@@ -787,12 +795,14 @@ test "a foreground chat waiting on a preview preempts it without taking a retain
     try t.expect(frame == &slots[2]);
     try t.expect(worker.preview == null);
     frame.preview = 0x8000_0002;
+    try q.checkPreview();
 
     var owner: *Slot = undefined;
     const chat = try std.Thread.spawn(.{}, next.run, .{ &q, &owner });
     q.mutex.lockUncancelable(t.io);
     while (!q.preview_interrupted) q.changed.waitUncancelable(t.io, &q.mutex);
     q.mutex.unlock(t.io);
+    try t.expectError(error.PreviewBusy, q.checkPreview());
     q.release(frame);
     chat.join();
     try t.expect(owner == frame and owner.preview == null);
