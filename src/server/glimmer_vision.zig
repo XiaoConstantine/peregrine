@@ -63,9 +63,7 @@ const Progress = struct {
 const transfer_ns = 80 * std.time.ns_per_ms;
 
 fn offer(self: *Self, job: Preview, f: *Feature, next: usize, work_ns: u64) bool {
-    if (!job.transfer or next == 0 or job.serial != self.latest.load(.acquire) or
-        job.foreground.chats.load(.monotonic) == job.chats or
-        job.foreground.decisions.load(.monotonic) != job.decisions) return false;
+    if (next == 0 or !job.oneQuestion()) return false;
     std.debug.assert(self.pending == null);
     self.resolved.reset();
     self.pending = .{
@@ -174,6 +172,12 @@ pub const Preview = struct {
         if (self.foreground.chats.load(.monotonic) != self.chats or
             self.foreground.decisions.load(.monotonic) != self.decisions)
             return error.PreviewBusy;
+    }
+
+    pub fn oneQuestion(self: Preview) bool {
+        return self.transfer and self.serial == self.cache.latest.load(.acquire) and
+            self.foreground.chats.load(.monotonic) == self.chats +% 1 and
+            self.foreground.decisions.load(.monotonic) == self.decisions;
     }
 
     pub fn lock(self: Preview) void {

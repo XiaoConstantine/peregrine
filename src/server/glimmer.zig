@@ -174,7 +174,7 @@ const Context = struct {
         var prepared = try cache.prepare(&self.batch, socket, params.images, starts, slot.stream.state.reusable(keys), job);
         defer prepared.deinit(self.gpa);
         errdefer |err| {
-            const interrupted = err == error.PreviewBusy and job.transfer and Batch.connected(socket);
+            const interrupted = err == error.PreviewBusy and job.oneQuestion() and Batch.connected(socket);
             if (interrupted) prepared.offerProjection();
             if (!interrupted or !slot.retainPreview(keys, starts[0] - 1)) slot.stream.state.invalidate();
             self.publish(slot, null, 0, null);
@@ -323,13 +323,13 @@ const Context = struct {
         };
     }
 
-    fn claim(self: *Context, prompt: []const u32, cap: usize, metric: *metrics.Request) !*Batch.Slot {
-        if (self.batch.pool == 0) return self.batch.acquire(prompt);
+    fn claim(self: *Context, prompt: []const u32, cap: usize, socket: Socket, metric: *metrics.Request) !*Batch.Slot {
+        if (self.batch.pool == 0) return self.batch.claim(prompt, cap, socket);
         // One waiter owns the next admission. It can wait for active streams
         // to finish without blocking decode, publication or slot release.
         self.admission.lockUncancelable(self.io);
         defer self.admission.unlock(self.io);
-        const slot = try self.batch.reserve(prompt, cap);
+        const slot = try self.batch.claim(prompt, cap, socket);
         errdefer self.batch.release(slot);
         self.batch.beginChunk();
         defer self.batch.leave();
@@ -361,9 +361,24 @@ const Context = struct {
         }
         var result: gl.Prefill = .{ .cache_ids = keys, .images = prepared.spans[0..prepared.count], .background = job != null };
         var first = true;
+        var claimant: ?Socket = null;
         while (true) {
             const competing = if (job) |preview| blk: {
-                try self.batch.beginPreview(preview, socket);
+                if (claimant == null) {
+                    self.batch.beginPreview(preview, socket) catch |err| {
+                        if (err != error.PreviewBusy or !preview.oneQuestion() or result.layer == 0 or
+                            slot.stream.state.retry == null or !self.model.kernels.native or self.model.bits != .q8 or
+                            prepared.count != 1) return err;
+                        claimant = self.batch.finishFor(keys, prepared.spans[0].start - 1, slot.stream.state.pos.length, result.layer) orelse return err;
+                    };
+                }
+                if (claimant != null) {
+                    // Continue the original forward on the original slot.
+                    // A foreground turn can start on groups of four layers.
+                    // Stay at preview granularity until the next such group.
+                    result.background = result.layer % 4 != 0;
+                    self.batch.beginChunk();
+                }
                 break :blk true;
             } else if (n != 0 and result.layer == 0)
                 self.batch.joinPrompt(slot, keys, first)
@@ -371,7 +386,9 @@ const Context = struct {
                 self.batch.beginPrompt();
             var pending: ?gl.State.PendingPrefix = null;
             defer self.batch.leavePrompt(slot, pending);
-            if (job) |preview| try preview.check();
+            if (claimant) |client| {
+                if (!job.?.oneQuestion() or !Batch.connected(client)) return error.PreviewBusy;
+            } else if (job) |preview| try preview.check();
             // A busy slot is never trimmed. A peer loan can only extend
             // its restore. Check under the ticket before relying on either.
             if (first and prepared.through != 0 and slot.stream.state.reusable(keys) < prepared.through)
@@ -379,6 +396,8 @@ const Context = struct {
             if (!Batch.connected(socket)) return error.Canceled;
             const before = result.elapsed_ns;
             var done = try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing);
+            // No new chunk or scalar tail for an interrupted preview.
+            if (claimant != null and result.layer == 0) return error.PreviewBusy;
             // Keep the scalar tail on a short image turn. It still uses
             // its own verify pass. Peers must rejoin at every boundary.
             if (!done and competing and n == 0 and job == null and
@@ -657,7 +676,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
         break :blk keys;
     };
     const queued = now();
-    const slot = try ctx.claim(keys, cap, metric);
+    const slot = try ctx.claim(keys, cap, socket, metric);
     defer ctx.batch.release(slot);
     if (params.images.len == 0) {
         if (ctx.images) |cache| cache.skipTransfer();

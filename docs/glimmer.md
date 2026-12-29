@@ -152,6 +152,14 @@ image starts fresh. The question's `image_resumed_stages` and
 prompt checkpoint that covers the image tag can also survive the interruption.
 Incomplete layers never count as cached tokens.
 
+On the native 8-bit path with `--glimmer-cache-retries`, a single waiting
+question can also ask the server to finish the current first chunk. Its
+image and prefix must match, and completing the chunk must cost less
+than starting over from the best available checkpoint. Only the original
+request runs those remaining layers. A second arrival interrupts them.
+Measure time from sending the question, including queue time, because
+some of this work can finish while the question waits.
+
 On an idle M5 Ultra, preparing a 1080p screenshot took about **2.5 seconds**.
 Once the server returned `ready`, the median wait from asking the question
 to first visible content was 79 ms. Preparation moves work earlier. If you

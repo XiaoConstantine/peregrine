@@ -5,7 +5,8 @@ const std = @import("std");
 const Io = std.Io;
 const c = @import("../model/glimmer/config.zig");
 const gen = @import("../model/glimmer/generate.zig");
-const PendingPrefix = @import("../model/glimmer/state.zig").State.PendingPrefix;
+const State = @import("../model/glimmer/state.zig").State;
+const PendingPrefix = State.PendingPrefix;
 const Self = @This();
 const now = @import("../runtime/time.zig").monotonicNowNs;
 const Preview = @import("glimmer_vision.zig").Preview;
@@ -65,6 +66,9 @@ active: u32 = 0,
 // One background lease. It never joins the decoder rendezvous or
 // queues a ticket in front of a foreground operation.
 warming: ?*Slot = null,
+// Borrowed under mutex only while take() waits for warming to be
+// released. The preview thread never keeps the caller's ID slice.
+waiting_chat: ?struct { ids: []const u32, socket: std.posix.fd_t } = null,
 preview_interrupted: bool = false,
 preview_start: ?u64 = null,
 preview_due: u64 = 0,
@@ -120,15 +124,21 @@ fn previousFrame(slots: []Slot, ids: []const u32, matched: usize) ?*Slot {
     return best;
 }
 
-pub fn acquire(self: *Self, ids: []const u32) *Slot {
+fn acquire(self: *Self, ids: []const u32) *Slot {
     std.debug.assert(self.pool == 0);
-    return self.take(ids, 0);
+    return self.take(ids, 0, null);
 }
 
-fn take(self: *Self, ids: []const u32, need: usize) *Slot {
+fn take(self: *Self, ids: []const u32, need: usize, client: ?std.posix.fd_t) *Slot {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     std.debug.assert(need <= self.pool);
+    if (self.warming) |warm| {
+        if (client) |socket| {
+            if (self.reserved - warm.reserved + need <= self.pool)
+                self.waiting_chat = .{ .ids = ids, .socket = socket };
+        }
+    }
     self.interruptPreview();
     while (true) {
         // A foreground request is already counted in Status. The
@@ -243,12 +253,17 @@ fn retained(charges: []const Charge, pool: usize) ![c.max_streams]usize {
 
 /// Call under Context.admission. Wait without holding a GPU turn, so peers
 /// can finish and return their reservations even when the pool is full.
-pub fn reserve(self: *Self, ids: []const u32, cap: usize) !*Slot {
+pub fn claim(self: *Self, ids: []const u32, cap: usize, client: ?std.posix.fd_t) !*Slot {
+    if (self.pool == 0) return self.take(ids, 0, client);
     const need = c.stripes(try std.math.add(usize, ids.len, cap));
     if (need == 0 or need > self.pool) return error.KvReservationExceeded;
-    const slot = self.take(ids, need);
+    const slot = self.take(ids, need, client);
     slot.stream.state.reserved = need;
     return slot;
+}
+
+fn reserve(self: *Self, ids: []const u32, cap: usize) !*Slot {
+    return self.claim(ids, cap, null);
 }
 
 /// Called on the GPU turn with new admissions excluded. Release can race
@@ -310,6 +325,7 @@ pub fn release(self: *Self, slot: *Slot) void {
     }
     if (self.warming == slot) {
         std.debug.assert(self.preview_start == null);
+        self.waiting_chat = null;
         self.warming = null;
         self.available.broadcast(self.io);
     } else self.available.signal(self.io);
@@ -327,6 +343,27 @@ fn interruptPreview(self: *Self) void {
     if (self.warming == null) return;
     self.preview_interrupted = true;
     self.changed.broadcast(self.io);
+}
+
+/// Finish just the current chunk for a matching question if it will
+/// save more than the remaining forward plus one 64-row tile. The
+/// published checkpoint will be checked again by normal slot admission.
+pub fn finishFor(self: *Self, keys: []const u32, tag: usize, from: usize, layer: usize) ?std.posix.fd_t {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const chat = self.waiting_chat orelse return null;
+    std.debug.assert(keys.len > 1 and layer < c.layers);
+    const end = @min(c.chunk, keys.len - 1);
+    // Only the first chunk, with a save point and a real image in it.
+    if (keys.len > 2 * c.chunk or tag >= end or from >= end or layer == 0 or
+        chat.ids.len <= tag or keys[tag] < ImageRegistry.first_tag or keys[tag] != chat.ids[tag]) return null;
+    const rows = State.commonDecisionRows(keys[0..end], chat.ids[0..@min(c.chunk, chat.ids.len - 1)]);
+    if (rows <= tag or (end == c.chunk and rows < end)) return null;
+    const best = if (choose(self.slots, chat.ids)) |other| other.stream.state.reusable(chat.ids) else 0;
+    const saved = rows -| @max(best, from);
+    const cost = (end - from) * (c.layers - layer);
+    if (saved * c.layers <= cost + 64 * c.layers) return null;
+    return chat.socket;
 }
 
 /// A foreground producer can have been counted before the preview
@@ -538,6 +575,92 @@ test "Glimmer scheduling finds the longest idle checkpoint, then the least recen
     q.release(next);
     q.release(fresh);
     try std.testing.expectEqual(0, q.activeStreams());
+}
+
+test "finishing a preview needs a compatible frame and must beat the best idle checkpoint" {
+    const t = std.testing;
+    var frame = [_]u32{17} ** 680;
+    const tag = 141;
+    frame[tag] = ImageRegistry.first_tag;
+    var request = [_]u32{18} ** 708;
+    @memcpy(request[0..652], frame[0..652]);
+    var others: [1]Slot = @splat(.{ .stream = undefined });
+    const peer = &others[0];
+    peer.stream.state.prefix = &request;
+    peer.stream.state.checkpoint = 0;
+    peer.stream.state.retry = .{};
+    var q = Self{ .io = t.io, .slots = &others };
+    try t.expect(q.finishFor(&frame, tag, 128, 40) == null);
+    q.waiting_chat = .{ .ids = &request, .socket = 123 };
+    try t.expectEqual(123, q.finishFor(&frame, tag, 128, 40));
+    try t.expect(q.finishFor(&frame, tag, 128, 0) == null);
+    try t.expect(q.finishFor(&frame, tag, 128, 4) == null);
+    peer.stream.state.checkpoint = 650;
+    try t.expect(q.finishFor(&frame, tag, 128, 40) == null);
+    peer.stream.state.checkpoint = 0;
+    for ([_]usize{ 5, tag }) |i| {
+        request[i] ^= 1;
+        try t.expect(q.finishFor(&frame, tag, 128, 51) == null);
+        request[i] ^= 1;
+    }
+    var long = [_]u32{19} ** 2700;
+    @memcpy(long[0..652], frame[0..652]);
+    q.waiting_chat.?.ids = &long;
+    // Even with a matching image, short and long projections use different splits.
+    try t.expect(q.finishFor(&frame, tag, 0, 51) == null);
+    long[tag] = 17;
+    long[1650] = ImageRegistry.first_tag;
+    var wide = long;
+    wide[c.chunk] += 1;
+    try t.expectEqual(123, q.finishFor(wide[0..2198], 1650, 1632, 28));
+    try t.expect(q.finishFor(wide[0..2198], 1650, 2048, 28) == null);
+    wide[c.chunk - 1] += 1;
+    try t.expect(q.finishFor(wide[0..2198], 1650, 1632, 51) == null);
+}
+
+test "a waiting chat lends its comparison keys only until preview release" {
+    const t = std.testing;
+    const ImageCache = @import("glimmer_vision.zig");
+    const Status = @import("status.zig");
+    var cache: ImageCache = .{ .io = t.io, .a = t.allocator };
+    var status: Status = .{ .settings = undefined, .started = 0 };
+    var slots: [1]Slot = @splat(.{ .stream = undefined });
+    const state = &slots[0].stream.state;
+    state.limit = 2 * c.chunk;
+    state.mapped = .init(0);
+    state.checkpoint = 0;
+    state.retry = .{};
+    var q = Self{ .io = t.io, .slots = &slots, .pool = 4 };
+    var job = cache.preview(&status);
+    job.transfer = true;
+    const warm = try q.tryPreview(672, 0);
+    var frame = [_]u32{19} ** 704;
+    frame[143] = ImageRegistry.first_tag;
+    const Client = struct {
+        fn run(batch: *Self, keys: []const u32) void {
+            const slot = batch.claim(keys, 64, 111) catch unreachable;
+            batch.release(slot);
+        }
+    };
+    status.begin(false);
+    defer status.end();
+    try t.expect(job.oneQuestion());
+    const client = try std.Thread.spawn(.{}, Client.run, .{ &q, &frame });
+    {
+        defer client.join();
+        defer q.release(warm);
+        q.mutex.lockUncancelable(q.io);
+        while (!q.preview_interrupted) q.changed.waitUncancelable(q.io, &q.mutex);
+        q.mutex.unlock(q.io);
+        try t.expectEqual(111, q.finishFor(frame[0..672], 143, 128, 40));
+        status.begin(true);
+        try t.expect(!job.oneQuestion());
+        status.end();
+        status.begin(false);
+        try t.expect(!job.oneQuestion());
+        status.end();
+    }
+    try t.expect(q.waiting_chat == null and q.warming == null and q.reserved == 0);
 }
 
 test "an interrupted frame exposes only its own completed prompt checkpoint" {
@@ -1105,7 +1228,6 @@ test "Glimmer tail checkpoint two-worker affinity uses common IDs and excludes l
 
 test "Glimmer image keys isolate slot affinity, checkpoints, in-flight joins and terminal loans" {
     const image = @import("../model/glimmer/image.zig");
-    const State = @import("../model/glimmer/state.zig").State;
     const t = std.testing;
     var cache: image.Registry = .{};
     var starts: [1]usize = undefined;
