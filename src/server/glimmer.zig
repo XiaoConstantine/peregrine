@@ -352,7 +352,7 @@ const Context = struct {
         // their checkpoints only inside a GPU turn, like sparse trimming.
         var peers: [config.max_streams]*const gl.State = undefined;
         var n: usize = 0;
-        if (job == null and (self.status.settings.glimmer_share_prefix orelse false)) {
+        if (allowPeerImport(self.status.settings.glimmer_share_prefix orelse false, job, keys.len)) {
             for (self.batch.slots) |*other| {
                 if (other == slot) continue;
                 peers[n] = &other.stream.state;
@@ -396,6 +396,9 @@ const Context = struct {
             if (!Batch.connected(socket)) return error.Canceled;
             const before = result.elapsed_ns;
             var done = try self.model.prefillTurn(&slot.stream.state, prompt, first, &result, peers[0..n], competing);
+            // A preview can import once under its first GPU ticket. It
+            // never joins a producer or advertises its own unfinished work.
+            if (job != null) n = 0;
             // No new chunk or scalar tail for an interrupted preview.
             if (claimant != null and result.layer == 0) return error.PreviewBusy;
             // Keep the scalar tail on a short image turn. It still uses
@@ -460,6 +463,52 @@ fn snapshotRevision(dir: S) ?S {
     if (name.len != 40 or !std.mem.eql(u8, std.fs.path.basename(std.fs.path.dirname(dir) orelse return null), "snapshots")) return null;
     for (name) |ch| if (!std.ascii.isHex(ch)) return null;
     return name;
+}
+
+fn allowPeerImport(enabled: bool, job: ?ImageCache.Preview, len: usize) bool {
+    if (!enabled) return false;
+    // Keep background copies bounded. Prompt generation keeps the
+    // normal scheduler, including long-context sharing at each boundary.
+    if (job) |preview| return preview.transfer and len <= 2 * config.chunk;
+    return true;
+}
+
+test "only opt-in compact previews may borrow an aligned header from another frame" {
+    const t = std.testing;
+    var cache = ImageCache{ .a = t.allocator, .io = t.io };
+    var status = Status{ .settings = undefined, .started = 0 };
+    var job = cache.preview(&status);
+    try t.expect(!allowPeerImport(true, job, 2000));
+    job.transfer = true;
+    try t.expect(!allowPeerImport(false, job, 2165));
+    try t.expect(allowPeerImport(true, job, 2165));
+    try t.expect(!allowPeerImport(true, job, 2 * config.chunk + 1));
+    try t.expect(allowPeerImport(true, null, 3 * config.chunk));
+    try t.expect(!allowPeerImport(false, null, 2165));
+
+    var saved = [_]u32{10} ** 2635;
+    const tag = 1647;
+    saved[tag] = image.Registry.first_tag;
+    @memset(saved[tag + 1 ..][0..510], image.patch_id);
+    var frame = saved;
+    frame[tag] += 1;
+    var source: gl.State = undefined;
+    source.checkpoint = saved.len - 1;
+    source.prefix = &saved;
+    source.retry = .{};
+    var destination: gl.State = undefined;
+    destination.checkpoint = 0;
+    destination.limit = 4096;
+    destination.retry = .{};
+    const keys = frame[0..2165];
+    const loan = destination.bestPeer(keys, true, &.{&source}) orelse return error.MissingHeader;
+    try t.expect(loan.source == &source and !loan.terminal and loan.first_tile);
+    try t.expectEqual(1632, loan.through);
+    frame[0] += 1;
+    try t.expect(destination.bestPeer(keys, true, &.{&source}) == null);
+    frame[0] -= 1;
+    source.retry.?.gap = 1;
+    try t.expect(destination.bestPeer(keys, true, &.{&source}) == null);
 }
 
 // The last token takes a separate weight sweep. Only admit it when

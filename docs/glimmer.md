@@ -182,6 +182,13 @@ Use `--glimmer-cache-retries` for the finest exact reuse. A new question
 only reuses matching aligned rows. It cannot use the earlier prompt's
 final logits. Check `reuse_tokens` in the question's metrics record.
 
+If your clients trust one another, `--glimmer-share-prefix` also lets a
+single compact preview of up to 4,096 input tokens import a compatible
+checkpoint from another slot on its first turn. For example, different
+screenshots after the same long instructions can reuse the instructions.
+The preview never waits for a peer to finish. Look at `reused_tokens` in
+the warmup reply. Sharing is off by default.
+
 Preparation requires `--glimmer-vision`, at least one inline image and a
 non-streaming request. It uses one empty or replaceable slot and reserves
 room for the full output budgets of running chats. It never evicts a
