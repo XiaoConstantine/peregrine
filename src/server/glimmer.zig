@@ -369,7 +369,13 @@ const Context = struct {
                         if (err != error.PreviewBusy or !preview.oneQuestion() or result.layer == 0 or
                             slot.stream.state.retry == null or !self.model.kernels.native or self.model.bits != .q8 or
                             prepared.count != 1) return err;
-                        claimant = self.batch.finishFor(keys, prepared.spans[0].start - 1, slot.stream.state.pos.length, result.layer) orelse return err;
+                        claimant = self.batch.finishFor(
+                            keys,
+                            prepared.spans[0].start - 1,
+                            slot.stream.state.pos.length,
+                            result.layer,
+                            result.shared,
+                        ) orelse return err;
                     };
                 }
                 if (claimant != null) {

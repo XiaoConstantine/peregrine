@@ -156,24 +156,42 @@ On the native 8-bit path with `--glimmer-cache-retries`, a single waiting
 question can also ask the server to finish the current first chunk. Its
 image and prefix must match, and completing the chunk must cost less
 than starting over from the best available checkpoint. Only the original
-request runs those remaining layers. A second arrival interrupts them.
+request runs those remaining layers. The server allows up to 2 ms for a
+question still being parsed to register its prefix, without holding the GPU.
+A second arrival interrupts the remaining work.
 Measure time from sending the question, including queue time, because
 some of this work can finish while the question waits.
 
 On an idle M5 Ultra, preparing a 1080p screenshot took about **2.5 seconds**.
 Once the server returned `ready`, the median wait from asking the question
 to first visible content was 79 ms. Preparation moves work earlier. If you
-already have the question, send it with the image in one request.
+already have the question, send it with the image in one request. For a
+sequence of screenshots, skip preparation when the image and instructions
+haven't changed. The previous question may have cached more of the frame.
 
-To prepare the screenshot before sending the full `body` above, use
+To prepare a compact frame while someone types, use the imports, `parts`
+and `body` above and replace the request code with this example.
 
 ```python
-frame = dict(body, messages=[{"role": "user", "content": parts[:1]}])
-warm = urllib.request.Request("http://127.0.0.1:8080/v1/prefix/warmup",
-                              data=json.dumps(frame).encode(),
-                              headers={"Content-Type": "application/json"})
-with urllib.request.urlopen(warm) as reply:
-    print(json.load(reply)["status"])
+from concurrent.futures import ThreadPoolExecutor
+
+def post(path, payload):
+    req = urllib.request.Request("http://127.0.0.1:8080/v1/" + path,
+                                 data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as reply:
+        return json.load(reply)
+
+def screen(content):
+    return dict(body, max_image_tokens=512,
+                messages=[{"role": "user", "content": content}])
+
+with ThreadPoolExecutor(max_workers=1) as worker:
+    preview = worker.submit(post, "prefix/warmup", screen(parts[:1]))
+    question = input("Question about the screenshot? ")
+    payload = screen([parts[0], {"type": "text", "text": question}])
+    answer = post("chat/completions", payload)
+    print(answer["choices"][0]["message"]["content"])
 ```
 
 Send the same image bytes again with the question **after** the image.

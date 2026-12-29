@@ -70,6 +70,7 @@ warming: ?*Slot = null,
 // released. The preview thread never keeps the caller's ID slice.
 waiting_chat: ?struct { ids: []const u32, socket: std.posix.fd_t } = null,
 preview_interrupted: bool = false,
+preview_arrival: Io.Event = .unset,
 preview_start: ?u64 = null,
 preview_due: u64 = 0,
 preview_waiting: bool = false,
@@ -208,6 +209,7 @@ pub fn tryPreview(self: *Self, length: usize, foreground: u64) !*Slot {
         if (s.busy) s.preview = null;
     }
     self.warming = slot;
+    self.preview_arrival.reset();
     self.preview_interrupted = false;
     self.preview_due = 0;
     self.active += 1;
@@ -341,6 +343,7 @@ fn enter(self: *Self) void {
 // its request counter was already visible when the preview started.
 fn interruptPreview(self: *Self) void {
     if (self.warming == null) return;
+    if (!self.preview_interrupted) self.preview_arrival.set(self.io);
     self.preview_interrupted = true;
     self.changed.broadcast(self.io);
 }
@@ -348,19 +351,33 @@ fn interruptPreview(self: *Self) void {
 /// Finish just the current chunk for a matching question if it will
 /// save more than the remaining forward plus one 64-row tile. The
 /// published checkpoint will be checked again by normal slot admission.
-pub fn finishFor(self: *Self, keys: []const u32, tag: usize, from: usize, layer: usize) ?std.posix.fd_t {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    const chat = self.waiting_chat orelse return null;
+pub fn finishFor(self: *Self, keys: []const u32, tag: usize, from: usize, layer: usize, shared: usize) ?std.posix.fd_t {
     std.debug.assert(keys.len > 1 and layer < c.layers);
     const end = @min(c.chunk, keys.len - 1);
     // Only the first chunk, with a save point and a real image in it.
-    if (keys.len > 2 * c.chunk or tag >= end or from >= end or layer == 0 or
-        chat.ids.len <= tag or keys[tag] < ImageRegistry.first_tag or keys[tag] != chat.ids[tag]) return null;
+    if (keys.len > 2 * c.chunk or tag >= end or from >= end or layer == 0 or keys[tag] < ImageRegistry.first_tag) return null;
+
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    // The foreground count changes before parsing. Give that one client
+    // a short chance to register its keys. No GPU ticket or mutex held.
+    // Any arriving request wakes us, even if it cannot use this slot.
+    if (self.warming != null and !self.preview_interrupted) {
+        self.mutex.unlock(self.io);
+        self.preview_arrival.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(2 * std.time.ns_per_ms) } }) catch {};
+        self.mutex.lockUncancelable(self.io);
+    }
+    const chat = self.waiting_chat orelse return null;
+    if (chat.ids.len <= tag or keys[tag] != chat.ids[tag]) return null;
     const rows = State.commonDecisionRows(keys[0..end], chat.ids[0..@min(c.chunk, chat.ids.len - 1)]);
     if (rows <= tag or (end == c.chunk and rows < end)) return null;
     const best = if (choose(self.slots, chat.ids)) |other| other.stream.state.reusable(chat.ids) else 0;
-    const saved = rows -| @max(best, from);
+    // Restoring a local first chunk consumed its checkpoint. Abandoning
+    // it loses those rows. An imported header can still be borrowed.
+    // Between groups of four layers we need extra turns to yield to
+    // decoders. Require a saving even without counting the old header.
+    const fallback = if (self.decoders != 0 and layer % 4 != 0) from else shared;
+    const saved = rows -| @max(best, fallback);
     const cost = (end - from) * (c.layers - layer);
     if (saved * c.layers <= cost + 64 * c.layers) return null;
     return chat.socket;
@@ -590,32 +607,62 @@ test "finishing a preview needs a compatible frame and must beat the best idle c
     peer.stream.state.checkpoint = 0;
     peer.stream.state.retry = .{};
     var q = Self{ .io = t.io, .slots = &others };
-    try t.expect(q.finishFor(&frame, tag, 128, 40) == null);
+    try t.expect(q.finishFor(&frame, tag, 128, 40, 0) == null);
     q.waiting_chat = .{ .ids = &request, .socket = 123 };
-    try t.expectEqual(123, q.finishFor(&frame, tag, 128, 40));
-    try t.expect(q.finishFor(&frame, tag, 128, 0) == null);
-    try t.expect(q.finishFor(&frame, tag, 128, 4) == null);
+    try t.expectEqual(123, q.finishFor(&frame, tag, 128, 40, 0));
+    try t.expect(q.finishFor(&frame, tag, 128, 0, 0) == null);
+    try t.expect(q.finishFor(&frame, tag, 0, 4, 0) == null);
+    try t.expect(q.finishFor(&frame, tag, 128, 4, 128) == null);
+    q.decoders = 1;
+    try t.expect(q.finishFor(&frame, tag, 128, 3, 0) == null);
+    q.decoders = 0;
     peer.stream.state.checkpoint = 650;
-    try t.expect(q.finishFor(&frame, tag, 128, 40) == null);
+    try t.expect(q.finishFor(&frame, tag, 128, 40, 0) == null);
     peer.stream.state.checkpoint = 0;
     for ([_]usize{ 5, tag }) |i| {
         request[i] ^= 1;
-        try t.expect(q.finishFor(&frame, tag, 128, 51) == null);
+        try t.expect(q.finishFor(&frame, tag, 128, 51, 0) == null);
         request[i] ^= 1;
     }
     var long = [_]u32{19} ** 2700;
     @memcpy(long[0..652], frame[0..652]);
     q.waiting_chat.?.ids = &long;
     // Even with a matching image, short and long projections use different splits.
-    try t.expect(q.finishFor(&frame, tag, 0, 51) == null);
+    try t.expect(q.finishFor(&frame, tag, 0, 51, 0) == null);
     long[tag] = 17;
     long[1650] = ImageRegistry.first_tag;
     var wide = long;
     wide[c.chunk] += 1;
-    try t.expectEqual(123, q.finishFor(wide[0..2198], 1650, 1632, 28));
-    try t.expect(q.finishFor(wide[0..2198], 1650, 2048, 28) == null);
+    try t.expectEqual(123, q.finishFor(wide[0..2198], 1650, 1632, 28, 0));
+    try t.expect(q.finishFor(wide[0..2198], 1650, 2048, 28, 0) == null);
     wide[c.chunk - 1] += 1;
-    try t.expect(q.finishFor(wide[0..2198], 1650, 1632, 51) == null);
+    try t.expect(q.finishFor(wide[0..2198], 1650, 1632, 51, 0) == null);
+}
+
+test "abandoning the only copy of a restored header would make the question cold" {
+    const t = std.testing;
+    var warm = [_]u32{11} ** 2165;
+    warm[1647] = ImageRegistry.first_tag;
+    var prompt = [_]u32{17} ** 2635;
+    @memcpy(prompt[0..2159], warm[0..2159]);
+    var slots: [8]Slot = @splat(.{ .stream = undefined });
+    for (&slots) |*s| s.busy = true;
+    var q = Self{ .io = t.io, .slots = &slots, .decoders = 7 };
+    q.waiting_chat = .{ .ids = &prompt, .socket = 123 };
+    // Restoring a partial first chunk consumes its checkpoint. If we
+    // give up at layer four, the other slots cannot serve this header.
+    try t.expectEqual(123, q.finishFor(&warm, 1647, 1632, 4, 0));
+    try t.expect(q.finishFor(&warm, 1647, 1632, 4, 1632) == null);
+
+    // An idle slot with the prior frame still has all 1,632 rows.
+    var previous = prompt;
+    previous[1647] += 1;
+    slots[0].busy = false;
+    slots[0].stream.state.retry = .{ .previous_gap = 0 };
+    slots[0].stream.state.prefix = &previous;
+    slots[0].stream.state.checkpoint = previous.len - 1;
+    try t.expectEqual(1632, slots[0].stream.state.reusable(&prompt));
+    try t.expect(q.finishFor(&warm, 1647, 1632, 4, 0) == null);
 }
 
 test "a waiting chat lends its comparison keys only until preview release" {
@@ -652,7 +699,8 @@ test "a waiting chat lends its comparison keys only until preview release" {
         q.mutex.lockUncancelable(q.io);
         while (!q.preview_interrupted) q.changed.waitUncancelable(q.io, &q.mutex);
         q.mutex.unlock(q.io);
-        try t.expectEqual(111, q.finishFor(frame[0..672], 143, 128, 40));
+        try t.expect(q.preview_arrival.isSet());
+        try t.expectEqual(111, q.finishFor(frame[0..672], 143, 128, 40, 0));
         status.begin(true);
         try t.expect(!job.oneQuestion());
         status.end();
@@ -661,6 +709,12 @@ test "a waiting chat lends its comparison keys only until preview release" {
         status.end();
     }
     try t.expect(q.waiting_chat == null and q.warming == null and q.reserved == 0);
+    const next = try q.tryPreview(672, 0);
+    defer q.release(next);
+    try t.expect(!q.preview_arrival.isSet());
+    // A request rejected while parsing never enters take().
+    try t.expect(q.finishFor(frame[0..672], 143, 128, 40, 0) == null);
+    try t.expectEqual(q.issued, q.serving);
 }
 
 test "an interrupted frame exposes only its own completed prompt checkpoint" {
