@@ -174,6 +174,14 @@ pub const Preview = struct {
             return error.PreviewBusy;
     }
 
+    pub fn yieldToQuestion(self: Preview, layer: usize) !bool {
+        self.check() catch |err| {
+            if (err == error.PreviewBusy and layer != 0 and self.oneQuestion()) return true;
+            return err;
+        };
+        return false;
+    }
+
     pub fn oneQuestion(self: Preview) bool {
         return self.transfer and self.serial == self.cache.latest.load(.acquire) and
             self.foreground.chats.load(.monotonic) == self.chats +% 1 and

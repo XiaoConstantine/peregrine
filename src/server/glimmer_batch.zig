@@ -665,6 +665,43 @@ test "abandoning the only copy of a restored header would make the question cold
     try t.expect(q.finishFor(&warm, 1647, 1632, 4, 0) == null);
 }
 
+test "a question arriving just after a preview grant gets the normal handoff check" {
+    const t = std.testing;
+    const ImageCache = @import("glimmer_vision.zig");
+    const Status = @import("status.zig");
+    var cache: ImageCache = .{ .io = t.io, .a = t.allocator };
+    var status: Status = .{ .settings = undefined, .started = 0 };
+    var job = cache.preview(&status);
+    job.transfer = true;
+    var fds: [2]std.posix.fd_t = undefined;
+    try t.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    var slots: [1]Slot = @splat(.{ .stream = undefined });
+    const state = &slots[0].stream.state;
+    state.limit = 4096;
+    state.checkpoint = 0;
+    state.retry = .{};
+    var q = Self{ .io = t.io, .slots = &slots };
+    const slot = try q.tryPreview(2165, 0);
+    defer q.release(slot);
+    try q.beginPreview(job, fds[1]);
+    {
+        defer q.leavePrompt(slot, null);
+        try t.expect(!try job.yieldToQuestion(4));
+        status.begin(false);
+        try t.expect(try job.yieldToQuestion(4));
+        try t.expectError(error.PreviewBusy, job.yieldToQuestion(0));
+    }
+    defer status.end();
+    try t.expectError(error.PreviewBusy, q.beginPreview(job, fds[1]));
+    try t.expectEqual(q.issued, q.serving);
+    try t.expect(q.preview_start == null);
+    status.begin(false);
+    defer status.end();
+    try t.expectError(error.PreviewBusy, job.yieldToQuestion(4));
+}
+
 test "a waiting chat lends its comparison keys only until preview release" {
     const t = std.testing;
     const ImageCache = @import("glimmer_vision.zig");

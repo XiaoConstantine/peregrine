@@ -394,7 +394,12 @@ const Context = struct {
             defer self.batch.leavePrompt(slot, pending);
             if (claimant) |client| {
                 if (!job.?.oneQuestion() or !Batch.connected(client)) return error.PreviewBusy;
-            } else if (job) |preview| try preview.check();
+            } else if (job) |preview| {
+                // A question can arrive between the grant and this check.
+                // Return the unused ticket before trying finishFor. The chat
+                // counter only advances, so beginPreview will see the arrival.
+                if (try preview.yieldToQuestion(result.layer)) continue;
+            }
             // A busy slot is never trimmed. A peer loan can only extend
             // its restore. Check under the ticket before relying on either.
             if (first and prepared.through != 0 and slot.stream.state.reusable(keys) < prepared.through)
