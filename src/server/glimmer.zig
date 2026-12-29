@@ -154,7 +154,8 @@ const Context = struct {
         defer self.gpa.free(prompt);
         _ = try effective(prompt.len, 1, self.options.max_total_tokens);
         if (!Batch.connected(socket)) return error.Canceled;
-        const job = cache.preview(&self.status);
+        var job = cache.preview(&self.status);
+        job.transfer = params.images.len == 1 and params.images[0].key.grid.tokens() <= ImageCache.compact_rows;
         job.lock();
         defer job.unlock();
         try job.check();
@@ -172,7 +173,8 @@ const Context = struct {
         try cache.bind(keys, params.images, starts);
         var prepared = try cache.prepare(&self.batch, socket, params.images, starts, slot.stream.state.reusable(keys), job);
         defer prepared.deinit(self.gpa);
-        errdefer {
+        errdefer |err| {
+            if (err == error.PreviewBusy and Batch.connected(socket)) prepared.offerProjection();
             // No partially written layer group can survive cancellation.
             slot.stream.state.invalidate();
             self.publish(slot, null, 0, null);
@@ -657,6 +659,9 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     const queued = now();
     const slot = try ctx.claim(keys, cap, metric);
     defer ctx.batch.release(slot);
+    if (params.images.len == 0) {
+        if (ctx.images) |cache| cache.skipTransfer();
+    }
     const started = now();
     metric.record.setup_ms = ms(queued -| metric.record.started_mono_ns);
     metric.record.queue_ms = ms(started -| queued);
@@ -670,6 +675,8 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
             metric.record.images = @intCast(params.images.len);
             metric.record.image_cache_hits = prepared.hits;
             metric.record.image_prefix_hits = prepared.prefix_hits;
+            metric.record.image_resumed_stages = prepared.resumed_stages;
+            metric.record.image_resumed_ms = ms(prepared.resumed_ns);
             metric.record.image_encode_ms = ms(prepared.work_ns);
             metric.record.image_max_stage_ms = ms(prepared.max_stage_ns);
             for (params.images) |im| metric.record.image_tokens += @intCast(im.key.grid.tokens());

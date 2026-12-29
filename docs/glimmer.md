@@ -105,7 +105,7 @@ token for four cached images plus each stream's active input. It preserves
 20 GiB of physical memory outside the plan. For preemptible preparation,
 slots that do not already yield between layers add up to 52 MiB each.
 The encoder reuses temporary buffers within its existing scratch budget
-and clears that pool when each image finishes or is canceled. Reduce
+and clears that pool when the image finishes or any unclaimed work expires. Reduce
 context or concurrency if the startup check refuses a configuration.
 
 A content digest and image dimensions distinguish screenshots with the same
@@ -138,8 +138,17 @@ It checks for cancellation after each encoder stage and yields between
 short groups of language model layers. For requests with up to 512 image
 tokens in total, the decoder can wait up to 300 µs for a scheduled preview
 to claim an empty queue. Queued foreground work goes first. A new chat or
-decision interrupts preparation. If the server returns `busy`, send the
-full request normally when the question arrives.
+decision interrupts preparation. Send the full request when the question
+arrives, even if the preview is still running. Its status can be `busy`
+even when the question reused part of the work.
+
+For a single image of up to 512 tokens, a question can take over after
+any completed encoder stage, including the final projection. The server
+releases the GPU and slot first and allows up to 80 ms for the incoming
+request to claim the work. The file bytes and grid must match. A different
+image starts fresh. The question's `image_resumed_stages` and
+`image_resumed_ms` report the work done ahead of time when this happens.
+`image_encode_ms` includes only the question's own work.
 
 On an idle M5 Ultra, preparing a 1080p screenshot took about **2.5 seconds**.
 Once the server returned `ready`, the median wait from asking the question
