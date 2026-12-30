@@ -370,6 +370,8 @@ Use `--glimmer-tiled` to try a different in-memory arrangement of the 8-bit targ
 
 On M5 Ultra, the tiled path splits the 128 value columns across two groups for short prompt extensions of 9–160 rows after at least 512 tokens. DFlash2 uses four groups for 9–16 draft queries. A single stream also splits value columns for individual target tokens and sliding-window trees. Each group repeats the same attention scores and writes separate columns. Short DFlash2 queries over a long window can share a key load across four heads. These changes use no extra KV or score buffers.
 
+With DFlash2, the tiled server also uses narrower output tiles for selected 8-bit projections. During single-stream tree verification it applies the attention gate while merging partial results. The intermediate BF16 rounding and 16-row draft horizon stay the same. Run `scripts/check-glimmer` with `--tile-q8 --global-tree` and the assistant to check this configuration.
+
 With two or more slots, the tiled server gives a waiting decoder a turn between groups of complete prompt layers. A 2,048-token chunk can yield after every four layers. Shorter chunks yield less often. With no decoder active the prompt runs uninterrupted. This costs up to 52 MiB per slot for private activations. A new prompt may wait longer for its first token while another client is generating. `prefill_yields` in `/v1/metrics/history` counts the extra scheduling points and is omitted at zero.
 
 When the last 16 output tokens match a span of the input, a tiled server with DFlash2 can check up to 32 rows of the prompt continuation at once. Each accepted token still comes from the target, with the same sequence of sampler draws. This costs another 6.17 MiB per slot for logits and IDs. `long_copy_rounds` in `/v1/metrics/history` counts passes wider than 16 rows for a single copy and is omitted at zero.
@@ -682,8 +684,10 @@ both, and `packed16` adds packed selection. `wide16` raises verification
 to 32 rows. `wide32` also raises the shortlist to 32 candidates. Only
 `deep32` increases the forecast itself to 32 positions.
 
-These profiles apply only to the benchmark. The scorer pools tokens over elapsed
-decode time, excludes prefill and logit hashing, and reports control drift.
+The `trim` profile uses the tiled server’s two verification optimizations.
+The individual profile switches apply only to the benchmark.
+The scorer pools tokens over elapsed decode time, excludes prefill and
+logit hashing, and reports control drift.
 Run `scripts/check-glimmer-single selftest` to check the scorer without weights.
 
 ### Check a cache or kernel change without a checkpoint

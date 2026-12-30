@@ -26,6 +26,8 @@ pub const Config = struct {
     streams: usize = 1,
     kv_pool_tokens: ?usize = null,
     tile_q8: bool = false,
+    compact_tiles: bool = false,
+    fused_gate: bool = false,
     wide_verifier: bool = false,
     global_tree: bool = false,
     long_copy: bool = false,
@@ -241,6 +243,8 @@ pub const Model = struct {
             if (bits != .q8 or self.kernels.decode != .nax) return error.RequiresGlimmer8BitNax;
             try self.kernels.enableTiles(&self.device, self.lib);
         }
+        if (cfg.compact_tiles) try self.kernels.enableCompact(&self.device, self.lib);
+        if (cfg.fused_gate) try self.kernels.enableFusedGate(&self.device, self.lib);
         self.image_stage = if (cfg.vision) try self.device.createSharedBuffer(image.stage_bytes) else null;
         errdefer if (self.image_stage) |*b| b.destroy();
         self.weights = .{ .a = a, .device = &self.device, .tile_q8 = cfg.tile_q8 };

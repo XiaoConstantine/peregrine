@@ -536,7 +536,9 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
         .batch_policy = @tagName(suite.batch_policy),
         .sparse_kv = suite.sparse_kv,
         .tile_q8 = suite.tile_q8,
-        .global_tree = suite.global_tree,
+        .global_tree = model.kernels.global_tree != null,
+        .fused_gate = model.kernels.fused_gate != null,
+        .compact_tiles = model.kernels.compact != null,
         .combined_calls = combined_calls,
         .wide_calls = wide_calls,
         .short_trees = short_trees,
@@ -724,6 +726,8 @@ pub fn main(init: std.process.Init) !void {
         .decode = suite.decode,
         .tile_q8 = suite.tile_q8,
         .global_tree = suite.global_tree,
+        .fused_gate = suite.fused_gate,
+        .compact_tiles = suite.compact_tiles,
         .wide_verifier = suite.batch_policy == .combined32 or std.mem.indexOfScalar(gen.BatchPolicy, suite.batch_order, .combined32) != null,
         .draft_dir = inputs.draft,
         .capacity = suite.capacity,
@@ -738,8 +742,6 @@ pub fn main(init: std.process.Init) !void {
         try gl.Model.open(std.heap.smp_allocator, init.io, &repo.?, bits, settings);
     defer model.close();
     if (distinct) |n| std.debug.print("Synthetic Glimmer benchmark, {d} distinct target layers. Not a throughput or model-quality result.\n", .{n});
-    if (suite.fused_gate) try model.kernels.enableFusedGate(&model.device, model.lib);
-    if (suite.compact_tiles) try model.kernels.enableCompact(&model.device, model.lib);
     var disk = if (suite.prefix_cache_dir) |path| try Disk.open(init.io, model, null, path, @as(u64, suite.prefix_cache_disk_gib) << 30) else null;
     defer if (disk) |*d| d.close();
     const streams = try a.alloc(gen.Stream, width);

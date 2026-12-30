@@ -212,7 +212,7 @@ pub const Kernels = struct {
         };
     }
 
-    // The trial reuses the original 32 x 128 Q8 allocations. Changing the
+    // Reuse the original 32 x 128 Q8 allocations. Changing the
     // number of channels changes the launch grid as well as the pipeline.
     pub fn enableCompact(self: *Kernels, device: *m.Device, lib: m.Library) !void {
         if (self.tiles == null or self.decode != .nax) return error.RequiresTiledGlimmer;

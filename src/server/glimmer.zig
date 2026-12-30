@@ -576,6 +576,10 @@ test "short image prefill may finish one scalar row on the same turn" {
 fn configureDraft(cfg: *gl.Config, dir: ?S, combine: bool) void {
     cfg.draft_dir = dir;
     cfg.global_tree = cfg.tile_q8 and dir != null;
+    // Use the same lossless tile layout and the existing draft width.
+    // Target-only fallback must not load either verification pipeline.
+    cfg.fused_gate = cfg.global_tree;
+    cfg.compact_tiles = cfg.global_tree;
     cfg.wide_verifier = cfg.global_tree and combine;
     // A prompt match needs no assistant tree. The target can verify
     // another 16 tokens in the same weight sweep, even with one slot.
@@ -588,13 +592,18 @@ test "tiled Glimmer keeps its target layout if the automatic assistant is unavai
         configureDraft(&cfg, "assistant", true);
         try std.testing.expectEqual(tiled, cfg.wide_verifier);
         try std.testing.expectEqual(tiled, cfg.global_tree);
+        try std.testing.expectEqual(tiled, cfg.fused_gate);
+        try std.testing.expectEqual(tiled, cfg.compact_tiles);
         try std.testing.expectEqual(tiled, cfg.long_copy);
         configureDraft(&cfg, "assistant", false);
         try std.testing.expectEqual(tiled, cfg.long_copy);
         try std.testing.expect(!cfg.wide_verifier);
         try std.testing.expectEqual(tiled, cfg.global_tree);
+        try std.testing.expectEqual(tiled, cfg.fused_gate);
+        try std.testing.expectEqual(tiled, cfg.compact_tiles);
         configureDraft(&cfg, null, true);
         try std.testing.expect(!cfg.wide_verifier and !cfg.global_tree and !cfg.long_copy and cfg.draft_dir == null);
+        try std.testing.expect(!cfg.fused_gate and !cfg.compact_tiles);
         try std.testing.expectEqual(tiled, cfg.tile_q8);
     }
 }

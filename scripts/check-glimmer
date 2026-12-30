@@ -280,6 +280,9 @@ def run(args):
         if not args.draft or ref["bits"] != 8 or suite["decode"] != "nax":
             raise SystemExit("Split global trees require the Q8 NAX reference and assistant.")
         suite["global_tree"] = True
+        if args.tile_q8:
+            # Match the serving path with a tiled target and DFlash2.
+            suite.update(fused_gate=True, compact_tiles=True)
     if args.sparse_kv:
         if ref["bits"] != 8:
             raise SystemExit("Only the Q8 target supports sparse KV.")
@@ -305,6 +308,9 @@ def run(args):
     baseline = {}
     if args.global_tree and not all(r.get("global_tree") for r in reports):
         raise SystemExit("Missing global tree experiment.")
+    if args.tile_q8 and args.global_tree and not all(
+            r.get("fused_gate") and r.get("compact_tiles") for r in reports):
+        raise SystemExit("Missing the tiled server's verification kernels.")
     if args.tile_q8 and not all(r.get("tile_q8") for r in reports):
         raise SystemExit("No tiled result.")
     for c, r in zip(cases, reports):
@@ -408,7 +414,7 @@ if __name__ == "__main__":
     parser.add_argument("--share-prefix", action="store_true",
                         help="compare four interleaved prompt forks with cold isolated runs")
     parser.add_argument("--wide", action="store_true", help="compare 16 and 32 aggregate verifier rows")
-    parser.add_argument("--global-tree", action="store_true", help="specialize complete global KV blocks on long trees")
+    parser.add_argument("--global-tree", action="store_true", help="use the global tree and, with --tile-q8, both serving optimizations")
     parser.add_argument("--tile-q8", action="store_true", help="try losslessly tiled 8-bit target layers")
     parser.add_argument("--sparse-kv", action="store_true",
                         help="map private BF16 global KV in 2048-token increments")
