@@ -181,7 +181,7 @@
 +                    let tk = match ahead {
 +                        Some(a) if cg.is_none() && a.matches(&x) => a.tokens,
 +                        _ => {
-+                            let (tk, p) = self.decode_piece(&x, b, quiet, last);
++                            let (tk, p) = self.decode_piece(&x, &map, b, quiet, last);
 +                            score = p;
 +                            tk
 +                        }
@@ -201,7 +201,7 @@
 -                    let mut turn = self.audio_slice(from, b).to_vec();
 -                    turn.resize(turn.len() + (PAD as usize - quiet.min(PAD as usize)) * FR as usize, 0.0);
 -                    if let (Some(p), Some(w)) = (self.m.eou(&turn, self.lang), ws.last_mut()) {
-+                    let p = score.or_else(|| self.m.eou(&self.last_turn(b, quiet), self.lang));
++                    let p = score.or_else(|| self.score_turn(b, quiet));
 +                    if let (Some(p), Some(w)) = (p, ws.last_mut()) {
                          w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
                      }
@@ -283,3 +283,31 @@
 +    pub(crate) state: crate::VadState,
 +    pub(crate) scores: Vec<f32>,
 +}
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -19,4 +19,7 @@
+ use crate::pool::{copy, give, zeros};
+ use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm_attn_qk, gemm_attn_wv, ln, sigmoid, tanh};
++
++#[path = "front.rs"]
++mod front;
+
+ // ---------------------------------------------------------------------------------------------- weights
+@@ -2542,4 +2545,5 @@
+     states: Vec<Vec<LayerState>>,
+     processed: usize, // 50 Hz frames through the encoder
++    front: Vec<f32>, // pre-attention rows, released with the stream
+     dec: Decoding,
+     finished: bool,
+@@ -2583,4 +2587,5 @@
+             states,
+             processed: 0,
++            front: Vec::new(),
+             dec: Decoding::new(m, lang),
+             finished: false,
+@@ -2682,4 +2687,5 @@
+         let lv = &m.lang_vec[self.lang];
+         e.chunks_exact_mut(lv.len()).for_each(|r| add(r, lv));
++        self.front.extend_from_slice(&e);
+         let left = m.left;
+         let masked: Vec<bool> = (0..left).map(|j| j + self.processed < left).collect();

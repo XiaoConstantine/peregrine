@@ -130,11 +130,33 @@ impl<'m> Transcription<'m> {
         turn
     }
 
-    fn decode_piece(&self, x: &[f32], end: usize, quiet: usize, last: bool) -> (Vec<Token>, Option<f32>) {
-        let (m, lang) = (self.m, self.lang);
-        let beam = || m.asr.full(x, lang, self.beam, false, self.ctx_graph.as_ref());
+    fn encode_at(&self, x: &[f32], first: usize) -> Option<(Vec<f32>, usize)> {
+        let source = self.live.as_ref().filter(|_| first >= self.base_frame).map(|live| {
+            (&live.stream, first, self.audio_slice(first, self.total_frames()))
+        });
+        self.m.asr.encode_piece(x, self.lang, source)
+    }
+
+    fn search_at(&self, x: &[f32], map: &[i64]) -> Vec<Token> {
+        let Some((e, t)) = self.encode_at(x, map.first().copied().unwrap_or(0) as usize) else {
+            return Vec::new();
+        };
+        self.m.asr.search(&e, t, self.lang, self.beam, false, self.ctx_graph.as_ref())
+    }
+
+    fn score_turn(&self, end: usize, quiet: usize) -> Option<f32> {
+        let first = self.open0.max(end.saturating_sub(750));
+        let (e, t) = self.encode_at(&self.last_turn(end, quiet), first)?;
+        self.m.asr.head_on(&e, t, self.lang).1
+    }
+
+    fn decode_piece(&self, x: &[f32], map: &[i64], end: usize, quiet: usize, last: bool)
+        -> (Vec<Token>, Option<f32>)
+    {
+        let m = self.m;
+        let beam = || self.search_at(x, map);
         // At EOF the turn score and beam search read differently padded
-        // audio. They cannot share an encoding. Use one short-lived thread
+        // audio. They cannot share attention. Use one short-lived thread
         // only for direct, short endings, bounding simultaneous scratch.
         // If beam search writes its own punctuation, the score is unused.
         if !last || !m.asr.has_head() || self.ctx != 0 || quiet >= 40
@@ -142,10 +164,9 @@ impl<'m> Transcription<'m> {
         {
             return (beam(), None);
         }
-        let turn = self.last_turn(end, quiet);
         std::thread::scope(|scope| {
             let score = std::thread::Builder::new().spawn_scoped(scope, || {
-                m.with_threads(|| m.eou(&turn, lang))
+                m.with_threads(|| self.score_turn(end, quiet))
             });
             let tk = beam();
             // If thread creation failed the caller computes it on demand.
@@ -171,7 +192,7 @@ impl<'m> Transcription<'m> {
         let (mut x, map) = compress(self.audio_slice(first, end), self.vf_slice(first, end), first as i64);
         x.truncate(map.len() * FR as usize);
         let mut choice = Proposal { first, end, score: None, decoded: None };
-        if let Some((enc, te)) = self.m.asr.encode_audio(&x, self.lang) {
+        if let Some((enc, te)) = self.encode_at(&x, map.first().copied().unwrap_or(0) as usize) {
             choice.score = self.m.asr.head_on(&enc, te, self.lang).1;
             if choice.score.is_some_and(|p| p > 0.5) {
                 let tokens = self.m.asr.search(&enc, te, self.lang, self.beam, false, self.ctx_graph.as_ref());
@@ -196,8 +217,8 @@ impl<'m> Transcription<'m> {
             return;
         }
         let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
-        let (audio, _) = compress(self.audio_slice(a, b), self.vf_slice(a, b), a as i64);
-        let tokens = self.m.asr.full(&audio, self.lang, self.beam, false, None);
+        let (audio, map) = compress(self.audio_slice(a, b), self.vf_slice(a, b), a as i64);
+        let tokens = self.search_at(&audio, &map);
         // Never reuse timestamps or text. Recompute the frame map at the
         // actual cut, then reuse raw tokens only for bit-identical input.
         if let Some(v) = &mut self.live {

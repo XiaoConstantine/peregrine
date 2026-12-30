@@ -19,7 +19,7 @@ BUNDLE = RUNTIME / hashlib.sha256(LOCK).hexdigest()
 # Keep in sync with server/tinyasr.zig. Changing an adapter must not
 # overwrite another checkout's worker or invalidate shared model assets.
 ADAPTER = {name: (SOURCE / name).read_bytes() for name in (
-    "worker.rs", "live.rs", "live.patch", "tiles.rs", "tiles.c", "tiles.patch",
+    "worker.rs", "live.rs", "live.patch", "tiles.rs", "tiles.c", "tiles.patch", "front.rs",
 )}
 BINARY = BUNDLE / ("dictate-" + hashlib.sha256(b"\0".join(ADAPTER.values())).hexdigest())
 SOURCE_URL = "https://raw.githubusercontent.com/dkaraush/tinyasr/" + PIN["revision"]
@@ -143,6 +143,7 @@ def compile_worker(offline, *, test_tiles=False):
                 raise SetupError(f"TinyASR source changed during setup: {path}")
             (tmp / path).parent.mkdir(parents=True, exist_ok=True)
             (tmp / path).write_bytes(data)
+        (tmp / "src/front.rs").write_bytes(ADAPTER["front.rs"])
         for part in ("live", "tiles"):
             patch = part + ".patch"
             (tmp / patch).write_bytes(ADAPTER[patch])
@@ -151,13 +152,30 @@ def compile_worker(offline, *, test_tiles=False):
                 hint="The TinyASR adapter must match its pinned source revision.")
         features, link = prepare_tiles(tmp)
         if test_tiles:
+            tests = tmp / "tests"
+            # Upstream's test crate resolves data paths using this macro.
+            run("/usr/bin/env", f"CARGO_MANIFEST_DIR={tmp}", compiler,
+                "--edition=2024", "-O", "--test", "--cfg", 'feature="std"', *features,
+                tmp / "src/lib.rs", *link, "-o", tests, cwd=tmp)
             if features:
-                tests = tmp / "tests"
-                # Upstream's test crate resolves data paths using this macro.
-                run("/usr/bin/env", f"CARGO_MANIFEST_DIR={tmp}", compiler,
-                    "--edition=2024", "-O", "--test", "--cfg", 'feature="std"', *features,
-                    tmp / "src/lib.rs", *link, "-o", tests, cwd=tmp)
                 run(tests, "kernels::tiles::", "--test-threads=1", "--nocapture", cwd=tmp)
+            # Check the complete encoder on both installed recognizers.
+            # Pipe the verified bytes to each test without a second open.
+            for name, (_, _, length, digest) in PIN["models"].items():
+                path = BUNDLE / Path(name).stem
+                if path.suffix != ".tzf":
+                    continue
+                if path.is_symlink() or not path.is_file():
+                    raise SetupError(f"Missing local model: {path}")
+                with path.open("rb") as f:
+                    data = f.read(length + 1)
+                if len(data) != length or hashlib.sha256(data).hexdigest() != digest:
+                    raise SetupError(f"Invalid local model: {path}")
+                note(f"Comparing cached and full encoder outputs for {path.name}")
+                result = subprocess.run([tests, "model::front::exact_front", "--exact", "--nocapture"],
+                                        cwd=tmp, input=data, stdout=subprocess.PIPE, timeout=90)
+                if result.returncode or b"1 passed" not in result.stdout:
+                    raise SetupError(f"Encoder comparison failed for {path.name}")
             return
         lib = tmp / "libtinyasr.rlib"
         args = [compiler, "--edition=2024", "-O", "-C", "panic=abort", "-C", "codegen-units=1"]
