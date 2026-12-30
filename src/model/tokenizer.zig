@@ -301,6 +301,7 @@ pub const Tokenizer = struct {
         var queue: MergeQueue = .empty;
         defer queue.deinit(gpa);
 
+        var split: Encoder = .{ .tok = self, .gpa = gpa, .nodes = &nodes, .queue = &queue, .out = &out };
         var i: usize = 0;
         while (i < text.len) {
             if (self.matchSpecial(text[i..])) |special| {
@@ -311,25 +312,9 @@ pub const Tokenizer = struct {
             // Added tokens are split out before pre-tokenization (as in HF), so
             // no pre-token may run into the next one: `.<|im_end|>` must stay
             // `.` + `<|im_end|>`, not a punctuation run that swallows `<|`.
-            var segment_end = i + 1;
-            while (segment_end < text.len and self.matchSpecial(text[segment_end..]) == null) segment_end += 1;
-            const segment = text[0..segment_end];
-            if (!allAscii(text[i..segment_end])) {
-                var split: UnicodeSplit = .{ .tok = self, .gpa = gpa, .nodes = &nodes, .queue = &queue, .out = &out };
-                // NSString's UTF-8 initializer strips a leading U+FEFF, which
-                // is prompt content even at the start of a span.
-                const units = try std.unicode.utf8ToUtf16LeAlloc(gpa, text[i..segment_end]);
-                defer gpa.free(units);
-                if (!prg_split_unicode(units.ptr, units.len, self.nfc, self.glimmer, &split, UnicodeSplit.emit)) return split.failure orelse error.InvalidUtf8;
-                i = segment_end;
-                continue;
-            }
-            while (i < segment_end) {
-                const end = if (self.glimmer) nextPreToken(segment, i, true) else nextPreToken(segment, i, false);
-                std.debug.assert(end > i);
-                try self.bpe(gpa, segment[i..end], &nodes, &queue, &out);
-                i = end;
-            }
+            const end = self.nextSpecial(text, i + 1);
+            try split.segment(text[i..end]);
+            i = end;
         }
         return out.toOwnedSlice(gpa);
     }
@@ -339,12 +324,12 @@ pub const Tokenizer = struct {
         len: usize,
         nfc: bool,
         glimmer: bool,
-        context: *UnicodeSplit,
-        emit: *const fn (*UnicodeSplit, [*]const u8, usize) callconv(.c) bool,
+        context: *Encoder,
+        emit: *const fn (*Encoder, [*]const u8, usize) callconv(.c) bool,
     ) bool;
 
-    /// BPE state for tokenizer.m's callback, which gets each pre-token.
-    const UnicodeSplit = struct {
+    /// Both splitters feed pre-tokens to the same BPE state.
+    const Encoder = struct {
         tok: *const Tokenizer,
         gpa: std.mem.Allocator,
         nodes: *std.ArrayList(Node),
@@ -352,7 +337,52 @@ pub const Tokenizer = struct {
         out: *std.ArrayList(u32),
         failure: ?anyerror = null,
 
-        fn emit(s: *UnicodeSplit, ptr: [*]const u8, len: usize) callconv(.c) bool {
+        // One Unicode comment should not send an entire source file through
+        // Foundation. Keep short ASCII islands with the Unicode on either side
+        // so we don't pay for a regex invocation at each change of script.
+        fn segment(s: *Encoder, text: []const u8) !void {
+            var pending: usize = 0;
+            var start: usize = 0;
+            while (start < text.len) {
+                var end = start;
+                while (end < text.len and std.ascii.isAscii(text[end])) end += 1;
+                if (start == 0 and end == text.len) return s.encodeAscii(text);
+                if (!s.tok.glimmer) break;
+                if (end - start >= 64) {
+                    var lo = start;
+                    var hi = end;
+                    while (lo < hi and !glimmerBoundary(text, lo)) lo += 1;
+                    while (hi > lo and !glimmerBoundary(text, hi)) hi -= 1;
+                    if (lo < hi) {
+                        if (pending < lo) try s.encodeUnicode(text[pending..lo]);
+                        try s.encodeAscii(text[lo..hi]);
+                        pending = hi;
+                    }
+                }
+                start = end + 1;
+            }
+            if (pending < text.len) try s.encodeUnicode(text[pending..]);
+        }
+
+        fn encodeUnicode(s: *Encoder, text: []const u8) !void {
+            // NSString's UTF-8 initializer strips a leading U+FEFF, which
+            // is prompt content even at the start of a span.
+            const units = try std.unicode.utf8ToUtf16LeAlloc(s.gpa, text);
+            defer s.gpa.free(units);
+            if (!prg_split_unicode(units.ptr, units.len, s.tok.nfc, s.tok.glimmer, s, emit)) return s.failure orelse error.InvalidUtf8;
+        }
+
+        fn encodeAscii(s: *Encoder, text: []const u8) !void {
+            var i: usize = 0;
+            while (i < text.len) {
+                const end = if (s.tok.glimmer) nextPreToken(text, i, true) else nextPreToken(text, i, false);
+                std.debug.assert(end > i);
+                try s.tok.bpe(s.gpa, text[i..end], s.nodes, s.queue, s.out);
+                i = end;
+            }
+        }
+
+        fn emit(s: *Encoder, ptr: [*]const u8, len: usize) callconv(.c) bool {
             s.tok.bpe(s.gpa, ptr[0..len], s.nodes, s.queue, s.out) catch |err| {
                 s.failure = err;
                 return false;
@@ -360,6 +390,20 @@ pub const Tokenizer = struct {
             return true;
         }
     };
+
+    fn nextSpecial(self: *const Tokenizer, text: []const u8, start: usize) usize {
+        var i = start;
+        if (self.glimmer) {
+            // Only the pinned Glimmer vocabulary guarantees this initial byte.
+            while (std.mem.findScalarPos(u8, text, i, '<')) |pos| {
+                if (self.matchSpecial(text[pos..]) != null) return pos;
+                i = pos + 1;
+            }
+            return text.len;
+        }
+        while (i < text.len and self.matchSpecial(text[i..]) == null) i += 1;
+        return i;
+    }
 
     fn matchSpecial(self: *const Tokenizer, text: []const u8) ?SpecialToken {
         if (!self.special_start[text[0]]) return null;
@@ -412,6 +456,11 @@ pub const Tokenizer = struct {
         queue: *MergeQueue,
         out: *std.ArrayList(u32),
     ) !void {
+        if (word.len == 1) {
+            const id = self.byte_ids[word[0]];
+            if (id == no_id) return error.UnknownToken;
+            return out.append(gpa, id);
+        }
         // Required by Glimmer's ignore_merges=true. For Qwen this is an
         // equivalent shortcut since its vocabulary re-merges to its own IDs.
         if (self.vocab.get(word)) |id| {
@@ -456,9 +505,16 @@ fn lower(c: u8) u8 {
     return if (c >= 'A' and c <= 'Z') c + 32 else c;
 }
 
-fn allAscii(t: []const u8) bool {
-    for (t) |b| if (!std.ascii.isAscii(b)) return false;
-    return true;
+// These are sufficient cuts in the ordered Glimmer expression. A horizontal
+// space cannot finish a pre-token that ends in visible ASCII. After LF the
+// punctuation suffix can still consume a slash and a whitespace match can
+// cross another line, so only cut before visible ASCII other than '/'.
+fn glimmerBoundary(text: []const u8, i: usize) bool {
+    if (i == 0 or i == text.len) return true;
+    const left = text[i - 1];
+    const right = text[i];
+    return ((right == ' ' or right == '\t') and left >= '!' and left <= '~') or
+        (left == '\n' and right >= '!' and right <= '~' and right != '/');
 }
 
 fn contractionEnd(t: []const u8, i: usize) usize {
@@ -475,7 +531,7 @@ fn contractionEnd(t: []const u8, i: usize) usize {
 }
 
 /// ASCII forms of the checkpoint's ordered regex alternatives. Any
-/// non-ASCII segment still uses the full Unicode expression in tokenizer.m.
+/// span that includes Unicode uses the full expression in tokenizer.m.
 fn nextPreToken(t: []const u8, i: usize, comptime glimmer: bool) usize {
     const n = t.len;
     // Glimmer attaches an optional contraction to the preceding word.
@@ -534,6 +590,21 @@ fn nextPreToken(t: []const u8, i: usize, comptime glimmer: bool) usize {
     if (j == n) return j; // trailing whitespace -> all of it
     if (j - i >= 2) return j - 1; // leave the last ws char for the following word
     return i + 1; // a lone ws char before a word
+}
+
+test "Glimmer ASCII runs cut only at complete pre-token boundaries" {
+    for ([_][]const u8{ "", "a", "foo bar", "?!\t_", "a\r\n//word", "\n\n  tool", "\n \r\n", "A's\tB", " !\n/Z", "\nA/!", " \t \na" }) |text| {
+        var i: usize = 0;
+        while (i < text.len) {
+            const end = nextPreToken(text, i, true);
+            for (i + 1..end) |cut| try std.testing.expect(!glimmerBoundary(text, cut));
+            i = end;
+        }
+    }
+    try std.testing.expect(glimmerBoundary("a b", 1));
+    try std.testing.expect(glimmerBoundary("!\nz", 2));
+    try std.testing.expect(!glimmerBoundary("!\n//", 2));
+    try std.testing.expect(!glimmerBoundary("\n \n", 1));
 }
 
 test "Glimmer ASCII split keeps acronyms, contractions, grouped numbers and slash suffixes" {

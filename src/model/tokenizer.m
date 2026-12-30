@@ -23,13 +23,21 @@ bool prg_split_unicode(const uint16_t *text, size_t len, bool nfc, bool glimmer,
         NSRegularExpression *split = glimmer ? muse : qwen;
         NSString *raw = [NSString stringWithCharacters:text length:len];
         NSString *s = nfc ? [raw precomposedStringWithCanonicalMapping] : raw;
+        // BPE consumes each match synchronously. Reuse the UTF-8 buffer
+        // instead of allocating a substring and NSData per word.
+        NSMutableData *bytes = [NSMutableData dataWithLength:256];
         __block NSUInteger end = 0;
         [split enumerateMatchesInString:s options:0 range:NSMakeRange(0, s.length)
             usingBlock:^(NSTextCheckingResult *match, NSMatchingFlags flags, BOOL *stop) {
                 @autoreleasepool {
                     NSRange range = match.range;
-                    NSData *bytes = [[s substringWithRange:range] dataUsingEncoding:NSUTF8StringEncoding];
-                    if (range.location != end || !bytes || !emit(context, bytes.bytes, bytes.length)) {
+                    // A UTF-16 code unit needs at most three UTF-8 bytes.
+                    if (bytes.length < 3 * range.length) bytes.length = 3 * range.length;
+                    NSUInteger used;
+                    NSRange rest;
+                    if (range.location != end || ![s getBytes:bytes.mutableBytes maxLength:bytes.length
+                            usedLength:&used encoding:NSUTF8StringEncoding options:0 range:range remainingRange:&rest] ||
+                        rest.length || !emit(context, bytes.bytes, used)) {
                         *stop = YES;
                         return;
                     }

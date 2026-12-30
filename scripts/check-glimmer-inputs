@@ -67,6 +67,20 @@ def fixtures():
     # marker-shaped user strings and a real BPE merge crossing each split.
     rng = random.Random(633)
     yield dict(messages=[msg("user", "parseHTTPResponse42N7 we'll O'REILLY 1234567 !\r\n//hi\n  \tEnd")])
+    # A non-ASCII comment amid long ASCII runs. Neither the slash suffix
+    # of punctuation nor the whitespace across blank lines may be cut.
+    code = "    return parseHTTPResponse42(data);\n" * 10
+    yield dict(messages=[msg("user", code + "// 索引 e\u0301\n" + "x" * 300 + "!\r\n//end\n" +
+                             "y" * 300 + " \n  \t\r\n\tZ\n" + code + "<|eom|>☀️")])
+    # Grow the Unicode match buffer, then reuse it for shorter matches
+    # containing a surrogate pair and a literal NUL.
+    yield dict(messages=[msg("user", "文" * 257 + " 😅\0! A𝛂 e\u0301\nend")])
+    # Mixed scripts around the ASCII fast path, including one long line,
+    # whitespace before a slash and added tokens next to the boundary.
+    yield dict(messages=[msg("user", "".join(
+        "⏳" + "A" * length + edge + "b" * length + " e\u0301<|eom|>"
+        for length in (63, 64, 65, 257)
+        for edge in (" ", "\t", "?\n//", "x\r\nA", " \n \t\r\n", "<|eot|>")))])
     ascii_chars = [chr(i) for i in range(128)] + ["'RE", "AZ", "8675309", "JSONLines", "/\n/!!", "<|eot|>"]
     for _ in range(6):
         yield dict(messages=[msg("user", "".join(rng.choices(ascii_chars, k=2048)))])
