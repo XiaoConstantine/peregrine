@@ -185,3 +185,16 @@ test "an idle helper with data left on the pipe cannot cross requests" {
     try w.readExact(&one);
     try t.expect(!w.resumeRequest(null));
 }
+
+test "parking a speech worker always checks its footprint" {
+    const t = std.testing;
+    var w = try Worker.start(t.io, &.{"/bin/cat"}, null);
+    defer w.deinit();
+    try w.send("x");
+    var echo: [1]u8 = undefined;
+    try w.readExact(&echo);
+    // Trigger the real footprint gate without allocating hundreds of MiB.
+    // A recent transfer check must not bypass it at handoff.
+    w.limit = 1;
+    try t.expectError(error.SpeechRecognitionFailed, w.park());
+}

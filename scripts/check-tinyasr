@@ -3,6 +3,7 @@
 import argparse
 import base64
 from contextlib import contextmanager
+import hashlib
 import http.client
 import io
 import json
@@ -14,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 
 
@@ -98,7 +100,7 @@ def read_event(reader):
     return json.loads(payload)
 
 
-def live(port, pcm, clip, lang, expected, step=3200):
+def live(port, pcm, clip, lang, expected, step=3200, *, paced=False):
     with socket.create_connection(("127.0.0.1", port), timeout=15) as sock, sock.makefile("rb") as reader:
         key = base64.b64encode(os.urandom(16)).decode()
         handshake = ("GET /v1/audio/transcriptions/stream HTTP/1.1\r\n"
@@ -109,24 +111,41 @@ def live(port, pcm, clip, lang, expected, step=3200):
         assert reader.readline().split()[1] == b"101"
         http.client.parse_headers(reader)
         assert read_event(reader)["type"] == "ready"
-        transcribe(port, clip, (429, "speech_busy"))
+        if paced:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        else:
+            transcribe(port, clip, (429, "speech_busy"))
         # Read while sending so the test also works for long dictations.
         seen = set()
+        first = None
+        begin = time.monotonic()
         for start in range(0, len(pcm), step):
-            frame(sock, pcm[start:start + step])
+            piece = pcm[start:start + step]
+            if paced:
+                due = begin + (start + len(piece)) / 32000
+                time.sleep(max(0, due - time.monotonic()))
+                last = time.monotonic()
+            frame(sock, piece)
             frame(sock, b"", opcode=9)
             while (msg := read_event(reader))["type"] != "pong":
                 if msg["type"] == "language":
                     assert msg["language"] == lang and "language" not in seen
+                if msg["type"] == "partial" and msg["text"] and first is None:
+                    first = time.monotonic()
                 if msg["type"] != "partial" or msg["text"]:
                     seen.add(msg["type"])
         assert {"language", "partial"} <= seen, "no text before end of audio"
+        marker = time.monotonic()
         frame(sock, b"")
         while (msg := read_event(reader))["type"] != "done":
             assert msg["type"] in ("partial", "commit", "replace", "end_of_turn")
             seen.add(msg["type"])
         assert msg["language"] == lang and msg["text"] == expected and "commit" in seen
         assert read_event(reader)["type"] == "close"
+        if paced:
+            end = time.monotonic()
+            return dict(first_ms=(first - begin) * 1000, marker_ms=(end - marker) * 1000,
+                        last_frame_ms=(end - last) * 1000, total_ms=(end - begin) * 1000)
 
 
 def wav(pcm):
@@ -171,13 +190,33 @@ def check(port, pcm, lang, phrase):
     assert report["x-peregrine-language"] == lang and voice == typed
     transcribe(port, clip[:-100], (400, "invalid_audio"))
     print(f"PASS {lang}, {len(pcm) / 32000:.1f} s, file, live, busy, inline prompt and malformed WAV")
+    return text
+
+
+def timings(port, name, speech, lang):
+    # Measure the same signal by file and over the live endpoint. A fast
+    # marker after a pause is meaningful only alongside total elapsed time.
+    for pad_ms in (0, 2000):
+        data = speech + bytes(pad_ms * 32)
+        clip = wav(data)
+        start = time.monotonic()
+        response, headers = transcribe(port, clip)
+        file_ms = (time.monotonic() - start) * 1000
+        assert headers["x-peregrine-language"] == lang
+        text = json.loads(response)["text"]
+        measures = live(port, data, clip, lang, text, paced=True)
+        measures.update(file_ms=file_ms, audio_ms=len(data) / 32)
+        print(json.dumps(dict(clip=name, pad_ms=pad_ms, wav_sha256=hashlib.sha256(clip).hexdigest(),
+                              text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                              **{key: round(value, 3) for key, value in measures.items()})), flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--long", action="store_true", help="also test uninterrupted 60-second dictation")
-    parser.add_argument("--tiles", action="store_true", help="compare Apple SME and stock TinyASR projections bit for bit")
+    parser.add_argument("--tiles", action="store_true", help="check exact matrix, encoder and voice detector outputs")
+    parser.add_argument("--timings", action="store_true", help="also time four real-time synthetic dictations (about 40 s)")
     args = parser.parse_args()
     if args.tiles:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -188,11 +227,27 @@ if __name__ == "__main__":
     en = synthesize("Samantha", "The first test passed. The next one failed because a file was missing.")
     zh = synthesize("Tingting", "第一个测试通过了。第二个测试因为文件不存在而失败。请修改路径，然后重新运行测试。")
     with fixture(args.binary.resolve()) as port:
+        expected = {}
         for audio, language, phrase in ((en, "en", "first test"), (zh, "zh", "测试")):
-            check(port, audio, language, phrase)
+            expected[language] = check(port, audio, language, phrase)
             pauses(port, audio, language)
             if args.long:
                 check(port, (audio * (1 + 1920000 // len(audio)))[:1920000], language, phrase)
-        # Warm request isolation, including the VAD and language selection.
+        # Compare the same utterance after other clips and after a failed
+        # recognition. Neither VAD nor language nor words may carry over.
+        response, headers = transcribe(port, wav(en))
+        assert headers["x-peregrine-language"] == "en" and json.loads(response)["text"] == expected["en"]
+        if args.long:
+            transcribe(port, wav(bytes(1920000 + 2)), (413, "audio_too_large"))
         transcribe(port, wav(bytes(32000)), (422, "no_speech"))
-        check(port, en, "en", "first test")
+        after_error = check(port, zh, "zh", "测试")
+        assert after_error == expected["zh"]
+        print("PASS verified transcript isolation across languages and worker replacement")
+    if args.timings:
+        longer = synthesize("Samantha", "The first test passed. The next one failed because a file was missing. "
+                            "Please fix the path, run both tests again, and write a short summary of the results.")
+        # The silence test discards the failed worker. Start at normal
+        # readiness so neither language pays for the prior fault injection.
+        with fixture(args.binary.resolve()) as port:
+            timings(port, "E11", longer, "en")
+            timings(port, "Z05", zh, "zh")

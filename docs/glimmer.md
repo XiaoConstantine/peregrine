@@ -252,6 +252,8 @@ Setup downloads about 152 MiB once on Apple Silicon. It checks the
 [pinned source and models](../src/server/tinyasr/lock.json), builds the
 worker with a private Rust compiler and uses about 490 MiB under
 `~/.cache/peregrine/tinyasr`. It leaves your shell and system toolchain alone.
+Run setup again when the speech worker changes. With the pinned models,
+source and compiler already cached, use `./peregrine setup --tinyasr --offline`.
 The launcher adds `-Dspeech=true` to the Zig build. Other builds need no Rust.
 You can combine speech with `--glimmer-vision` on 8-bit Glimmer. For offline
 serving, prepare Glimmer separately and add `--offline`.
@@ -318,9 +320,11 @@ Other supported formats go through the system audio converter.
 Open a local WebSocket to `ws://127.0.0.1:8080/v1/audio/transcriptions/stream`.
 This TinyASR endpoint accepts loopback clients and requires a same-origin
 browser. For faster first words, append `?language=en` or `?language=zh`.
-Automatic selection uses the first one to two seconds of speech, or a shorter
-clip at the end. Leading silence can delay selection. The language stays fixed
-for the utterance, so code-switching can lose words.
+Automatic selection can start after 640 ms of audio. Ambiguous speech may
+need two seconds or the end marker. Leading silence can delay selection.
+The language stays fixed for the utterance. A short onset or a language
+switch can give a different result from automatic detection on a whole file.
+Pass the same language on both requests if you need to compare them.
 
 1. Wait for a JSON `ready` event. Send **binary** messages of raw signed
    16-bit little-endian PCM, 16 kHz mono. For example, 3,200 bytes is 100 ms.
@@ -328,8 +332,9 @@ for the utterance, so code-switching can lose words.
    as you send. No WAV header, base64 or microphone access by Peregrine.
 2. Read `language` for the selected language. For `partial`, `commit` and
    `replace`, set the displayed transcript to the event's entire `text` value.
-   A partial can change. A commit shows the confirmed prefix so far. A
-   replacement can revise earlier words across window boundaries.
+   A partial can change, including its first word. A commit shows the prefix
+   so far. A replacement can correct earlier words or punctuation. Wait
+   for `done` before acting on any command.
    An optional `end_of_turn` reports `at` in seconds and `probability` at a
    pause. It does not finish the stream.
 3. Send an **empty binary message** to finish. Use the `text` from `done`
@@ -337,9 +342,10 @@ for the utterance, so code-switching can lose words.
    The server closes the socket. Open a new one for the next utterance.
 
 The limits are 60 seconds of audio, 4,096 messages and 90 seconds of wall
-time. The normal server socket timeout also applies. Short live windows
-bound repeated recognition. The final pass uses the file decoder over the
-original samples in the selected language, including any words crossing a cut.
+time. The normal server socket timeout also applies. A streaming decoder
+supplies previews. The file decoder handles confirmed segments as you
+dictate. It can finish some work during a pause. Send the end marker as
+soon as you finish speaking. Adding silence delays the result.
 
 ### Privacy and troubleshooting
 
@@ -348,12 +354,14 @@ A competing request can return HTTP 429 with `speech_busy`. Retry after the
 active clip finishes. Silence can return 422 `no_speech`. A failed helper
 returns 503 `speech_unavailable` for file and Chat requests. A helper has
 a 90-second timeout and the parent checks its physical footprint against
-512 MiB. TinyASR uses one CPU thread. Text requests can continue.
+512 MiB. TinyASR normally runs on one CPU thread. For a short English ending
+it can use a second thread to score the end of the sentence while recognizing
+words. Text requests can continue.
 
 TinyASR keeps verified weights in a separate worker for up to a minute
 between requests. Each utterance starts with fresh language, audio and
 decoder state. After a minute idle the server reaps the worker. The next
-request loads and verifies the required models again. A failed request
+request loads and verifies the required models again. A failed recognition
 discards the worker before releasing the speech slot.
 
 Peregrine opens no microphone, requests no speech assets at runtime and
@@ -361,10 +369,12 @@ does not save uploaded audio. Chat transcripts are prompt text and can
 appear in replies or [optional SSD checkpoints](#keeping-checkpoints-on-ssd).
 
 With TinyASR prepared and the local Samantha and Tingting voices available,
-run the [synthetic checks](tinyasr/RESULTS.md) without loading Glimmer.
+run the [synthetic checks](tinyasr/PERFORMANCE.md) without loading Glimmer.
+The optional `--tiles` check compares matrix products, encoder outputs and
+voice detection scores bit for bit. Add `--timings` for real-time latency.
 
 ```sh
-zig build check-dictation -Dspeech=true -- --long
+zig build check-dictation -Dspeech=true -Dmetal-tests=false -- --long --tiles
 ```
 
 To check an installed Apple locale using a purpose-made clip, run

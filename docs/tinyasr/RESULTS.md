@@ -1,5 +1,9 @@
 # TinyASR dictation checks
 
+This is the **original baseline** at `a5808d7`. See
+[current performance and checks](PERFORMANCE.md) for worker reuse,
+incremental recognition, word timing and memory use in the current build.
+
 December 30, 2026 on a 96 GiB M5 Ultra, based on `efb4c54`. The test fixture
 bound an ephemeral loopback port. It used the production speech helpers,
 HTTP transport, audio parser and Glimmer prompt renderer with a minimal
