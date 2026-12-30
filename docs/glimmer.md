@@ -662,10 +662,12 @@ scripts/check-glimmer-single compare wide32 "$results/before.jsonl" \
 )
 ```
 
-`control` uses the standard 16-row verifier. `packed16` keeps 16 rows
-and enables compact tiles, a fused gate and packed selection. `wide16`
-uses those changes with 32 verifier rows. `wide32` also increases the
-shortlist to 32 candidates. All use a single 16-position draft. These
-profiles apply only to the benchmark. The scorer pools tokens over elapsed
+`control` uses the standard 16-row verifier and 16-position forecast.
+`tiles` and `gate` isolate compact tiles and the fused gate. `trim` enables
+both, and `packed16` adds packed selection. `wide16` raises verification
+to 32 rows. `wide32` also raises the shortlist to 32 candidates. Only
+`deep32` increases the forecast itself to 32 positions.
+
+These profiles apply only to the benchmark. The scorer pools tokens over elapsed
 decode time, excludes prefill and logit hashing, and reports control drift.
 Run `scripts/check-glimmer-single selftest` to check the scorer without weights.

@@ -7,12 +7,30 @@ import json
 import math
 from pathlib import Path
 import struct
+from typing import NamedTuple
 
 
 FIXTURE = Path(__file__).resolve().parents[1] / "src/model/glimmer/testdata/m5u-8bit-code12.json"
-# Verifier rows, conditional shortlist. All use one 16-row assistant forecast.
-PROFILES = {"control": (16, "standard"), "packed16": (16, "packed16"),
-            "wide16": (32, "packed16"), "wide32": (32, "packed32")}
+
+
+class Profile(NamedTuple):
+    width: int = 16
+    forecast: int = 16
+    shortlist: str = "standard"
+    compact: bool = False
+    fused: bool = False
+
+
+PROFILES = {
+    "control": Profile(),
+    "tiles": Profile(compact=True),
+    "gate": Profile(fused=True),
+    "trim": Profile(compact=True, fused=True),
+    "packed16": Profile(16, 16, "packed16", True, True),
+    "wide16": Profile(32, 16, "packed16", True, True),
+    "wide32": Profile(32, 16, "packed32", True, True),
+    "deep32": Profile(32, 32, "packed32", True, True),
+}
 
 
 def digest(ids):
@@ -20,17 +38,17 @@ def digest(ids):
 
 
 def suite(ref, profile):
-    width, shortlist = PROFILES[profile]
+    settings = PROFILES[profile]
     result = dict(bits=8, decode="nax", capacity=131072, cache_tokens=131072,
                   tile_q8=True, global_tree=True, cases=[])
     if profile != "control":
-        result.update(compact_tiles=True, fused_gate=True, shortlist=shortlist)
+        result.update(compact_tiles=settings.compact, fused_gate=settings.fused, shortlist=settings.shortlist)
     for case in ref["cases"]:
         ids = ref["prefix"] + case["tokens"] + ref["suffix"]
         entry = dict(name=case["name"], prompt_ids=ids, steps=ref["steps"],
                      draft_width=0, reset=True, until_end=False, verify=1)
         if profile != "control":
-            entry.update(tree_rows=width, forecast_rows=16)
+            entry.update(tree_rows=settings.width, forecast_rows=settings.forecast)
         result["cases"].append(entry)
     return result
 
@@ -38,15 +56,16 @@ def suite(ref, profile):
 def score(ref, profile, rows):
     if len(rows) != len(ref["cases"]):
         raise ValueError(f"expected {len(ref['cases'])} results, got {len(rows)}")
-    width, shortlist = PROFILES[profile]
+    settings = PROFILES[profile]
     inputs = suite(ref, profile)["cases"]
     times = []
     passes = 0
     for src, case, row in zip(inputs, ref["cases"], rows):
         name, steps = src["name"], ref["steps"]
         expected = dict(name=name, bits=8, decode="nax", tile_q8=True, global_tree=True,
-                        compact_tiles=profile != "control", fused_gate=profile != "control",
-                        tree_rows=width, forecast_rows=16, shortlist=shortlist, draft_width=0,
+                        compact_tiles=settings.compact, fused_gate=settings.fused,
+                        tree_rows=settings.width, forecast_rows=settings.forecast,
+                        shortlist=settings.shortlist, draft_width=0,
                         steps=steps, prompt=len(src["prompt_ids"]), prompt_sha256=digest(src["prompt_ids"]),
                         sampled=False, seed=None, reused=0, verify=1, reanchor="off",
                         copy_mode="standard", edit_records=False, cache_retries=False,
@@ -99,9 +118,18 @@ def selftest(ref):
                ids=[2, 3], next=4, decode_ms=10, calls=1, accepted=1)
     if score(tiny, "wide32", [row])[0]["tok_s"] != 200:
         raise AssertionError("rate calculation failed")
-    for key, wrong in dict(ids=[2, 2], next=5, logits_sha256="abd", prompt_sha256=digest([2]),
+    deep = suite(tiny, "deep32")["cases"][0]
+    if deep["forecast_rows"] != 32 or deep["tree_rows"] != 32:
+        raise AssertionError("deep forecast truncated")
+    score(tiny, "deep32", [dict(row, forecast_rows=32)])
+    for name, tiles, fused in (("tiles", True, False), ("gate", False, True), ("trim", True, True)):
+        probe = suite(tiny, name)
+        if probe["compact_tiles"] is not tiles or probe["fused_gate"] is not fused:
+            raise AssertionError(f"wrong kernels for {name}")
+        score(tiny, name, [dict(row, compact_tiles=tiles, fused_gate=fused, tree_rows=16, shortlist="standard")])
+    for key, wrong in dict(compact_tiles=False, fused_gate=False, ids=[2, 2], next=5, logits_sha256="abd", prompt_sha256=digest([2]),
                            ids_ok=True, calls=2, seed=1, sampled=True, shortlist="packed16",
-                           decode_ms=math.nan, prompt=2, reused=1, tree_rows=16).items():
+                           decode_ms=math.nan, prompt=2, reused=1, tree_rows=16, forecast_rows=32).items():
         try:
             score(tiny, "wide32", [dict(row, **{key: wrong})])
         except ValueError:
