@@ -253,9 +253,10 @@ server checks the locale at startup and reports it in `settings.glimmer_speech`.
 
 The local helper uses [Apple SpeechAnalyzer](https://developer.apple.com/videos/play/wwdc2025/277/)
 and `SpeechTranscriber`. It takes file bytes over a pipe, uses no microphone,
-requests no asset installation and has no cloud fallback. Peregrine stores
-neither uploaded clips nor transcripts on disk. As with typed text, the
-transcript becomes part of the model input and can be repeated in a reply.
+requests no asset installation and has no cloud fallback. Peregrine does
+not save the uploaded clip. In Chat Completions, the transcript becomes
+prompt text. It can appear in a reply or in an
+[optional SSD checkpoint](#keeping-checkpoints-on-ssd).
 The server handles one clip at a time. Concurrent transcription can return
 HTTP 429 with `speech_busy`. Text generation stays available.
 
@@ -447,8 +448,9 @@ across the rows while keeping the one-token accumulation order.
 
 ## Performance on M5 Ultra
 
-These results use one stream on a 96 GiB M5 Ultra with a 64-core GPU,
-the 8-bit target and assistant listed above, and automatic NAX verification.
+These results use a 96 GiB M5 Ultra with a 64-core GPU, the 8-bit target
+and assistant listed above, and automatic NAX verification. Unless stated
+otherwise, each test uses one stream.
 The first table uses `7226ee5`. Cold prefill starts with the weights
 loaded and zero prompt tokens reused.
 It includes the last input token and computation of the first output logits.
@@ -518,6 +520,43 @@ on the reasoning and visible text, generated token count and stop reason.
 | 8,192 | 3,609 | 32.7 | 137.9 |
 | 61,440 | 3,459 | 31.2 | 86.9 |
 | 110,592 | 3,905 | 30.0 | 97.9 |
+
+### Tiled decoding and prompt reuse
+
+These model benchmarks used the tiled kernels introduced in `33562d1`
+and included in `b57ee92`. Timing starts with the model loaded and token IDs
+ready, excluding HTTP, tokenization and startup.
+
+| Workload | Result |
+| --- | ---: |
+| [12 code exercises](#one-agent-fresh-code-comparison), one at a time | 157.5 tokens/s |
+| First eight exercises together with combined drafting | 596 tokens/s total |
+| 61,440-token review, first prefill | 35.74 s |
+| Same review after a one-token edit, prefill with RAM reuse | 2.44 s |
+| 110,592-token review, first token without a checkpoint | 69.95 s |
+| Identical prompt after restart, first token with an SSD checkpoint | 0.23 s |
+
+**Decode.** The code runs used greedy selection and 512 output tokens per
+exercise. Rates divide total output tokens by total decode time, excluding
+prefill and logit hashing. The single-stream run used the `trim` profile.
+The eight-stream run shared 32 verification rows across the group. All eight
+outputs matched their isolated runs.
+
+**Edit.** With [retry caching](#retrying-the-same-input), changing token
+57,791 (zero-based) reused 57,760 tokens and recomputed 3,680. Including
+773 generated tokens, the edited request took 10.50 s. The same edit on
+`fc910e9` took 43.77 s. Both runs matched on output IDs and logit hashes.
+
+**Restart.** [The SSD check](../scripts/check-glimmer-ssd) used one slot,
+seed 7 and an existing checkpoint with retry caching enabled. The new process
+reused all 110,592 tokens. Including 32 generated tokens, the uncached run
+took 70.52 s and the restored run took 0.98 s. Output IDs, next prediction
+and BF16 logit hashes matched. The OS may still have cached the files.
+
+**Switching conversations.** A separate [four-slot HTTP test](#verify-four-rotating-conversations)
+used a 320K pool and four 81,840-token prompts. The first four requests
+took 196.85 s in total. All eight exact retries hit RAM and took 0.45 s
+combined. The agents took turns and generated just three tokens each.
 
 ## Reproduce on M5 Ultra
 
@@ -665,16 +704,16 @@ control on either side of the candidate and stop on the first failed check.
 set -e
 results="$(mktemp -d)"
 echo "$results"
-for run in before wide32 after; do
+for run in before trim after; do
   profile=control
-  if [ "$run" = wide32 ]; then profile=wide32; fi
+  if [ "$run" = trim ]; then profile=trim; fi
   scripts/check-glimmer-single emit "$profile" > "$results/$run.json"
   "$guard" "$results/$run.csv" -- zig-out/bin/glimmer-bench \
     "$target" "$results/$run.json" "$draft" > "$results/$run.jsonl"
   scripts/check-glimmer-single check "$profile" "$results/$run.jsonl"
 done
-scripts/check-glimmer-single compare wide32 "$results/before.jsonl" \
-  "$results/wide32.jsonl" "$results/after.jsonl"
+scripts/check-glimmer-single compare trim "$results/before.jsonl" \
+  "$results/trim.jsonl" "$results/after.jsonl"
 )
 ```
 
