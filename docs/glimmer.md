@@ -408,6 +408,18 @@ Set the pool in multiples of 2,048 tokens from one full context (rounded up) to 
 
 Check `settings.glimmer_kv_pool_tokens` in `/status`. In `/v1/metrics`, `kv_pool.reserved_tokens` tracks active commitments and `kv_pool.mapped_tokens` includes idle backing until reclaimed. Both draw from `capacity_tokens` and can overlap.
 
+### Verify four rotating conversations
+
+On a fresh, dedicated server, the following check fills four slots and returns to each one twice. Each request asks for a six-digit code. The point is to check whether reserving a large output cap discards another session's prompt. The script checks all four distinct answers, requires eight complete RAM hits and checks that all reservations are released.
+
+```sh
+./peregrine serve --model glimmer --offline --dflash --port 18976 --max-context 16K \
+  --max-new-tokens 8192 --glimmer-max-batch 4 --glimmer-kv-pool-tokens 16K \
+  --glimmer-tiled --glimmer-combined-draft --glimmer-cache-retries
+```
+
+In a second terminal, run `scripts/check-glimmer-pool --port 18976`. The short case checks that a common system header does not displace another chat. For four 81,840-token prompts, start a fresh 8-bit server with `--max-context 128K --max-new-tokens 32768 --glimmer-kv-pool-tokens 320K` in place of the three corresponding limits and add `--long` to the check. Leave the SSD cache off for both runs.
+
 ## Exactness
 
 `--glimmer-decode auto` uses `nax` on the 8-bit checkpoint when M5 matrix kernels are available. Otherwise it uses `mlx`. For seed replay, keep the target checkpoint, decoder, rendered input and sampling settings fixed. Glimmer's system prefix includes the current date, so the same request sent on another day can produce a different answer.

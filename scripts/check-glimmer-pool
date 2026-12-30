@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Rotate four independent Glimmer requests on a dedicated loopback server."""
+
+import argparse
+from http.client import HTTPConnection
+import json
+import sys
+import time
+
+
+def fixture(index, length, cap):
+    # These lengths and pads are for the pinned 8-bit template. Include the
+    # normal date and header. Check the actual token count on every request.
+    letter = chr(65 + index)
+    code = 641085 + index * 7339
+    text = f"Log {letter}. Inspect the release manifest and answer with just the six digits from the final line.\n"
+    text += "".join(f"{letter} file {j:05}: tests for worker {index} finished cleanly, awaiting release.\n"
+                    for j in range(length // 22))
+    text += " ok" * {4016: 547, 81840: 14687}[length]
+    text += f"\nFinal release number {code}. Output only the six digits, with no other text."
+    return str(code), dict(model="muse-glimmer-1.5-30b-8bit", input=text, reasoning={"effort": "none"},
+                           temperature=0.0 if index % 2 == 0 else 0.7, top_k=20, top_p=0.95,
+                           seed=1109 + index, max_output_tokens=cap)
+
+
+def request(port, path, data=None):
+    conn = HTTPConnection("127.0.0.1", port, timeout=240)
+    try:
+        conn.request("GET" if data is None else "POST", path, None if data is None else json.dumps(data),
+                     {"Content-Type": "application/json", "Connection": "close"})
+        res = conn.getresponse()
+        obj = json.loads(res.read())
+        if res.status != 200:
+            raise SystemExit(f"{path} returned {res.status}: {obj.get('error')}")
+        return obj
+    finally:
+        conn.close()
+
+
+def run(port, long):
+    length, cap, pool = (81840, 32768, 327680) if long else (4016, 8192, 16384)
+    status = request(port, "/status")
+    s = status["settings"]
+    if (s["model"] != "muse-glimmer-1.5-30b-8bit" or not status["ready"] or any(status["requests"].values()) or s["batch_limit"] != 4 or
+            not s.get("glimmer_cache_retries") or s.get("glimmer_kv_pool_tokens") != pool or
+            s["prefix_cache_tokens"] < pool or s["prefix_cache_disk_bytes"] or
+            s["max_new_tokens"] < cap or s["max_total_tokens"] < length + cap):
+        raise SystemExit("Use a fresh, dedicated Glimmer server with the settings in docs/glimmer.md.")
+    inputs = [fixture(i, length, cap) for i in range(4)]
+    first = []
+    hits = 0
+    for wave in range(3):
+        for i, (code, body) in enumerate(inputs):
+            start = time.monotonic()
+            result = request(port, "/v1/responses", body)
+            ms = (time.monotonic() - start) * 1000
+            usage = result["usage"]
+            seen = usage["input_tokens"]
+            reuse = usage.get("input_tokens_details", {}).get("cached_tokens", 0)
+            text = "".join(p["text"] for item in result["output"] if item["type"] == "message"
+                           for p in item["content"] if p["type"] == "output_text")
+            if result["status"] != "completed" or text.strip() != code or seen != length:
+                raise SystemExit(f"Wave {wave}, session {i}: unexpected reply or input length {seen}.")
+            reply = text, usage["output_tokens"]
+            if not wave:
+                first.append(reply)
+            elif reply != first[i]:
+                raise SystemExit(f"Wave {wave}, session {i}: reply changed.")
+            else:
+                hits += reuse == seen
+            print(json.dumps(dict(wave=wave, session=i, tokens=seen, reuse=reuse, ms=round(ms, 3))), flush=True)
+    usage = request(port, "/v1/metrics")["kv_pool"]
+    if hits != 8 or usage["mapped_tokens"] > pool or usage["reserved_tokens"]:
+        raise SystemExit(f"Expected eight full retries and all grants returned. Saw {hits} hits, {usage}.")
+    print("Eight full RAM retries, all replies unchanged, no outstanding reservations.", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, required=True, help="fresh local test server")
+    parser.add_argument("--long", action="store_true", help="use four 81,840-token prompts (320K pool)")
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("a port between 1 and 65535 is required")
+    run(args.port, args.long)
