@@ -441,6 +441,7 @@ const Context = struct {
         if (disk) |d| {
             if (!Batch.connected(socket)) return error.Canceled;
             d.save(&slot.stream.state, disk_stats.?);
+            if (!Batch.connected(socket)) return error.Canceled;
             result.elapsed_ns += disk_stats.?.restore_ns + disk_stats.?.write_ns;
         }
         return result;
@@ -775,7 +776,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     metric.record.queue_ms = ms(started -| queued);
     if (!Batch.connected(socket)) return error.ConnectionResetByPeer;
     defer ctx.afterWork();
-    var disk_stats: Disk.Stats = .{};
+    var disk_stats: Disk.Stats = .{ .client = socket };
     const pre = blk: {
         var prepared: ImageCache.Prepared = if (params.images.len == 0) .{} else ctx.images.?.prepare(&ctx.batch, socket, params.images, starts[0..params.images.len], slot.stream.state.reusable(keys), null) catch |err|
             return if (err == error.Canceled) error.ConnectionResetByPeer else err;

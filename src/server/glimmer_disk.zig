@@ -56,12 +56,17 @@ pub fn usage(self: *Disk) Usage {
 }
 
 pub const Stats = struct {
+    client: ?std.posix.fd_t = null,
     ram_hit: bool = false,
     restored: usize = 0,
     read: u64 = 0,
     written: u64 = 0,
     restore_ns: u64 = 0,
     write_ns: u64 = 0,
+
+    fn checkClient(self: *const Stats) error{Canceled}!void {
+        if (self.client) |fd| if (!Batch.connected(fd)) return error.Canceled;
+    }
 };
 
 // Hash the actual upload, not paths, timestamps or an optional HF revision.
@@ -417,9 +422,13 @@ fn copy(self: *Disk, s: *gl.State, group: []const Block, comptime writing: bool)
 // A single disk mutex bounds staging across all slots. No file operation,
 // checksum or wait for that mutex runs under a GPU ticket. Only finished
 // commands lend their private rows, and unrelated decoders can keep running.
-fn move(self: *Disk, s: *gl.State, blocks: []const Block, comptime writing: bool, bytes: *u64) !void {
+fn move(self: *Disk, s: *gl.State, blocks: []const Block, comptime writing: bool, stats: *Stats) !void {
+    const bytes = if (writing) &stats.written else &stats.read;
     var at: usize = 0;
     while (at < blocks.len) : (at += lanes) {
+        // A full context can exceed 13 GiB. Drain each group of I/O
+        // futures before checking for a disconnect or reusing its buffers.
+        try stats.checkClient();
         const group = blocks[at..@min(at + lanes, blocks.len)];
         if (writing) try self.copy(s, group, true);
         var pending: [lanes]Io.Future(anyerror!void) = undefined;
@@ -443,6 +452,8 @@ fn move(self: *Disk, s: *gl.State, blocks: []const Block, comptime writing: bool
         }
         if (!writing) try self.copy(s, group, false);
     }
+    // Do not publish either a RAM import or an SSD manifest after cancellation.
+    try stats.checkClient();
 }
 
 fn dropBlock(self: *Disk, id: Key) void {
@@ -473,6 +484,7 @@ pub fn restore(self: *Disk, s: *gl.State, ids: []const u32, peers: []const *cons
     defer stats.restore_ns += time.monotonicNowNs() - start;
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
+    try stats.checkClient();
     Reject.checkPrivate(self.dir) catch return self.warnPrivate();
     var found: ?usize = null;
     for (self.entries.items, 0..) |e, i| {
@@ -506,7 +518,7 @@ pub fn restore(self: *Disk, s: *gl.State, ids: []const u32, peers: []const *cons
         if (undo and b.window == .frozen and b.stripe != 0) blocks[len].window = .bank;
         len += 1;
     }
-    self.move(s, blocks[0..len], false, &stats.read) catch |err| switch (err) {
+    self.move(s, blocks[0..len], false, stats) catch |err| switch (err) {
         error.CacheIO => return,
         else => return err,
     };
@@ -531,6 +543,7 @@ pub fn save(self: *Disk, s: *gl.State, stats: *Stats) void {
     defer self.mutex.unlock(self.io);
     defer self.publishUsage();
     self.store(s, stats) catch |err| switch (err) {
+        error.Canceled => return,
         error.NeedPrivateDirectory => self.warnPrivate(),
         error.CacheCleanupFailed => {}, // unlink already warned and paused writes.
         else => log.warn("Glimmer SSD write failed ({s}), keeping memory checkpoint", .{@errorName(err)}),
@@ -541,6 +554,7 @@ pub fn save(self: *Disk, s: *gl.State, stats: *Stats) void {
 
 fn store(self: *Disk, s: *gl.State, stats: *Stats) !void {
     if (self.cleanup_failed.load(.monotonic)) return;
+    try stats.checkClient();
     const terminal = if (s.retry) |r| r.terminal else null;
     const ids = s.prefix[0..s.resident()];
     const h = Header{
@@ -578,12 +592,13 @@ fn store(self: *Disk, s: *gl.State, stats: *Stats) !void {
     // A larger reservation can supply a missing undo window. Keep the old
     // manifest readable until the upgrade commits, even on a full disk.
     if (upgrade != null and self.used + added > self.limit) return e.deinit(self.a);
+    try stats.checkClient();
     // Pin the entire chain before evicting a parent. An interrupted write
     // rolls back only its own references and never publishes a partial hit.
     try self.retain(e);
     errdefer self.release(e);
     if (upgrade == null) try self.trim(max_entries - 1);
-    try self.move(s, fresh[0..n], true, &stats.written);
+    try self.move(s, fresh[0..n], true, stats);
     try self.publish(e.id, ".idx", std.mem.asBytes(&h), std.mem.sliceAsBytes(ids));
     stats.written += e.indexBytes();
     if (upgrade) |i| self.remove(i);
@@ -766,6 +781,26 @@ test "Glimmer SSD stops eviction and keeps the charge if a block cannot be remov
     try std.testing.expectError(error.CacheCleanupFailed, d.trim(0));
     try std.testing.expectEqual(stuck.bytes() + 8, d.used);
     try std.testing.expect(d.cleanup_failed.load(.monotonic));
+}
+
+test "Glimmer SSD stops at a transfer boundary when the client disconnects" {
+    const t = std.testing;
+    var pair: [2]std.posix.fd_t = undefined;
+    try t.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer _ = std.c.close(pair[0]);
+    var stats = Stats{ .client = pair[0] };
+    try stats.checkClient();
+    _ = std.c.close(pair[1]);
+
+    const b = Block{ .id = @splat(1), .start = 0, .rows = c.chunk, .stripe = 0 };
+    var disk: Disk = undefined;
+    var s: gl.State = undefined;
+    // No device or directory is available. A canceled transfer must
+    // neither submit a command nor start an I/O future.
+    try t.expectError(error.Canceled, disk.move(&s, &.{b}, false, &stats));
+    try t.expectError(error.Canceled, disk.move(&s, &.{b}, true, &stats));
+    try t.expectError(error.Canceled, disk.move(&s, &.{}, true, &stats));
+    try t.expectEqual(0, stats.read + stats.written);
 }
 
 test "Glimmer SSD detects damage before exposing the buffer" {
