@@ -587,7 +587,7 @@ excludes the original request that populated the cache. To check the
 pooled layout, add `--sparse-kv --tile-q8 --global-tree` to that command
 and use fresh log paths.
 
-To validate SSD reuse, stop other model servers and use a local SSD for temporary files. The script measures cold prompts, alternates two reviews through one slot, then starts a fresh process on the same cache. It checks 32 output IDs, the next ID and the complete BF16 logit hash at 61,440 and 110,592 tokens, after a 2,048-token append and after editing token 57,791. The temporary cache is removed on exit.
+To validate SSD reuse, stop other model servers and use a local SSD for temporary files. The script measures cold prompts, alternates two reviews through one slot, then starts a fresh process on the same cache. All three phases require the tiled server’s compact projections and fused attention gate. Use `--bench PATH` to check a separate build. It checks 32 output IDs, the next ID and the complete BF16 logit hash at 61,440 and 110,592 tokens, after a 2,048-token append and after editing token 57,791. The temporary cache is removed on exit.
 
 ```sh
 set -e

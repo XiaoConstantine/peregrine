@@ -29,19 +29,21 @@ def check(args, directory):
 
     def run(phase, cases, cache):
         suite = dict(bits=8, decode="nax", tile_q8=True, global_tree=True, sparse_kv=True,
-                     capacity=131072, cases=cases)
+                     compact_tiles=True, fused_gate=True, capacity=131072, cases=cases)
         if cache:
             suite.update(cache_tokens=suite["capacity"], cache_retries=True,
                          prefix_cache_dir=str(directory), prefix_cache_disk_gib=8)
         path = directory / f"{phase}.json"
         path.write_text(json.dumps(suite, separators=(",", ":")))
-        lines = subprocess.check_output([ROOT / "zig-out/bin/glimmer-bench", args.model.resolve(),
+        lines = subprocess.check_output([args.bench.resolve(), args.model.resolve(),
                                          path, args.draft.resolve()], text=True).splitlines()
         if len(lines) != len(cases):
             raise SystemExit(f"Expected {len(cases)} {phase} records, got {len(lines)}")
         for case, line in zip(cases, lines):
             row = json.loads(line)
             name = case["name"]
+            if not all(row.get(k) for k in ("tile_q8", "global_tree", "compact_tiles", "fused_gate")):
+                raise SystemExit(f"Missing tiled Glimmer verification kernels in {phase} {name}")
             n = len(case["prompt_ids"])
             kind = "evict" if phase == "seed" and not case.get("reset", True) else phase
             print(json.dumps(dict(row, phase=kind)), flush=True)
@@ -73,6 +75,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("draft", type=Path)
+    parser.add_argument("--bench", type=Path, default=ROOT / "zig-out/bin/glimmer-bench",
+                        help="Glimmer benchmark executable from the build under test")
     with tempfile.TemporaryDirectory(prefix="glimmer-ssd-") as scratch:
         # macOS can put this test's temporary directory under the /var symlink.
         check(parser.parse_args(), Path(scratch).resolve())
