@@ -1,27 +1,47 @@
 --- a/src/file.rs
 +++ b/src/file.rs
-@@ -19,4 +19,6 @@
- use crate::vad::{CHUNK, VadState};
+@@ -20,4 +20,6 @@
  use crate::{Models, Word};
-+
-+include!("live.rs");
 
++include!("live.rs");
++
  /// Frames of silence that end a sentence.
-@@ -46,4 +48,6 @@
+ const LONG: usize = 75;
+@@ -34,4 +36,5 @@
+     audio_eof: bool,      // true after `finish()`
+     vad: VadState,        // where the VAD is: its state, whether it's in speech, the global samples it has heard
++    scores: Vec<f32>,
+     vad_in: bool,
+     vad_done: usize,
+@@ -46,8 +49,16 @@
      pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
      ctx_graph: Option<crate::context::ContextGraph>, // context biasing
 +    live: Option<Preview<'m>>,
 +    settled: Option<(Vec<W>, usize)>,
      eof: bool,
  }
-@@ -62,5 +66,5 @@
+
+ impl<'m> Transcription<'m> {
++    pub fn use_prefix(&mut self, prefix: crate::lid::VoicePrefix) {
++        assert!(self.total_samples == 0);
++        self.vad = prefix.state;
++        self.scores = prefix.scores;
++    }
++
+     /// Start a chunked full-context transcription. Feed 16 kHz mono audio with [`Self::push`], call [`Self::finish`]
+     /// at end-of-audio, and pull decoded pieces via [`Iterator::next`].
+@@ -59,8 +70,8 @@
+         Ok(Transcription {
+             m, audio: Vec::new(), vf: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
+-            vad: VadState::new(), vad_in: false, vad_done: 0,
++            vad: VadState::new(), scores: Vec::new(), vad_in: false, vad_done: 0,
              lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
              para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
 -            ctx_graph: None, eof: false,
 +            ctx_graph: None, live: None, settled: None, eof: false,
          })
      }
-@@ -94,4 +98,7 @@
+@@ -94,4 +105,7 @@
          self.audio.extend_from_slice(pcm);
          self.total_samples += pcm.len();
 +        if let Some(live) = &mut self.live {
@@ -29,7 +49,7 @@
 +        }
      }
 
-@@ -102,4 +109,7 @@
+@@ -102,4 +116,7 @@
          }
          self.audio_eof = true;
 +        if let Some(live) = &mut self.live {
@@ -37,7 +57,17 @@
 +        }
          let rem = self.audio.len() % FR as usize;
          if rem != 0 {
-@@ -262,4 +272,22 @@
+@@ -161,5 +178,8 @@
+                     break;
+                 };
+-                let p = self.m.vad.chunk(&mut self.vad, chunk);
++                let p = match self.scores.get(self.vad_done / CHUNK) {
++                    Some(&p) => p,
++                    None => self.m.vad.chunk(&mut self.vad, chunk),
++                };
+                 self.vad_in = p > vad_on || (self.vad_in && p > vad_off);
+                 self.vad_done += CHUNK;
+@@ -262,4 +282,22 @@
  impl Transcription<'_> {
      fn next_here(&mut self) -> Option<Vec<Word>> {
 +        let (words, end) = match self.settled.take() {
@@ -60,7 +90,10 @@
 +    fn settle(&mut self) -> Option<(Vec<W>, usize)> {
          let n = self.total_frames();
          let tail_pad = (SR / FR) as usize;
-@@ -272,5 +300,7 @@
+@@ -269,8 +307,9 @@
+         // the same or better (FLEURS, LibriSpeech, Golos, VOA: WER within +-0.3 of decoding the piece again with the
+         // silence added, no last words lost)
+-        let share = self.m.asr.has_head();
          loop {
              let Some(first) = self.speech_from(self.open0) else {
 -                if !self.audio_eof && self.ctx == 0 {
@@ -69,24 +102,57 @@
 +                if self.live.is_none() && !self.audio_eof && self.ctx == 0 {
                      // Discard pure silence behind `open0` so long silent stretches don't grow the buffer.
                      self.open0 = n;
-@@ -292,6 +322,6 @@
+@@ -285,5 +324,5 @@
+             self.heard_to(cap_end + 6 + tail_pad);
+             let (mut b, mut quiet, mut eou) = (first, 0, false);
+-            let mut pre = None; // the frame map and encoder output the head read
++            let mut pre = None; // the decoded tokens and frame map through the pause
+             let mut heard = None; // and where its audio stops (s)
+             while b < n && b < cap_end && quiet < LONG {
+@@ -292,25 +331,28 @@
                  // 0.24 s into a pause: has the speaker finished? (the turn so far, <= 30 s; ended at 0.48 s of silence)
                  if quiet == 6 && self.m.asr.has_head() {
 -                    if !self.audio_eof && b + 6 + tail_pad > n {
 -                        // Need 0.24 s to confirm the pause + 1.0 s lookahead for `spans` before running EOU.
-+                    if !self.audio_eof && b + 6 > n {
-+                        // Need 0.24 s to confirm the pause before running EOU.
-                         return None;
-                     }
-@@ -313,4 +343,7 @@
+-                        return None;
+-                    }
+                     if b > self.eou_tried_to && self.vf_slice(b, (b + 6).min(n)).iter().all(|v| !v) {
+-                        self.eou_tried_to = b;
+-                        let p = if share && self.ctx == 0 {
+-                            // the turn as a decoding hears it (long silences cut), up to this point of the pause
+-                            let (mut x, map) = compress(self.audio_slice(self.open0, b), self.vf_slice(self.open0, b), self.open0 as i64);
+-                            x.truncate(map.len() * FR as usize);
+-                            let e = self.m.asr.encode_audio(&x, self.lang);
+-                            let p = e.as_ref().and_then(|(enc, te)| self.m.asr.head_on(enc, *te, self.lang).1);
+-                            if p.is_some_and(|p| p > 0.5) {
+-                                pre = e.map(|e| (map, e));
++                        let pending = !self.audio_eof && b + 6 > n;
++                        if pending && !self.can_predict(b) {
++                            return None;
++                        }
++                        let p = if self.ctx == 0 {
++                            let proposal = self.head_at(b);
++                            if pending {
++                                if let Some(v) = &mut self.live { v.proposal = Some(proposal); }
++                                return None;
++                            }
++                            if let Some(result) = proposal.decoded {
++                                pre = Some(result);
+                                 heard = Some((b as i64 * FR) as f64 / SR as f64);
+                             }
+-                            p
++                            proposal.score
+                         } else {
+                             let from = self.open0.max(b.saturating_sub(750));
                              self.m.eou(self.audio_slice(from, b), self.lang)
                          };
++                        self.eou_tried_to = b;
 +                        if let (Some(live), Some(p)) = (&mut self.live, p) {
 +                            live.pause(b, p);
 +                        }
                          if p.is_some_and(|p| p > 0.5) {
                              b = (b + 6).min(n);
-@@ -322,10 +355,8 @@
+@@ -322,10 +364,8 @@
              }
              let end = eou || quiet >= LONG; // the sentence is over: a dot if the model wrote none
 -            if !self.audio_eof {
@@ -101,13 +167,14 @@
 +                return None;
              }
              let full = !end && b >= cap_end && (b < n || !self.audio_eof); // cut short: more speech may follow
-@@ -333,9 +364,19 @@
+@@ -333,9 +373,19 @@
              let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
              let cg = self.ctx_graph.as_ref();
 +            let mut score = None;
 +            let ahead = self.live.as_mut().and_then(|live| live.ahead.take());
              let (tk, map) = match pre {
-                 Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg), map),
+-                Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg), map),
++                Some(v) => v,
                  None => {
                      let (x, map) = compress(self.audio_slice(a, b), self.vf_slice(a, b), a as i64);
 -                    (self.m.asr.full(&x, self.lang, self.beam, false, cg), map)
@@ -122,7 +189,7 @@
 +                    (tk, map)
                  }
              };
-@@ -359,12 +400,10 @@
+@@ -359,12 +409,10 @@
                          }
                      }
 -                } else if last && ws.last().is_some_and(|w| open_end(&w.w, &self.m.asr.langs[self.lang])) {
@@ -138,7 +205,7 @@
 +                    if let (Some(p), Some(w)) = (p, ws.last_mut()) {
                          w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
                      }
-@@ -390,11 +429,13 @@
+@@ -390,11 +438,13 @@
                  ws[0].w = cap(&ws[0].w);
              }
 -            let out = self.out(&balance_quotes(ws));
@@ -155,3 +222,64 @@
 +            return Some((out, b));
          }
      }
+--- a/src/lid/mod.rs
++++ b/src/lid/mod.rs
+@@ -409,12 +409,22 @@
+     /// audio on a phone's big core, on the calling thread.
+     pub fn speech_ranges(&self, audio: &[f32]) -> Option<Vec<(usize, usize)>> {
++        self.ranges_with_vad(audio, &mut VoicePrefix::default())
++    }
++
++    fn ranges_with_vad(&self, audio: &[f32], prefix: &mut VoicePrefix) -> Option<Vec<(usize, usize)>> {
+         let vad = self.vad.as_ref()?;
+         let chunk = crate::vad::CHUNK;
+-        let mut st = crate::VadState::new();
+         let mut ranges: Vec<(usize, usize)> = Vec::new();
+         let (mut start, mut quiet) = (None::<usize>, None::<usize>); // the stretch heard; where it went quiet
+         let mut end = 0;
+         for at in (0..audio.len() / chunk).map(|i| i * chunk) {
+-            let p = vad.chunk(&mut st, &audio[at..at + chunk]);
++            let p = match prefix.scores.get(at / chunk) {
++                Some(&p) => p,
++                None => {
++                    let p = vad.chunk(&mut prefix.state, &audio[at..at + chunk]);
++                    prefix.scores.push(p);
++                    p
++                }
++            };
+             end = at + chunk;
+             match start {
+@@ -454,5 +464,9 @@
+     /// a language and not the music or the silence around it. None without `set_vad`.
+     pub fn speech(&self, audio: &[f32]) -> Option<Vec<f32>> {
+-        let ranges = self.speech_ranges(audio)?;
++        self.speech_with_vad(audio, &mut VoicePrefix::default())
++    }
++
++    fn speech_with_vad(&self, audio: &[f32], prefix: &mut VoicePrefix) -> Option<Vec<f32>> {
++        let ranges = self.ranges_with_vad(audio, prefix)?;
+         let mut out = Vec::with_capacity(ranges.iter().map(|(s, e)| e - s).sum());
+         for (s, e) in ranges {
+@@ -598,5 +612,9 @@
+     /// the start of a recording is enough. None: no speech, or no candidate this model knows.
+     pub fn detect(&self, audio: &[f32], candidates: &[&str]) -> Option<(String, f32)> {
+-        let speech = self.speech(audio);
++        self.detect_prefix(audio, candidates, &mut VoicePrefix::default())
++    }
++
++    pub fn detect_prefix(&self, audio: &[f32], candidates: &[&str], prefix: &mut VoicePrefix) -> Option<(String, f32)> {
++        let speech = self.speech_with_vad(audio, prefix);
+         let x = speech.as_deref().unwrap_or(audio);
+         if x.is_empty() {
+@@ -1188,2 +1206,11 @@
+     }
+ }
++
++// A prefix is private to one growing PCM buffer. Keep only scores at
++// complete 512-sample boundaries and the recurrent state immediately
++// after them. Each consumer applies its own VAD thresholds and padding.
++#[derive(Default)]
++pub struct VoicePrefix {
++    pub(crate) state: crate::VadState,
++    pub(crate) scores: Vec<f32>,
++}

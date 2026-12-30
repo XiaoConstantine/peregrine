@@ -144,6 +144,9 @@ def pauses(port, pcm, lang):
     quiet = bytes(32000 * 2 + 2000)
     for step, data in (
         (3200, pcm + quiet),
+        # A candidate turn can be scored and then invalidated by speech
+        # before the file decoder's 480 ms confirmation point.
+        (3200, pcm + bytes(32000 // 5) + pcm),
         (10494, pcm + quiet[:-2] + b"\x01\x00"),
         (16000, bytes(32000 * 3) + pcm + quiet + pcm),
     ):

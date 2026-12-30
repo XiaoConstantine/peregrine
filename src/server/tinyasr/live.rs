@@ -15,7 +15,15 @@ impl Ahead {
     }
 }
 
+struct Proposal {
+    first: usize,
+    end: usize,
+    score: Option<f32>,
+    decoded: Option<(Vec<Token>, Vec<i64>)>,
+}
+
 struct Preview<'m> {
+    proposal: Option<Proposal>,
     stream: crate::model::Stream<'m>,
     tail: Vec<Token>,
     events: Vec<crate::Event>,
@@ -65,6 +73,7 @@ impl<'m> Transcription<'m> {
             tail: Vec::new(),
             events: Vec::new(),
             ahead: None,
+            proposal: None,
             changed: false,
             blank: true,
             done: false,
@@ -135,6 +144,34 @@ impl<'m> Transcription<'m> {
         })
     }
 
+    fn can_predict(&self, end: usize) -> bool {
+        self.live.is_some() && self.ctx == 0 && self.ctx_graph.is_none()
+            && end - self.open0 <= (10 * SR / FR) as usize
+    }
+
+    // The endpoint head reads only through the first 240 ms of quiet.
+    // Its PCM and VAD flags are immutable within this particular request.
+    // Hold the result until the rest of the pause or EOF confirms the cut.
+    fn head_at(&mut self, end: usize) -> Proposal {
+        if let Some(p) = self.live.as_mut().and_then(|v| v.proposal.take())
+            && p.first == self.open0 && p.end == end
+        {
+            return p;
+        }
+        let first = self.open0;
+        let (mut x, map) = compress(self.audio_slice(first, end), self.vf_slice(first, end), first as i64);
+        x.truncate(map.len() * FR as usize);
+        let mut choice = Proposal { first, end, score: None, decoded: None };
+        if let Some((enc, te)) = self.m.asr.encode_audio(&x, self.lang) {
+            choice.score = self.m.asr.head_on(&enc, te, self.lang).1;
+            if choice.score.is_some_and(|p| p > 0.5) {
+                let tokens = self.m.asr.search(&enc, te, self.lang, self.beam, false, self.ctx_graph.as_ref());
+                choice.decoded = Some((tokens, map));
+            }
+        }
+        choice
+    }
+
     fn prepare_pause(&mut self, b: usize, quiet: usize) {
         let Some(v) = &mut self.live else { return };
         if quiet == 0 {
@@ -154,6 +191,8 @@ impl<'m> Transcription<'m> {
         let tokens = self.m.asr.full(&audio, self.lang, self.beam, false, None);
         // Never reuse timestamps or text. Recompute the frame map at the
         // actual cut, then reuse raw tokens only for bit-identical input.
-        self.live.as_mut().unwrap().ahead = Some(Ahead { audio, tokens });
+        if let Some(v) = &mut self.live {
+            v.ahead = Some(Ahead { audio, tokens });
+        }
     }
 }

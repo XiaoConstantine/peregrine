@@ -140,12 +140,15 @@ fn file(bank: &mut Bank, lang: &str, bytes: &[u8], pcm16: bool, out: &mut impl W
             pcm.push(x.clamp(-1.0, 1.0));
         }
     }
+    let mut prefix = lid::VoicePrefix::default();
     let selected;
     let lang = if lang == "auto" {
-        selected = bank.identifier()?.detect(&pcm, &["en", "zh"]).ok_or(NO_SPEECH)?.0;
+        selected = bank.identifier()?.detect_prefix(&pcm, &["en", "zh"], &mut prefix).ok_or(NO_SPEECH)?.0;
         &selected
     } else { lang };
-    let text = recognize(bank.model(lang)?, lang, &pcm)?;
+    let mut job = Transcription::new(bank.model(lang)?, lang, tinyasr::DEFAULT_BEAM).map_err(|_| FAILED)?;
+    job.use_prefix(prefix);
+    let text = recognize(job, &pcm)?;
     let body = format!("{lang}\n{}", text.trim());
     out.write_all(&(body.len() as u32).to_le_bytes())
         .and_then(|_| out.write_all(body.as_bytes())).map_err(|_| FAILED)
@@ -155,8 +158,7 @@ fn signed_pcm(pcm: &mut Vec<f32>, bytes: &[u8]) {
     pcm.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0));
 }
 
-fn recognize(models: &Models, lang: &str, pcm: &[f32]) -> Result<String> {
-    let mut job = Transcription::new(models, lang, tinyasr::DEFAULT_BEAM).map_err(|_| FAILED)?;
+fn recognize(mut job: Transcription<'_>, pcm: &[f32]) -> Result<String> {
     job.push(pcm);
     job.finish();
     let mut text = String::new();
@@ -223,6 +225,7 @@ fn live(bank: &mut Bank, lang: &str, mut input: impl Read, mut out: impl Write) 
     let mut total = 0;
     let mut pcm = Vec::with_capacity(2 * RATE);
     let mut end;
+    let mut prefix = lid::VoicePrefix::default();
     let mut selected = lang.to_owned();
     if lang == "auto" {
         // Lock on one confident prediction or two consistent ones. Keep
@@ -233,8 +236,14 @@ fn live(bank: &mut Bank, lang: &str, mut input: impl Read, mut out: impl Write) 
         loop {
             end = chunk(&mut input, &mut total, &mut pcm)?;
             if end || total >= next {
-                let recent = &pcm[total.saturating_sub(3 * RATE)..];
-                if let Some((code, p)) = id.detect(recent, &["en", "zh"]) {
+                // Only the growing onset has a common origin with the
+                // file decoder. A sliding language window starts fresh.
+                let prediction = if total <= 3 * RATE {
+                    id.detect_prefix(&pcm, &["en", "zh"], &mut prefix)
+                } else {
+                    id.detect(&pcm[total - 3 * RATE..], &["en", "zh"])
+                };
+                if let Some((code, p)) = prediction {
                     if end || total >= 2 * RATE || p >= 0.80
                         || (p >= 0.40 && likely.as_ref() == Some(&code))
                     {
@@ -254,6 +263,7 @@ fn live(bank: &mut Bank, lang: &str, mut input: impl Read, mut out: impl Write) 
 
     let models = bank.model(&selected)?;
     let mut job = Transcription::new(models, &selected, tinyasr::DEFAULT_BEAM).map_err(|_| FAILED)?;
+    job.use_prefix(prefix);
     packet(&mut out, b'L', selected.as_bytes())?;
     let mut text = String::new();
     let mut committed = String::new();
