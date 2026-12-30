@@ -35,7 +35,7 @@ curl -N http://127.0.0.1:8080/v1/responses \
 - Omitted effort selects `xhigh`. Use `low`, `medium` or `high` to reduce thinking. For Chat Completions use `reasoning_effort`. For a direct reply use `"enable_thinking": false` on Chat Completions or `"thinking":{"type":"disabled"}` on Messages. Leave thinking enabled for tools.
 - For [Mu](agent-apis.md), use the Responses endpoint and the model ID above. The 4-bit ID is `muse-glimmer-1.5-30b-4bit`. `./peregrine pi` starts Pi with low effort unless you specify another level.
 - Use `--max-thinking-tokens` or the request field `max_thinking_tokens` to leave room for an answer or tool call. For long code reviews, start with `./peregrine serve --model glimmer --glimmer-max-batch 2 --max-thinking-tokens 2K --max-new-tokens 16K` and set the client’s output cap to 16,384 too. Qwen4’s thinking transition and tool-loop controls are unavailable on Glimmer.
-- Function calls use Glimmer's native ATEM format internally and normal API tool events on the wire.
+- Function calls use Glimmer's native ATEM format internally and normal API tool events on the wire. Peregrine exposes a flat list of functions, so the two worked examples in the prompt use unqualified names in both the recipient and `<atem:invoke>` fields. Names supplied by clients, including names containing dots, are unchanged.
 - With tools enabled, Peregrine returns calls even if the tool is unknown or arguments are extra or missing. Values that fail type conversion stay as raw strings. Validate calls before execution and send errors back as tool results so the model can retry. Peregrine rejects malformed ATEM and conflicting recipient and function names.
 
 ## Image input
@@ -571,6 +571,8 @@ the reference, run
 
 To compare rendered input with the checkpoint’s own chat template and tokenizer,
 run `scripts/check-glimmer-inputs "$target" "$draft"` with Jinja2 and Hugging Face `tokenizers` installed.
+For tool prompts the check adjusts only the two worked calls described above
+before comparing prompt text and token IDs.
 
 ### One-agent fresh-code comparison
 

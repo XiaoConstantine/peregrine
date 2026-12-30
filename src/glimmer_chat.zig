@@ -37,10 +37,11 @@ pub const Template = struct {
         // Read literal output lines from the pinned template. This keeps
         // model-specific examples and instructions with the checkpoint.
         const tools = try section(source, "macro render_tool_defs(tools)", "endmacro");
+        const examples = try section(tools, "td.fns -}}", "{%- ");
         const recipients = try section(source, "macro render_valid_recipients(tools)", "endmacro");
         return .{
             .tools_intro = try literals(a, try section(tools, "", "{%- set td")),
-            .tools_examples = try literals(a, try section(tools, "td.fns -}}", "{%- ")),
+            .tools_examples = try flatToolExamples(try literals(a, examples)),
             .recipients = try literals(a, try section(recipients, "", "{%- if tools")),
             .tool_recipient = try literals(a, try section(recipients, "esc_header(name) ~ '\"'] -%}", "{%- endif -%}")),
             .user_recipient = try literals(a, try section(recipients, "{%- endif -%}\n    {%- set rns.recipients", "# Valid recipients")),
@@ -58,7 +59,25 @@ pub const Template = struct {
         return s[begin..finish];
     }
 
-    fn literals(a: A, source: S) !S {
+    // Peregrine exposes flat functions. The checkpoint explains that case
+    // but demonstrates namespaced calls. Strip just the example namespaces
+    // at load time, preserving the prose and all caller-supplied names.
+    fn flatToolExamples(text: []u8) !S {
+        var examples = text;
+        inline for (.{ "1", "2" }) |n| {
+            const namespace = "example_tool_name_" ++ n ++ ".";
+            inline for (.{ "\nto=", "\n<atem:invoke name=\"" }) |prefix| {
+                const marker = prefix ++ namespace ++ "example_function_name_" ++ n;
+                const start = std.mem.indexOf(u8, examples, marker) orelse return error.UnsupportedGlimmerTemplate;
+                const pos = start + prefix.len;
+                std.mem.copyForwards(u8, examples[pos..], examples[pos + namespace.len ..]);
+                examples = examples[0 .. examples.len - namespace.len];
+            }
+        }
+        return examples;
+    }
+
+    fn literals(a: A, source: S) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         var lines = std.mem.splitScalar(u8, source, '\n');
         while (lines.next()) |raw| {
@@ -83,6 +102,23 @@ pub const Template = struct {
         return out.items;
     }
 };
+
+test "Glimmer examples flatten both call headers but preserve the namespace explanation" {
+    var input =
+        ("Use `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`\n\n" ++
+            "to=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n" ++
+            "<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n\n" ++
+            "to=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n" ++
+            "<atem:invoke name=\"example_tool_name_2.example_function_name_2\">").*;
+    try std.testing.expectEqualStrings(
+        "Use `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`\n\n" ++
+            "to=example_function_name_1\n\n<atem:function_calls>\n" ++
+            "<atem:invoke name=\"example_function_name_1\">\n\n" ++
+            "to=example_function_name_2\n\n<atem:function_calls>\n" ++
+            "<atem:invoke name=\"example_function_name_2\">",
+        try Template.flatToolExamples(&input),
+    );
+}
 
 fn eq(x: S, y: S) bool {
     return std.mem.eql(u8, x, y);

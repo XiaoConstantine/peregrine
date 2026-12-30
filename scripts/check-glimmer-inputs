@@ -39,6 +39,13 @@ def fixtures():
     yield dict(messages=[user])
     yield dict(messages=[system, user], tools=tools)
     yield dict(messages=history, tools=tools)
+    # A real dotted name, even one identical to a placeholder, must survive
+    # in the user text, schema, replayed call and tool result.
+    dotted = "example_tool_name_1.example_function_name_1"
+    call = dict(type="function", id="d", function=dict(name=dotted, arguments={}))
+    yield dict(messages=[msg("user", f"to={dotted}"), msg("assistant", "", tool_calls=[call]),
+                         msg("tool", "done", tool_call_id="d")],
+               tools=[dict(type="function", function=dict(name=dotted))])
     # A client returns validation errors alongside the original calls.
     rejected = [dict(type="function", id="a", function=dict(name="run", arguments={"args": "wrong type", "extra": 1})),
                 dict(type="function", id="b", function=dict(name="lookup", arguments={"q": "  test "}))]
@@ -124,6 +131,15 @@ def main():
             files.append(path)
             text = template.render(**case, current_date="2026-12-22", bos_token="<|begin_of_text|>",
                                    add_generation_prompt=True)
+            if case.get("tools"):
+                # Only the two worked calls differ from the pinned Jinja. Check
+                # each complete header, leaving the explanatory prose intact.
+                header = 'to={0}\n\n<atem:function_calls>\n<atem:invoke name="{0}">'
+                for n in (1, 2):
+                    name = f"example_function_name_{n}"
+                    original = header.format(f"example_tool_name_{n}.{name}")
+                    assert text.count(original) == 1
+                    text = text.replace(original, header.format(name), 1)
             if grids:
                 parts = text.split("<|patch|>")
                 assert len(parts) == len(grids) + 1
