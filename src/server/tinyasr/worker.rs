@@ -147,7 +147,7 @@ fn file(bank: &mut Bank, lang: &str, bytes: &[u8], pcm16: bool, out: &mut impl W
         &selected
     } else { lang };
     let mut job = Transcription::new(bank.model(lang)?, lang, tinyasr::DEFAULT_BEAM).map_err(|_| FAILED)?;
-    job.use_prefix(prefix);
+    job.use_prefix(prefix, &pcm);
     let text = recognize(job, &pcm)?;
     let body = format!("{lang}\n{}", text.trim());
     out.write_all(&(body.len() as u32).to_le_bytes())
@@ -263,7 +263,7 @@ fn live(bank: &mut Bank, lang: &str, mut input: impl Read, mut out: impl Write) 
 
     let models = bank.model(&selected)?;
     let mut job = Transcription::new(models, &selected, tinyasr::DEFAULT_BEAM).map_err(|_| FAILED)?;
-    job.use_prefix(prefix);
+    job.use_prefix(prefix, &pcm);
     packet(&mut out, b'L', selected.as_bytes())?;
     let mut text = String::new();
     let mut committed = String::new();

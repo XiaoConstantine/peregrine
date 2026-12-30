@@ -19,7 +19,7 @@ BUNDLE = RUNTIME / hashlib.sha256(LOCK).hexdigest()
 # Keep in sync with server/tinyasr.zig. Changing an adapter must not
 # overwrite another checkout's worker or invalidate shared model assets.
 ADAPTER = {name: (SOURCE / name).read_bytes() for name in (
-    "worker.rs", "live.rs", "live.patch", "tiles.rs", "tiles.c", "tiles.patch", "front.rs",
+    "worker.rs", "live.rs", "live.patch", "tiles.rs", "tiles.c", "tiles.patch", "front.rs", "voice.rs",
 )}
 BINARY = BUNDLE / ("dictate-" + hashlib.sha256(b"\0".join(ADAPTER.values())).hexdigest())
 SOURCE_URL = "https://raw.githubusercontent.com/dkaraush/tinyasr/" + PIN["revision"]
@@ -143,7 +143,8 @@ def compile_worker(offline, *, test_tiles=False):
                 raise SetupError(f"TinyASR source changed during setup: {path}")
             (tmp / path).parent.mkdir(parents=True, exist_ok=True)
             (tmp / path).write_bytes(data)
-        (tmp / "src/front.rs").write_bytes(ADAPTER["front.rs"])
+        for module in ("front.rs", "voice.rs"):
+            (tmp / "src" / module).write_bytes(ADAPTER[module])
         for part in ("live", "tiles"):
             patch = part + ".patch"
             (tmp / patch).write_bytes(ADAPTER[patch])
@@ -159,11 +160,14 @@ def compile_worker(offline, *, test_tiles=False):
                 tmp / "src/lib.rs", *link, "-o", tests, cwd=tmp)
             if features:
                 run(tests, "kernels::tiles::", "--test-threads=1", "--nocapture", cwd=tmp)
-            # Check the complete encoder on both installed recognizers.
             # Pipe the verified bytes to each test without a second open.
             for name, (_, _, length, digest) in PIN["models"].items():
                 path = BUNDLE / Path(name).stem
-                if path.suffix != ".tzf":
+                if path.suffix == ".tzf":
+                    case = "model::front::exact_front"
+                elif path.name == "silero_vad.onnx":
+                    case = "vad::voice::exact_voice"
+                else:
                     continue
                 if path.is_symlink() or not path.is_file():
                     raise SetupError(f"Missing local model: {path}")
@@ -171,11 +175,11 @@ def compile_worker(offline, *, test_tiles=False):
                     data = f.read(length + 1)
                 if len(data) != length or hashlib.sha256(data).hexdigest() != digest:
                     raise SetupError(f"Invalid local model: {path}")
-                note(f"Comparing cached and full encoder outputs for {path.name}")
-                result = subprocess.run([tests, "model::front::exact_front", "--exact", "--nocapture"],
-                                        cwd=tmp, input=data, stdout=subprocess.PIPE, timeout=90)
+                note(f"Checking exact CPU results for {path.name}")
+                result = subprocess.run([tests, case, "--exact", "--nocapture"], cwd=tmp,
+                                        input=data, stdout=subprocess.PIPE, timeout=90)
                 if result.returncode or b"1 passed" not in result.stdout:
-                    raise SetupError(f"Encoder comparison failed for {path.name}")
+                    raise SetupError(f"{case} failed for {path.name}")
             return
         lib = tmp / "libtinyasr.rlib"
         args = [compiler, "--edition=2024", "-O", "-C", "panic=abort", "-C", "codegen-units=1"]

@@ -13,7 +13,7 @@
 +    scores: Vec<f32>,
      vad_in: bool,
      vad_done: usize,
-@@ -46,8 +49,16 @@
+@@ -46,8 +49,17 @@
      pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
      ctx_graph: Option<crate::context::ContextGraph>, // context biasing
 +    live: Option<Preview<'m>>,
@@ -22,15 +22,16 @@
  }
 
  impl<'m> Transcription<'m> {
-+    pub fn use_prefix(&mut self, prefix: crate::lid::VoicePrefix) {
++    pub fn use_prefix(&mut self, mut prefix: crate::lid::VoicePrefix, pcm: &[f32]) {
 +        assert!(self.total_samples == 0);
++        prefix.extend(&self.m.vad, pcm);
 +        self.vad = prefix.state;
 +        self.scores = prefix.scores;
 +    }
 +
      /// Start a chunked full-context transcription. Feed 16 kHz mono audio with [`Self::push`], call [`Self::finish`]
      /// at end-of-audio, and pull decoded pieces via [`Iterator::next`].
-@@ -59,8 +70,8 @@
+@@ -59,8 +71,8 @@
          Ok(Transcription {
              m, audio: Vec::new(), vf: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
 -            vad: VadState::new(), vad_in: false, vad_done: 0,
@@ -41,7 +42,7 @@
 +            ctx_graph: None, live: None, settled: None, eof: false,
          })
      }
-@@ -94,4 +105,7 @@
+@@ -94,4 +106,7 @@
          self.audio.extend_from_slice(pcm);
          self.total_samples += pcm.len();
 +        if let Some(live) = &mut self.live {
@@ -49,7 +50,7 @@
 +        }
      }
 
-@@ -102,4 +116,7 @@
+@@ -102,4 +117,7 @@
          }
          self.audio_eof = true;
 +        if let Some(live) = &mut self.live {
@@ -57,7 +58,7 @@
 +        }
          let rem = self.audio.len() % FR as usize;
          if rem != 0 {
-@@ -161,5 +178,8 @@
+@@ -161,5 +179,8 @@
                      break;
                  };
 -                let p = self.m.vad.chunk(&mut self.vad, chunk);
@@ -67,7 +68,7 @@
 +                };
                  self.vad_in = p > vad_on || (self.vad_in && p > vad_off);
                  self.vad_done += CHUNK;
-@@ -262,4 +282,22 @@
+@@ -262,4 +283,22 @@
  impl Transcription<'_> {
      fn next_here(&mut self) -> Option<Vec<Word>> {
 +        let (words, end) = match self.settled.take() {
@@ -90,7 +91,7 @@
 +    fn settle(&mut self) -> Option<(Vec<W>, usize)> {
          let n = self.total_frames();
          let tail_pad = (SR / FR) as usize;
-@@ -269,8 +307,9 @@
+@@ -269,8 +308,9 @@
          // the same or better (FLEURS, LibriSpeech, Golos, VOA: WER within +-0.3 of decoding the piece again with the
          // silence added, no last words lost)
 -        let share = self.m.asr.has_head();
@@ -102,14 +103,14 @@
 +                if self.live.is_none() && !self.audio_eof && self.ctx == 0 {
                      // Discard pure silence behind `open0` so long silent stretches don't grow the buffer.
                      self.open0 = n;
-@@ -285,5 +324,5 @@
+@@ -285,5 +325,5 @@
              self.heard_to(cap_end + 6 + tail_pad);
              let (mut b, mut quiet, mut eou) = (first, 0, false);
 -            let mut pre = None; // the frame map and encoder output the head read
 +            let mut pre = None; // the decoded tokens and frame map through the pause
              let mut heard = None; // and where its audio stops (s)
              while b < n && b < cap_end && quiet < LONG {
-@@ -292,25 +331,28 @@
+@@ -292,25 +332,28 @@
                  // 0.24 s into a pause: has the speaker finished? (the turn so far, <= 30 s; ended at 0.48 s of silence)
                  if quiet == 6 && self.m.asr.has_head() {
 -                    if !self.audio_eof && b + 6 + tail_pad > n {
@@ -152,7 +153,7 @@
 +                        }
                          if p.is_some_and(|p| p > 0.5) {
                              b = (b + 6).min(n);
-@@ -322,10 +364,8 @@
+@@ -322,10 +365,8 @@
              }
              let end = eou || quiet >= LONG; // the sentence is over: a dot if the model wrote none
 -            if !self.audio_eof {
@@ -167,7 +168,7 @@
 +                return None;
              }
              let full = !end && b >= cap_end && (b < n || !self.audio_eof); // cut short: more speech may follow
-@@ -333,9 +373,19 @@
+@@ -333,9 +374,19 @@
              let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
              let cg = self.ctx_graph.as_ref();
 +            let mut score = None;
@@ -189,7 +190,7 @@
 +                    (tk, map)
                  }
              };
-@@ -359,12 +409,10 @@
+@@ -359,12 +410,10 @@
                          }
                      }
 -                } else if last && ws.last().is_some_and(|w| open_end(&w.w, &self.m.asr.langs[self.lang])) {
@@ -205,7 +206,7 @@
 +                    if let (Some(p), Some(w)) = (p, ws.last_mut()) {
                          w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
                      }
-@@ -390,11 +438,13 @@
+@@ -390,11 +439,13 @@
                  ws[0].w = cap(&ws[0].w);
              }
 -            let out = self.out(&balance_quotes(ws));
@@ -224,7 +225,7 @@
      }
 --- a/src/lid/mod.rs
 +++ b/src/lid/mod.rs
-@@ -409,12 +409,22 @@
+@@ -409,12 +409,16 @@
      /// audio on a phone's big core, on the calling thread.
      pub fn speech_ranges(&self, audio: &[f32]) -> Option<Vec<(usize, usize)>> {
 +        self.ranges_with_vad(audio, &mut VoicePrefix::default())
@@ -234,22 +235,16 @@
          let vad = self.vad.as_ref()?;
          let chunk = crate::vad::CHUNK;
 -        let mut st = crate::VadState::new();
++        prefix.extend(vad, audio);
          let mut ranges: Vec<(usize, usize)> = Vec::new();
          let (mut start, mut quiet) = (None::<usize>, None::<usize>); // the stretch heard; where it went quiet
          let mut end = 0;
          for at in (0..audio.len() / chunk).map(|i| i * chunk) {
 -            let p = vad.chunk(&mut st, &audio[at..at + chunk]);
-+            let p = match prefix.scores.get(at / chunk) {
-+                Some(&p) => p,
-+                None => {
-+                    let p = vad.chunk(&mut prefix.state, &audio[at..at + chunk]);
-+                    prefix.scores.push(p);
-+                    p
-+                }
-+            };
++            let p = prefix.scores[at / chunk];
              end = at + chunk;
              match start {
-@@ -454,5 +464,9 @@
+@@ -454,5 +458,9 @@
      /// a language and not the music or the silence around it. None without `set_vad`.
      pub fn speech(&self, audio: &[f32]) -> Option<Vec<f32>> {
 -        let ranges = self.speech_ranges(audio)?;
@@ -260,7 +255,7 @@
 +        let ranges = self.ranges_with_vad(audio, prefix)?;
          let mut out = Vec::with_capacity(ranges.iter().map(|(s, e)| e - s).sum());
          for (s, e) in ranges {
-@@ -598,5 +612,9 @@
+@@ -598,5 +606,9 @@
      /// the start of a recording is enough. None: no speech, or no candidate this model knows.
      pub fn detect(&self, audio: &[f32], candidates: &[&str]) -> Option<(String, f32)> {
 -        let speech = self.speech(audio);
@@ -271,7 +266,7 @@
 +        let speech = self.speech_with_vad(audio, prefix);
          let x = speech.as_deref().unwrap_or(audio);
          if x.is_empty() {
-@@ -1188,2 +1206,11 @@
+@@ -1188,2 +1200,18 @@
      }
  }
 +
@@ -282,6 +277,13 @@
 +pub struct VoicePrefix {
 +    pub(crate) state: crate::VadState,
 +    pub(crate) scores: Vec<f32>,
++}
++
++impl VoicePrefix {
++    pub(crate) fn extend(&mut self, vad: &crate::vad::Vad, pcm: &[f32]) {
++        let done = self.scores.len() * crate::vad::CHUNK;
++        vad.append_scores(&mut self.state, &pcm[done..], &mut self.scores);
++    }
 +}
 --- a/src/model.rs
 +++ b/src/model.rs
@@ -311,3 +313,22 @@
 +        self.front.extend_from_slice(&e);
          let left = m.left;
          let masked: Vec<bool> = (0..left).map(|j| j + self.processed < left).collect();
+--- a/src/vad.rs
++++ b/src/vad.rs
+@@ -12,4 +12,7 @@
+ use crate::compat::F32Ext;
+ use crate::onnx::Graph;
++
++#[path = "voice.rs"]
++mod voice;
+
+ pub const CHUNK: usize = 512;
+@@ -121,4 +124,8 @@
+         // one frame of 128 left: LSTM cell (gates i, f, g, o)
+         let gi = gemm(&h[..H], 1, &self.w_ih, Some(&self.b));
++        self.recurrent(st, &gi)
++    }
++
++    fn recurrent(&self, st: &mut VadState, gi: &[f32]) -> f32 {
+         let gh = gemm(&st.h, 1, &self.w_hh, None);
+         for j in 0..H {
