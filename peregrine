@@ -126,8 +126,10 @@ Serve runs in the foreground. Ctrl+C stops it.""")
 
 K = 1024 tokens, M = 1048576 tokens. Longer contexts may reduce the
 batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
-    prepare = sub.add_parser("setup", help="install dependencies, build and get weights without serving",
-                             usage="%(prog)s (--model NAME | --model-dir DIR) [options]")
+    prepare = sub.add_parser("setup", help="prepare a chat model or TinyASR without serving",
+                             usage="%(prog)s (--model NAME | --model-dir DIR | --tinyasr) [options]")
+    prepare.add_argument("--tinyasr", action="store_true",
+                         help="prepare the pinned offline English and Chinese dictation worker only")
     for cmd in (serve, prepare):
         g = cmd.add_argument_group("model")
         g.add_argument("directory", metavar="DIR", nargs="?", help=argparse.SUPPRESS)
@@ -175,8 +177,10 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
                    help="Pack up to 16 compatible System One questions (experimental, 8-bit M5, default off).")
     g.add_argument("--glimmer-cache-retries", action="store_true",
                    help="Reuse the final prompt state for exact retries (8-bit M5, off by default).")
-    g.add_argument("--glimmer-speech", metavar="LOCALE",
-                   help="on-device WAV and MP3 speech input for an installed locale, e.g. en-US (off, macOS 26+)")
+    g.add_argument("--glimmer-speech", metavar="LOCALE", nargs="?", const="auto",
+                   help="enable local dictation (off). TinyASR detects English or Chinese. Run 'peregrine setup --tinyasr' first.")
+    g.add_argument("--glimmer-speech-engine", choices=("tinyasr", "apple"),
+                   help="default tinyasr. Apple requires --glimmer-speech en-US or another installed macOS 26+ locale")
     g.add_argument("--glimmer-vision", action="store_true",
                    help="inline PNG and JPEG images on 8-bit Glimmer (off, needs local MLX, NumPy and Pillow)")
     g.add_argument("--glimmer-tiled", action="store_true",
@@ -397,7 +401,11 @@ def status(args):
     if s.get("glimmer_cache_retries"):
         print("  Retries   Reuse unsampled logits for identical prompts")
     if s.get("glimmer_speech"):
-        print(f"  Speech    Apple on-device ({s['glimmer_speech']}), /v1/audio/transcriptions and Chat")
+        live = s.get("glimmer_speech_engine") == "tinyasr"
+        engine = "TinyASR" if live else "Apple SpeechAnalyzer"
+        languages = ", ".join(s.get("glimmer_speech_languages") or [s["glimmer_speech"]])
+        print(f"  Speech    {engine} ({languages}), /v1/audio/transcriptions and Chat" +
+              (", live dictation at /v1/audio/transcriptions/stream" if live else ""))
     if s.get("glimmer_vision"):
         print("  Vision    Inline PNG and JPEG (up to 4 images per request)")
     if s.get("glimmer_tiled"):
@@ -571,7 +579,7 @@ def serve_flags(name, args):
     agent = q35 if args.agent is None else args.agent
     common = ("max_total_tokens", "default_new_tokens", "max_new_tokens", "prefix_cache_tokens",
               "max_active_connections", "socket_timeout_s")
-    glimmer = ("glimmer_speech", "glimmer_vision", "glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_tiled",
+    glimmer = ("glimmer_speech", "glimmer_speech_engine", "glimmer_vision", "glimmer_max_batch", "glimmer_decode", "glimmer_reject_dir", "glimmer_tiled",
                "glimmer_combined_draft", "glimmer_share_prefix", "glimmer_cache_retries", "glimmer_pack_decisions", "glimmer_kv_pool_tokens")
     batching = glimmer + ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "keep_warm", "no_warm_on_type",
                 "max_thinking_tokens", "thinking_transition", "sample_thinking", "drop_reasoning_history", "tool_loop_threshold", "loop_log", "base_seed")
@@ -585,9 +593,17 @@ def serve_flags(name, args):
     for key in invalid:
         if supplied(getattr(args, key)):
             raise setup.SetupError(f"{flag(key)} does not apply to {name}.")
-    if args.glimmer_speech is not None and (len(args.glimmer_speech) > 32 or
-            not re.fullmatch(r"[a-zA-Z]{2,3}([-_][A-Za-z0-9]{1,8})*", args.glimmer_speech)):
-        raise setup.SetupError("--glimmer-speech needs a local speech locale such as en-US.")
+    if args.glimmer_speech_engine and not args.glimmer_speech:
+        raise setup.SetupError("--glimmer-speech-engine requires --glimmer-speech.")
+    if args.glimmer_speech is not None:
+        locale = args.glimmer_speech
+        if locale == "auto":
+            if args.glimmer_speech_engine == "apple":
+                raise setup.SetupError("Apple needs an installed locale, e.g. --glimmer-speech en-US.")
+        elif len(locale) > 32 or not re.fullmatch(r"[a-zA-Z]{2,3}([-_][A-Za-z0-9]{1,8})*", locale):
+            raise setup.SetupError("--glimmer-speech needs a valid locale such as en-US.")
+        elif args.glimmer_speech_engine != "apple" and re.split("[-_]", locale)[0].lower() not in ("en", "zh"):
+            raise setup.SetupError("TinyASR supports English and Chinese. For another installed locale use --glimmer-speech-engine apple.")
     if args.glimmer_vision and name != "glimmer":
         raise setup.SetupError("--glimmer-vision requires 8-bit Glimmer.")
     if args.glimmer_tiled:
@@ -707,6 +723,13 @@ def bench_args(name, args):
 
 
 def launch(args):
+    offline = args.offline or os.environ.get("HF_HUB_OFFLINE", "").upper() in {"1", "ON", "YES", "TRUE"}
+    if getattr(args, "tinyasr", False):
+        if any((args.model, args.model_dir, args.directory, args.dflash, args.no_dflash,
+                args.dflash_dir, args.mtp, args.no_mtp, args.mtp_dir)):
+            raise setup.SetupError("Run 'peregrine setup --tinyasr' separately from model setup.")
+        import tinyasr_setup
+        return tinyasr_setup.install(offline=offline, dry_run=args.dry_run)
     name, directory = choose(args)
     draft, draft_path = draft_for(name, args)
     if draft_path:
@@ -717,7 +740,9 @@ def launch(args):
     automatic = not bench and (name == "qwen4" or glimmer) and not draft and not args.no_dflash
     draft_flag = "dflash" if draft == "glimmer-draft" else draft
     flags = bench_args(name, args) if bench else serve_flags(name, args) if args.command == "serve" else []
-    offline = args.offline or os.environ.get("HF_HUB_OFFLINE", "").upper() in {"1", "ON", "YES", "TRUE"}
+    if getattr(args, "glimmer_speech", None) and args.glimmer_speech_engine != "apple" and not args.dry_run:
+        import tinyasr_setup
+        tinyasr_setup.require_worker()
     if not preparing and not bench and not args.dry_run:
         check_port(args.host, args.port)
     for model, path in ((name, directory), (draft, draft_path)):

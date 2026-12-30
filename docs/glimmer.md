@@ -237,53 +237,57 @@ the question wait so overlapping work counts once.
 
 ## Speech input
 
-Glimmer receives a transcript. It has no native audio encoder and cannot
-identify sounds, tone of voice or speakers from the original waveform.
-
-On macOS 26 or later, specify an **already installed** Apple speech locale
-when starting either Glimmer model. For example, with US English installed, run
-
-```sh
-./peregrine serve --model glimmer --offline --glimmer-speech en-US
-```
-
-A manual build needs `zig build -Dspeech=true`. The launcher adds that option
-for you. You can combine it with `--glimmer-vision` on 8-bit Glimmer. The
-server checks the locale at startup and reports it in `settings.glimmer_speech`.
-
-The local helper uses [Apple SpeechAnalyzer](https://developer.apple.com/videos/play/wwdc2025/277/)
-and `SpeechTranscriber`. It takes file bytes over a pipe, uses no microphone,
-requests no asset installation and has no cloud fallback. Peregrine does
-not save the uploaded clip. In Chat Completions, the transcript becomes
-prompt text. It can appear in a reply or in an
-[optional SSD checkpoint](#keeping-checkpoints-on-ssd).
-The server handles one clip at a time. Concurrent transcription can return
-HTTP 429 with `speech_busy`. Text generation stays available.
-
-To check an installed recognizer without loading Glimmer, use a short
-recording with a known phrase. This tests actual transcription as well as
-the locale check and does not print the transcript.
+Speech is off by default. On either Glimmer model, enable local dictation with
+`--glimmer-speech`. [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR)
+is the default recognizer. It runs on the CPU and chooses **one language per clip**
+from English and Chinese. Glimmer receives the transcript, so it cannot infer
+speaker identity, sounds or tone of voice from the waveform.
 
 ```sh
-scripts/check-glimmer-speech recognize zig-out/bin/peregrine-speech \
-  --locale en-US --test-clip sample.wav --expected "blue square"
+./peregrine setup --tinyasr
+./peregrine serve --model glimmer --glimmer-speech
 ```
 
-For a transcript only, send a multipart request to `POST /v1/audio/transcriptions`.
+Setup downloads about 152 MiB once on Apple Silicon. It checks the
+[pinned source and models](../src/server/tinyasr/lock.json), builds the
+worker with a private Rust compiler and uses about 490 MiB under
+`~/.cache/peregrine/tinyasr`. It leaves your shell and system toolchain alone.
+The launcher adds `-Dspeech=true` to the Zig build. Other builds need no Rust.
+You can combine speech with `--glimmer-vision` on 8-bit Glimmer. For offline
+serving, prepare Glimmer separately and add `--offline`.
+
+**Existing launches** with `--glimmer-speech en-US` now enable TinyASR with
+automatic detection. The legacy locale argument does not force a language.
+Set `language` on the request to do that. If setup is missing or verification
+fails, startup stops with instructions. Neither recognizer falls back to the other.
+
+To keep [Apple SpeechAnalyzer](https://developer.apple.com/videos/play/wwdc2025/277/)
+for files and Chat, specify an **already installed** locale on macOS 26 or later.
 
 ```sh
-curl http://127.0.0.1:8080/v1/audio/transcriptions \
-  -F model=apple-speech -F language=en -F 'file=@question.wav'
+./peregrine serve --model glimmer --glimmer-speech en-US --glimmer-speech-engine apple
 ```
 
-The default response is `{"text":"…"}`. Add `-F response_format=text` for plain
-text. Optional `language` must match the configured locale or its primary
-language. `whisper-1` is accepted as a compatibility name for clients that
-require it. The server uses Apple speech in either case. Streaming transcription,
-translations, timestamps and diarization are unavailable.
+Check the Ready message, `./peregrine status` or `GET /status`. In `settings`,
+`glimmer_speech_engine` names the recognizer, `glimmer_speech_languages` lists
+the languages and `glimmer_speech` is `auto` or the Apple locale.
 
-For an answer, include an `input_audio` part in a Chat Completions user message.
-Replace `...` with raw base64, without a data URL prefix.
+### Transcribe a file or ask a question
+
+```sh
+curl -i http://127.0.0.1:8080/v1/audio/transcriptions -F 'file=@question.wav'
+```
+
+The body is `{"text":"…"}`. Add `-F response_format=text` for plain text or
+`-F language=en` to skip language detection. TinyASR accepts `en` and `zh`,
+including regional tags. Automatic Chinese and bare `zh` use Simplified Chinese.
+Use `zh-Hant` or `zh-TW` for Traditional. For Apple, omit the language or match
+its configured locale or primary language. Omit `model`, name the configured
+engine (`tinyasr` or `apple-speech`), or use the compatibility alias `whisper-1`.
+A model name never triggers a download or changes the engine.
+
+For an answer, send a Chat Completions user message. Replace `...` with
+raw base64. Each part can override the request's optional `language`.
 
 ```json
 {
@@ -291,18 +295,76 @@ Replace `...` with raw base64, without a data URL prefix.
     "role": "user",
     "content": [
       {"type": "text", "text": "Answer this question. "},
-      {"type": "input_audio", "input_audio": {"format": "wav", "data": "..."}}
+      {"type": "input_audio", "input_audio": {"format": "wav", "data": "...", "language": "en"}}
     ]
   }]
 }
 ```
 
-Use PCM WAV (`wav`) or MP3 (`mp3`), mono or stereo, 8–96 kHz. Each clip
-can last up to 60 seconds. The limit is 8 MiB of file data per request, one
-file for transcription or up to four clips in Chat. The transcript replaces
-each part in order, with the same escaping, context limit and token accounting
-as user text. For Responses and Messages, transcribe first and pass the result
-as text. Reuse that text in later turns to avoid transcribing the same clip.
+Both APIs return `X-Peregrine-Speech` and `X-Peregrine-Language` for
+transcribed audio. Multiple clips list the selected languages in order, separated
+by commas. Each transcript replaces its audio part with the same escaping and
+token accounting as typed user text. For Responses and Messages, send the final
+transcript as text. Reuse it on later turns to avoid transcribing the clip again.
+
+Send PCM WAV or MP3, mono or stereo, 8–96 kHz. Each clip can last up to
+60 seconds. The limit is 8 MiB of file data per request, one file for
+transcription or up to four clips in Chat.
+
+### Live dictation
+
+Open a local WebSocket to `ws://127.0.0.1:8080/v1/audio/transcriptions/stream`.
+This TinyASR endpoint accepts loopback clients and requires a same-origin
+browser. For faster first words, append `?language=en` or `?language=zh`.
+Automatic selection uses the first one to two seconds of speech, or a shorter
+clip at the end. Leading silence can delay selection. The language stays fixed
+for the utterance, so code-switching can lose words.
+
+1. Wait for a JSON `ready` event. Send **binary** messages of raw signed
+   16-bit little-endian PCM, 16 kHz mono. For example, 3,200 bytes is 100 ms.
+   Send each message as a single frame of at most 16,000 bytes. Read events
+   as you send. No WAV header, base64 or microphone access by Peregrine.
+2. Read `language` for the selected language. For `partial`, `commit` and
+   `replace`, set the displayed transcript to the event's entire `text` value.
+   A partial can change. A commit shows the confirmed prefix so far. A
+   replacement can revise earlier words across window boundaries.
+   An optional `end_of_turn` reports `at` in seconds and `probability` at a
+   pause. It does not finish the stream.
+3. Send an **empty binary message** to finish. Use the `text` from `done`
+   for the final transcript. For an `error` event, inspect `code` instead.
+   The server closes the socket. Open a new one for the next utterance.
+
+The limits are 60 seconds of audio, 4,096 messages and 90 seconds of wall
+time. The normal server socket timeout also applies. Short live windows
+bound repeated recognition. The final pass uses the file decoder over the
+original samples in the selected language, including any words crossing a cut.
+
+### Privacy and troubleshooting
+
+The server handles one speech job at a time outside the GPU queue.
+A competing request can return HTTP 429 with `speech_busy`. Retry after the
+active clip finishes. Silence can return 422 `no_speech`. A failed helper
+returns 503 `speech_unavailable` for file and Chat requests. A helper has
+a 90-second timeout and the parent checks its physical footprint against
+512 MiB. TinyASR uses one CPU thread. Text requests can continue.
+
+Peregrine opens no microphone, requests no speech assets at runtime and
+does not save uploaded audio. Chat transcripts are prompt text and can
+appear in replies or [optional SSD checkpoints](#keeping-checkpoints-on-ssd).
+
+With TinyASR prepared and the local Samantha and Tingting voices available,
+run the [synthetic checks](tinyasr/RESULTS.md) without loading Glimmer.
+
+```sh
+zig build check-dictation -Dspeech=true -- --long
+```
+
+To check an installed Apple locale using a purpose-made clip, run
+
+```sh
+scripts/check-glimmer-speech recognize zig-out/bin/peregrine-speech \
+  --locale en-US --test-clip sample.wav --expected "blue square"
+```
 
 ## Rejected replies
 

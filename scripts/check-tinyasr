@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Offline smoke test for the installed worker and temporary CPU-only Zig fixture."""
+import argparse
+import base64
+from contextlib import contextmanager
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import struct
+import subprocess
+import tempfile
+import wave
+
+
+def synthesize(voice, text):
+    # Only use local synthetic voices. This script never opens an audio device.
+    installed = subprocess.check_output(["/usr/bin/say", "-v", "?"], text=True)
+    if not any(line.startswith(voice + " ") for line in installed.splitlines()):
+        raise SystemExit(f"This check requires the installed {voice} voice.")
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "clip.wav"
+        subprocess.run(["/usr/bin/say", "-v", voice, "-o", path, "--file-format=WAVE",
+                        "--data-format=LEI16@16000", text], check=True, timeout=30)
+        with wave.open(str(path)) as w:
+            assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16000, 1, 2)
+            return w.readframes(w.getnframes())
+
+
+@contextmanager
+def fixture(binary):
+    child = subprocess.Popen([binary], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    try:
+        assert select.select([child.stdout], [], [], 30)[0], "startup timed out"
+        line = child.stdout.readline()
+        assert line, "run ./peregrine setup --tinyasr first"
+        port = int(line)
+        assert 1024 <= port <= 65535 and port != 8080
+        yield port
+        assert child.poll() is None
+    finally:
+        child.kill()
+        child.wait(timeout=5)
+
+
+def post(port, route, data, mime, error=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=95)
+    try:
+        conn.request("POST", route, data, {"Content-Type": mime})
+        res = conn.getresponse()
+        body = res.read()
+        if error:
+            assert (res.status, json.loads(body)["error"]["code"]) == error
+        else:
+            assert res.status == 200, (res.status, body[:100])
+        return body, res.headers
+    finally:
+        conn.close()
+
+
+def transcribe(port, clip, error=None):
+    data = (b'--test\r\nContent-Disposition: form-data; name="file"; filename="test"\r\n\r\n'
+            + clip + b'\r\n--test--\r\n')
+    return post(port, "/v1/audio/transcriptions", data, "multipart/form-data; boundary=test", error)
+
+
+def chat(port, part):
+    body = json.dumps({"messages": [{"role": "user", "content": [part]}]})
+    return post(port, "/v1/chat/completions", body, "application/json")
+
+
+def frame(sock, payload, opcode=2):
+    mask = os.urandom(4)
+    n = len(payload)
+    size = bytes([128 + n]) if n < 126 else b"\xfe" + struct.pack(">H", n)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    sock.sendall(bytes([0x80 + opcode]) + size + mask + masked)
+
+
+def read_event(reader):
+    opcode, n = reader.read(2)
+    assert opcode in (0x81, 0x88, 0x8a) and n < 128
+    if n == 126:
+        n = struct.unpack(">H", reader.read(2))[0]
+    elif n == 127:
+        n = struct.unpack(">Q", reader.read(8))[0]
+    assert n < 512 * 1024
+    payload = reader.read(n)
+    if opcode == 0x88:
+        assert payload == b"\x03\xe8"
+        return {"type": "close"}
+    if opcode == 0x8a:
+        return {"type": "pong"}
+    return json.loads(payload)
+
+
+def live(port, pcm, clip, lang, expected):
+    with socket.create_connection(("127.0.0.1", port), timeout=15) as sock, sock.makefile("rb") as reader:
+        key = base64.b64encode(os.urandom(16)).decode()
+        handshake = ("GET /v1/audio/transcriptions/stream HTTP/1.1\r\n"
+                     f"Host: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"
+                     "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+                     f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        sock.sendall(handshake.encode())
+        assert reader.readline().split()[1] == b"101"
+        http.client.parse_headers(reader)
+        assert read_event(reader)["type"] == "ready"
+        transcribe(port, clip, (429, "speech_busy"))
+        # Read while sending so the test also works for long dictations.
+        seen = set()
+        for start in range(0, len(pcm), 3200):
+            frame(sock, pcm[start:start + 3200])
+            frame(sock, b"", opcode=9)
+            while (msg := read_event(reader))["type"] != "pong":
+                if msg["type"] == "language":
+                    assert msg["language"] == lang
+                if msg["type"] != "partial" or msg["text"]:
+                    seen.add(msg["type"])
+        assert {"language", "partial"} <= seen, "no text before end of audio"
+        frame(sock, b"")
+        while (msg := read_event(reader))["type"] != "done":
+            assert msg["type"] in ("partial", "commit", "replace", "end_of_turn")
+            seen.add(msg["type"])
+        assert msg["language"] == lang and msg["text"] == expected and "commit" in seen
+        assert read_event(reader)["type"] == "close"
+
+
+def check(port, pcm, lang, phrase):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setparams((1, 2, 16000, 0, "NONE", ""))
+        w.writeframes(pcm)
+    clip = buf.getvalue()
+    response, headers = transcribe(port, clip)
+    assert headers["x-peregrine-speech"] == "tinyasr" and headers["x-peregrine-language"] == lang
+    text = json.loads(response)["text"]
+    assert phrase in text
+    live(port, pcm, clip, lang, text)
+    # Reuse the slot immediately. The fixture hashes the actual prompt bytes.
+    part = {"format": "wav", "data": base64.b64encode(clip).decode(), "language": lang}
+    voice, report = chat(port, {"type": "input_audio", "input_audio": part})
+    typed, _ = chat(port, {"type": "text", "text": text})
+    assert report["x-peregrine-language"] == lang and voice == typed
+    transcribe(port, clip[:-100], (400, "invalid_audio"))
+    print(f"PASS {lang}, {len(pcm) / 32000:.1f} s, file, live, busy, inline prompt and malformed WAV")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--long", action="store_true", help="also test uninterrupted 60-second dictation")
+    args = parser.parse_args()
+    en = synthesize("Samantha", "The first test passed. The next one failed because a file was missing.")
+    zh = synthesize("Tingting", "第一个测试通过了。第二个测试因为文件不存在而失败。请修改路径，然后重新运行测试。")
+    with fixture(args.binary.resolve()) as port:
+        for audio, language, phrase in ((en, "en", "first test"), (zh, "zh", "测试")):
+            check(port, audio, language, phrase)
+            if args.long:
+                check(port, (audio * (1 + 1920000 // len(audio)))[:1920000], language, phrase)

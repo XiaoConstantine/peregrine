@@ -68,8 +68,11 @@ requires one. The server has no authentication. Keep the default
   [closing paragraph](agent-apis.md#optional-thinking-transition) inside
   the thinking budget on a forced close for repetition or budget. It is
   off by default. Override it per request with `thinking_transition`.
-- For [local transcription and audio in Chat](glimmer.md#speech-input), use
-  `--glimmer-speech en-US` with an installed locale on macOS 26 or later.
+- For [local dictation and audio in Chat](glimmer.md#speech-input), run
+  `./peregrine setup --tinyasr` once, then serve either Glimmer model with
+  `--glimmer-speech`. TinyASR detects English or Chinese, including when
+  launched with the older `--glimmer-speech en-US` syntax. For an installed
+  Apple locale on macOS 26+, use `--glimmer-speech en-US --glimmer-speech-engine apple`.
 - For [PNG and JPEG input](glimmer.md#image-input), start 8-bit Glimmer with
   `--glimmer-vision`. This needs a local Python with MLX, NumPy and Pillow.
 - Glimmer samples by default, including direct answers. See [Glimmer](glimmer.md)

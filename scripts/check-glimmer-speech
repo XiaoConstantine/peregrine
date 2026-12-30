@@ -22,6 +22,9 @@ def silence(seconds=1, rate=16000, channels=1):
 
 def selftest(binary):
     """Exercise the production codec without loading a speech recognizer."""
+    check = subprocess.run([binary, "codec", "check"], input=b"", capture_output=True, timeout=10, check=True)
+    assert not check.stdout
+
     def decode(audio, kind="wav", expected=0):
         result = subprocess.run([binary, "decode", kind], input=audio, capture_output=True, timeout=10)
         if result.returncode != expected or (expected and result.stdout):
@@ -32,9 +35,15 @@ def selftest(binary):
     assert decode(silence()) == 16000
     assert decode(silence(rate=48000, channels=2)) == 16000
     assert decode(silence(60)) == 60 * 16000
+    # TinyASR reads one Float32LE sample per frame, with no file header.
+    pcm = subprocess.run([binary, "pcm", "wav"], input=silence(rate=48000, channels=2),
+                         capture_output=True, timeout=10, check=True)
+    assert pcm.stdout == bytes(16000 * 4)
     # Silent MPEG-1 Layer III frames at 44.1 kHz, 128 kb/s.
     mp3 = (b"\xff\xfb\x90\0" + bytes(413)) * 39
     assert 15000 < decode(mp3, "mp3") < 17000
+    pcm = subprocess.run([binary, "pcm", "mp3"], input=mp3, capture_output=True, timeout=10, check=True)
+    assert 15000 * 4 < len(pcm.stdout) < 17000 * 4
     decode(silence(61), expected=66)
     decode(silence(channels=3), expected=65)
     decode(silence(), "mp3", 65)
@@ -74,7 +83,7 @@ def check_api(port, file, expected):
     data = file.read_bytes()
     kind = file.suffix[1:].lower()
     assert kind in ("wav", "mp3") and len(data) <= 8 << 20
-    fields = (b'--test\r\nContent-Disposition: form-data; name="model"\r\n\r\napple-speech\r\n'
+    fields = (b'--test\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-1\r\n'
               b'--test\r\nContent-Disposition: form-data; name="file"; filename="test"\r\n\r\n'
               + data + b'\r\n--test--\r\n')
     text = post("/v1/audio/transcriptions", fields, "multipart/form-data; boundary=test")["text"]

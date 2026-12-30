@@ -69,8 +69,8 @@ fn serveRequest(req: *http.Server.Request, ctx: anytype, socket: std.posix.fd_t)
     const model_prefix = "/v1/models/";
     const endpoint = api_request.Endpoint.fromPath(path);
     const warmup = @hasDecl(Ctx, "serveWarmup") and std.mem.eql(u8, path, "/v1/prefix/warmup");
-    if (Ctx.template == .glimmer and std.mem.eql(u8, path, "/v1/audio/transcriptions"))
-        return @import("glimmer_speech.zig").serve(gpa, req, ctx.caps(), if (ctx.speech) |s| s.backend() else null);
+    if (Ctx.template == .glimmer and @import("glimmer_speech.zig").handles(path))
+        return @import("glimmer_speech.zig").serve(gpa, req, ctx.caps(), ctx.speech, socket);
     if (req.head.method == .GET) {
         if (warmup) return errors.respondMethodNotAllowed(gpa, req);
         if (try ctx.status.serveGet(gpa, req, path)) return;
@@ -80,9 +80,10 @@ fn serveRequest(req: *http.Server.Request, ctx: anytype, socket: std.posix.fd_t)
             const health_post = "; POST /v1/chat/completions, /v1/responses, /v1/responses/input_tokens, /v1/messages, /v1/messages/count_tokens" ++ (if (@hasDecl(Ctx, "serveDecision")) ", /v1/systemone\n" else "\n");
             const health = if (ctx.status.settings.dashboard) health_get ++ ", /dashboard" ++ health_post else health_get ++ health_post;
             var buf: [512]u8 = undefined;
-            const reply = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{
+            const reply = try std.fmt.bufPrint(&buf, "{s}{s}{s}{s}", .{
                 health,
                 if (Ctx.template == .glimmer and ctx.speech != null) "POST /v1/audio/transcriptions\n" else "",
+                if (Ctx.template == .glimmer and ctx.speech != null and ctx.speech.?.engine == .tinyasr) "WebSocket /v1/audio/transcriptions/stream\n" else "",
                 if (Ctx.template == .glimmer and ctx.options.vision) "POST /v1/prefix/warmup\n" else "",
             });
             return req.respond(reply, .{ .keep_alive = true, .extra_headers = &health_headers });
@@ -129,7 +130,8 @@ fn serveRequest(req: *http.Server.Request, ctx: anytype, socket: std.posix.fd_t)
     if (comptime @hasDecl(Ctx, "serveWarmup")) {
         if (warmup) return ctx.serveWarmup(req, body, socket);
     }
-    const defaults = ctx.generationDefaults();
+    var defaults = ctx.generationDefaults();
+    if (defaults.speech) |*speech| speech.client = socket;
     if (ep.countOnly()) {
         const params = api_request.parseGenerationWithDefaults(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, Ctx.template, ep, defaults) catch |e|
             return errors.respondRequestError(gpa, req, ctx.caps(), ep, e);
@@ -148,6 +150,10 @@ fn serveRequest(req: *http.Server.Request, ctx: anytype, socket: std.posix.fd_t)
         if (decision) return ctx.serveDecision(req, body, socket, &metric);
     }
     const params = api_request.parseGenerationWithDefaults(gpa, body, ctx.options.default_new_tokens, ctx.options.max_new_tokens, Ctx.template, ep, defaults) catch |e| {
+        if (e == error.ConnectionResetByPeer) {
+            metric.record.error_kind = .client_disconnect;
+            return e;
+        }
         metric.record.error_kind = .validation;
         return errors.respondRequestError(gpa, req, ctx.caps(), ep, e);
     };

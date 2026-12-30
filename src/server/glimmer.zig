@@ -46,6 +46,7 @@ pub const Options = struct {
     tiled: bool = false,
     vision: bool = false,
     speech_locale: ?S = null,
+    speech_engine: @import("../api/audio.zig").Engine = .tinyasr,
     cache_retries: bool = false,
     pack_decisions: bool = false,
     combined_draft: bool = false,
@@ -610,7 +611,8 @@ test "tiled Glimmer keeps its target layout if the automatic assistant is unavai
 
 pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Server, options: Options) !void {
     api.served = if (options.bits == .q8) api.glimmer_q8 else api.glimmer_q4;
-    var speech = if (options.speech_locale) |locale| try Speech.start(a, io, locale) else null;
+    var speech = if (options.speech_locale) |locale| try Speech.start(a, io, options.speech_engine, locale) else null;
+    defer if (speech) |*s| s.deinit(a);
     if (options.vision) try vision.open(a, io, dir, repo);
     defer if (options.vision) vision.close();
     var tok = try Tokenizer.loadGlimmer(a, io, dir);
@@ -729,7 +731,9 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .glimmer_decode = @tagName(model.kernels.decode),
             .glimmer_tiled = cfg.tile_q8,
             .glimmer_vision = options.vision,
-            .glimmer_speech = options.speech_locale,
+            .glimmer_speech = if (speech) |s| s.locale else null,
+            .glimmer_speech_engine = if (speech) |s| @tagName(s.engine) else null,
+            .glimmer_speech_languages = if (speech) |*s| s.languages() else null,
             .glimmer_cache_retries = cfg.cache_retries,
             .glimmer_pack_decisions = options.pack_decisions,
             .glimmer_combined_draft = combined,
@@ -851,15 +855,21 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
             .sample_seed = if (metric.record.sampled) sampler.?.initial else null,
         },
     };
+    const audio_headers = params.speech_report.headers();
     if (!params.stream) {
         errdefer |err| rejected = turn.rejection(err);
         try turn.runDecode();
         const body = try output.json(turn.result);
         defer gpa.free(body);
-        return req.respond(body, .{ .keep_alive = true, .extra_headers = &api.json_ct });
+        const headers = api.json_ct ++ audio_headers;
+        return req.respond(body, .{ .keep_alive = true, .extra_headers = if (params.speech_report.len > 0) &headers else &api.json_ct });
     }
     var buffer: [16 * 1024]u8 = undefined;
-    var stream = try req.respondStreaming(&buffer, .{ .respond_options = .{ .keep_alive = false, .extra_headers = &api.sse_ct } });
+    const headers = api.sse_ct ++ audio_headers;
+    var stream = try req.respondStreaming(&buffer, .{ .respond_options = .{
+        .keep_alive = false,
+        .extra_headers = if (params.speech_report.len > 0) &headers else &api.sse_ct,
+    } });
     output.writer = &stream;
     turn.streamDecode(&stream) catch |err| {
         rejected = turn.rejection(err);

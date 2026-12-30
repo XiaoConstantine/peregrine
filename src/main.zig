@@ -118,7 +118,14 @@ fn parseServeArgs(argv: []const []const u8, problem: *cli.Problem) error{ Usage,
         } else if (cli.eq(argv[i], "--glimmer-pack-decisions")) {
             out.options.glimmer_pack_decisions = true;
         } else if (cli.eq(argv[i], "--glimmer-speech")) {
-            out.options.glimmer_speech = try nextArg(argv, &i, problem);
+            out.options.glimmer_speech = if (i + 1 == argv.len or std.mem.startsWith(u8, argv[i + 1], "--"))
+                "auto"
+            else
+                try nextArg(argv, &i, problem);
+        } else if (cli.eq(argv[i], "--glimmer-speech-engine")) {
+            const raw = try nextArg(argv, &i, problem);
+            out.options.glimmer_speech_engine = std.meta.stringToEnum(@TypeOf(out.options.glimmer_speech_engine.?), raw) orelse
+                return problem.fail("--glimmer-speech-engine expects tinyasr or apple");
         } else if (cli.eq(argv[i], "--glimmer-vision")) {
             out.options.glimmer_vision = true;
         } else if (cli.eq(argv[i], "--glimmer-cache-retries")) {
@@ -385,6 +392,11 @@ test "serve args keep explicit overrides and validate Qwen4 batch limits" {
     const speech = [_][]const u8{ "peregrine", "serve", "/tmp/glimmer", "--glimmer-speech" };
     try std.testing.expect((try parseServe(speech[0..3])).options.glimmer_speech == null);
     try std.testing.expectEqualStrings("en-US", (try parseServe(&(speech ++ .{"en-US"}))).options.glimmer_speech.?);
+    try std.testing.expectEqualStrings("auto", (try parseServe(&speech)).options.glimmer_speech.?);
+    try std.testing.expect((try parseServe(&(speech ++ .{ "fr-FR", "--glimmer-speech-engine", "apple" }))).options.glimmer_speech_engine == .apple);
+    try std.testing.expectError(error.Usage, parseServe(&(speech ++ .{"fr-FR"})));
+    try std.testing.expectError(error.Usage, parseServe(&(speech ++ .{ "--glimmer-speech-engine", "apple" })));
+    try std.testing.expectError(error.Usage, parseServe(&(speech ++ .{ "--glimmer-speech-engine", "cloud" })));
     const vision = [_][]const u8{ "peregrine", "serve", "/tmp/glimmer", "--glimmer-vision" };
     try std.testing.expect(!(try parseServe(vision[0..3])).options.glimmer_vision);
     try std.testing.expect((try parseServe(&vision)).options.glimmer_vision);

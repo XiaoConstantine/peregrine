@@ -104,8 +104,9 @@ Qwen4, yev3 and Qwen3.5 start in greedy mode.
 With [Glimmer vision](glimmer.md#image-input) enabled, user messages can
 include inline PNG or JPEG images on all three APIs. With
 [local speech](glimmer.md#speech-input) enabled, Chat accepts `input_audio`.
-For the other APIs, send the clip to `POST /v1/audio/transcriptions` first
-and use the transcript as text.
+For the other APIs, use the text from `POST /v1/audio/transcriptions` or
+the final `done` event from [live TinyASR dictation](glimmer.md#live-dictation).
+Use the final text for follow-up turns so the client can skip resending audio.
 
 All three generation APIs accept requests without an output limit.
 Use `--default-new-tokens` to set a lower limit for those requests only.

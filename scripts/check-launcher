@@ -210,6 +210,24 @@ class Launcher(unittest.TestCase):
             self.assertIn("cannot exceed", self.cli(*args, "--max-new-tokens", str(limit + 1), fails=True))
             self.assertIn("--max-total-tokens 65536", self.cli(*args, "--max-context", "64K"))
 
+    def test_local_dictation_engine_selection(self):
+        self.snapshot("glimmer")
+        params = ("serve", "--offline", "--model", "glimmer", "--no-dflash")
+        args = (*params, "--dry-run")
+        speech = "--glimmer-speech"
+        engine = "--glimmer-speech-engine"
+        self.assertIn("No downloads", self.cli("setup", "--tinyasr", "--offline", "--dry-run"))
+        self.assertIn("separately", self.cli("setup", "--tinyasr", "--model", "glimmer", fails=True))
+        self.assertIn(speech + " auto", self.cli(*args, speech))
+        self.assertIn(engine + " apple", self.cli(*args, speech, "en-US", engine, "apple"))
+        self.assertIn(engine + " tinyasr", self.cli(*args, engine, "tinyasr", speech, "zh-CN"))
+        self.assertIn("installed locale", self.cli(*args, speech, engine, "apple", fails=True))
+        self.assertIn("English and Chinese", self.cli(*args, speech, "fr-FR", fails=True))
+        self.assertIn("requires", self.cli(*args, engine, "tinyasr", fails=True))
+        # Missing TinyASR is caught even before port or model checks.
+        self.assertIn("setup --tinyasr", self.cli(*params, speech, "en-US", "--port", "18947", fails=True))
+        self.assertFalse((self.home / ".cache/peregrine/tinyasr").exists())
+
     def test_glimmer_bench(self):
         path = self.snapshot("glimmer")
         draft = self.snapshot("glimmer-draft")
@@ -604,6 +622,15 @@ class Launcher(unittest.TestCase):
         self.assertIn("Decode    nax", status)
         self.assertIn("temperature 1, top-k 64, top-p 0.95", status)
         self.assertNotIn("for thinking requests", status)
+        config.update(glimmer_speech="auto", glimmer_speech_engine="tinyasr", glimmer_speech_languages=["en", "zh"])
+        status = self.cli("status", "--port", port)
+        self.assertIn("TinyASR (en, zh)", status)
+        self.assertIn("/v1/audio/transcriptions/stream", status)
+        config.update(glimmer_speech="en-US", glimmer_speech_engine="apple", glimmer_speech_languages=["en-US"])
+        status = self.cli("status", "--port", port)
+        self.assertIn("Apple SpeechAnalyzer (en-US)", status)
+        self.assertNotIn("/v1/audio/transcriptions/stream", status)
+        config.update(glimmer_speech=None, glimmer_speech_engine=None, glimmer_speech_languages=None)
         config.update(glimmer_decode=None, sample_thinking=False)
         original_id = config["model"]
         for bits in (8, 4):

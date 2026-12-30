@@ -61,6 +61,7 @@ pub const Options = struct {
     glimmer_tiled: bool = false,
     glimmer_vision: bool = false,
     glimmer_speech: ?[]const u8 = null,
+    glimmer_speech_engine: ?@import("api/audio.zig").Engine = null,
     glimmer_cache_retries: bool = false,
     glimmer_pack_decisions: bool = false,
     glimmer_combined_draft: bool = false,
@@ -146,8 +147,14 @@ pub const Options = struct {
             if ((self.glimmer_max_batch orelse 1) < 2) return "--glimmer-combined-draft needs --glimmer-max-batch 2 or higher";
             if (self.no_dflash or self.glimmer_decode == .mlx) return "--glimmer-combined-draft needs DFlash2 and native nax decode";
         }
-        if (self.glimmer_speech) |locale| if (!@import("api/audio.zig").validLocale(locale))
-            return "--glimmer-speech needs a local speech locale such as en-US";
+        if (self.glimmer_speech) |locale| {
+            const audio = @import("api/audio.zig");
+            switch (self.glimmer_speech_engine orelse .tinyasr) {
+                .apple => if (!audio.validLocale(locale)) return "Apple requires an installed locale, e.g. --glimmer-speech en-US",
+                .tinyasr => if (!std.mem.eql(u8, locale, "auto") and audio.tinyLanguage(locale) == null)
+                    return "TinyASR supports English and Chinese. Use --glimmer-speech-engine apple for other installed locales",
+            }
+        } else if (self.glimmer_speech_engine != null) return "--glimmer-speech-engine requires --glimmer-speech";
         if (self.glimmer_reject_dir) |path| if (path.len == 0) return "--glimmer-reject-dir requires a directory path";
         if (self.glimmer_max_batch) |n| if (n == 0 or n > glimmer_config.max_streams) return "--glimmer-max-batch must be between 1 and 8";
         if (self.qwen35PrefixTokens() == 0) return "--prefix-cache-tokens must be positive (use 1 to disable Qwen4 caching)";
@@ -355,6 +362,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .kv_pool_tokens = options.glimmer_kv_pool_tokens,
         .reject_dir = options.glimmer_reject_dir,
         .speech_locale = options.glimmer_speech,
+        .speech_engine = options.glimmer_speech_engine orelse .tinyasr,
         .decode = options.glimmer_decode orelse .auto,
         .webui = options.webui,
         .max_total_tokens = max_total,

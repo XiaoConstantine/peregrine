@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
     const metallib_path = b.allocator.dupeZ(u8, b.getInstallPath(.lib, "peregrine.metallib")) catch @panic("oom");
     options.addOption([:0]const u8, "metallib_path", metallib_path);
     options.addOption(bool, "metal_tests", b.option(bool, "metal-tests", "Allow unit tests to open a Metal device (default true)") orelse true);
-    const speech = b.option(bool, "speech", "Build the local Apple speech helper for Glimmer (macOS 26+)") orelse false;
+    const speech = b.option(bool, "speech", "Build the local audio codec and Apple speech helper for Glimmer") orelse false;
     const speech_helper = if (speech) blk: {
         const swift = b.addSystemCommand(&.{ "xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "6", "-O", "-parse-as-library", "-module-name", "PeregrineSpeech" });
         swift.addFileArg(b.path("src/server/glimmer_speech.swift"));
@@ -232,6 +232,27 @@ pub fn build(b: *std.Build) void {
         audio.addArg("selftest");
         audio.addFileArg(helper);
         script_check_step.dependOn(&audio.step);
+
+        // Optional integration test, neither installs nor serves Glimmer.
+        // CI above must also run on hosts without a TinyASR cache.
+        const probe_opts = b.addOptions();
+        probe_opts.addOptionPath("speech_helper", helper);
+        probe_opts.addOption(bool, "glimmer_vision", false);
+        probe_opts.addOption(bool, "metal_tests", false);
+        const probe = b.createModule(.{
+            .root_source_file = b.path("src/check_dictation.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .link_libc = true,
+        });
+        probe.addOptions("build_options", probe_opts);
+        probe.addCSourceFile(.{ .file = b.path("src/model/tokenizer.m"), .flags = &.{} });
+        probe.linkFramework("Foundation", .{});
+        const dictation = b.addSystemCommand(&.{ "python3", "-IB" });
+        dictation.addFileArg(b.path("scripts/check-tinyasr"));
+        dictation.addArtifactArg(b.addExecutable(.{ .name = "check-dictation", .root_module = probe }));
+        if (b.args) |args| dictation.addArgs(args);
+        b.step("check-dictation", "Test installed TinyASR with synthetic speech on loopback").dependOn(&dictation.step);
     }
     const guard_test = b.addSystemCommand(&.{ "python3", "-IB" });
     guard_test.addFileArg(b.path("scripts/check-guard-memory"));
@@ -247,6 +268,8 @@ pub fn build(b: *std.Build) void {
         "scripts/check-glimmer-systemone",
         "scripts/check-glimmer-vision",
         "scripts/check-glimmer-speech",
+        "scripts/check-tinyasr",
+        "scripts/tinyasr_setup.py",
         "src/model/glimmer/vision.py",
         "src/model/glimmer/testdata/assistant.py",
         "src/model/glimmer/testdata/golden.py",

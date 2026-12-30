@@ -80,9 +80,10 @@ and shared drafting on M5.
   JPEG on any generation API. A spare slot can [prepare a frame](docs/glimmer.md#prepare-a-frame-before-the-question)
   while other chats decode. Use `"max_image_tokens":512` for an overview
   or omit it to preserve small text.
-- **[Speech](docs/glimmer.md#speech-input)** requires an installed Apple locale
-  on macOS 26+. Use `--glimmer-speech en-US` for US English. Transcribe WAV or
-  MP3 locally or send audio in Chat Completions.
+- **[Dictation](docs/glimmer.md#speech-input)** runs locally. Run
+  `./peregrine setup --tinyasr` once and add `--glimmer-speech` to serve
+  English and Chinese. Transcribe WAV or MP3, send audio in Chat, or stream
+  live audio. Apple SpeechAnalyzer is also available.
 
 ## Qwen4
 
@@ -164,6 +165,7 @@ Clients run tools and send the results back.
 | [Metrics](docs/cli.md#dashboard) | GET | `/metrics` (Prometheus), `/v1/metrics` and `/v1/metrics/history` (JSON) |
 | Decisions on Glimmer, Qwen4 and yev3 | POST | `/v1/systemone` |
 | Glimmer with speech | POST | `/v1/audio/transcriptions` |
+| [TinyASR live dictation](docs/glimmer.md#live-dictation) | WebSocket | `/v1/audio/transcriptions/stream` |
 | 8-bit Glimmer images or Qwen3.5 text | POST | `/v1/prefix/warmup` |
 | Qwen3.5 only | GET | `/v1/me`, `/v1/prefix/status` |
 

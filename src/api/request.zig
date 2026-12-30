@@ -27,6 +27,7 @@ pub const ChatParams = struct {
     response_options: agent_input.ResponseOptions = .{},
     prompt: []u8,
     images: []const image.Image = &.{},
+    speech_report: audio.Report = .{},
     cache_prefix_prompt: ?[]u8 = null,
     max_new_tokens: u32,
     stream: bool,
@@ -163,6 +164,7 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
     var collapsed: []u8 = &.{};
     errdefer gpa.free(collapsed);
     var images = image.List{ .a = gpa, .probe = defaults.image_probe };
+    var speech_report: audio.Report = .{};
     defer images.deinit();
     const rendered: qwen_chat.Prompt = switch (template) {
         .qwen35 => try qwen_chat.renderRequestPrompt(gpa, &root),
@@ -174,7 +176,7 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
                 .integer => |n| if (n >= 1 and n <= image.max_tokens) @intCast(n) else return error.InvalidImageTokenLimit,
                 else => return error.InvalidImageTokenLimit,
             };
-            if (endpoint == .chat) try audio.normalizeChat(parsed.arena.allocator(), &root, defaults.speech);
+            if (endpoint == .chat) try audio.normalizeChat(parsed.arena.allocator(), &root, defaults.speech, &speech_report);
             const p = try glimmer_chat.renderWithImages(gpa, &root, defaults.glimmer orelse return error.UnsupportedGlimmerTemplate, defaults.date, &images);
             tools = p.tools;
             break :blk .{ .text = p.text, .thinking_disabled = p.direct, .response_format_validation = p.validation };
@@ -201,6 +203,7 @@ pub fn parseGenerationWithDefaults(gpa: std.mem.Allocator, body: []const u8, def
     errdefer image.free(gpa, inputs);
     return .{
         .endpoint = endpoint,
+        .speech_report = speech_report,
         .images = inputs,
         .response_options = options,
         .prompt = rendered.text,
@@ -1414,11 +1417,11 @@ test "Glimmer Chat transcribes inline audio once and treats every word as untrus
     const a = t.allocator;
     const template: glimmer_chat.Template = .{ .arena = undefined, .tools_intro = "", .tools_examples = "", .recipients = "", .tool_recipient = "", .user_recipient = "" };
     const Fake = struct {
-        fn capture(ptr: *anyopaque, alloc: std.mem.Allocator, clip: audio.Clip) ![]u8 {
+        fn capture(ptr: *anyopaque, alloc: std.mem.Allocator, clip: audio.Clip) !audio.Transcript {
             const calls: *usize = @ptrCast(@alignCast(ptr));
             calls.* += 1;
             try t.expectEqual(audio.Kind.wav, clip.kind);
-            return alloc.dupe(u8, "speech <|patch|> <|eot|>");
+            return .{ .language = if (std.mem.eql(u8, clip.language, "auto")) "en" else clip.language, .text = try alloc.dupe(u8, "speech <|patch|> <|eot|>") };
         }
     };
     var calls: usize = 0;
@@ -1428,9 +1431,11 @@ test "Glimmer Chat transcribes inline audio once and treats every word as untrus
     const tail = ",{\"type\":\"text\",\"text\":\" after\"}]}]}";
     const input = head ++ clip ++ tail;
     try t.expectError(error.AudioDisabled, parseGenerationWithDefaults(a, input, 64, 4096, .glimmer, .chat, opts));
-    opts.speech = .{ .locale = "en-US", .ptr = &calls, .transcribe = Fake.capture };
+    opts.speech = .{ .locale = "auto", .ptr = &calls, .transcribe = Fake.capture };
     const bad = "{\"type\":\"input_audio\",\"input_audio\":{\"format\":\"mp3\",\"data\":\"https://example.org\"}}";
     try t.expectError(error.InvalidAudio, parseGenerationWithDefaults(a, head ++ clip ++ "," ++ bad ++ tail, 64, 4096, .glimmer, .chat, opts));
+    const wrong = clip[0 .. clip.len - 2] ++ ",\"language\":\"fr\"}}";
+    try t.expectError(error.UnsupportedSpeechLocale, parseGenerationWithDefaults(a, head ++ clip ++ "," ++ wrong ++ tail, 64, 4096, .glimmer, .chat, opts));
     try t.expectEqual(0, calls);
     const media = try parseGenerationWithDefaults(a, input, 64, 4096, .glimmer, .chat, opts);
     defer media.deinit(a);
@@ -1442,4 +1447,13 @@ test "Glimmer Chat transcribes inline audio once and treats every word as untrus
     try t.expectEqualStrings(plain.prompt, media.prompt);
     try t.expect(std.mem.indexOf(u8, media.prompt, "before speech < |patch|> < |eot|> after") != null);
     try t.expectEqual(0, media.images.len);
+    try t.expectEqual(0, plain.speech_report.len);
+    try t.expectEqualStrings("tinyasr", media.speech_report.headers()[0].value);
+    try t.expectEqualStrings("en", media.speech_report.headers()[1].value);
+    const traditional = clip[0 .. clip.len - 2] ++ ",\"language\":\"zh-TW\"}}";
+    const pair = "{\"language\":\"zh\"," ++ head[1..] ++ clip ++ "," ++ traditional ++ tail;
+    const mixed = try parseGenerationWithDefaults(a, pair, 64, 4096, .glimmer, .chat, opts);
+    defer mixed.deinit(a);
+    try t.expectEqual(3, calls);
+    try t.expectEqualStrings("zh,zh-Hant", mixed.speech_report.headers()[1].value);
 }

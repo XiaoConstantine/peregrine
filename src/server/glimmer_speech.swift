@@ -166,11 +166,25 @@ private struct LocalSpeech {
         do {
             let args = CommandLine.arguments
             guard args.count == 3 else { throw Failure.unavailable }
-            if args[1] == "decode" {
-                // CPU codec regression check. No speech model or assets.
+            if args[1] == "codec" && args[2] == "check" {
+                guard AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1) != nil else {
+                    throw Failure.unavailable
+                }
+                return
+            }
+            if args[1] == "decode" || args[1] == "pcm" {
                 let pcm = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
                 let chunks = try decode(input(), kind: args[2], format: pcm)
-                print(chunks.reduce(0) { $0 + Int($1.frameLength) })
+                if args[1] == "decode" {
+                    print(chunks.reduce(0) { $0 + Int($1.frameLength) })
+                } else {
+                    // Native Float32 is little-endian on Apple Silicon.
+                    for part in chunks {
+                        guard let samples = part.floatChannelData else { throw Failure.invalidAudio }
+                        let data = Data(bytes: samples[0], count: Int(part.frameLength) * MemoryLayout<Float>.size)
+                        try FileHandle.standardOutput.write(contentsOf: data)
+                    }
+                }
                 return
             }
             guard #available(macOS 26.0, *) else { throw Failure.unavailable }

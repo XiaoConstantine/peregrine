@@ -6,6 +6,7 @@
 const std = @import("std");
 const Io = std.Io;
 const posix = std.posix;
+const now = @import("../runtime/time.zig").monotonicNowNs;
 const Connection = @This();
 
 io: Io,
@@ -14,6 +15,17 @@ timeout_ms: i32,
 reader: Io.Reader,
 writer: Io.Writer,
 failure: ?anyerror = null,
+upgrade_deadline: ?u64 = null,
+
+/// Only an upgraded session has a hard lifetime across all reads, pings
+/// and writes. Slow trickles must not pin the single speech slot.
+pub fn limitUpgrade(req: *std.http.Server.Request, deadline: u64) !void {
+    const r = req.server.reader.in;
+    if (r.vtable.stream != read) return error.UnsupportedStream;
+    const self: *Connection = @alignCast(@fieldParentPtr("reader", r));
+    self.upgrade_deadline = deadline;
+    req.server.reader.state = .closing;
+}
 
 /// Takes ownership of the accepted stream. Timeouts apply to each blocked
 /// socket operation, never to request processing or generation.
@@ -118,6 +130,11 @@ fn transfer(self: *const Connection, comptime op: enum { read, write }, buf: any
     const events = if (op == .read) posix.POLL.IN else posix.POLL.OUT;
     var wait_start: ?Io.Timestamp = null;
     while (true) {
+        const session_left = if (self.upgrade_deadline) |deadline|
+            @as(i64, @intCast((deadline -| now()) / std.time.ns_per_ms))
+        else
+            std.math.maxInt(i64);
+        if (session_left <= 0) return timeout;
         const rc = if (op == .read)
             std.c.recv(self.fd, buf.ptr, buf.len, 0)
         else
@@ -129,7 +146,7 @@ fn transfer(self: *const Connection, comptime op: enum { read, write }, buf: any
                 // Readiness alone is not progress. A spurious wakeup must
                 // not restart the timeout or let a stalled peer hold a slot.
                 if (wait_start == null) wait_start = .now(self.io, .awake);
-                const left = self.timeout_ms - wait_start.?.untilNow(self.io, .awake).toMilliseconds();
+                const left = @min(session_left, self.timeout_ms - wait_start.?.untilNow(self.io, .awake).toMilliseconds());
                 if (left <= 0) return timeout;
                 var fds = [_]posix.pollfd{.{ .fd = self.fd, .events = events, .revents = 0 }};
                 if (try posix.poll(&fds, @intCast(left)) == 0) return timeout;

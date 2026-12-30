@@ -12,12 +12,62 @@ pub const max_bytes = 8 << 20;
 pub const max_parts = 4;
 pub const multipart_limit = max_bytes + (32 << 10);
 pub const Kind = enum { wav, mp3 };
-pub const Clip = struct { kind: Kind, bytes: S };
+pub const Engine = enum {
+    tinyasr,
+    apple,
+
+    pub fn model(self: Engine) S {
+        return if (self == .apple) "apple-speech" else "tinyasr";
+    }
+};
+pub const Clip = struct {
+    kind: Kind,
+    bytes: S,
+    language: S = "auto",
+    client: ?std.posix.fd_t = null,
+};
+pub const Transcript = struct { text: []u8, language: S };
 
 pub const Backend = struct {
     locale: S,
+    engine: Engine = .tinyasr,
     ptr: *anyopaque,
-    transcribe: *const fn (*anyopaque, A, Clip) anyerror![]u8,
+    client: ?std.posix.fd_t = null,
+    transcribe: *const fn (*anyopaque, A, Clip) anyerror!Transcript,
+
+    fn language(self: Backend, requested: ?S) !S {
+        if (self.engine == .apple) {
+            if (requested) |s| if (!matches(self.locale, s)) return error.UnsupportedSpeechLocale;
+            return self.locale;
+        }
+        return tinyLanguage(requested orelse return "auto") orelse error.UnsupportedSpeechLocale;
+    }
+};
+
+// Only static codes or the server's validated Apple locale leave the
+// request arena. Keep the model prompt and both JSON formats unchanged.
+pub const Report = struct {
+    engine: Engine = .tinyasr,
+    bytes: [max_parts * 33]u8 = undefined,
+    len: usize = 0,
+
+    pub fn add(self: *Report, engine: Engine, lang: S) void {
+        self.engine = engine;
+        if (self.len != 0) {
+            self.bytes[self.len] = ',';
+            self.len += 1;
+        }
+        @memcpy(self.bytes[self.len..][0..lang.len], lang);
+        self.len += lang.len;
+    }
+
+    pub fn headers(self: *const Report) [3]std.http.Header {
+        return .{
+            .{ .name = "x-peregrine-speech", .value = self.engine.model() },
+            .{ .name = "x-peregrine-language", .value = self.bytes[0..self.len] },
+            .{ .name = "access-control-expose-headers", .value = "x-peregrine-speech, x-peregrine-language" },
+        };
+    }
 };
 
 fn kindOf(data: S) !Kind {
@@ -58,7 +108,7 @@ fn decode(a: A, part: V, remaining: usize) !Clip {
 /// Called on the request arena. Convert user input_audio to ordinary
 /// text before template escaping, token counting or model admission.
 /// Validate the entire set before starting the first transcription.
-pub fn normalizeChat(a: A, root: *std.json.ObjectMap, backend: ?Backend) !void {
+pub fn normalizeChat(a: A, root: *std.json.ObjectMap, backend: ?Backend, report: *Report) !void {
     const messages = root.get("messages") orelse return;
     if (messages != .array) return;
     var parts: [max_parts]struct { value: *V, clip: Clip } = undefined;
@@ -73,19 +123,27 @@ pub fn normalizeChat(a: A, root: *std.json.ObjectMap, backend: ?Backend) !void {
             const ty = part.object.get("type") orelse continue;
             if (ty != .string or !eq(ty.string, "input_audio")) continue;
             if (!eq(try string(msg, "role"), "user")) return error.UnsupportedMessageContent;
-            if (backend == null) return error.AudioDisabled;
+            const service = backend orelse return error.AudioDisabled;
             if (count == max_parts) return error.AudioTooLarge;
-            const clip = try decode(a, part.object.get("input_audio") orelse return error.InvalidAudio, remaining);
+            const input = part.object.get("input_audio") orelse return error.InvalidAudio;
+            var clip = try decode(a, input, remaining);
+            const language = input.object.get("language") orelse root.get("language");
+            clip.language = try service.language(if (language) |l| switch (l) {
+                .string => l.string,
+                else => return error.UnsupportedSpeechLocale,
+            } else null);
+            clip.client = service.client;
             remaining -= clip.bytes.len;
             parts[count] = .{ .value = part, .clip = clip };
             count += 1;
         }
     }
     for (parts[0..count]) |part| {
-        const text = try backend.?.transcribe(backend.?.ptr, a, part.clip);
+        const result = try backend.?.transcribe(backend.?.ptr, a, part.clip);
+        report.add(backend.?.engine, result.language);
         part.value.* = .{ .object = .empty };
         try part.value.object.put(a, "type", .{ .string = "text" });
-        try part.value.object.put(a, "text", .{ .string = text });
+        try part.value.object.put(a, "text", .{ .string = result.text });
     }
 }
 
@@ -100,6 +158,22 @@ pub fn validLocale(name: S) bool {
         for (part) |c| if (!std.ascii.isAlphanumeric(c)) return false;
     }
     return true;
+}
+
+/// The pinned zh recognizer has two writing systems. Bare zh means
+/// Simplified Chinese. A client can select Traditional explicitly.
+pub fn tinyLanguage(language: S) ?S {
+    if (!validLocale(language)) return null;
+    var parts = std.mem.splitAny(u8, language, "-_");
+    const code = parts.first();
+    if (std.ascii.eqlIgnoreCase(code, "en")) return "en";
+    if (!std.ascii.eqlIgnoreCase(code, "zh")) return null;
+    while (parts.next()) |part| {
+        if (std.ascii.eqlIgnoreCase(part, "Hans")) return "zh";
+        inline for (.{ "Hant", "TW", "HK", "MO" }) |name|
+            if (std.ascii.eqlIgnoreCase(part, name)) return "zh-Hant";
+    }
+    return "zh";
 }
 
 fn matches(locale: S, language: S) bool {
@@ -177,12 +251,13 @@ pub const Form = struct {
 
 /// Parse a small, bounded multipart form in place. Ignore filenames and
 /// never interpret any field as a path, command or remote URL.
-pub fn form(boundary: *const Boundary, body: S, locale: S) !Form {
+pub fn form(boundary: *const Boundary, body: S, service: Backend) !Form {
     if (body.len > multipart_limit) return error.AudioTooLarge;
     const marker = boundary.buf[0..boundary.len];
     if (!std.mem.startsWith(u8, body, marker[2..])) return error.InvalidMultipart;
     var rest = body[marker.len - 2 ..];
     var file: ?Clip = null;
+    var requested: ?S = null;
     var text = false;
     const Field = enum { file, model, language, response_format, stream };
     var seen = std.EnumSet(Field).initEmpty();
@@ -200,13 +275,16 @@ pub fn form(boundary: *const Boundary, body: S, locale: S) !Form {
         rest = rest[end + marker.len ..];
         switch (field) {
             .file => file = .{ .kind = try kindOf(data), .bytes = data },
-            .model => if (!eq(data, "apple-speech") and !eq(data, "whisper-1")) return error.UnsupportedSpeechModel,
-            .language => if (!matches(locale, data)) return error.UnsupportedSpeechLocale,
+            .model => if (!eq(data, service.engine.model()) and !eq(data, "whisper-1")) return error.UnsupportedSpeechModel,
+            .language => requested = data,
             .response_format => text = if (eq(data, "text")) true else if (eq(data, "json")) false else return error.UnsupportedSpeechField,
             .stream => if (!eq(data, "false")) return error.UnsupportedSpeechField,
         }
     }
-    return .{ .file = file orelse return error.InvalidMultipart, .text = text };
+    var clip = file orelse return error.InvalidMultipart;
+    clip.language = try service.language(requested);
+    clip.client = service.client;
+    return .{ .file = clip, .text = text };
 }
 
 test "audio multipart handles binary content, quoted boundary, model, locale and text format" {
@@ -219,21 +297,48 @@ test "audio multipart handles binary content, quoted boundary, model, locale and
     const file = header ++ "\"file\"; filename=\"not a path.wav\"\r\nContent-Type: audio/wav\r\n\r\n" ++ wav ++ "\r\n";
     const end = "--media-45--\r\n";
     const fields = header ++ "\"response_format\"\r\n\r\ntext\r\n" ++ header ++ "\"language\"\r\n\r\nen\r\n" ++ header ++ "\"model\"\r\n\r\napple-speech\r\n";
-    const out = try form(&marker, file ++ fields ++ end, "en-US");
+    const apple = Backend{ .engine = .apple, .locale = "en-US", .ptr = undefined, .transcribe = undefined };
+    var french = apple;
+    french.locale = "fr-CA";
+    const out = try form(&marker, file ++ fields ++ end, apple);
     try t.expect(out.text and out.file.kind == .wav);
     try t.expectEqualSlices(u8, wav, out.file.bytes);
-    const json = try form(&marker, file ++ end, "en-US");
+    const json = try form(&marker, file ++ end, apple);
     try t.expect(!json.text);
-    try t.expectError(error.InvalidMultipart, form(&marker, file ++ file ++ end, "en-US"));
-    try t.expectError(error.InvalidMultipart, form(&marker, fields ++ end, "en-US"));
-    try t.expectError(error.InvalidMultipart, form(&marker, file, "en-US"));
-    try t.expectError(error.UnsupportedSpeechLocale, form(&marker, file ++ fields ++ end, "fr-CA"));
-    try t.expectError(error.UnsupportedSpeechModel, form(&marker, file ++ header ++ "model\r\n\r\nremote\r\n" ++ end, "en"));
-    try t.expectError(error.UnsupportedSpeechField, form(&marker, file ++ header ++ "stream\r\n\r\ntrue\r\n" ++ end, "en"));
+    try t.expectEqualStrings("en-US", json.file.language);
+    const tiny = Backend{ .locale = "auto", .ptr = undefined, .transcribe = undefined };
+    try t.expectEqualStrings("auto", (try form(&marker, file ++ end, tiny)).file.language);
+    const zh = header ++ "language\r\n\r\nzh-TW\r\n";
+    const model = header ++ "model\r\n\r\ntinyasr\r\n";
+    try t.expectEqualStrings("zh-Hant", (try form(&marker, file ++ zh ++ model ++ end, tiny)).file.language);
+    try t.expectError(error.UnsupportedSpeechModel, form(&marker, file ++ fields ++ end, tiny));
+    try t.expectError(error.UnsupportedSpeechModel, form(&marker, file ++ model ++ end, apple));
+    try t.expectError(error.UnsupportedSpeechLocale, form(&marker, file ++ zh ++ end, apple));
+    try t.expectError(error.UnsupportedSpeechLocale, form(&marker, file ++ header ++ "language\r\n\r\nfr\r\n" ++ end, tiny));
+    inline for (.{ tiny, apple }) |service| {
+        _ = try form(&marker, file ++ header ++ "model\r\n\r\nwhisper-1\r\n" ++ end, service);
+    }
+    try t.expectError(error.InvalidMultipart, form(&marker, file ++ file ++ end, apple));
+    try t.expectError(error.InvalidMultipart, form(&marker, fields ++ end, apple));
+    try t.expectError(error.InvalidMultipart, form(&marker, file, apple));
+    try t.expectError(error.UnsupportedSpeechLocale, form(&marker, file ++ fields ++ end, french));
+    try t.expectError(error.UnsupportedSpeechModel, form(&marker, file ++ header ++ "model\r\n\r\nremote\r\n" ++ end, apple));
+    try t.expectError(error.UnsupportedSpeechField, form(&marker, file ++ header ++ "stream\r\n\r\ntrue\r\n" ++ end, apple));
     for ([_]S{ "application/json", "multipart/form-data", "multipart/form-data;boundary=1;boundary=2", "multipart/form-data; boundary=x\n", "multipart/form-data; boundary=\"\"" }) |bad|
         try t.expectError(error.InvalidMultipart, Boundary.parse(bad));
     try t.expect(!validLocale("--option") and !validLocale("en US") and !validLocale("en_US/../../test"));
     try t.expect(matches("en_US", "en-US") and !matches("en_US", "en-GB"));
+}
+
+test "dictation accepts only supported language families and honors explicit scripts" {
+    const t = std.testing;
+    try t.expectEqualStrings("en", tinyLanguage("en_GB").?);
+    try t.expectEqualStrings("zh", tinyLanguage("ZH").?);
+    try t.expectEqualStrings("zh", tinyLanguage("zh-Hans-TW").?);
+    try t.expectEqualStrings("zh-Hant", tinyLanguage("zh-Hant-CN").?);
+    try t.expectEqualStrings("zh-Hant", tinyLanguage("zh_HK").?);
+    for ([_]S{ "en-", "zh\n", "en,zh", "eng", "de", "", "zh/../../x" }) |bad|
+        try t.expect(tinyLanguage(bad) == null);
 }
 
 test "unsupported, truncated and oversized audio never reach the backend" {
