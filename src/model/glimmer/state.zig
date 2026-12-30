@@ -120,8 +120,8 @@ pub const State = struct {
     sparse: ?m.SparseGroup = null,
     // Dashboard snapshots never read a live Metal group.
     mapped: std.atomic.Value(usize) = .init(0),
-    // The server grants enough stripes for the full prompt and output cap
-    // before prefill. The benchmark reserves one full context per stream.
+    // Physical coverage until the next reclaim. The server keeps the
+    // full prompt and output grant on the slot. Benchmarks use capacity.
     reserved: usize = 0,
     features: ?B,
     logits: B,
@@ -395,10 +395,28 @@ pub const State = struct {
     const local_planes = @divExact(planes, 2 * globals);
     const tap_bytes = @divExact(feature_bytes, 2 * globals);
 
+    fn spillRows(self: *const State, rows: usize) usize {
+        const ratio: usize = if (self.features != null) local_planes + @divExact(tap_bytes, row_bytes) else local_planes;
+        return rows * ratio;
+    }
+
+    // A previous-window undo can use spare stripes at the end of a
+    // prompt. Request those only if available after paying for peers.
+    // The save path still bounds every write by the actual grant.
+    pub fn prefillStripes(self: *const State, length: usize) usize {
+        var n = c.stripes(length);
+        const retry = self.retry orelse return n;
+        if (retry.spill_at != null) n = @max(n, self.sparse.?.count);
+        const edge = self.savePoint(length);
+        if (edge <= c.window or length - edge > c.chunk) return n;
+        const rows = Retry.fit(edge, length, 0) orelse c.window;
+        if (rows == 0) return n;
+        return @max(n, c.stripes(length + self.spillRows(rows)) + 1);
+    }
+
     fn spillRange(self: *const State, length: usize, rows: usize) ?struct { start: usize, end: usize } {
         if (rows == 0 or self.retry.?.gap != 0) return null;
-        const ratio: usize = if (self.features != null) local_planes + @divExact(tap_bytes, row_bytes) else local_planes;
-        const size = rows * ratio;
+        const size = self.spillRows(rows);
         var end = self.capacity;
         if (self.sparse != null) {
             // Stay inside this request's reservation. Leave a chunk for
@@ -1403,6 +1421,10 @@ test "Glimmer undo bounds pooled spills and forgets unmapped rows before a retry
     s.reserved = 20;
     const range = s.spillRange(prefix.len, c.window).?;
     try expect(13 * c.chunk, range.end);
+    s.limit = s.capacity;
+    try expect(c.stripes(range.end), s.prefillStripes(prefix.len));
+    try expect(1, s.prefillStripes(c.chunk));
+    try expect(3, s.prefillStripes(2 * c.chunk + 1));
     try expect(5 * c.chunk, range.start);
     s.retry.?.spill_at = range.start;
     try expect(4512, s.reusable(&edit));

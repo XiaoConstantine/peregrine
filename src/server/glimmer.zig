@@ -328,16 +328,24 @@ const Context = struct {
     }
 
     fn claim(self: *Context, prompt: []const u32, cap: usize, socket: Socket, metric: *metrics.Request) !*Batch.Slot {
-        if (self.batch.pool == 0) return self.batch.claim(prompt, cap, socket);
+        if (self.batch.pool == 0) return self.batch.reserveTurn(prompt, cap, socket);
         // One waiter owns the next admission. It can wait for active streams
         // to finish without blocking decode, publication or slot release.
         self.admission.lockUncancelable(self.io);
         defer self.admission.unlock(self.io);
-        const slot = try self.batch.claim(prompt, cap, socket);
-        errdefer self.batch.release(slot);
-        self.batch.beginChunk();
+        const slot = try self.batch.reserveTurn(prompt, cap, socket);
         defer self.batch.leave();
-        const keep = try self.batch.plan(slot);
+        errdefer self.batch.release(slot);
+        const state = &slot.stream.state;
+        try self.cover(slot, state.reserved, state.prefillStripes(prompt.len), metric);
+        return slot;
+    }
+
+    // Only the queue owner may expand a physical grant. Publish it once
+    // all trims succeed, even if a peer releases mid-fence.
+    fn cover(self: *Context, slot: *Batch.Slot, through: usize, preferred: usize, metric: *metrics.Request) !void {
+        const plan = try self.batch.plan(slot, through, preferred);
+        const keep = plan.keep;
         // No scheduler mutex during a mapping fence or metrics publication.
         // Only this slot and idle slots can be trimmed.
         for (self.batch.slots, 0..) |*s, i| {
@@ -347,7 +355,7 @@ const Context = struct {
             try state.trim(keep[i]);
             if (prior != state.resident()) self.publish(s, null, 0, metric);
         }
-        return slot;
+        slot.stream.state.reserved = plan.through;
     }
 
     fn prefill(self: *Context, slot: *Batch.Slot, socket: Socket, prompt: []const u32, keys: []const u32, prepared: *const ImageCache.Prepared, disk_stats: ?*Disk.Stats) !gl.Prefill {
@@ -813,7 +821,9 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     metric.record.sampled = params.sampling.stochastic();
     metric.setMode(if (metric.record.sampled) .sampled else .greedy);
     var generation = slot.stream.generation(ctx.model, prompt, if (sampler) |*s| s else null);
-    generation.driver = ctx.batch.beginDecode(slot);
+    const driver = ctx.batch.beginDecode(slot);
+    var pooled = PooledDriver{ .ctx = ctx, .slot = slot, .metric = metric, .driver = driver };
+    generation.driver = if (ctx.batch.pool == 0) driver else .{ .context = &pooled, .submit = PooledDriver.submit };
     var turn = Turn{
         .ctx = ctx,
         .socket = socket,
@@ -850,6 +860,69 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     };
     try api.writeSseDone(&stream, &encoder);
     try stream.end();
+}
+
+// Grow only at a stripe crossing, before joining the batch. A shared
+// verifier can shorten this block, never extend it. Another decoder may
+// take the next ticket, but an active slot's covered rows stay protected.
+const PooledDriver = struct {
+    ctx: *Context,
+    slot: *Batch.Slot,
+    metric: *metrics.Request,
+    driver: gen.Driver,
+
+    fn submit(ptr: *anyopaque, step: gen.Step) !void {
+        const self: *PooledDriver = @ptrCast(@alignCast(ptr));
+        const state = step.seq.state;
+        std.debug.assert(state == &self.slot.stream.state);
+        const through = config.stripes(state.pos.length + step.wanted);
+        if (through > state.reserved) {
+            self.ctx.batch.beginGrowth();
+            defer self.ctx.batch.leave();
+            try self.ctx.cover(self.slot, through, through, self.metric);
+        }
+        return self.driver.submit(self.driver.context, step);
+    }
+};
+
+test "Glimmer pool covers a speculative crossing before submitting to the verifier" {
+    const Verifier = struct {
+        submitted: usize = 0,
+        fn submit(ptr: *anyopaque, step: gen.Step) !void {
+            const counter: *@This() = @ptrCast(@alignCast(ptr));
+            const state = step.seq.state;
+            try std.testing.expect(config.stripes(state.pos.length + step.wanted) <= state.reserved);
+            counter.submitted += 1;
+        }
+    };
+    var verifier = Verifier{};
+    var slots = [_]Batch.Slot{.{ .stream = undefined, .busy = true, .reserved = 2 }};
+    const state = &slots[0].stream.state;
+    state.reserved = 1;
+    state.sparse = .{ .handle = undefined, .device = undefined, .limit = 2, .stripe_bytes = 0, .count = 1 };
+    state.checkpoint = 0;
+    state.retry = null;
+    state.pos = .{ .length = config.chunk - 16 };
+    var ctx: Context = undefined;
+    ctx.batch = .{ .slots = &slots, .io = std.testing.io, .pool = 2, .active = 1, .reserved = 2 };
+    var metric: metrics.Request = undefined;
+    var driver = PooledDriver{
+        .ctx = &ctx,
+        .slot = &slots[0],
+        .metric = &metric,
+        .driver = .{ .context = &verifier, .submit = Verifier.submit },
+    };
+    var seq = gen.Generation{ .model = undefined, .state = state };
+    try PooledDriver.submit(&driver, .{ .seq = &seq, .wanted = 16 });
+    try std.testing.expectEqual(0, ctx.batch.issued);
+    try PooledDriver.submit(&driver, .{ .seq = &seq, .wanted = 32 });
+    try std.testing.expectEqual(1, ctx.batch.issued);
+    try std.testing.expectEqual(2, state.reserved);
+    state.pos.length = 2 * config.chunk - 1;
+    try PooledDriver.submit(&driver, .{ .seq = &seq, .wanted = 1 });
+    try std.testing.expectError(error.KvReservationExceeded, PooledDriver.submit(&driver, .{ .seq = &seq, .wanted = 2 }));
+    try std.testing.expectEqual(ctx.batch.issued, ctx.batch.serving);
+    try std.testing.expectEqual(3, verifier.submitted);
 }
 
 const Turn = struct {

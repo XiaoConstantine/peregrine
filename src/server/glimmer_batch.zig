@@ -28,6 +28,7 @@ pub const Slot = struct {
     // The single replaceable preview may also serve the question about
     // its frame. An unrelated foreground prompt makes it private again.
     preview: ?u32 = null,
+    // Full logical grant. state.reserved is the smaller physical coverage.
     reserved: usize = 0,
     last: u64 = 0,
     // Borrowed only across layer yields, under the queue mutex. The
@@ -78,6 +79,9 @@ preview_woke: Io.Event = .unset,
 // Measured in 2,048-token stripes. Zero keeps dense admission unchanged.
 pool: usize = 0,
 reserved: usize = 0,
+// A preview does not queue for a GPU ticket before selecting its slot.
+// Exclude it between a reclaim plan and the last mapping fence.
+reclaiming: bool = false,
 decoders: usize = 0,
 stamp: u64 = 0,
 serving: u64 = 0,
@@ -145,28 +149,39 @@ fn take(self: *Self, ids: []const u32, need: usize, client: ?std.posix.fd_t) *Sl
         // A foreground request is already counted in Status. The
         // preview observes it at the next bounded GPU yield. Wait for
         // that slot instead of evicting a different worker's checkpoint.
-        if (self.warming == null and self.reserved + need <= self.pool) {
-            if (choose(self.slots, ids)) |winner| {
-                var s = winner;
-                if (winner.preview) |tag| {
-                    if (std.mem.indexOfScalar(u32, ids, tag) == null) {
-                        // Even a header-only match can win over an empty
-                        // slot. Keep the early frame while space is free.
-                        for (self.slots) |*idle| {
-                            if (idle != winner and !idle.busy and idle.stream.state.resident() == 0) {
-                                s = previousFrame(self.slots, ids, winner.stream.state.reusable(ids)) orelse idle;
-                                break;
-                            }
-                        }
-                        if (s == winner) s.preview = null;
-                    }
+        if (self.warming == null and self.active < self.slots.len and self.reserved + need <= self.pool) {
+            // A decoder may reclaim idle pages on its way to the next
+            // stripe. Pick the slot only after that ticket has finished.
+            // A preview can arrive while we wait. Yield it the queue and
+            // retry after cancellation as for an already active preview.
+            if (need != 0) {
+                self.enter();
+                if (self.warming != null) {
+                    self.advance();
+                    self.interruptPreview();
+                    continue;
                 }
-                s.busy = true;
-                s.reserved = need;
-                self.reserved += need;
-                self.active += 1;
-                return s;
             }
+            const winner = choose(self.slots, ids).?;
+            var s = winner;
+            if (winner.preview) |tag| {
+                if (std.mem.indexOfScalar(u32, ids, tag) == null) {
+                    // Even a header-only match can win over an empty
+                    // slot. Keep the early frame while space is free.
+                    for (self.slots) |*idle| {
+                        if (idle != winner and !idle.busy and idle.stream.state.resident() == 0) {
+                            s = previousFrame(self.slots, ids, winner.stream.state.reusable(ids)) orelse idle;
+                            break;
+                        }
+                    }
+                    if (s == winner) s.preview = null;
+                }
+            }
+            s.busy = true;
+            s.reserved = need;
+            self.reserved += need;
+            self.active += 1;
+            return s;
         }
         self.available.waitUncancelable(self.io, &self.mutex);
     }
@@ -180,7 +195,7 @@ fn take(self: *Self, ids: []const u32, need: usize, client: ?std.posix.fd_t) *Sl
 pub fn tryPreview(self: *Self, length: usize, foreground: u64) !*Slot {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    if (self.warming != null or self.active != self.decoders or self.active != foreground or
+    if (self.reclaiming or self.warming != null or self.active != self.decoders or self.active != foreground or
         (self.active == 0 and self.issued != self.serving)) return error.PreviewBusy;
     if (self.active == self.slots.len) return error.PreviewBusy;
     var spare: ?*Slot = null;
@@ -220,6 +235,7 @@ pub fn tryPreview(self: *Self, length: usize, foreground: u64) !*Slot {
 const Charge = struct {
     mapped: usize,
     checkpoint: usize,
+    spill: bool = false,
     reserved: usize,
     last: u64,
 };
@@ -250,38 +266,76 @@ fn retained(charges: []const Charge, pool: usize) ![c.max_streams]usize {
         total -= keep[i];
         keep[i] = 0;
     }
+    // Undo data is expendable. Keep it in already mapped pages if this
+    // does not cost any prompt checkpoint or active write.
+    for (charges, 0..) |slot, i| {
+        if (!slot.spill or slot.reserved != 0 or keep[i] == 0) continue;
+        const extra = slot.mapped - keep[i];
+        if (extra <= pool - total) {
+            keep[i] = slot.mapped;
+            total += extra;
+        }
+    }
     return keep;
 }
 
 /// Call under Context.admission. Wait without holding a GPU turn, so peers
 /// can finish and return their reservations even when the pool is full.
-pub fn claim(self: *Self, ids: []const u32, cap: usize, client: ?std.posix.fd_t) !*Slot {
+/// With a sparse pool, leave() after covering the prompt and release()
+/// after the reply. Dense requests never take a ticket here.
+pub fn reserveTurn(self: *Self, ids: []const u32, cap: usize, client: ?std.posix.fd_t) !*Slot {
     if (self.pool == 0) return self.take(ids, 0, client);
     const need = c.stripes(try std.math.add(usize, ids.len, cap));
-    if (need == 0 or need > self.pool) return error.KvReservationExceeded;
+    if (ids.len == 0 or need > self.pool) return error.KvReservationExceeded;
     const slot = self.take(ids, need, client);
-    slot.stream.state.reserved = need;
+    slot.stream.state.reserved = c.stripes(ids.len);
     return slot;
 }
 
 fn reserve(self: *Self, ids: []const u32, cap: usize) !*Slot {
-    return self.claim(ids, cap, null);
+    const slot = try self.reserveTurn(ids, cap, null);
+    if (self.pool != 0) self.leave();
+    return slot;
 }
 
-/// Called on the GPU turn with new admissions excluded. Release can race
-/// after this snapshot. That only leaves an idle slot temporarily overpaid.
-pub fn plan(self: *Self, owner: *Slot) ![c.max_streams]usize {
+const Plan = struct { keep: [c.max_streams]usize, through: usize };
+
+/// Called on a GPU turn before prefill or a verifier crosses a stripe.
+/// A racing release can only leave an idle slot temporarily overpaid.
+/// Other owners must take a ticket before choosing a slot.
+pub fn plan(self: *Self, owner: *Slot, through: usize, preferred: usize) !Plan {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
+    if (!owner.busy or through == 0 or through < owner.stream.state.reserved or through > owner.reserved)
+        return error.KvReservationExceeded;
     var charges: [c.max_streams]Charge = undefined;
+    var peers: usize = 0;
+    var at: ?usize = null;
     for (self.slots, 0..) |*s, i| {
         const state = &s.stream.state;
         const g = state.sparse orelse return error.InvalidSparseLayout;
         if (g.poisoned) return error.MappingTimeout;
-        if (s != owner and s.busy and g.count > s.reserved) return error.KvReservationExceeded;
-        charges[i] = .{ .mapped = g.count, .checkpoint = c.stripes(state.resident()), .reserved = s.reserved, .last = s.last };
+        const charge = if (s == owner) through else if (s.busy) state.reserved else 0;
+        if (s.busy and (charge == 0 or charge > s.reserved or (s != owner and g.count > charge)))
+            return error.KvReservationExceeded;
+        // Only the owner and idle slots can be trimmed. A busy peer
+        // may be cleaning up a disconnected preview outside this turn.
+        const inspect = s == owner or !s.busy;
+        const checkpoint = if (inspect) c.stripes(state.resident()) else 0;
+        if (s == owner) at = i else peers += if (s.busy) charge else checkpoint;
+        charges[i] = .{
+            .mapped = g.count,
+            .checkpoint = checkpoint,
+            .spill = !s.busy and state.retry != null and state.retry.?.spill_at != null,
+            .reserved = charge,
+            .last = s.last,
+        };
     }
-    return retained(charges[0..self.slots.len], self.pool);
+    const covered = @max(through, @min(owner.reserved, preferred, self.pool -| peers));
+    charges[at orelse return error.KvReservationExceeded].reserved = covered;
+    const keep = try retained(charges[0..self.slots.len], self.pool);
+    self.reclaiming = true;
+    return .{ .keep = keep, .through = covered };
 }
 
 pub fn poolUsage(self: *Self) ?@import("metrics.zig").Live.Pool {
@@ -425,6 +479,14 @@ pub fn beginPreview(self: *Self, job: Preview, socket: std.posix.fd_t) !void {
     }
 }
 
+/// A decoder crossing a stripe is already admitted. A preview has
+/// budgeted for the whole grant and can continue after this fence.
+pub fn beginGrowth(self: *Self) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    self.enter();
+}
+
 pub fn beginChunk(self: *Self) void {
     _ = self.beginPrompt();
 }
@@ -499,6 +561,7 @@ fn previewDeadline(previous: u64, start: u64, end: u64) u64 {
 }
 
 fn advance(self: *Self) void {
+    self.reclaiming = false;
     if (self.preview_start) |start| {
         const end = now();
         self.preview_due = previewDeadline(self.preview_due, start, end);
@@ -722,7 +785,8 @@ test "a waiting chat lends its comparison keys only until preview release" {
     frame[143] = ImageRegistry.first_tag;
     const Client = struct {
         fn run(batch: *Self, keys: []const u32) void {
-            const slot = batch.claim(keys, 64, 111) catch unreachable;
+            const slot = batch.reserveTurn(keys, 64, 111) catch unreachable;
+            batch.leave();
             batch.release(slot);
         }
     };
@@ -989,11 +1053,14 @@ test "a preview adds to seven full stream reservations without touching any acti
     try t.expectEqual(7, q.activeStreams());
     try t.expectEqual(16, q.poolUsage().?.reserved / c.chunk);
     for (workers) |w| {
-        try t.expectEqual(2, w.reserved);
-        try t.expectEqual(2, w.stream.state.reserved);
+        try t.expectEqual(2, w.reserved); // Includes the full reply.
+        try t.expectEqual(1, w.stream.state.reserved); // Only the prompt is covered.
         try t.expect(w.busy and w.decoding);
         try t.expectEqual(1, w.stream.state.mapped.load(.monotonic));
     }
+    q.beginGrowth();
+    q.leave();
+    try q.checkPreview();
     // A chat can leave before the preview. Its release must neither
     // wake a new owner into the lease nor clear another slot's charge.
     q.release(workers[0]);
@@ -1427,6 +1494,139 @@ test "pooled KV trims work past the checkpoint then evicts only whole idle windo
     try std.testing.expectError(error.InvalidKvCheckpoint, retained(&slots, 200));
 }
 
+test "pooled reclaim keeps a spare edit window only after all prompt windows fit" {
+    const slots = [_]Charge{
+        .{ .mapped = 5, .checkpoint = 5, .reserved = 5, .last = 3 },
+        .{ .mapped = 13, .checkpoint = 4, .reserved = 0, .last = 2, .spill = true },
+        .{ .mapped = 4, .checkpoint = 4, .reserved = 0, .last = 1 },
+    };
+    const spacious = try retained(&slots, 22);
+    try std.testing.expectEqualSlices(usize, &.{ 5, 13, 4 }, spacious[0..3]);
+    const snug = try retained(&slots, 13);
+    try std.testing.expectEqualSlices(usize, &.{ 5, 4, 4 }, snug[0..3]);
+    const full = try retained(&slots, 12);
+    try std.testing.expectEqualSlices(usize, &.{ 5, 4, 0 }, full[0..3]);
+}
+
+test "four 80K sessions keep all eight returns in a 320K pool despite 32K output grants" {
+    const t = std.testing;
+    var slots: [4]Slot = @splat(.{ .stream = undefined });
+    const prefixes = try t.allocator.create([4][40 * c.chunk]u32);
+    defer t.allocator.destroy(prefixes);
+    for (&slots, prefixes, 0..) |*s, *ids, i| {
+        @memset(ids, @intCast(i + 1));
+        const state = &s.stream.state;
+        state.sparse = .{ .handle = undefined, .device = undefined, .stripe_bytes = 0, .limit = 136, .count = 40 };
+        state.checkpoint = ids.len - 1;
+        state.prefix = ids;
+        state.limit = 136 * c.chunk;
+        state.features = @as(@import("../runtime/metal.zig").Buffer, undefined);
+        state.retry = .{ .terminal = .{ .pos = .{ .length = ids.len }, .best = 51 } };
+        s.last = i + 1;
+    }
+    var q = Self{ .io = t.io, .slots = &slots, .pool = 160, .stamp = 4 };
+    for (0..8) |i| {
+        const ids = &prefixes[i % 4];
+        const slot = try q.reserveTurn(ids, 16 * c.chunk, null);
+        defer q.release(slot);
+        defer q.leave();
+        const state = &slot.stream.state;
+        try t.expectEqual(ids.len, state.reusable(ids));
+        try t.expectEqual(56, q.reserved);
+        const keep = try q.plan(slot, state.reserved, state.prefillStripes(ids.len));
+        try t.expectEqual(40, keep.through);
+        try t.expectEqualSlices(usize, &.{ 40, 40, 40, 40 }, keep.keep[0..4]);
+    }
+    try t.expectEqual(q.serving, q.issued);
+    try t.expectEqual(0, q.reserved);
+    try t.expect(!q.reclaiming);
+}
+
+test "pooled replies can grow to both caps while borrowing only idle stripes" {
+    // A and B have room for 32K output each. Their next writes still
+    // fit alongside C and D, even though their full grants would not.
+    var slots: [4]Slot = @splat(.{ .stream = undefined });
+    for (&slots, [_]usize{ 40, 30, 29, 35 }, 0..) |*slot, count, i| {
+        slot.busy = i < 2;
+        slot.reserved = if (slot.busy) count + 16 else 0;
+        slot.last = i;
+        const st = &slot.stream.state;
+        st.sparse = .{ .handle = undefined, .device = undefined, .stripe_bytes = 0, .limit = 136, .count = count };
+        st.reserved = count;
+        st.retry = null;
+        st.checkpoint = count * c.chunk;
+    }
+    var q = Self{ .io = std.testing.io, .slots = &slots, .pool = 136, .active = 2, .reserved = 102 };
+    const a = &slots[0];
+    const b = &slots[1];
+    const first = try q.plan(a, 42, 56);
+    try std.testing.expectEqual(42, first.through);
+    try std.testing.expect(q.reclaiming);
+    try std.testing.expectError(error.PreviewBusy, q.tryPreview(1, 2));
+    try std.testing.expectEqualSlices(usize, &.{ 40, 30, 29, 35 }, first.keep[0..4]);
+    // A now owns its next two stripes, even before the first write.
+    a.stream.state.reserved = 42;
+    const second = try q.plan(b, 31, 31);
+    try std.testing.expectEqualSlices(usize, &.{ 40, 30, 0, 35 }, second.keep[0..4]);
+    slots[2].stream.state.invalidate();
+    slots[2].stream.state.sparse.?.count = 0;
+    a.stream.state.sparse.?.count = 42;
+    b.stream.state.reserved = 46;
+    b.stream.state.sparse.?.count = 46;
+    const last = try q.plan(a, 56, 56);
+    try std.testing.expectEqualSlices(usize, &.{ 42, 46, 0, 0 }, last.keep[0..4]);
+    try std.testing.expectEqual(102, q.reserved);
+    try std.testing.expectError(error.KvReservationExceeded, q.plan(a, 57, 57));
+    try std.testing.expectError(error.KvReservationExceeded, q.plan(a, 41, 41));
+    try std.testing.expectError(error.KvReservationExceeded, q.plan(&slots[3], 35, 35));
+    b.stream.state.sparse.?.poisoned = true;
+    try std.testing.expectError(error.MappingTimeout, q.plan(a, 56, 56));
+    try std.testing.expectEqual(42, a.stream.state.reserved);
+}
+
+test "a new pooled request chooses a slot after a pending reclaim" {
+    const Waiter = struct {
+        q: *Self,
+        ids: []const u32,
+        result: ?*Slot = null,
+        fn run(self: *@This()) void {
+            self.result = self.q.reserveTurn(self.ids, 1, null) catch return;
+            self.q.leave();
+        }
+    };
+    var ids = [_]u32{1} ** (c.chunk + 1);
+    var slots: [2]Slot = @splat(.{ .stream = undefined });
+    for (&slots) |*slot| {
+        slot.stream.state.retry = null;
+        slot.stream.state.checkpoint = 0;
+    }
+    slots[1].last = 1;
+    slots[1].stream.state.prefix = &ids;
+    slots[1].stream.state.checkpoint = c.chunk;
+    var q = Self{ .io = std.testing.io, .slots = &slots, .pool = 4 };
+    try std.testing.expect(choose(&slots, &ids) == &slots[1]);
+    q.beginChunk();
+    var waiter = Waiter{ .q = &q, .ids = &ids };
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    {
+        defer thread.join();
+        defer q.leave();
+        while (true) {
+            q.mutex.lockUncancelable(q.io);
+            const queued = q.issued == 2;
+            q.mutex.unlock(q.io);
+            if (queued) break;
+            std.Thread.yield() catch {};
+        }
+        try std.testing.expectEqual(0, q.activeStreams());
+        slots[1].stream.state.invalidate();
+    }
+    const slot = waiter.result orelse return error.MissingReservation;
+    defer q.release(slot);
+    try std.testing.expect(slot == &slots[0]);
+    try std.testing.expectEqual(q.issued, q.serving);
+}
+
 test "pooled KV reservations count output room and return it on release" {
     var slots = [_]Slot{.{ .stream = undefined }} ** 2;
     for (&slots) |*slot| {
@@ -1437,7 +1637,8 @@ test "pooled KV reservations count output room and return it on release" {
     const first = try q.reserve(&.{ 1, 2 }, 2047);
     const second = try q.reserve(&.{1}, 2047);
     try std.testing.expectEqual(3, q.reserved);
-    try std.testing.expectEqual(2, first.stream.state.reserved);
+    try std.testing.expectEqual(2, first.reserved);
+    try std.testing.expectEqual(1, first.stream.state.reserved);
     try std.testing.expectEqual(1, second.stream.state.reserved);
     try std.testing.expectError(error.KvReservationExceeded, q.reserve(&.{1}, 6144));
     q.release(first);
