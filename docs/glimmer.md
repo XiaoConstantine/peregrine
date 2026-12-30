@@ -334,7 +334,13 @@ At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or
 
 On an 8-bit M5 server, `--glimmer-cache-retries` optionally keeps the prompt’s final unsampled logits and private KV state. The input must match every token and fit the slot’s cache limit. A retry can change the seed or sampling settings. It generates a fresh reply and reports zero computed prompt tokens on a full hit. An edited prompt always computes a new final row. In retry mode, compatible partial chunks can resume every 32 rows with at least nine left for prefill. Peregrine keeps the original projection widths for kernel selection, including the feed-forward layers. Slots keep this row private unless you also enable `--glimmer-share-prefix`.
 
-Spare storage keeps as much of the preceding sliding window as fits beside the current tail. Trimming 8,300 tokens to 8,192 can reuse 8,160 tokens. The remaining 32 use the normal cold schedule. An earlier edit falls back to a cold prefill if it needs missing window rows. The option defaults off and adds about 2.1 MiB per slot with DFlash2. Check `settings.glimmer_cache_retries` in `/status` and `computed_tokens` in `/v1/metrics/history`. It requires at least 2,048 prefix-cache tokens and a longer context.
+With retry caching, Peregrine can store the preceding sliding window alongside the current tail and in unused global KV. For example, changing token 57,791 (zero-based) in a 61,440-token prompt can reuse 57,760 tokens and recompute 3,680. Generation or pool trimming can reclaim that space. If an edit needs missing rows, Peregrine falls back to cold prefill.
+
+With pooled KV and DFlash2, saving the preceding window can map up to nine extra 2,048-token stripes (234 MiB) **within the request’s existing reservation**. In the 61,440-token example, eight stripes hold the missing window and a ninth allows up to 2,048 decode rows before they overwrite it. A shorter tail needs fewer stripes. The pool size and admission limits do not change.
+
+The pool reserves the requested output limit, even when the reply ends early. For this example, a 4,096-token limit cannot fit the window. A 16,384-token limit fits it exactly, so the first decode write evicts it. With a 32,768-token limit on both requests, a short reply can leave the window intact. Larger limits also reduce how many requests the pool can admit at once.
+
+The option defaults off and adds about 2.1 MiB of fixed storage per slot with DFlash2. Check `settings.glimmer_cache_retries` in `/status` and `computed_tokens` in `/v1/metrics/history`. It requires at least 2,048 prefix-cache tokens and a longer context.
 
 ### Experimental 8-bit layout
 
@@ -529,9 +535,19 @@ zig build install-bench-glimmer -Doptimize=ReleaseFast
 "$guard" "$results/long-forks.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax.json" "$draft" \
   --long-forks --tile-q8 --global-tree --cache-retries > "$results/long-forks.jsonl"
 "$guard" "$results/long.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-long.json" "$draft" > "$results/long.jsonl"
+"$guard" "$results/retry.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-long.json" "$draft" \
+  --cache-retries > "$results/retry.jsonl"
 "$guard" "$results/272k.csv" -- scripts/check-glimmer "$target" "$ref/m5u-8bit-nax-272k.json" "$draft" > "$results/272k.jsonl"
 )
 ```
+
+In `retry.jsonl`, compare `prefill_ms` for `retry-fine-61439-edit` and
+`retry-fine-61439-cold`. Both runs receive the same 61,440 tokens and seed.
+The first follows a one-token edit. The check requires 57,760 reused rows
+and identical output IDs, next prediction and BF16 logits. The timing
+excludes the original request that populated the cache. To check the
+pooled layout, add `--sparse-kv --tile-q8 --global-tree` to that command
+and use fresh log paths.
 
 With `--until-end` the first prediction belongs to prefill and the last
 prediction can be an end token. `steps` counts the predictions after prefill.

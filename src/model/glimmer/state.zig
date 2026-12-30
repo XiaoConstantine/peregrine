@@ -86,9 +86,21 @@ const Retry = struct {
     // window at fixed offsets, bank[1+i]. A hit must restore at least
     // the same number of rows from the next chunk as are missing here.
     previous_gap: ?usize = null,
+    // Unused global KV can hold the missing prefix. A speculative
+    // write may evict it even on rejection.
+    spill_at: ?usize = null,
     // After such an undo, frozen may itself hold only a suffix. Never
     // use this window at an earlier position or export it to a peer.
     gap: usize = 0,
+
+    fn undoGap(self: Retry) ?usize {
+        return if (self.spill_at != null) 0 else self.previous_gap;
+    }
+
+    fn writingThrough(self: *Retry, end: usize) void {
+        const start = self.spill_at orelse return;
+        if (end > start) self.spill_at = null;
+    }
 
     fn fit(edge: usize, length: usize, missing: usize) ?usize {
         if (length <= edge or length - edge > c.chunk) return null;
@@ -265,6 +277,9 @@ pub const State = struct {
     }
 
     fn retainStripes(self: *State, stripes: usize) void {
+        // A trim can remove the spill without touching the checkpoint.
+        // The bank's suffix is private and survives the trim.
+        if (self.retry) |*r| r.spill_at = null;
         if (c.stripes(self.checkpoint) > stripes) {
             // The owner may be undoing a tail after reserving one fewer
             // stripe. Dropping just that partial tail keeps the *same*
@@ -315,6 +330,7 @@ pub const State = struct {
             return self.pos;
         }
         try self.mapThrough(self.pos.length + n);
+        if (self.retry) |*r| r.writingThrough(self.pos.length + n);
         // An accepted alternate path is a contiguous run after the
         // main proposal. Move only its accepted rows. Copy forward in
         // steps no larger than the shift so a run may overlap itself.
@@ -374,6 +390,55 @@ pub const State = struct {
         if (self.features) |b| try k.copy(ws, b, b, from * feature_bytes, to * feature_bytes, n * feature_bytes, 0, 0, 1);
     }
 
+    // Each global buffer holds three local planes and, with DFlash2,
+    // one contiguous slice of the taps.
+    const local_planes = @divExact(planes, 2 * globals);
+    const tap_bytes = @divExact(feature_bytes, 2 * globals);
+
+    fn spillRange(self: *const State, length: usize, rows: usize) ?struct { start: usize, end: usize } {
+        if (rows == 0 or self.retry.?.gap != 0) return null;
+        const ratio: usize = if (self.features != null) local_planes + @divExact(tap_bytes, row_bytes) else local_planes;
+        const size = rows * ratio;
+        var end = self.capacity;
+        if (self.sparse != null) {
+            // Stay inside this request's reservation. Leave a chunk for
+            // decoding without backing the entire output budget up front.
+            const stripes = @min(self.reserved, c.stripes(length + size) + 1);
+            end = @min(end, stripes * c.chunk);
+        }
+        if (end < length + size) return null;
+        return .{ .start = end - size, .end = end };
+    }
+
+    fn saveSpill(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, length: usize, rows: usize) !void {
+        const range = self.spillRange(length, rows) orelse return;
+        self.mapThrough(range.end) catch |err| switch (err) {
+            // The mapping transaction leaves the old prefix intact on
+            // allocation failure. An optional cache miss is sufficient.
+            error.HeapCreateFailed => return,
+            else => return err,
+        };
+        try self.copySpill(k, ws, range.start, rows, true);
+        self.retry.?.spill_at = range.start;
+    }
+
+    fn copySpill(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, start: usize, rows: usize, comptime save_rows: bool) !void {
+        const size = rows * row_bytes;
+        const offset = start * row_bytes;
+        const taps = rows * tap_bytes;
+        for (self.global, 0..) |g, i| {
+            const local_offset = i * local_planes * self.slotBytes();
+            const tap_offset = offset + local_planes * size;
+            if (save_rows) {
+                try k.copy(ws, self.local, g, local_offset, offset, size, self.slotBytes(), size, local_planes);
+                if (self.features) |f| try k.copy(ws, f, g, i * taps, tap_offset, taps, 0, 0, 1);
+            } else {
+                try k.copy(ws, g, self.local, offset, local_offset, size, size, self.slotBytes(), local_planes);
+                if (self.features) |f| try k.copy(ws, g, f, tap_offset, i * taps, taps, 0, 0, 1);
+            }
+        }
+    }
+
     /// Preserve prefill rows only. The final prompt ID and generated
     /// IDs use the verifier, whose reductions differ from cold prefill.
     /// For a prompt shorter than a complete chunk, the
@@ -422,7 +487,7 @@ pub const State = struct {
         // than cursor - window. Guard the same gap on every re-restore.
         if (n != 0) return if (n % c.chunk >= r.gap) n else 0;
         // A cut or edit reached into the latest complete chunk.
-        const skip = r.previous_gap orelse return 0;
+        const skip = r.undoGap() orelse return 0;
         std.debug.assert(self.checkpoint >= c.chunk and r.gap == 0);
         const base = self.checkpoint / c.chunk * c.chunk - c.chunk;
         if (ids.len <= base or !std.mem.eql(u32, ids[0..base], self.prefix[0..base])) return 0;
@@ -683,14 +748,15 @@ pub const State = struct {
         const prior: usize = @min(base, c.window);
         const undo = n > 0 and base < self.checkpoint / c.chunk * c.chunk;
         const retry: Retry = self.retry orelse .{};
-        const gap = if (undo) retry.previous_gap.? else if (n > 0) retry.gap else 0;
+        const gap = if (undo) retry.undoGap().? else if (n > 0) retry.gap else 0;
         std.debug.assert(gap <= extra and gap <= prior);
         if (undo) {
-            // Undo: the preceding window is in the protected bank and
-            // the partial continuation is in frozen. Read both before
-            // moving the restored window into its normal location.
+            // Join the spill and bank before replacing frozen. Its
+            // leading rows still hold the continuation of this window.
             std.debug.assert(!exact);
-            if (prior != 0) try self.copyTail(k, ws, bank + 1 + gap, gap, prior - gap);
+            const skip = retry.previous_gap orelse c.window;
+            if (retry.spill_at) |start| try self.copySpill(k, ws, start, skip, false);
+            if (prior > skip) try self.copyTail(k, ws, bank + 1 + skip, skip, prior - skip);
             if (extra != 0) try self.thaw(k, ws, prior, 0, extra);
             if (prior != 0) {
                 ws.barrier();
@@ -714,6 +780,7 @@ pub const State = struct {
                 // chunk. Account for tail writes before allowing undo.
                 if (!undo and base != 0) {
                     if (retry.previous_gap) |missing| r.previous_gap = Retry.fit(base, ids.len, missing);
+                    if (r.previous_gap == retry.previous_gap) r.spill_at = retry.spill_at;
                 }
             }
             self.checkpoint = base;
@@ -733,13 +800,14 @@ pub const State = struct {
         try self.freeze(k, ws, start, 0);
         if (self.retry) |*r| {
             r.previous_gap = Retry.fit(pos.length, ids.len, r.gap);
-            r.gap = 0;
-            if (r.previous_gap) |skip| {
-                if (pos.length > c.window) {
-                    std.debug.assert(start == c.window);
-                    try self.copyTail(k, ws, skip, bank + 1 + skip, c.window - skip);
-                }
+            r.spill_at = null;
+            if (pos.length > c.window and ids.len - pos.length <= c.chunk) {
+                std.debug.assert(start == c.window);
+                const skip = r.previous_gap orelse c.window;
+                if (skip < c.window) try self.copyTail(k, ws, skip, bank + 1 + skip, c.window - skip);
+                try self.saveSpill(k, ws, ids.len, skip);
             }
+            r.gap = 0;
         }
         @memcpy(self.prefix[0..pos.length], ids[0..pos.length]);
         self.checkpoint = pos.length;
@@ -1161,6 +1229,60 @@ test "Glimmer partial undo fits behind the new tail and covers every row in the 
     try expect(null, Retry.fit(edge, edge + c.chunk + 1, 0));
     try expect(@as(?usize, 600), Retry.fit(edge, edge + 17, 600));
     try expect(@as(?usize, 700), Retry.fit(edge, edge + 701, 600));
+}
+
+test "Glimmer undo loses only the spilled prefix on a speculative write past its boundary" {
+    const expect = std.testing.expectEqual;
+    var prefix = [_]u32{17} ** 9000;
+    var now = prefix;
+    now[6591] += 1;
+    var s: State = undefined;
+    s.prefix = &prefix;
+    s.checkpoint = 8999;
+    s.retry = .{ .previous_gap = 807 };
+    s.capacity = 9000 + 8 * 807;
+    s.sparse = null;
+    s.features = @as(B, undefined);
+    try expect(9000, s.spillRange(9000, 807).?.start);
+    try expect(null, s.spillRange(9001, 807));
+    s.features = null;
+    const start = s.spillRange(9000, 807).?.start;
+    try expect(s.capacity - 3 * 807, start);
+    s.retry.?.spill_at = start;
+    s.retry.?.writingThrough(start);
+    try expect(6560, s.reusable(&now));
+    s.retry.?.writingThrough(start + 1);
+    try expect(0, s.reusable(&now));
+    try expect(8160, s.reusable(prefix[0..8192]));
+    s.retry.?.gap = 1;
+    try expect(null, s.spillRange(9000, 807));
+}
+
+test "Glimmer undo bounds pooled spills and forgets unmapped rows before a retry" {
+    const expect = std.testing.expectEqual;
+    var prefix = [_]u32{28} ** 8192;
+    var edit = prefix;
+    edit[4543] += 1;
+    var s: State = undefined;
+    s.capacity = c.default_context_tokens;
+    s.prefix = &prefix;
+    s.checkpoint = prefix.len - 1;
+    s.retry = .{ .terminal = .{ .pos = .{ .length = prefix.len }, .best = 3 } };
+    s.features = @as(B, undefined);
+    s.sparse = @as(m.SparseGroup, undefined);
+    s.reserved = 11;
+    try expect(null, s.spillRange(prefix.len, c.window));
+    s.reserved = 12;
+    try expect(prefix.len, s.spillRange(prefix.len, c.window).?.start);
+    s.reserved = 20;
+    const range = s.spillRange(prefix.len, c.window).?;
+    try expect(13 * c.chunk, range.end);
+    try expect(5 * c.chunk, range.start);
+    s.retry.?.spill_at = range.start;
+    try expect(4512, s.reusable(&edit));
+    s.retainStripes(12);
+    try expect(0, s.reusable(&edit));
+    try expect(8192, s.reusable(&prefix));
 }
 
 test "Glimmer undo keeps the current frozen window on a partial trim and refuses incomplete peer loans" {
