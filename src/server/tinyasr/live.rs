@@ -30,6 +30,7 @@ struct Preview<'m> {
     ahead: Option<Ahead>,
     changed: bool,
     blank: bool,
+    early_preview: bool,
     done: bool,
 }
 
@@ -76,6 +77,7 @@ impl<'m> Transcription<'m> {
             proposal: None,
             changed: false,
             blank: true,
+            early_preview: true,
             done: false,
         });
     }
@@ -93,15 +95,22 @@ impl<'m> Transcription<'m> {
             Vec::new()
         };
 
-        // Fast speech can leave the causal model blank. Try one greedy
-        // preview after 1.2 s, with at least 320 ms of detected voice.
-        if ws.is_empty() && v.blank && self.open0 == 0 && self.vf.len() >= 30
-            && self.vf.iter().filter(|&&x| x).take(8).count() == 8
+        // Before the first full streaming window, the greedy decoder can
+        // guess an entire sentence. Show at most its first word or Chinese
+        // character. Retry at 1.2 s only if the stream is still blank.
+        let early = v.early_preview && (14..19).contains(&self.vf.len());
+        if ws.is_empty() && v.blank && self.open0 == 0 && (early || self.vf.len() >= 30)
+            && self.vf.iter().filter(|&&x| x).take(7).count() == 7
         {
-            v.blank = false;
+            v.early_preview = false;
+            v.blank = early;
             let (x, _) = compress(&self.audio, &self.vf, 0);
             let tk = self.m.with_threads(|| self.m.asr.full(&x, self.lang, 1, true, None));
             ws = words(&self.m.asr.pieces, &tk, 0.0);
+            if early {
+                ws = units(ws, self.m.asr.langs[self.lang].units);
+                ws.truncate(1);
+            }
         }
         if let Some(first) = ws.first_mut() {
             v.blank = false;

@@ -274,8 +274,8 @@ fn live(bank: &mut Bank, lang: &str, mut input: impl Read, mut out: impl Write) 
         for part in pcm.chunks(RATE / 2) {
             job.push(part);
             for words in job.by_ref() { append(&mut text, words)?; }
-            events(&mut out, &mut committed, job.updates())?;
         }
+        events(&mut out, &mut committed, job.updates())?;
         pcm.clear();
         ack(&mut out)?;
         end = chunk(&mut input, &mut total, &mut pcm)?;
