@@ -1,10 +1,14 @@
 // Submodule of the pinned kernels.rs. A failed capability or shape check
 // leaves the entire product to TinyASR, which also handles trailing columns.
-use super::{Lay, Quant};
+use super::{Lay, Packed, Quant};
 use std::sync::OnceLock;
 
 unsafe extern "C" {
     fn peregrine_sme_available() -> i32;
+    fn peregrine_sme_f32(
+        a: *const f32, panels: *const f32, bias: *const f32, out: *mut f32,
+        rows: i32, columns: i32, k: i32,
+    ) -> i32;
     fn peregrine_sme_dot4(
         q: *const i8, w: *const u8, sa: *const f32, sw: *const f32,
         bias: *const f32, out: *mut f32, rows: i32, columns: i32,
@@ -16,6 +20,26 @@ fn available() -> bool {
     static SME: OnceLock<bool> = OnceLock::new();
     // The query itself uses the base ISA. Streaming mode requires SME.
     *SME.get_or_init(|| unsafe { peregrine_sme_available() != 0 })
+}
+
+pub(super) fn floating(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) -> bool {
+    const { assert!(super::NR == 16) };
+    let (n, k) = (b.n, b.k);
+    if !(1..=1024).contains(&k) || !(16..=16384).contains(&n)
+        || !(8..=8192).contains(&(a.len() / k)) || !available()
+    {
+        return false;
+    }
+    let rows = a.len() / k;
+    // The last panel is padded in Packed, but both bias and destination
+    // are exactly n wide. Only the active lanes of either are accessed.
+    assert!(a.len() == rows * k && b.data.len() >= n.div_ceil(16) * 16 * k);
+    assert!(out.len() >= rows * n && bias.is_none_or(|v| v.len() >= n));
+    let offset = bias.map_or(core::ptr::null(), |v| v.as_ptr());
+    unsafe {
+        peregrine_sme_f32(a.as_ptr(), b.data.as_ptr(), offset, out.as_mut_ptr(),
+                          rows as i32, n as i32, k as i32) != 0
+    }
 }
 
 impl Quant {
@@ -54,9 +78,35 @@ impl Quant {
     }
 }
 
-// In the test build block4 stays unmodified. Run the accelerator explicitly
+// In the test build the ordinary kernels stay unmodified. Run the accelerator explicitly
 // next to it, including guard columns outside each requested panel range.
-#[cfg(test)]
+#[test]
+fn exact_f32() {
+    if !available() { return; }
+    let values = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n).map(|i| (((i * seed + i / 7) % 257) as f32 - 127.0) * 0.00271).collect()
+    };
+    for (n, k) in [(15, 7), (16, 1), (37, 83), (64, 201), (49, 1024), (17, 1025)] {
+        let weight = Packed::from_rows(&values(n * k, 41), n, k);
+        let offsets = values(n, 19);
+        for m in [1, 7, 8, 15, 16, 33] {
+            let x = values(m * k, 73);
+            for bias in [None, Some(offsets.as_slice())] {
+                let expected = super::gemm(&x, m, &weight, bias);
+                let mut got = vec![31.0; m * n + 8];
+                let done = floating(&x, &weight, bias, &mut got);
+                assert_eq!(done, m >= 8 && n >= 16 && k <= 1024);
+                if done {
+                    for (a, b) in expected.iter().zip(&got) {
+                        assert_eq!(a.to_bits(), b.to_bits(), "m={m} n={n} k={k}");
+                    }
+                }
+                assert!(got[if done { m * n } else { 0 }..].iter().all(|&x| x == 31.0));
+            }
+        }
+    }
+}
+
 #[test]
 fn exact_dot4() {
     if !available() {

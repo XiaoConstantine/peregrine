@@ -157,7 +157,7 @@ def compile_worker(offline, *, test_tiles=False):
                 run("/usr/bin/env", f"CARGO_MANIFEST_DIR={tmp}", compiler,
                     "--edition=2024", "-O", "--test", "--cfg", 'feature="std"', *features,
                     tmp / "src/lib.rs", *link, "-o", tests, cwd=tmp)
-                run(tests, "kernels::tiles::exact_dot4", "--exact", "--nocapture", cwd=tmp)
+                run(tests, "kernels::tiles::", "--test-threads=1", "--nocapture", cwd=tmp)
             return
         lib = tmp / "libtinyasr.rlib"
         args = [compiler, "--edition=2024", "-O", "-C", "panic=abort", "-C", "codegen-units=1"]

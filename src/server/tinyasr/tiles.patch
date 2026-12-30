@@ -10,7 +10,14 @@
 +mod tiles;
 
  use alloc::vec;
-@@ -2039,4 +2044,6 @@
+@@ -104,4 +109,6 @@
+ fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
++    #[cfg(all(peregrine_sme, not(test)))]
++    if tiles::floating(a, b, bias, out) { return; }
+     blocked(a, b, bias, out);
+ }
+
+@@ -2039,4 +2046,6 @@
          let pb = self.panel_bytes();
          assert!(q.len() >= rows * k && sa.len() >= rows * ng && g % 16 == 0);
 +        #[cfg(all(peregrine_sme, not(test)))]

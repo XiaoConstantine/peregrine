@@ -1,6 +1,4 @@
-// Apple CPU matrix extension. Called only for complete pairs of TinyASR
-// Dot4 panels. Byte order, group boundaries, scale products, accumulation
-// order and the final separate bias addition match the NEON dot kernel.
+// Apple CPU matrix extension for TinyASR's existing panel layouts.
 #include <arm_sme.h>
 #include <stdint.h>
 #include <sys/sysctl.h>
@@ -12,6 +10,44 @@ int peregrine_sme_available(void) {
            size == sizeof(enabled) && enabled == 1;
 }
 
+// Both recognizers and the language detector already store these weights
+// in panels of 16 columns. Seed each row with its bias, then accumulate
+// exactly one FMA per input in the same order as the scalar/NEON code.
+__arm_locally_streaming __arm_new("za")
+int peregrine_sme_f32(const float *a, const float *panels, const float *bias,
+                      float *out, int m, int n, int k) {
+    if (svcntw() != 16 || k > 1024) return 0;
+    _Alignas(64) float packed[16 * 1024];
+    svbool_t all = svptrue_b32();
+    for (int i = 0; i < m; i += 16) {
+        int rows = m - i < 16 ? m - i : 16;
+        for (int x = 0; x < k; x += 16) {
+            svbool_t valid = svwhilelt_b32_s32(x, k);
+            for (int r = 0; r < 16; ++r)
+                svld1_hor_za32(3, r, valid, a + (i + (r < rows ? r : 0)) * k + x);
+            for (int z = 0; z < 16 && z < k - x; ++z)
+                svst1_ver_za32(3, z, all, packed + (x + z) * 16);
+        }
+        for (int j = 0; j < n; j += 16) {
+            svbool_t valid = svwhilelt_b32_s32(j, n);
+            if (bias) {
+                for (int r = 0; r < rows; ++r)
+                    svld1_hor_za32(0, r, valid, bias + j);
+            } else {
+                svzero_za();
+            }
+            const float *w = panels + j * k;
+            for (int z = 0; z < k; ++z)
+                svmopa_za32_f32_m(0, all, all, svld1_f32(all, packed + z * 16), svld1_f32(all, w + z * 16));
+            for (int r = 0; r < rows; ++r)
+                svst1_hor_za32(0, r, valid, out + (i + r) * n + j);
+        }
+    }
+    return 1;
+}
+
+// Dot4 handles pairs of complete panels. Group boundaries, scale products,
+// accumulation order and separate bias addition match the NEON kernel.
 // SVE vectors are sizeless. Keep one vector of 16 outputs per row in
 // registers across groups. The low/high nibbles in a 4-bit panel are the
 // first/second four coefficients, each used as a signed byte times 16.
