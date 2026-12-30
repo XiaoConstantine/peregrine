@@ -111,6 +111,8 @@ const Retry = struct {
 };
 
 pub const State = struct {
+    pub const retry_stride = TailPlan.fine.stride;
+
     a: A,
     device: *m.Device,
     capacity: usize,

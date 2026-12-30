@@ -91,6 +91,16 @@ pending: [c.max_streams]*Ticket = undefined,
 count: usize = 0,
 ready: Io.Event = .unset,
 
+// The fine checkpoint tile containing the system terminator may also
+// include the opening words of the first user message. A complete user
+// turn, or another full tile after the system turn, has genuine affinity.
+fn sharedHeader(prefix: []const u32) bool {
+    const end = std.mem.indexOfScalar(u32, prefix, format.eot) orelse return true;
+    const opening = prefix[end + 1 ..];
+    return opening.len == 0 or (opening.len < State.retry_stride and opening[0] == format.start and
+        std.mem.indexOfScalar(u32, opening, format.eot) == null);
+}
+
 /// Prefer a free session with the longest matching checkpoint. A miss
 /// goes to the least recently used idle slot before evicting a hot one.
 fn choose(slots: []Slot, ids: []const u32) ?*Slot {
@@ -110,13 +120,13 @@ fn choose(slots: []Slot, ids: []const u32) ?*Slot {
         }
     }
     // Different Glimmer chats share the built-in system instructions.
-    // A small match ending inside that header used to overwrite the
+    // A small match ending on that header tile used to overwrite the
     // only saved conversation on every turn, even with empty slots.
     // Keep extensions, local edits and image placement on the usual path.
     if (empty != null and longest != 0 and longest < c.chunk and best.?.preview == null and ids[0] == format.bos) {
         const saved = &best.?.stream.state;
         const half = @min(saved.resident(), ids.len) / 2;
-        if (longest < half and std.mem.indexOfScalar(u32, ids[0..longest], format.eot) == null and
+        if (longest < half and sharedHeader(ids[0..longest]) and
             !std.mem.eql(u32, ids[0..half], saved.prefix[0..half]) and
             std.mem.indexOfScalar(u32, ids, @import("../model/glimmer/image.zig").start_id) == null)
             return empty;
@@ -698,6 +708,39 @@ test "a first-tile Glimmer system header cannot monopolize empty chat slots" {
         ids[145] = 29;
     }
     try t.expect(choose(&slots, &next) == &slots[0]);
+}
+
+test "a tile spanning the first user opening leaves matching chats intact" {
+    const t = std.testing;
+    var sent = [_]u32{29} ** 2026;
+    sent[0] = format.bos;
+    sent[145] = format.eot;
+    sent[146] = format.start;
+    sent[148] = format.message;
+    var slots = [_]Slot{.{ .stream = undefined }} ** 2;
+    for (&slots, 0..) |*slot, i| {
+        const state = &slot.stream.state;
+        state.checkpoint = if (i == 0) sent.len - 1 else 0;
+        state.prefix = &sent;
+        state.retry = .{};
+    }
+    // The first different worker name is row 163 in a 2,026-row log.
+    var next = sent;
+    next[163] = 30;
+    try t.expectEqual(160, slots[0].stream.state.reusable(&next));
+    try t.expect(choose(&slots, &next) == &slots[1]);
+    next[163] = 29;
+    next[201] = 30;
+    try t.expect(choose(&slots, &next) == &slots[0]);
+    // Even a short complete first question is more than the template.
+    sent[155] = format.eot;
+    next[155] = format.eot;
+    next[163] = 30;
+    try t.expect(choose(&slots, &next) == &slots[0]);
+    // A follow-up extending the same conversation keeps that slot.
+    const extended = sent ++ [_]u32{ 21, 8 };
+    try t.expect(choose(&slots, &extended) == &slots[0]);
+    try t.expect(sharedHeader(&.{ format.bos, format.eot }));
 }
 
 test "Glimmer scheduling finds the longest idle checkpoint, then the least recent idle slot" {
