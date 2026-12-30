@@ -6,13 +6,46 @@ const gen = @import("model/glimmer/generate.zig");
 const proposal = @import("model/glimmer/draft.zig");
 const terminal = @import("model/glimmer/format.zig").terminal;
 const cfg = @import("model/glimmer/config.zig");
+const synthetic = @import("glimmer_synthetic.zig");
 const Repository = @import("model/safetensors.zig").Repository;
 const Disk = @import("server/glimmer_disk.zig");
 const time = @import("runtime/time.zig");
 const Hash = std.crypto.hash.sha2.Sha256;
 const S = []const u8;
 
+/// Deliberately serial. Waiting at a phase boundary changes overlap and
+/// adds fixed cost, so profiled rows must never be used for speed claims.
+pub const GlimmerProbe = struct {
+    const Phase = gl.Model.Phase;
+    const W = @import("runtime/metal.zig").Workspace;
+    ns: std.EnumArray(Phase, u64) = .initFill(0),
+    splits: u64 = 0,
+
+    pub fn split(self: *GlimmerProbe, ws: *W, part: Phase) !u64 {
+        // Keep a valid command in the workspace on every error path.
+        const tail = try ws.queue.beginConcurrentCommandBuffer();
+        var pending = ws.cmd.commit();
+        ws.cmd = tail;
+        const elapsed = try pending.waitProfile() orelse return error.NoGpuTiming;
+        self.ns.getPtr(part).* += elapsed;
+        self.splits += 1;
+        return elapsed;
+    }
+
+    pub fn jsonStringify(self: GlimmerProbe, json: *std.json.Stringify) !void {
+        try json.beginObject();
+        try json.objectField("splits");
+        try json.write(self.splits);
+        inline for (std.meta.fields(Phase)) |field| {
+            try json.objectField(field.name);
+            try json.write(self.ns.get(@enumFromInt(field.value)));
+        }
+        try json.endObject();
+    }
+};
+
 const Case = struct {
+    profile_decode: bool = false,
     compact: bool = false,
     name: S,
     prompt_ids: []const u32,
@@ -65,6 +98,47 @@ const Suite = struct {
     prefill_order: []const PrefillMode = &.{},
 };
 
+// Reject unsupported combinations before allocating weights or running
+// the isolated cases. Batch rows must be reproducible at a fixed length.
+fn checkedStreams(suite: Suite) !usize {
+    if (suite.cases.len == 0) return error.MissingTestCases;
+    for (suite.cases) |case| {
+        if (case.profile_decode and (suite.batches.len > 0 or case.steps == 0 or case.verify != 1))
+            return error.RequiresIsolatedDecode;
+    }
+    var width: usize = 1;
+    for (suite.batches) |group| {
+        if (group.len < 2 or group.len > cfg.max_streams) return error.InvalidTestCase;
+        for (group) |index| {
+            if (index >= suite.cases.len) return error.InvalidTestCase;
+            const case = suite.cases[index];
+            if (case.until_end) return error.BatchRequiresFixedSteps;
+            if (case.verify != 1 or (case.sampling.stochastic() and case.sampling.seed == null)) return error.InvalidTestCase;
+        }
+        width = @max(width, group.len);
+    }
+    return width;
+}
+
+test "diagnostic splits require isolated decode and batches use fixed steps" {
+    const t = std.testing;
+    var rows = [_]Case{.{ .name = "split", .prompt_ids = &.{42}, .profile_decode = true }};
+    var suite = Suite{ .capacity = cfg.chunk, .cases = &rows };
+    try t.expectEqual(1, try checkedStreams(suite));
+    rows[0].steps = 0;
+    try t.expectError(error.RequiresIsolatedDecode, checkedStreams(suite));
+    rows[0].steps = 2;
+    suite.batches = &.{&.{ 0, 0 }};
+    try t.expectError(error.RequiresIsolatedDecode, checkedStreams(suite));
+    rows[0].profile_decode = false;
+    rows[0].until_end = true;
+    try t.expectError(error.BatchRequiresFixedSteps, checkedStreams(suite));
+    rows[0].until_end = false;
+    try t.expectEqual(2, try checkedStreams(suite));
+    suite.batches = &.{&.{ 0, 1 }};
+    try t.expectError(error.InvalidTestCase, checkedStreams(suite));
+}
+
 fn perSecond(tokens: usize, ns: u64) f64 {
     if (ns == 0) return 0;
     return @as(f64, @floatFromInt(tokens)) * 1e9 / @as(f64, @floatFromInt(ns));
@@ -106,7 +180,7 @@ fn checkAssistant(model: *gl.Model, state: *gl.State, draft: *gen.Draft, anchor:
     return ok;
 }
 
-fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.State, draft: ?*gen.Draft, disk: ?*Disk, case: Case, numbers: ?*const gen.edits.Numbers, record: *Reference, w: *std.Io.Writer) !bool {
+fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.State, draft: ?*gen.Draft, disk: ?*Disk, distinct: ?usize, case: Case, numbers: ?*const gen.edits.Numbers, record: *Reference, w: *std.Io.Writer) !bool {
     if (case.prompt_ids.len == 0 or case.steps > state.capacity -| case.prompt_ids.len or
         case.verify == 0 or case.verify > cfg.proposals or
         (case.verify > 1 and case.greedy == null) or
@@ -147,6 +221,9 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     var calls: usize = 0;
     var rejected: usize = 0;
     var hash_ns: u64 = 0;
+    var probe: GlimmerProbe = .{};
+    if (case.profile_decode) model.probe = &probe;
+    defer model.probe = null;
     const gpu = model.gpu_ns;
     const start = time.monotonicNowNs();
     if (case.verify == 1) {
@@ -211,6 +288,8 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     const ok_logits = if (case.logits_sha256) |expected| std.mem.eql(u8, &digest, expected) else true;
     try std.json.Stringify.value(.{
         .name = case.name,
+        .decode_phases_ns = model.probe,
+        .synthetic_layers = distinct,
         .decode = @tagName(model.kernels.decode),
         .bits = @intFromEnum(model.bits),
         .tile_q8 = model.weights.tile_q8,
@@ -302,9 +381,7 @@ fn prefillGroup(model: *gl.Model, streams: []gen.Stream, suite: Suite, indices: 
     var result: GroupPrefill = .{};
     var peers: [cfg.max_streams]*const gl.State = undefined;
     for (streams, indices, 0..) |*stream, index, i| {
-        if (index >= suite.cases.len) return error.InvalidTestCase;
         const case = suite.cases[index];
-        if (case.until_end or case.verify != 1 or (case.sampling.stochastic() and case.sampling.seed == null)) return error.InvalidTestCase;
         stream.state.invalidate();
         peers[i] = &stream.state;
         result.prompt += case.prompt_ids.len;
@@ -341,7 +418,7 @@ fn prefillGroup(model: *gl.Model, streams: []gen.Stream, suite: Suite, indices: 
 
 /// Decode one shared model step, consume each stream's accepted prefix,
 /// and compare every sampled ID and BF16 logit to its isolated run above.
-fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen.Stream, suite: Suite, refs: []const Reference, indices: []const usize, w: *std.Io.Writer) !bool {
+fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen.Stream, distinct: ?usize, suite: Suite, refs: []const Reference, indices: []const usize, w: *std.Io.Writer) !bool {
     const Run = struct {
         seq: gen.Generation,
         sampler: ?gl.sampling.Sampler,
@@ -445,6 +522,7 @@ fn checkBatch(a: std.mem.Allocator, io: std.Io, model: *gl.Model, streams: []gen
     }
     try std.json.Stringify.value(.{
         .batch = indices,
+        .synthetic_layers = distinct,
         .prefill_mode = @tagName(suite.prefill_mode),
         .prompt = pre.prompt,
         .reused = pre.reused,
@@ -601,26 +679,28 @@ pub fn main(init: std.process.Init) !void {
     const started = time.monotonicNowNs();
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
+    const distinct = if (args.len >= 2) try synthetic.layers(args[1]) else null;
+    if (distinct != null and args.len >= 3 and std.mem.eql(u8, args[2], "--run")) return error.SyntheticRequiresSuite;
     const inputs = Inputs.load(a, init.io, args) catch |e| {
-        std.debug.print("usage: glimmer-bench MODEL SUITE.json [DRAFT_DIR]\n       glimmer-bench MODEL --run RUNS ROWS... [--steps N] [--seed N] [--batch N] [--glimmer-decode auto|mlx|nax] [--dflash-dir DIR] [--width N]\n", .{});
+        std.debug.print("usage: glimmer-bench MODEL SUITE.json [DRAFT_DIR]\n       glimmer-bench synthetic:N SUITE.json [synthetic]\n       glimmer-bench MODEL --run RUNS ROWS... [--steps N] [--seed N] [--batch N] [--glimmer-decode auto|mlx|nax] [--dflash-dir DIR] [--width N]\n", .{});
         return e;
     };
     const suite = inputs.suite;
-    if (suite.cases.len == 0) return error.MissingTestCases;
-    const bits = try cfg.detect(a, init.io, args[1]);
+    const width = try checkedStreams(suite);
+    const bits: cfg.Bits = if (distinct != null) .q8 else try cfg.detect(a, init.io, args[1]);
     if (suite.bits != null and suite.bits.? != @intFromEnum(bits)) return error.WrongCheckpoint;
-    var repo = try Repository.open(a, init.io, args[1]);
-    defer repo.deinit();
-    var width: usize = 1;
-    for (suite.batches) |group| {
-        if (group.len < 2 or group.len > cfg.max_streams) return error.InvalidTestCase;
-        width = @max(width, group.len);
+    if (distinct != null) {
+        if (suite.prefix_cache_dir != null) return error.SyntheticDiskUnsupported;
+        if (inputs.draft) |path| if (!std.mem.eql(u8, path, "synthetic")) return error.InvalidDraft;
     }
+    var repo: ?Repository = if (distinct == null) try Repository.open(a, init.io, args[1]) else null;
+    defer if (repo) |*r| r.deinit();
     if (suite.shortlist != .standard and (bits != .q8 or suite.decode != .nax or inputs.draft == null or suite.batches.len != 0)) return error.RequiresSoloGlimmer8BitNaxDraft;
     var long_copy = false;
     var numbers: ?gen.edits.Numbers = null;
     for (suite.cases) |case| {
         if (case.edit_records) {
+            if (distinct != null) return error.SyntheticNeedsTokenizer;
             if (!case.copy_mode.expands() or case.verify != 1 or case.reanchor != .off)
                 return error.InvalidEditCase;
             if (numbers == null) {
@@ -652,8 +732,12 @@ pub fn main(init: std.process.Init) !void {
         .streams = width,
         .kv_pool_tokens = if (suite.sparse_kv) cfg.stripes(suite.capacity) * cfg.chunk * width else null,
     };
-    const model = try gl.Model.open(std.heap.smp_allocator, init.io, &repo, bits, settings);
+    const model = if (distinct) |n|
+        try gl.Model.openWith(std.heap.smp_allocator, bits, settings, synthetic.Source{ .distinct = n, .with_draft = inputs.draft != null })
+    else
+        try gl.Model.open(std.heap.smp_allocator, init.io, &repo.?, bits, settings);
     defer model.close();
+    if (distinct) |n| std.debug.print("Synthetic Glimmer benchmark, {d} distinct target layers. Not a throughput or model-quality result.\n", .{n});
     if (suite.fused_gate) try model.kernels.enableFusedGate(&model.device, model.lib);
     if (suite.compact_tiles) try model.kernels.enableCompact(&model.device, model.lib);
     var disk = if (suite.prefix_cache_dir) |path| try Disk.open(init.io, model, null, path, @as(u64, suite.prefix_cache_disk_gib) << 30) else null;
@@ -672,7 +756,7 @@ pub fn main(init: std.process.Init) !void {
     var matched: usize = 0;
     if (disk != null) std.debug.print("Glimmer startup including SSD index: {d:.1} ms\n", .{time.msFromNs(time.monotonicNowNs() - started)});
     for (suite.cases, refs) |case, *ref| {
-        matched += @intFromBool(try checkCase(a, init.io, model, &streams[0].state, if (streams[0].draft) |*d| d else null, if (disk) |*d| d else null, case, if (numbers) |*num| num else null, ref, &stdout.interface));
+        matched += @intFromBool(try checkCase(a, init.io, model, &streams[0].state, if (streams[0].draft) |*d| d else null, if (disk) |*d| d else null, distinct, case, if (numbers) |*num| num else null, ref, &stdout.interface));
     }
     const policies = if (suite.batch_order.len == 0) @as([]const gen.BatchPolicy, &.{suite.batch_policy}) else suite.batch_order;
     const modes = if (suite.prefill_order.len == 0) @as([]const PrefillMode, &.{suite.prefill_mode}) else suite.prefill_order;
@@ -681,7 +765,7 @@ pub fn main(init: std.process.Init) !void {
             var trial = suite;
             trial.prefill_mode = mode;
             trial.batch_policy = policy;
-            if (!try checkBatch(a, init.io, model, streams, trial, refs, indices, &stdout.interface)) return error.ParityMismatch;
+            if (!try checkBatch(a, init.io, model, streams, distinct, trial, refs, indices, &stdout.interface)) return error.ParityMismatch;
             matched += 1;
         };
     }

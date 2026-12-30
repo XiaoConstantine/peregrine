@@ -294,6 +294,7 @@ pub const Draft = struct {
     pub fn project(t: *model.Model, ws: *W, segments: []Segment) !void {
         std.debug.assert(segments.len > 0);
         try extendBatch(t, ws, segments);
+        try t.endPhase(ws, .draft_extend);
         const rows = layout(segments);
         // A second proposal block or a linear forecast still needs the
         // reference 16-wide layout. Never reinterpret its candidate arrays.
@@ -347,6 +348,7 @@ pub const Draft = struct {
             try k.linear(ws, l.out, attn, rows, branch, .draft);
             ws.barrier();
             try convolve(ws, segments, branch, l.attn_conv.base, delta, x, post);
+            try t.endPhase(ws, .draft_attention);
             ws.barrier();
             try k.norm(ws, x, l.post, norm, 2, rows);
             ws.barrier();
@@ -357,6 +359,7 @@ pub const Draft = struct {
             try k.mlp(ws, l.mlp, prepared, branch, gu, act, rows, .draft);
             ws.barrier();
             try convolve(ws, segments, branch, l.mlp_conv.base, delta, x, post);
+            try t.endPhase(ws, .draft_mlp);
             ws.barrier();
             ws.resetReusableScratchTo(level);
         }
@@ -370,10 +373,12 @@ pub const Draft = struct {
         var scores = try ws.scratch(count * c.vocab * 2);
         try k.linear(ws, d.projection, norm, count, proj, .draft);
         try k.linear(ws, t.target.head, norm, count, scores, .draft);
+        try t.endPhase(ws, .draft_head);
         ws.barrier();
         const width = if (rank) |r| r.mode.count() else 16;
         scores = try reduce(ws, scores, count, c.vocab, width, if (rank) |r| r.first else primary.p.first, if (rank) |r| r.other else primary.p.other);
         try choose(ws, segments, scores, proj, d.pred, d.succ, rank);
+        try t.endPhase(ws, .draft_select);
     }
 
     fn reduce(ws: *W, logits: B, rows: usize, cols: usize, width: usize, first: P, other: P) !B {

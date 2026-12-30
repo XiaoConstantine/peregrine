@@ -21,6 +21,8 @@ test {
     _ = @import("api/responses.zig");
     _ = @import("api/messages.zig");
     _ = @import("glimmer_chat.zig");
+    _ = @import("glimmer_synthetic.zig");
+    _ = @import("glimmer_bench.zig");
     _ = @import("model/glimmer/config.zig");
     _ = @import("model/glimmer/decision.zig");
     _ = @import("model/glimmer/model.zig");

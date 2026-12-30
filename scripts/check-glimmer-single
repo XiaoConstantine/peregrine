@@ -62,6 +62,8 @@ def score(ref, profile, rows):
     passes = 0
     for src, case, row in zip(inputs, ref["cases"], rows):
         name, steps = src["name"], ref["steps"]
+        if row.get("synthetic_layers") is not None or row.get("decode_phases_ns") is not None:
+            raise ValueError(f"{name}: diagnostic row in throughput run")
         expected = dict(name=name, bits=8, decode="nax", tile_q8=True, global_tree=True,
                         compact_tiles=settings.compact, fused_gate=settings.fused,
                         tree_rows=settings.width, forecast_rows=settings.forecast,
@@ -129,6 +131,7 @@ def selftest(ref):
         score(tiny, name, [dict(row, compact_tiles=tiles, fused_gate=fused, tree_rows=16, shortlist="standard")])
     for key, wrong in dict(compact_tiles=False, fused_gate=False, ids=[2, 2], next=5, logits_sha256="abd", prompt_sha256=digest([2]),
                            ids_ok=True, calls=2, seed=1, sampled=True, shortlist="packed16",
+                           synthetic_layers=2, decode_phases_ns={"splits": 5},
                            decode_ms=math.nan, prompt=2, reused=1, tree_rows=16, forecast_rows=32).items():
         try:
             score(tiny, "wide32", [dict(row, **{key: wrong})])

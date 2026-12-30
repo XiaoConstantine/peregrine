@@ -671,3 +671,30 @@ to 32 rows. `wide32` also raises the shortlist to 32 candidates. Only
 These profiles apply only to the benchmark. The scorer pools tokens over elapsed
 decode time, excludes prefill and logit hashing, and reports control drift.
 Run `scripts/check-glimmer-single selftest` to check the scorer without weights.
+
+### Check a cache or kernel change without a checkpoint
+
+`glimmer-bench synthetic:1 suite.json synthetic` runs the regular 8-bit code path with deterministic, generated weights. The number after `synthetic:` is the number of distinct target layers, from 1 to 52. The remaining layers reuse those buffers. Omit the last argument to leave out the assistant. The normal memory checks still apply. Use token IDs in the JSON suite. This mode cannot open a real assistant, an SSD cache or a tokenizer.
+
+For a small local smoke test after `zig build install-bench-glimmer -Doptimize=ReleaseFast`, run
+
+```sh
+work=$(mktemp -d)
+cat > "$work/suite.json" <<'JSON'
+{"capacity":2048,"bits":8,"decode":"nax","tile_q8":true,
+ "cases":[{"name":"normal","prompt_ids":[200000,42,17],"steps":4},
+          {"name":"split","prompt_ids":[200000,42,17],"steps":4,"profile_decode":true}]}
+JSON
+zig-out/bin/guard-memory "$work/guard.csv" -- \
+  zig-out/bin/glimmer-bench synthetic:1 "$work/suite.json" synthetic > "$work/rows.jsonl"
+python3 - "$work/rows.jsonl" <<'PY'
+import json, sys
+with open(sys.argv[1]) as stream:
+    normal, split = map(json.loads, stream)
+assert normal["synthetic_layers"] == split["synthetic_layers"] == 1
+assert all(normal[k] == split[k] for k in ("ids", "next", "logits_sha256"))
+print(split["decode_phases_ns"])
+PY
+```
+
+`profile_decode` also works on isolated cases with a real model. It measures GPU time by ending and waiting for a command buffer at each boundary, so the costs include extra synchronization. Fused gates are included in attention. The values are totals over decode only. Set `steps` and omit `until_end` on batch rows. For throughput measurements always use ordinary runs on a real checkpoint. Synthetic rows and split runs are excluded by `scripts/check-glimmer-single`.

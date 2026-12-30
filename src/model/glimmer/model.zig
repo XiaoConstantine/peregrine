@@ -93,7 +93,39 @@ fn visionBudget(physical: u64, recommended: u64) u64 {
     return if (recommended == 0) available else @min(available, recommended);
 }
 
+pub const WeightBytes = struct { target: usize, draft: usize };
+
+const Checkpoint = struct {
+    io: std.Io,
+    repo: *const st.Repository,
+    assistant: ?st.Repository = null,
+
+    fn inspect(self: *Checkpoint, a: A, bits: c.Bits, cfg: Config) !WeightBytes {
+        const target = try weights.inspect(self.repo, bits, weights.Target);
+        const draft = if (cfg.draft_dir) |path| blk: {
+            try c.verifyDraft(a, self.io, path);
+            self.assistant = try st.Repository.openSingle(a, self.io, path);
+            break :blk (try weights.inspect(&self.assistant.?, .q8, weights.Draft)).bytes;
+        } else 0;
+        return .{ .target = target.bytes, .draft = draft };
+    }
+
+    fn load(self: *Checkpoint, model: *Model) !void {
+        try model.weights.load(self.repo, model.bits, &model.target);
+        if (self.assistant) |*d| {
+            model.draft = @as(weights.Draft, undefined);
+            try model.weights.load(d, .q8, &model.draft.?);
+        }
+    }
+};
+
+// Only glimmer-bench defines this type. The server has no probe field,
+// runtime test, extra fence or additional command buffer.
+const Probe = if (@hasDecl(@import("root"), "GlimmerProbe")) @import("root").GlimmerProbe else void;
+
 pub const Model = struct {
+    probe: if (Probe == void) void else ?*Probe = if (Probe == void) {} else null,
+
     a: A,
     device: m.Device,
     queue: m.Queue,
@@ -111,29 +143,59 @@ pub const Model = struct {
     cache_retries: bool = false,
     gpu_ns: u64 = 0,
 
+    pub const Phase = enum {
+        setup,
+        qkv,
+        qk,
+        global,
+        sliding,
+        gate,
+        output,
+        residual,
+        mlp,
+        residual_taps,
+        head,
+        select,
+        draft_extend,
+        draft_attention,
+        draft_mlp,
+        draft_head,
+        draft_select,
+    };
+
+    pub inline fn endPhase(self: *Model, ws: *W, part: Phase) !void {
+        if (comptime Probe != void) {
+            if (self.probe) |p| self.gpu_ns += try p.split(ws, part);
+        }
+    }
+
     /// Keep the device address stable for buffers and memory accounting.
     pub fn open(a: A, io: std.Io, repo: *const st.Repository, bits: c.Bits, cfg: Config) !*Model {
+        var source = Checkpoint{ .io = io, .repo = repo };
+        defer if (source.assistant) |*d| d.deinit();
+        return openWith(a, bits, cfg, &source);
+    }
+
+    /// The benchmark can generate deterministic Q8 buffers in place.
+    /// Share validation, memory limits, pipeline ownership and teardown.
+    pub fn openWith(a: A, bits: c.Bits, cfg: Config, source: anytype) !*Model {
         if (cfg.capacity == 0 or cfg.capacity > c.context) return error.InvalidContext;
         if (cfg.streams == 0 or cfg.streams > c.max_streams) return error.InvalidBatchSize;
         if (cfg.kv_pool_tokens) |pool| {
             if (bits != .q8 or !c.validPool(pool, cfg.capacity, cfg.streams)) return error.InvalidGlimmerPool;
         }
-        const target = try weights.inspect(repo, bits, weights.Target);
-        var assistant: ?st.Repository = null;
-        defer if (assistant) |*d| d.deinit();
-        const draft_bytes = if (cfg.draft_dir) |path| blk: {
-            try c.verifyDraft(a, io, path);
-            assistant = try st.Repository.openSingle(a, io, path);
-            break :blk (try weights.inspect(&assistant.?, .q8, weights.Draft)).bytes;
-        } else 0;
+        const sizes = try source.inspect(a, bits, cfg);
+        const has_draft = sizes.draft != 0;
+        if (has_draft != (cfg.draft_dir != null)) return error.InvalidDraft;
         const self = try a.create(Model);
         errdefer a.destroy(self);
         self.a = a;
         self.bits = bits;
         self.gpu_ns = 0;
+        if (comptime Probe != void) self.probe = null;
         self.long_copy = cfg.long_copy;
         self.cache_retries = cfg.cache_retries;
-        self.limits = memory(target.bytes, draft_bytes, cfg);
+        self.limits = memory(sizes.target, sizes.draft, cfg);
         self.device = try m.Device.create();
         errdefer self.device.destroy();
         if (cfg.kv_pool_tokens != null and !m.SparseGroup.supported(&self.device)) {
@@ -164,7 +226,7 @@ pub const Model = struct {
         errdefer self.queue.destroy();
         self.lib = try self.device.loadDefaultLibrary();
         errdefer self.lib.destroy();
-        self.kernels = try gpu.Kernels.init(a, &self.device, self.lib, bits, assistant != null, cfg.decode);
+        self.kernels = try gpu.Kernels.init(a, &self.device, self.lib, bits, has_draft, cfg.decode);
         errdefer self.kernels.deinit();
         self.pool = try a.create(m.ScratchPool);
         errdefer a.destroy(self.pool);
@@ -172,7 +234,7 @@ pub const Model = struct {
         if (cfg.cache_retries and (bits != .q8 or !self.kernels.native)) return error.RequiresM5Glimmer8Bit;
         if (cfg.global_tree) try self.kernels.enableGlobalTree(&self.device, self.lib);
         if (cfg.wide_verifier or cfg.long_copy) {
-            if (bits != .q8 or self.kernels.decode != .nax or assistant == null) return error.RequiresGlimmer8BitNaxDraft;
+            if (bits != .q8 or self.kernels.decode != .nax or !has_draft) return error.RequiresGlimmer8BitNaxDraft;
             try self.kernels.enableWide(&self.device, self.lib);
         }
         if (cfg.tile_q8) {
@@ -183,12 +245,8 @@ pub const Model = struct {
         errdefer if (self.image_stage) |*b| b.destroy();
         self.weights = .{ .a = a, .device = &self.device, .tile_q8 = cfg.tile_q8 };
         errdefer self.weights.deinit();
-        try self.weights.load(repo, bits, &self.target);
         self.draft = null;
-        if (assistant) |*d| {
-            self.draft = @as(weights.Draft, undefined);
-            try self.weights.load(d, .q8, &self.draft.?);
-        }
+        try source.load(self);
         return self;
     }
 
@@ -701,6 +759,7 @@ pub const Model = struct {
         const logit_layout = if (wide) try ws.u32buf(4) else yes;
         const mlp_layout = if (gu == null) try ws.u32buf(2) else next_layout;
         const split_prefill = path == .prefill and LayerSpan.longPrefill(pieces);
+        try self.endPhase(ws, .setup);
         for (self.target.layers[span.start..span.end], span.start..) |*l, i| {
             if ((head != null and i == 4) or (split_prefill and span.splitBefore(i))) {
                 const tail = try self.queue.beginConcurrentCommandBuffer();
@@ -719,6 +778,7 @@ pub const Model = struct {
             const finish = last and path == .prefill;
             if (!finish) try k.linearShaped(ws, l.qg, norm, 0, rows, qg, path, logical);
             try k.linearShaped(ws, l.kv, norm, 0, rows, kv, path, logical);
+            try self.endPhase(ws, .qkv);
             ws.barrier();
             for (streams) |*seg| {
                 const pos = seg.piece.pos;
@@ -743,6 +803,7 @@ pub const Model = struct {
                     try k.copy(ws, from.values, to.values, from.v, to.v, bytes, 0, 0, 1);
                 }
             }
+            try self.endPhase(ws, .qk);
             if (finish) return;
             ws.barrier();
             var attention: gpu.AttentionBatch = .{};
@@ -764,6 +825,7 @@ pub const Model = struct {
             }
             if (!gated) {
                 try attention.finish(k, ws, attn);
+                try self.endPhase(ws, if (local) .sliding else .global);
                 ws.barrier();
                 // The attention barrier above makes q available as a
                 // disjoint destination for the permuted gated activations.
@@ -774,11 +836,15 @@ pub const Model = struct {
                 }
             }
             ws.barrier();
+            try self.endPhase(ws, if (!gated) .gate else if (local) .sliding else .global);
             try k.linearShaped(ws, l.out, if (wide) q else attn, 0, rows, branch, path, logical);
+            try self.endPhase(ws, .output);
             ws.barrier();
             try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post, l.pre_ff, norm, mlp_layout }, rows * 1024, 1024);
             ws.barrier();
+            try self.endPhase(ws, .residual);
             try k.mlpShaped(ws, l.mlp, norm, branch, gu, act, rows, path, logical);
+            try self.endPhase(ws, .mlp);
             ws.barrier();
             const next = if (last) self.target.norm else self.target.layers[i + 1].pre;
             try ws.cmd.dispatch1DWithThreadgroup(k.get(.residual), &.{ x, branch, l.post_ff, next, norm, if (last) logit_layout else next_layout }, rows * 1024, 1024);
@@ -794,6 +860,7 @@ pub const Model = struct {
                     // it completes the tap before x can be overwritten.
                 };
             }
+            try self.endPhase(ws, .residual_taps);
             ws.resetReusableScratchTo(mark);
         }
         if (path == .verify) {
@@ -811,7 +878,9 @@ pub const Model = struct {
             // positions in one readback. They never use an argmax or
             // publish to chat slots (which would overwrite row zero).
             if (s.decision) return;
+            try self.endPhase(ws, .head);
             try k.select(ws, logits, best, rows);
+            try self.endPhase(ws, .select);
             if (streams.len > 1) {
                 ws.barrier();
                 const first: usize = if (wide) 0 else 1;
