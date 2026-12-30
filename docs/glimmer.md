@@ -309,7 +309,9 @@ transcript as text. Reuse it on later turns to avoid transcribing the clip again
 
 Send PCM WAV or MP3, mono or stereo, 8–96 kHz. Each clip can last up to
 60 seconds. The limit is 8 MiB of file data per request, one file for
-transcription or up to four clips in Chat.
+transcription or up to four clips in Chat. For the lowest file latency, send
+a standard 44-byte WAV header followed by mono 16 kHz signed PCM16LE.
+Other supported formats go through the system audio converter.
 
 ### Live dictation
 
@@ -347,6 +349,12 @@ active clip finishes. Silence can return 422 `no_speech`. A failed helper
 returns 503 `speech_unavailable` for file and Chat requests. A helper has
 a 90-second timeout and the parent checks its physical footprint against
 512 MiB. TinyASR uses one CPU thread. Text requests can continue.
+
+TinyASR keeps verified weights in a separate worker for up to a minute
+between requests. Each utterance starts with fresh language, audio and
+decoder state. After a minute idle the server reaps the worker. The next
+request loads and verifies the required models again. A failed request
+discards the worker before releasing the speech slot.
 
 Peregrine opens no microphone, requests no speech assets at runtime and
 does not save uploaded audio. Chat transcripts are prompt text and can

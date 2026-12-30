@@ -1,4 +1,4 @@
-//! One child per clip or live session. Bound both directions of the pipe:
+//! Bound both directions of the pipe to an isolated CPU helper:
 //! a worker can hang before reading input, during recognition or after EOF.
 const std = @import("std");
 const now = @import("../runtime/time.zig").monotonicNowNs;
@@ -54,6 +54,24 @@ pub fn deinit(self: *Self) void {
     // one ignoring SIGTERM must not keep the only speech slot forever.
     if (self.child.id) |pid| _ = std.c.kill(pid, .KILL);
     self.child.kill(self.io);
+}
+
+// Only an idle TinyASR worker with a completely drained reply can be
+// reused. HUP/EOF or unexpected bytes require a fresh process. Never retry a
+// request after sending any of it to a failed worker.
+pub fn resumeRequest(self: *Self, client: ?posix.fd_t) bool {
+    var fds = [_]posix.pollfd{.{ .fd = self.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 }};
+    if ((posix.poll(&fds, 0) catch return false) != 0) return false;
+    self.client = client;
+    self.last_check = 0;
+    self.deadline = now() + 90 * std.time.ns_per_s;
+    return true;
+}
+
+pub fn park(self: *Self) !void {
+    self.last_check = 0;
+    try self.check();
+    self.client = null;
 }
 
 fn check(self: *Self) !void {

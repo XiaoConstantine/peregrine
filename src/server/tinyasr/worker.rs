@@ -1,9 +1,8 @@
-//! One offline dictation per process. No network, audio device or user paths.
-//! The parent handles WAV/MP3 decoding and resource limits. Native TinyASR
-//! defaults to one CPU thread. Do not enable the optional C or thread APIs.
+//! One isolated CPU helper. Only immutable models survive a request.
+//! No network, audio device or client-supplied file paths.
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::{env, fs, process};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::{env, fs, path::PathBuf, process};
 use tinyasr::{Event, Files, Models, Session, Transcription, Word, lid};
 
 include!("models.rs"); // generated from lock.json by scripts/tinyasr_setup.py
@@ -23,14 +22,23 @@ unsafe extern "C" {
     fn alarm(seconds: u32) -> u32;
 }
 
-// Hash the very buffer handed to the parser, even after a successful
-// startup check. The files can have changed since the previous request.
-fn asset(name: &str) -> Result<Vec<u8>> {
+// Check identity before reusing a *parsed* model. Any asset change drops
+// the bank. Never pass new bytes to a parser on the strength of a stat.
+#[derive(PartialEq)]
+struct Stamp(u64, u64, u64, i64, i64, i64, i64);
+
+fn stamp(m: &fs::Metadata) -> Stamp {
+    Stamp(m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec())
+}
+
+type Assets = Vec<(PathBuf, Stamp)>;
+
+fn asset(assets: &mut Assets, name: &str) -> Result<Vec<u8>> {
     let &(_, size, expected) = MODELS.iter().find(|a| a.0 == name).ok_or(UNAVAILABLE)?;
     let path = env::current_exe().map_err(|_| UNAVAILABLE)?.with_file_name(name);
     let file = fs::OpenOptions::new().read(true)
         .custom_flags(0x100 | 0x04) // Darwin O_NOFOLLOW | O_NONBLOCK
-        .open(path).map_err(|_| UNAVAILABLE)?;
+        .open(&path).map_err(|_| UNAVAILABLE)?;
     let meta = file.metadata().map_err(|_| UNAVAILABLE)?;
     if !meta.is_file() || meta.len() != size as u64 || size > 64 << 20 {
         return Err(UNAVAILABLE);
@@ -43,31 +51,72 @@ fn asset(name: &str) -> Result<Vec<u8>> {
     unsafe { CC_SHA256(data.as_ptr(), size as u32, digest.as_mut_ptr()); }
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     if hex != expected { return Err(UNAVAILABLE); }
+    assets.push((path, stamp(&meta)));
     Ok(data)
 }
 
-fn load(language: &str, vad: &[u8]) -> Result<Models> {
-    let path = match language {
-        "en" => "en-es-it-pt.tzf",
-        "zh" | "zh-Hant" => "zh.tzf",
-        _ => return Err(UNAVAILABLE),
-    };
-    let mut model = Models::load(Files { asr: &asset(path)?, vad }).map_err(|_| UNAVAILABLE)?;
-    model.set_para(Some(&asset("tinypar.tpar")?)).map_err(|_| UNAVAILABLE)?;
-    let codes = model.langs();
-    // TinyASR maps a bare "zh" to its first variant. Pin that default.
-    if (language == "en" && !codes.contains(&"en"))
-        || (language != "en" && codes != ["zh-Hans", "zh-Hant"])
-    {
-        return Err(UNAVAILABLE);
-    }
-    Ok(model)
+// The VAD state, language choice, audio, decoding and text are local to
+// file() or live(). Only the verified, read-only weights are shared.
+struct Bank {
+    assets: Assets,
+    vad: Vec<u8>,
+    id: Option<lid::Model>,
+    en: Option<Models>,
+    zh: Option<Models>,
 }
 
-fn identifier(vad: &[u8]) -> Result<lid::Model> {
-    let mut model = lid::Model::from_bytes(&asset("tinylid.bin")?).map_err(|_| UNAVAILABLE)?;
-    model.set_vad(vad).map_err(|_| UNAVAILABLE)?;
-    Ok(model)
+impl Bank {
+    fn new() -> Result<Self> {
+        let mut assets = Vec::new();
+        let vad = asset(&mut assets, "silero_vad.onnx")?;
+        Ok(Self { assets, vad, en: None, zh: None, id: None })
+    }
+
+    fn current(&self) -> bool {
+        self.assets.iter().all(|(path, old)| {
+            fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && stamp(&m) == *old)
+        })
+    }
+
+    fn check(&mut self) -> Result<()> {
+        self.identifier()?;
+        self.model("en")?;
+        self.model("zh")?;
+        Ok(())
+    }
+
+    fn identifier(&mut self) -> Result<&lid::Model> {
+        if self.id.is_none() {
+            let bytes = asset(&mut self.assets, "tinylid.bin")?;
+            let mut model = lid::Model::from_bytes(&bytes).map_err(|_| UNAVAILABLE)?;
+            model.set_vad(&self.vad).map_err(|_| UNAVAILABLE)?;
+            self.id = Some(model);
+        }
+        self.id.as_ref().ok_or(UNAVAILABLE)
+    }
+
+    fn model(&mut self, language: &str) -> Result<&Models> {
+        let (slot, path) = match language {
+            "en" => (&mut self.en, "en-es-it-pt.tzf"),
+            "zh" | "zh-Hant" => (&mut self.zh, "zh.tzf"),
+            _ => return Err(UNAVAILABLE),
+        };
+        if slot.is_none() {
+            let asr = asset(&mut self.assets, path)?;
+            let mut model = Models::load(Files { asr: &asr, vad: &self.vad }).map_err(|_| UNAVAILABLE)?;
+            drop(asr);
+            model.set_para(Some(&asset(&mut self.assets, "tinypar.tpar")?)).map_err(|_| UNAVAILABLE)?;
+            let codes = model.langs();
+            // TinyASR maps a bare "zh" to its first variant. Pin that default.
+            if (language == "en" && !codes.contains(&"en"))
+                || (language != "en" && codes != ["zh-Hans", "zh-Hant"])
+            {
+                return Err(UNAVAILABLE);
+            }
+            *slot = Some(model);
+        }
+        slot.as_ref().ok_or(UNAVAILABLE)
+    }
 }
 
 fn append(text: &mut String, words: Vec<Word>) -> Result<()> {
@@ -79,26 +128,31 @@ fn append(text: &mut String, words: Vec<Word>) -> Result<()> {
     Ok(())
 }
 
-fn file(lang: &str, vad: &[u8]) -> Result<()> {
-    let mut bytes = Vec::new();
-    io::stdin().take((SAMPLES * 4 + 1) as u64)
-        .read_to_end(&mut bytes).map_err(|_| INVALID)?;
-    if bytes.len() > SAMPLES * 4 { return Err(TOO_LONG); }
-    if bytes.is_empty() || bytes.len() % 4 != 0 { return Err(INVALID); }
-    let mut pcm = Vec::with_capacity(bytes.len() / 4);
-    for b in bytes.chunks_exact(4) {
-        let x = f32::from_le_bytes(b.try_into().unwrap());
-        if !x.is_finite() { return Err(INVALID); }
-        pcm.push(x.clamp(-1.0, 1.0));
+fn file(bank: &mut Bank, lang: &str, bytes: &[u8], pcm16: bool, out: &mut impl Write) -> Result<()> {
+    let mut pcm = Vec::new();
+    if pcm16 {
+        signed_pcm(&mut pcm, bytes);
+    } else {
+        pcm.reserve(bytes.len() / 4);
+        for b in bytes.chunks_exact(4) {
+            let x = f32::from_le_bytes(b.try_into().unwrap());
+            if !x.is_finite() { return Err(INVALID); }
+            pcm.push(x.clamp(-1.0, 1.0));
+        }
     }
     let selected;
     let lang = if lang == "auto" {
-        selected = identifier(vad)?.detect(&pcm, &["en", "zh"]).ok_or(NO_SPEECH)?.0;
+        selected = bank.identifier()?.detect(&pcm, &["en", "zh"]).ok_or(NO_SPEECH)?.0;
         &selected
     } else { lang };
-    let models = load(lang, vad)?;
-    let text = recognize(&models, lang, &pcm)?;
-    write!(io::stdout().lock(), "{lang}\n{}", text.trim()).map_err(|_| FAILED)
+    let text = recognize(bank.model(lang)?, lang, &pcm)?;
+    let body = format!("{lang}\n{}", text.trim());
+    out.write_all(&(body.len() as u32).to_le_bytes())
+        .and_then(|_| out.write_all(body.as_bytes())).map_err(|_| FAILED)
+}
+
+fn signed_pcm(pcm: &mut Vec<f32>, bytes: &[u8]) {
+    pcm.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0));
 }
 
 fn recognize(models: &Models, lang: &str, pcm: &[f32]) -> Result<String> {
@@ -162,13 +216,11 @@ fn chunk(input: &mut impl Read, total: &mut usize, pcm: &mut Vec<f32>) -> Result
     if *total > SAMPLES { return Err(TOO_LONG); }
     let mut data = [0u8; RATE];
     input.read_exact(&mut data[..n]).map_err(|_| INVALID)?;
-    pcm.extend(data[..n].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0));
+    signed_pcm(pcm, &data[..n]);
     Ok(false)
 }
 
-fn live(lang: &str, vad: &[u8]) -> Result<()> {
-    let mut input = io::stdin().lock();
-    let mut out = io::BufWriter::new(io::stdout().lock());
+fn live(bank: &mut Bank, lang: &str, mut input: impl Read, mut out: impl Write) -> Result<()> {
     let mut total = 0;
     let mut pcm = Vec::with_capacity(SAMPLES);
     let mut end;
@@ -177,7 +229,7 @@ fn live(lang: &str, vad: &[u8]) -> Result<()> {
         // Take a confident one-second decision early, otherwise wait for
         // two seconds (or EOF). Retry once a second through leading silence.
         // Replay the buffered onset once, never switch languages mid-stream.
-        let id = identifier(vad)?;
+        let id = bank.identifier()?;
         let mut next = RATE;
         loop {
             end = chunk(&mut input, &mut total, &mut pcm)?;
@@ -197,8 +249,8 @@ fn live(lang: &str, vad: &[u8]) -> Result<()> {
     } else {
         end = chunk(&mut input, &mut total, &mut pcm)?;
     }
-    let models = load(&selected, vad)?;
-    let fresh = || Session::new(&models, &selected, tinyasr::Options {
+    let models = bank.model(&selected)?;
+    let fresh = || Session::new(models, &selected, tinyasr::Options {
         low_cpu: true, ..Default::default()
     }).map_err(|_| FAILED);
     let mut session = fresh()?;
@@ -230,32 +282,58 @@ fn live(lang: &str, vad: &[u8]) -> Result<()> {
     // clips cut mid-word. Give the final text the same decoder and context
     // as POST, including any audio that crossed a live window boundary.
     drop(session);
-    let text = recognize(&models, &selected, &pcm)?;
+    let text = recognize(models, &selected, &pcm)?;
     let final_text = text.trim().as_bytes();
     if committed.is_empty() {
         packet(&mut out, b'C', final_text)?;
     } else if committed.as_bytes() != final_text {
         packet(&mut out, b'R', final_text)?;
     }
-    packet(&mut out, b'D', final_text)?;
-    ack(&mut out)
+    packet(&mut out, b'D', final_text)
+}
+
+fn serve() -> Result<()> {
+    let mut input = io::stdin().lock();
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut cached: Option<Bank> = None;
+    loop {
+        // The parent owns and reaps idle workers. Arm a fresh per-request
+        // failsafe once the first byte arrives, even for a stalled pipe.
+        unsafe { alarm(0); }
+        let mut header = [0u8; 6];
+        if input.read(&mut header[..1]).map_err(|_| INVALID)? == 0 { return Ok(()); }
+        unsafe { alarm(90); }
+        input.read_exact(&mut header[1..]).map_err(|_| INVALID)?;
+        let lang = match header[1] {
+            0 => "auto", 1 => "en", 2 => "zh", 3 => "zh-Hant", _ => return Err(INVALID),
+        };
+        let n = u32::from_le_bytes(header[2..].try_into().unwrap()) as usize;
+        if cached.as_ref().is_some_and(|b| !b.current()) { cached = None; }
+        if cached.is_none() { cached = Some(Bank::new()?); }
+        let bank = cached.as_mut().ok_or(UNAVAILABLE)?;
+        match header[0] {
+            b'C' if n == 0 => bank.check()?,
+            b'L' if n == 0 => live(bank, lang, &mut input, &mut out)?,
+            b'S' | b'F' => {
+                let stride = if header[0] == b'S' { 2 } else { 4 };
+                if n > SAMPLES * stride { return Err(TOO_LONG); }
+                if n == 0 || n % stride != 0 { return Err(INVALID); }
+                let mut bytes = vec![0u8; n];
+                input.read_exact(&mut bytes).map_err(|_| INVALID)?;
+                file(bank, lang, &bytes, stride == 2, &mut out)?;
+            }
+            _ => return Err(INVALID),
+        }
+        // Acknowledge only after dropping all utterance-owned state.
+        ack(&mut out)?;
+    }
 }
 
 fn run() -> Result<()> {
-    // SAFETY: process-local failsafe, including a stalled input pipe.
     unsafe { alarm(90); }
-    let vad = asset("silero_vad.onnx")?;
-    let args = env::args().collect::<Vec<_>>();
-    if args.len() != 3 { return Err(INVALID); }
-    match args[1].as_str() {
-        "check" => {
-            identifier(&vad)?;
-            load("en", &vad)?;
-            load("zh", &vad)?;
-            Ok(())
-        }
-        "file" => file(&args[2], &vad),
-        "live" => live(&args[2], &vad),
+    match env::args().nth(1).as_deref() {
+        Some("check") => Bank::new()?.check(),
+        Some("serve") => serve(),
         _ => Err(INVALID),
     }
 }

@@ -4,6 +4,7 @@ const std = @import("std");
 const audio = @import("../api/audio.zig");
 const api_error = @import("../api/error.zig");
 const connection = @import("connection.zig");
+const Tiny = @import("tinyasr.zig");
 const Worker = @import("speech_process.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -92,6 +93,7 @@ fn forward(a: A, ws: *WS, worker: *Worker, requested: S, packet: *[65537]u8) !au
     var total: usize = 0;
     var language: ?S = null;
     try ws.writeMessage("{\"type\":\"ready\",\"model\":\"tinyasr\"}", .text);
+    try Tiny.begin(worker, .live, requested, 0);
     // Cap the frame count independently of duration and byte limits.
     for (0..4096) |_| {
         const msg = ws.readSmallMessage() catch |err| switch (err) {
@@ -112,7 +114,6 @@ fn forward(a: A, ws: *WS, worker: *Worker, requested: S, packet: *[65537]u8) !au
         std.mem.writeInt(u32, &size, @intCast(msg.data.len), .little);
         try worker.send(&size);
         try worker.send(msg.data);
-        if (finish) worker.closeInput();
         while (true) {
             try worker.readExact(&size);
             const n = std.mem.readInt(u32, &size, .little);
@@ -145,9 +146,6 @@ fn forward(a: A, ws: *WS, worker: *Worker, requested: S, packet: *[65537]u8) !au
                 'R' => "replace",
                 'D' => {
                     if (!finish or value.len == 0) return error.SpeechRecognitionFailed;
-                    try worker.readExact(&size);
-                    if (std.mem.readInt(u32, &size, .little) != 0) return error.SpeechRecognitionFailed;
-                    try worker.finish();
                     return .{ .text = value, .language = lang };
                 },
                 else => return error.SpeechRecognitionFailed,
@@ -169,19 +167,23 @@ pub fn serve(a: A, req: *std.http.Server.Request, socket: std.posix.fd_t, servic
     };
     const lang = requestedLanguage(req.head.target) catch
         return fail(a, req, .bad_request, "speech_locale_mismatch", "Omit language for automatic detection or request en, zh or zh-Hant.");
-    // Reap the child and release the slot before notifying the client. A
+    // Park or reap the worker and release the slot before notifying the client. A
     // new utterance may arrive as soon as the terminal event is delivered.
     var ws: WS = undefined;
     var packet: [65537]u8 = undefined;
     const result = session: {
         if (!service.busy.tryLock()) return fail(a, req, .too_many_requests, "speech_busy", "Local speech is busy.");
         defer service.busy.unlock(service.io);
-        var worker = Worker.start(service.io, &.{ service.tiny.?, "live", lang }, socket) catch
+        var worker = service.tiny.?.acquire(socket) catch
             return fail(a, req, .service_unavailable, "speech_unavailable", "TinyASR worker unavailable.");
-        defer worker.deinit();
+        var complete = false;
+        defer if (!complete) worker.deinit();
         ws = try req.respondWebSocket(.{ .key = key });
         try connection.limitUpgrade(req, worker.deadline);
-        break :session forward(a, &ws, &worker, lang, &packet);
+        const reply = forward(a, &ws, &worker, lang, &packet) catch |err| break :session err;
+        service.tiny.?.complete(&worker) catch |err| break :session err;
+        complete = true;
+        break :session reply;
     };
     defer ws.writeMessage("\x03\xe8", .connection_close) catch {};
     const final = result catch |err| {
