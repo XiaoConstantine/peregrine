@@ -3,7 +3,7 @@
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{env, fs, path::PathBuf, process};
-use tinyasr::{Event, Files, Models, Session, Transcription, Word, lid};
+use tinyasr::{Event, Files, Models, Transcription, Word, lid};
 
 include!("models.rs"); // generated from lock.json by scripts/tinyasr_setup.py
 
@@ -177,7 +177,7 @@ fn ack(out: &mut impl Write) -> Result<()> {
     out.write_all(&0u32.to_le_bytes()).and_then(|_| out.flush()).map_err(|_| FAILED)
 }
 
-fn events(out: &mut impl Write, committed: &mut String, base: usize, offset: usize, updates: Vec<Event>) -> Result<()> {
+fn events(out: &mut impl Write, committed: &mut String, updates: Vec<Event>) -> Result<()> {
     for event in updates {
         match event {
             Event::Commit(words) => {
@@ -185,7 +185,7 @@ fn events(out: &mut impl Write, committed: &mut String, base: usize, offset: usi
                 packet(out, b'C', committed.as_bytes())?;
             }
             Event::Replace(words) => {
-                committed.truncate(base);
+                committed.clear();
                 append(committed, words)?;
                 packet(out, b'R', committed.as_bytes())?;
             }
@@ -196,7 +196,6 @@ fn events(out: &mut impl Write, committed: &mut String, base: usize, offset: usi
                 packet(out, b'P', visible.as_bytes())?;
             }
             Event::Eou { at, p } => {
-                let at = at + offset as f32 / RATE as f32;
                 let pair = [at.to_le_bytes(), p.to_le_bytes()].concat();
                 packet(out, b'E', &pair)?;
             }
@@ -222,67 +221,60 @@ fn chunk(input: &mut impl Read, total: &mut usize, pcm: &mut Vec<f32>) -> Result
 
 fn live(bank: &mut Bank, lang: &str, mut input: impl Read, mut out: impl Write) -> Result<()> {
     let mut total = 0;
-    let mut pcm = Vec::with_capacity(SAMPLES);
+    let mut pcm = Vec::with_capacity(2 * RATE);
     let mut end;
     let mut selected = lang.to_owned();
     if lang == "auto" {
-        // Take a confident one-second decision early, otherwise wait for
-        // two seconds (or EOF). Retry once a second through leading silence.
-        // Replay the buffered onset once, never switch languages mid-stream.
+        // Lock on one confident prediction or two consistent ones. Keep
+        // buffering the onset through ambiguity or leading silence.
         let id = bank.identifier()?;
-        let mut next = RATE;
+        let mut next = RATE * 16 / 25; // 640 ms
+        let mut likely = None;
         loop {
             end = chunk(&mut input, &mut total, &mut pcm)?;
             if end || total >= next {
                 let recent = &pcm[total.saturating_sub(3 * RATE)..];
-                if let Some((code, p)) = id.detect(recent, &["en", "zh"])
-                    && (end || total >= 2 * RATE || p >= 0.95)
-                {
-                    selected = code;
-                    break;
+                if let Some((code, p)) = id.detect(recent, &["en", "zh"]) {
+                    if end || total >= 2 * RATE || p >= 0.80
+                        || (p >= 0.40 && likely.as_ref() == Some(&code))
+                    {
+                        selected = code;
+                        break;
+                    }
+                    likely = (p >= 0.40).then_some(code);
                 }
                 if end { return Err(NO_SPEECH); }
-                next += RATE;
+                next = if total < RATE { RATE } else if total < 2 * RATE { 2 * RATE } else { total + RATE };
             }
             ack(&mut out)?;
         }
     } else {
         end = chunk(&mut input, &mut total, &mut pcm)?;
     }
+
     let models = bank.model(&selected)?;
-    let fresh = || Session::new(models, &selected, tinyasr::Options {
-        low_cpu: true, ..Default::default()
-    }).map_err(|_| FAILED);
-    let mut session = fresh()?;
+    let mut job = Transcription::new(models, &selected, tinyasr::DEFAULT_BEAM).map_err(|_| FAILED)?;
     packet(&mut out, b'L', selected.as_bytes())?;
-    // A live Session can repeatedly re-decode an unbroken sentence.
-    // Bound that work independently of pauses. Keep at most 3.7 MiB
-    // of original PCM for the final file pass.
-    const WINDOW: usize = 8 * RATE;
+    let mut text = String::new();
     let mut committed = String::new();
-    let (mut base, mut offset, mut fed) = (0, 0, 0);
-    loop {
-        while fed < pcm.len() {
-            if fed - offset == WINDOW {
-                events(&mut out, &mut committed, base, offset, session.finish())?;
-                session = fresh()?;
-                base = committed.len();
-                offset = fed;
-            }
-            let to = pcm.len().min(fed + RATE / 2).min(offset + WINDOW);
-            let updates = session.push(&pcm[fed..to]);
-            events(&mut out, &mut committed, base, offset, updates)?;
-            fed = to;
+    if !end { job.enable_preview(); }
+    while !end {
+        // Pull every available file-mode piece as audio arrives. Only
+        // confirmed cuts advance this decoder. Previews can be revised.
+        for part in pcm.chunks(RATE / 2) {
+            job.push(part);
+            for words in job.by_ref() { append(&mut text, words)?; }
+            events(&mut out, &mut committed, job.updates())?;
         }
-        if end { break; }
+        pcm.clear();
         ack(&mut out)?;
         end = chunk(&mut input, &mut total, &mut pcm)?;
     }
-    // Session::finish and file transcription can disagree even on short
-    // clips cut mid-word. Give the final text the same decoder and context
-    // as POST, including any audio that crossed a live window boundary.
-    drop(session);
-    let text = recognize(models, &selected, &pcm)?;
+    // A very short utterance may have ended during language selection.
+    job.push(&pcm);
+    job.finish();
+    for words in job { append(&mut text, words)?; }
+    if text.trim().is_empty() { return Err(NO_SPEECH); }
     let final_text = text.trim().as_bytes();
     if committed.is_empty() {
         packet(&mut out, b'C', final_text)?;

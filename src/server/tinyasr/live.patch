@@ -1,0 +1,146 @@
+--- a/src/file.rs
++++ b/src/file.rs
+@@ -19,4 +19,6 @@
+ use crate::vad::{CHUNK, VadState};
+ use crate::{Models, Word};
++
++include!("live.rs");
+
+ /// Frames of silence that end a sentence.
+@@ -46,4 +48,6 @@
+     pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
+     ctx_graph: Option<crate::context::ContextGraph>, // context biasing
++    live: Option<Preview<'m>>,
++    settled: Option<(Vec<W>, usize)>,
+     eof: bool,
+ }
+@@ -62,5 +66,5 @@
+             lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
+             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
+-            ctx_graph: None, eof: false,
++            ctx_graph: None, live: None, settled: None, eof: false,
+         })
+     }
+@@ -94,4 +98,7 @@
+         self.audio.extend_from_slice(pcm);
+         self.total_samples += pcm.len();
++        if let Some(live) = &mut self.live {
++            live.feed(self.m, pcm);
++        }
+     }
+
+@@ -102,4 +109,7 @@
+         }
+         self.audio_eof = true;
++        if let Some(live) = &mut self.live {
++            live.done = true;
++        }
+         let rem = self.audio.len() % FR as usize;
+         if rem != 0 {
+@@ -262,4 +272,22 @@
+ impl Transcription<'_> {
+     fn next_here(&mut self) -> Option<Vec<Word>> {
++        let (words, end) = match self.settled.take() {
++            Some(v) => v,
++            None => self.settle()?,
++        };
++        // Only word timestamps need a further second of VAD. Keep the
++        // decoded words until then so spans and tinypar see the same future.
++        let lookahead = end + (SR / FR) as usize;
++        self.heard_to(lookahead);
++        if !self.audio_eof && self.total_frames() < lookahead {
++            self.settled = Some((words, end));
++            return None;
++        }
++        let out = self.out(&words);
++        self.drain_old();
++        Some(out)
++    }
++
++    fn settle(&mut self) -> Option<(Vec<W>, usize)> {
+         let n = self.total_frames();
+         let tail_pad = (SR / FR) as usize;
+@@ -272,5 +300,7 @@
+         loop {
+             let Some(first) = self.speech_from(self.open0) else {
+-                if !self.audio_eof && self.ctx == 0 {
++                // Peregrine caps live PCM at 60 s. Retain the same leading
++                // silence as a file, regardless of client packet boundaries.
++                if self.live.is_none() && !self.audio_eof && self.ctx == 0 {
+                     // Discard pure silence behind `open0` so long silent stretches don't grow the buffer.
+                     self.open0 = n;
+@@ -292,6 +322,6 @@
+                 // 0.24 s into a pause: has the speaker finished? (the turn so far, <= 30 s; ended at 0.48 s of silence)
+                 if quiet == 6 && self.m.asr.has_head() {
+-                    if !self.audio_eof && b + 6 + tail_pad > n {
+-                        // Need 0.24 s to confirm the pause + 1.0 s lookahead for `spans` before running EOU.
++                    if !self.audio_eof && b + 6 > n {
++                        // Need 0.24 s to confirm the pause before running EOU.
+                         return None;
+                     }
+@@ -313,4 +343,7 @@
+                             self.m.eou(self.audio_slice(from, b), self.lang)
+                         };
++                        if let (Some(live), Some(p)) = (&mut self.live, p) {
++                            live.pause(b, p);
++                        }
+                         if p.is_some_and(|p| p > 0.5) {
+                             b = (b + 6).min(n);
+@@ -322,10 +355,8 @@
+             }
+             let end = eou || quiet >= LONG; // the sentence is over: a dot if the model wrote none
+-            if !self.audio_eof {
+-                // Before EOF, wait until the piece reaches a boundary (EOU, 3 s silence, or 20 s cap)
+-                // plus 1 s of VAD lookahead for `spans`.
+-                if (!end && b < cap_end) || b + tail_pad > n {
+-                    return None;
+-                }
++            // At exactly the cap, EOF and continued speech cut differently.
++            if !self.audio_eof && !end && (b < cap_end || b == n) {
++                self.prepare_pause(b, quiet);
++                return None;
+             }
+             let full = !end && b >= cap_end && (b < n || !self.audio_eof); // cut short: more speech may follow
+@@ -333,9 +364,14 @@
+             let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
+             let cg = self.ctx_graph.as_ref();
++            let ahead = self.live.as_mut().and_then(|live| live.ahead.take());
+             let (tk, map) = match pre {
+                 Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg), map),
+                 None => {
+                     let (x, map) = compress(self.audio_slice(a, b), self.vf_slice(a, b), a as i64);
+-                    (self.m.asr.full(&x, self.lang, self.beam, false, cg), map)
++                    let tk = match ahead {
++                        Some(a) if cg.is_none() && a.matches(&x) => a.tokens,
++                        _ => self.m.asr.full(&x, self.lang, self.beam, false, cg),
++                    };
++                    (tk, map)
+                 }
+             };
+@@ -390,11 +426,13 @@
+                 ws[0].w = cap(&ws[0].w);
+             }
+-            let out = self.out(&balance_quotes(ws));
++            let out = balance_quotes(ws);
++            if let Some(live) = &mut self.live {
++                live.commit(&out, self.m, self.lang);
++            }
+             self.open0 = next;
+             self.ctx = ctx;
+             self.eou_tried_to = 0;
+-            self.drain_old();
+             self.ended = ended;
+-            return Some(out);
++            return Some((out, b));
+         }
+     }
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -250,4 +250,7 @@
+     /// without the head or for a turn too short to decode.
+     fn eou(&self, turn: &[f32], lang: usize) -> Option<f32> {
++        // No turn head on the Mandarin model. The discarded greedy tokens
++        // would otherwise cost an entire second pass over the last sentence.
++        if !self.asr.has_head() { return None; }
+         self.asr.full_head(turn, lang).1
+     }

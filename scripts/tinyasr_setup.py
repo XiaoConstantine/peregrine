@@ -16,8 +16,10 @@ LOCK = (SOURCE / "lock.json").read_bytes()
 PIN = json.loads(LOCK)
 RUNTIME = CACHE / "tinyasr"
 BUNDLE = RUNTIME / hashlib.sha256(LOCK).hexdigest()
-WORKER = SOURCE / "worker.rs"
-BINARY = BUNDLE / ("dictate-" + hashlib.sha256(WORKER.read_bytes()).hexdigest())
+# Keep in sync with server/tinyasr.zig. Changing an adapter must not
+# overwrite another checkout's worker or invalidate shared model assets.
+ADAPTER = {name: (SOURCE / name).read_bytes() for name in ("worker.rs", "live.rs", "live.patch")}
+BINARY = BUNDLE / ("dictate-" + hashlib.sha256(b"\0".join(ADAPTER.values())).hexdigest())
 SOURCE_URL = "https://raw.githubusercontent.com/dkaraush/tinyasr/" + PIN["revision"]
 # Apple Silicon entries in Rust's 2026-12-24 stable release manifest. No rustup,
 # shell changes, Cargo registry or package build scripts.
@@ -111,23 +113,34 @@ def compile_worker(offline):
     private(source / "src")
     private(source / "src/lid")
     note("Verifying TinyASR source at " + PIN["revision"] + " …")
-    for path, (size, digest) in PIN["files"].items():
-        fetch(source / path, SOURCE_URL + "/" + path, size, digest, offline)
     # This exact revision has no third-party crates or build.rs. Compile
     # only its Rust API. Never load the optional C ABI or a package registry.
     with TemporaryDirectory(dir=BUNDLE) as tmp:
         tmp = Path(tmp)
+        for path, (size, digest) in PIN["files"].items():
+            fetch(source / path, SOURCE_URL + "/" + path, size, digest, offline)
+            # Patch only a private copy of the verified bytes. The pristine
+            # cache may be in use by other Peregrine versions.
+            data = (source / path).read_bytes()
+            if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+                raise SetupError(f"TinyASR source changed during setup: {path}")
+            (tmp / path).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / path).write_bytes(data)
+        (tmp / "live.patch").write_bytes(ADAPTER["live.patch"])
+        (tmp / "src/live.rs").write_bytes(ADAPTER["live.rs"])
+        run("/usr/bin/patch", "-s", "-f", "-F0", "-p1", "-i", "live.patch", cwd=tmp,
+            hint="The TinyASR adapter must match its pinned source revision.")
         lib = tmp / "libtinyasr.rlib"
         args = [compiler, "--edition=2024", "-O", "-C", "panic=abort", "-C", "codegen-units=1"]
         run(*args, "--crate-type=rlib", "--cfg", 'feature="std"', "--crate-name", "tinyasr",
-            source / "src/lib.rs", "-o", lib)
+            tmp / "src/lib.rs", "-o", lib)
         # Embed the expected *uncompressed* hashes in the executable.
         spec = tmp / "models.rs"
         spec.write_text("const MODELS: &[(&str, usize, &str)] = &[\n" + "".join(
             f'    ("{Path(path).stem}", {length}, "{sha}"),\n'
             for path, (_, _, length, sha) in PIN["models"].items()) + "];\n")
         binary = tmp / "dictate"
-        (tmp / "worker.rs").write_bytes(WORKER.read_bytes())
+        (tmp / "worker.rs").write_bytes(ADAPTER["worker.rs"])
         run(*args, "--extern", f"tinyasr={lib}", tmp / "worker.rs", "-o", binary,
             hint="Check full Xcode and the private Rust installation.", cwd=tmp)
         if not check(binary, staging=True):

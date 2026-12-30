@@ -38,7 +38,7 @@ def fixture(binary):
         line = child.stdout.readline()
         assert line, "run ./peregrine setup --tinyasr first"
         port = int(line)
-        assert 1024 <= port <= 65535 and port != 8080
+        assert 1024 <= port <= 65535 and port not in (8080, 8001)
         yield port
         assert child.poll() is None
     finally:
@@ -97,7 +97,7 @@ def read_event(reader):
     return json.loads(payload)
 
 
-def live(port, pcm, clip, lang, expected):
+def live(port, pcm, clip, lang, expected, step=3200):
     with socket.create_connection(("127.0.0.1", port), timeout=15) as sock, sock.makefile("rb") as reader:
         key = base64.b64encode(os.urandom(16)).decode()
         handshake = ("GET /v1/audio/transcriptions/stream HTTP/1.1\r\n"
@@ -111,12 +111,12 @@ def live(port, pcm, clip, lang, expected):
         transcribe(port, clip, (429, "speech_busy"))
         # Read while sending so the test also works for long dictations.
         seen = set()
-        for start in range(0, len(pcm), 3200):
-            frame(sock, pcm[start:start + 3200])
+        for start in range(0, len(pcm), step):
+            frame(sock, pcm[start:start + step])
             frame(sock, b"", opcode=9)
             while (msg := read_event(reader))["type"] != "pong":
                 if msg["type"] == "language":
-                    assert msg["language"] == lang
+                    assert msg["language"] == lang and "language" not in seen
                 if msg["type"] != "partial" or msg["text"]:
                     seen.add(msg["type"])
         assert {"language", "partial"} <= seen, "no text before end of audio"
@@ -128,12 +128,33 @@ def live(port, pcm, clip, lang, expected):
         assert read_event(reader)["type"] == "close"
 
 
-def check(port, pcm, lang, phrase):
+def wav(pcm):
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setparams((1, 2, 16000, 0, "NONE", ""))
         w.writeframes(pcm)
-    clip = buf.getvalue()
+    return buf.getvalue()
+
+
+def pauses(port, pcm, lang):
+    # Hit pause compression before EOF, change one sample of the proposed
+    # ending, and resume speech after a pause. Vary the boundary between
+    # WebSocket messages independently of VAD and encoder frames.
+    quiet = bytes(32000 * 2 + 2000)
+    for step, data in (
+        (3200, pcm + quiet),
+        (10494, pcm + quiet[:-2] + b"\x01\x00"),
+        (16000, bytes(32000 * 3) + pcm + quiet + pcm),
+    ):
+        clip = wav(data)
+        response, headers = transcribe(port, clip)
+        assert headers["x-peregrine-language"] == lang
+        live(port, data, clip, lang, json.loads(response)["text"], step)
+    print(f"PASS {lang}, live/file parity across silence, changed tail and resumed speech")
+
+
+def check(port, pcm, lang, phrase):
+    clip = wav(pcm)
     response, headers = transcribe(port, clip)
     assert headers["x-peregrine-speech"] == "tinyasr" and headers["x-peregrine-language"] == lang
     text = json.loads(response)["text"]
@@ -158,5 +179,9 @@ if __name__ == "__main__":
     with fixture(args.binary.resolve()) as port:
         for audio, language, phrase in ((en, "en", "first test"), (zh, "zh", "测试")):
             check(port, audio, language, phrase)
+            pauses(port, audio, language)
             if args.long:
                 check(port, (audio * (1 + 1920000 // len(audio)))[:1920000], language, phrase)
+        # Warm request isolation, including the VAD and language selection.
+        transcribe(port, wav(bytes(32000)), (422, "no_speech"))
+        check(port, en, "en", "first test")

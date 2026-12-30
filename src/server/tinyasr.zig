@@ -21,7 +21,13 @@ pub fn init(a: A, io: Io) !Self {
     var bundle: [32]u8 = undefined;
     var worker: [32]u8 = undefined;
     Sha.hash(@embedFile("tinyasr/lock.json"), &bundle, .{});
-    Sha.hash(@embedFile("tinyasr/worker.rs"), &worker, .{});
+    // Same order and separators as ADAPTER in scripts/tinyasr_setup.py.
+    var sha = Sha.init(.{});
+    inline for (.{ "worker.rs", "live.rs", "live.patch" }, 0..) |name, i| {
+        if (i != 0) sha.update("\x00");
+        sha.update(@embedFile("tinyasr/" ++ name));
+    }
+    sha.final(&worker);
     var self: Self = .{ .io = io, .path = try std.fmt.allocPrint(a, "{s}/.cache/peregrine/tinyasr/{s}/dictate-{s}", .{
         home, std.fmt.bytesToHex(bundle, .lower), std.fmt.bytesToHex(worker, .lower),
     }) };
