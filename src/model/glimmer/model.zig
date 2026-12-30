@@ -406,6 +406,18 @@ pub const Model = struct {
             return .{ .start = layer, .end = @min(layer + count, c.layers) };
         }
 
+        // A full chunk near 1M can keep a single command busy for seconds.
+        // Count logical attention pairs independently for packed questions.
+        fn longPrefill(pieces: []const Piece) bool {
+            var work: usize = 0;
+            for (pieces) |part| work += part.rows * part.pos.length;
+            return work >= c.chunk * c.default_context_tokens;
+        }
+
+        fn splitBefore(self: LayerSpan, layer: usize) bool {
+            return layer != self.start and layer % 4 == 0;
+        }
+
         fn next(layer: usize, rows: usize, competing: bool) LayerSpan {
             std.debug.assert(layer < c.layers and layer % 4 == 0 and rows != 0);
             if (!competing or rows < 256) return .{ .start = layer };
@@ -687,12 +699,20 @@ pub const Model = struct {
         const next_layout = if (wide) mapped else no;
         const logit_layout = if (wide) try ws.u32buf(4) else yes;
         const mlp_layout = if (gu == null) try ws.u32buf(2) else next_layout;
+        const split_prefill = path == .prefill and LayerSpan.longPrefill(pieces);
         for (self.target.layers[span.start..span.end], span.start..) |*l, i| {
-            if (i == 4) if (head) |first| {
+            if ((head != null and i == 4) or (split_prefill and span.splitBefore(i))) {
                 const tail = try self.queue.beginConcurrentCommandBuffer();
-                first.* = ws.cmd.commit();
+                var pending = ws.cmd.commit();
                 ws.cmd = tail;
-            };
+                if (head) |first| {
+                    first.* = pending;
+                } else {
+                    // Keep the same ticket, constants and scratch. Only the
+                    // command ends here, without an extra scheduler yield.
+                    self.gpu_ns += try pending.waitProfile() orelse 0;
+                }
+            }
             const local = c.local(i);
             const last = i + 1 == c.layers;
             const finish = last and path == .prefill;
@@ -908,6 +928,34 @@ test "layer yields never split the 52-layer prefill early or repeat a layer" {
         if (rows < 256) try expect(yields == 0);
         if (rows == 512) try expect(yields == 3);
         if (rows == c.chunk) try expect(yields == 12);
+    }
+}
+
+test "long Glimmer prefill splits only at internal four-layer boundaries" {
+    const expect = std.testing.expect;
+    const Span = Model.LayerSpan;
+    const solo = Span{};
+    var piece = Model.Piece{ .s = undefined, .pos = .{ .length = c.default_context_tokens - c.chunk }, .rows = c.chunk, .ids = undefined };
+    try expect(!Span.longPrefill(&.{piece}));
+    piece.pos.length = c.default_context_tokens;
+    try expect(Span.longPrefill(&.{piece}));
+    piece.pos.length = c.context - c.chunk;
+    piece.rows = 128;
+    try expect(!Span.longPrefill(&.{piece}));
+    piece.rows = 1791;
+    try expect(Span.longPrefill(&.{piece}));
+    // A packed forward can have different logical prefix lengths.
+    piece.rows = c.chunk / 2;
+    piece.pos.length = c.default_context_tokens - 1;
+    var other = piece;
+    other.pos.length += 2;
+    try expect(!Span.longPrefill(&.{ piece, piece }));
+    try expect(Span.longPrefill(&.{ piece, other }));
+    for (0..c.layers) |i| {
+        try expect(solo.splitBefore(i) == (i != 0 and i % 4 == 0));
+        const span = Span.next(i / 4 * 4, c.chunk, true);
+        try expect(!span.splitBefore(i));
+        try expect(!Span.background(i, c.chunk).splitBefore(i));
     }
 }
 

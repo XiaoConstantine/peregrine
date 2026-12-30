@@ -322,6 +322,8 @@ Both Glimmer variants save one JSON file only when a streaming or non-streaming 
 
 Both Glimmer checkpoints default to **272K (278,528 tokens)** per stream, including up to 4,096 output tokens. For longer tool calls or code, try `--max-new-tokens 16K` and match the client limit. The checkpoint supports up to 1,048,576 tokens. On the M5 Ultra, the 8-bit NAX decoder matches the MLX reference at 278,511 input tokens plus 17 decode steps.
 
+At `--max-context 1M`, a full stream needs 13 GiB for global KV alone. To limit GPU command duration, Glimmer splits long prefills every four layers once the attention work reaches that of 2,048 rows over 272K earlier tokens. The split preserves projection shapes, scratch space and existing scheduler yields.
+
 At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or 32.11 GiB with `--no-dflash`, including scratch space. Before uploading weights, Peregrine compares the total for all streams with Metal’s recommended working set. If the automatic assistant won’t fit, Peregrine retries without it. If the target still won’t fit, reduce `--max-context` (try `128K`), lower `--glimmer-max-batch` or choose `glimmer-4bit`.
 
 - **For agents, start with `--glimmer-max-batch 2`.** The default of 1 keeps a single prompt checkpoint. Switching conversations can evict it and cost about 36 seconds to reread 60K tokens on the 96 GiB M5 Ultra. Use up to 8 slots as memory allows. Each slot owns its KV state, sampler, draft history and checkpoint. Concurrent requests share target verification.
