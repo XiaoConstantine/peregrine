@@ -18,7 +18,9 @@ RUNTIME = CACHE / "tinyasr"
 BUNDLE = RUNTIME / hashlib.sha256(LOCK).hexdigest()
 # Keep in sync with server/tinyasr.zig. Changing an adapter must not
 # overwrite another checkout's worker or invalidate shared model assets.
-ADAPTER = {name: (SOURCE / name).read_bytes() for name in ("worker.rs", "live.rs", "live.patch")}
+ADAPTER = {name: (SOURCE / name).read_bytes() for name in (
+    "worker.rs", "live.rs", "live.patch", "tiles.rs", "tiles.c", "tiles.patch",
+)}
 BINARY = BUNDLE / ("dictate-" + hashlib.sha256(b"\0".join(ADAPTER.values())).hexdigest())
 SOURCE_URL = "https://raw.githubusercontent.com/dkaraush/tinyasr/" + PIN["revision"]
 # Apple Silicon entries in Rust's 2026-12-24 stable release manifest. No rustup,
@@ -106,7 +108,22 @@ def assets(offline):
             part.replace(target)
 
 
-def compile_worker(offline):
+def prepare_tiles(tmp):
+    # Do not enable SVE outside streaming mode. The actual CPU capability
+    # check happens inside the worker, even if the cache came from another Mac.
+    clang = ["/usr/bin/xcrun", "clang", "-O3", "-march=armv8-a+sme+nosve", "-fno-fast-math"]
+    probe = subprocess.run([*clang, "-x", "c", "-fsyntax-only", "-"],
+                           input=b"#include <arm_sme.h>\n", stderr=subprocess.DEVNULL)
+    if probe.returncode:
+        note("Xcode lacks SME intrinsics. Keeping TinyASR's original CPU kernels.")
+        return [], []
+    (tmp / "tiles.c").write_bytes(ADAPTER["tiles.c"])
+    obj = tmp / "tiles.o"
+    run(*clang, "-c", tmp / "tiles.c", "-o", obj, cwd=tmp)
+    return ["--cfg", "peregrine_sme"], ["-C", "default-linker-libraries=yes", "-C", f"link-arg={obj}"]
+
+
+def compile_worker(offline, *, test_tiles=False):
     compiler = rustc(offline)
     source = BUNDLE / "source"
     private(source)
@@ -126,13 +143,25 @@ def compile_worker(offline):
                 raise SetupError(f"TinyASR source changed during setup: {path}")
             (tmp / path).parent.mkdir(parents=True, exist_ok=True)
             (tmp / path).write_bytes(data)
-        (tmp / "live.patch").write_bytes(ADAPTER["live.patch"])
-        (tmp / "src/live.rs").write_bytes(ADAPTER["live.rs"])
-        run("/usr/bin/patch", "-s", "-f", "-F0", "-p1", "-i", "live.patch", cwd=tmp,
-            hint="The TinyASR adapter must match its pinned source revision.")
+        for part in ("live", "tiles"):
+            patch = part + ".patch"
+            (tmp / patch).write_bytes(ADAPTER[patch])
+            (tmp / "src" / (part + ".rs")).write_bytes(ADAPTER[part + ".rs"])
+            run("/usr/bin/patch", "-s", "-f", "-F0", "-p1", "-i", patch, cwd=tmp,
+                hint="The TinyASR adapter must match its pinned source revision.")
+        features, link = prepare_tiles(tmp)
+        if test_tiles:
+            if features:
+                tests = tmp / "tests"
+                # Upstream's test crate resolves data paths using this macro.
+                run("/usr/bin/env", f"CARGO_MANIFEST_DIR={tmp}", compiler,
+                    "--edition=2024", "-O", "--test", "--cfg", 'feature="std"', *features,
+                    tmp / "src/lib.rs", *link, "-o", tests, cwd=tmp)
+                run(tests, "kernels::tiles::exact_dot4", "--exact", "--nocapture", cwd=tmp)
+            return
         lib = tmp / "libtinyasr.rlib"
         args = [compiler, "--edition=2024", "-O", "-C", "panic=abort", "-C", "codegen-units=1"]
-        run(*args, "--crate-type=rlib", "--cfg", 'feature="std"', "--crate-name", "tinyasr",
+        run(*args, "--crate-type=rlib", "--cfg", 'feature="std"', *features, "--crate-name", "tinyasr",
             tmp / "src/lib.rs", "-o", lib)
         # Embed the expected *uncompressed* hashes in the executable.
         spec = tmp / "models.rs"
@@ -141,7 +170,7 @@ def compile_worker(offline):
             for path, (_, _, length, sha) in PIN["models"].items()) + "];\n")
         binary = tmp / "dictate"
         (tmp / "worker.rs").write_bytes(ADAPTER["worker.rs"])
-        run(*args, "--extern", f"tinyasr={lib}", tmp / "worker.rs", "-o", binary,
+        run(*args, "--extern", f"tinyasr={lib}", tmp / "worker.rs", *link, "-o", binary,
             hint="Check full Xcode and the private Rust installation.", cwd=tmp)
         if not check(binary, staging=True):
             raise SetupError("Compiled TinyASR worker could not verify the pinned models.")

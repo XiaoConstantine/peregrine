@@ -1,0 +1,19 @@
+--- a/src/kernels.rs
++++ b/src/kernels.rs
+@@ -1,4 +1,9 @@
+ //! Matrix kernels. Float: the micro-kernel is explicit NEON on aarch64; elsewhere it is written so LLVM
+ //! auto-vectorizes it (SIMD128 on wasm, SSE on x86-64). Integer weights (`Quant`): see below.
++
++#[cfg(peregrine_sme)]
++#[allow(unsafe_code)]
++#[path = "tiles.rs"]
++mod tiles;
+
+ use alloc::vec;
+@@ -2039,4 +2044,6 @@
+         let pb = self.panel_bytes();
+         assert!(q.len() >= rows * k && sa.len() >= rows * ng && g % 16 == 0);
++        #[cfg(all(peregrine_sme, not(test)))]
++        let jp0 = self.sme_prefix(q, sa, rows, jp0, jp1, bias, out, c0, stride);
+         let mut jp = jp0;
+         #[cfg(target_arch = "aarch64")]

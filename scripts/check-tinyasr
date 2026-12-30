@@ -12,6 +12,7 @@ import select
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import wave
 
@@ -173,7 +174,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--long", action="store_true", help="also test uninterrupted 60-second dictation")
+    parser.add_argument("--tiles", action="store_true", help="compare Apple SME and stock TinyASR projections bit for bit")
     args = parser.parse_args()
+    if args.tiles:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from tinyasr_setup import compile_worker, select_xcode
+        if not select_xcode():
+            raise SystemExit("The CPU kernel test needs full Xcode.")
+        compile_worker(True, test_tiles=True)
     en = synthesize("Samantha", "The first test passed. The next one failed because a file was missing.")
     zh = synthesize("Tingting", "第一个测试通过了。第二个测试因为文件不存在而失败。请修改路径，然后重新运行测试。")
     with fixture(args.binary.resolve()) as port:

@@ -23,7 +23,7 @@ pub fn init(a: A, io: Io) !Self {
     Sha.hash(@embedFile("tinyasr/lock.json"), &bundle, .{});
     // Same order and separators as ADAPTER in scripts/tinyasr_setup.py.
     var sha = Sha.init(.{});
-    inline for (.{ "worker.rs", "live.rs", "live.patch" }, 0..) |name, i| {
+    inline for (.{ "worker.rs", "live.rs", "live.patch", "tiles.rs", "tiles.c", "tiles.patch" }, 0..) |name, i| {
         if (i != 0) sha.update("\x00");
         sha.update(@embedFile("tinyasr/" ++ name));
     }
