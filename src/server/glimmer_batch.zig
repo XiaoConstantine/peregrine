@@ -10,6 +10,7 @@ const PendingPrefix = State.PendingPrefix;
 const Self = @This();
 const now = @import("../runtime/time.zig").monotonicNowNs;
 const Preview = @import("glimmer_vision.zig").Preview;
+const format = @import("../model/glimmer/format.zig");
 const ImageRegistry = @import("../model/glimmer/image.zig").Registry;
 
 // Darwin reports a read half-close on a socket even when the client
@@ -94,16 +95,31 @@ ready: Io.Event = .unset,
 /// goes to the least recently used idle slot before evicting a hot one.
 fn choose(slots: []Slot, ids: []const u32) ?*Slot {
     var best: ?*Slot = null;
+    var empty: ?*Slot = null;
     var longest: usize = 0;
     for (slots) |*s| {
         if (s.busy) continue;
         const n = s.stream.state.reusable(ids);
+        if (n == 0 and s.preview == null and s.stream.state.resident() == 0 and
+            (empty == null or s.last < empty.?.last)) empty = s;
         // With no affinity, reclaim a disposable preview before a
         // conversational checkpoint. Never skip a longer real prefix.
         if (best == null or n > longest or (n == longest and s.last < best.?.last)) {
             best = s;
             longest = n;
         }
+    }
+    // Different Glimmer chats share the built-in system instructions.
+    // A small match ending inside that header used to overwrite the
+    // only saved conversation on every turn, even with empty slots.
+    // Keep extensions, local edits and image placement on the usual path.
+    if (empty != null and longest != 0 and longest < c.chunk and best.?.preview == null and ids[0] == format.bos) {
+        const saved = &best.?.stream.state;
+        const half = @min(saved.resident(), ids.len) / 2;
+        if (longest < half and std.mem.indexOfScalar(u32, ids[0..longest], format.eot) == null and
+            !std.mem.eql(u32, ids[0..half], saved.prefix[0..half]) and
+            std.mem.indexOfScalar(u32, ids, @import("../model/glimmer/image.zig").start_id) == null)
+            return empty;
     }
     return best;
 }
@@ -631,6 +647,57 @@ fn submitWith(self: *Self, step: gen.Step, comptime run: fn ([]const gen.Step, g
         self.advance();
     }
     if (item.err) |err| return err;
+}
+
+test "a first-tile Glimmer system header cannot monopolize empty chat slots" {
+    const t = std.testing;
+    var sessions: [4][4016]u32 = undefined;
+    var slots: [4]Slot = @splat(.{ .stream = undefined });
+    for (&slots, &sessions, 0..) |*s, *ids, i| {
+        const state = &s.stream.state;
+        state.checkpoint = 0;
+        state.retry = .{};
+        state.prefix = ids;
+        @memset(ids, 29);
+        ids[0] = format.bos;
+        ids[145] = format.eot;
+        ids[150] = @intCast(42 + i);
+    }
+    // This is the aligned reuse observed when a new user message differs
+    // at row 150. Treat a complete retry as stronger than the header.
+    for (&slots, &sessions, 0..) |*s, *ids, i| {
+        if (i > 0) try t.expectEqual(128, slots[0].stream.state.reusable(ids));
+        try t.expect(choose(&slots, ids) == s);
+        s.stream.state.checkpoint = ids.len - 1;
+        s.stream.state.retry = .{
+            .previous_gap = 0,
+            .terminal = .{ .pos = .{ .length = ids.len }, .best = 47 },
+        };
+        s.last = i + 1;
+        try t.expect(choose(&slots, ids) == s);
+    }
+    for (&slots, &sessions) |*s, *ids| try t.expect(choose(&slots, ids) == s);
+    // No spare slot. The equal header hits still use the least recent.
+    var next = sessions[3];
+    next[150] = 99;
+    try t.expect(choose(&slots, &next) == &slots[0]);
+    slots[2].stream.state.invalidate();
+    slots[2].busy = true;
+    try t.expect(choose(&slots, &next) == &slots[0]);
+    slots[2].busy = false;
+    try t.expect(choose(&slots, &next) == &slots[2]);
+    next[150] = sessions[3][150];
+    next[3521] = 18;
+    try t.expect(choose(&slots, &next) == &slots[3]);
+    // Once a reusable tile includes a user message it has real affinity.
+    next[150] = 99;
+    next[145] = 29;
+    next[100] = format.eot;
+    for (&sessions) |*ids| {
+        ids[100] = format.eot;
+        ids[145] = 29;
+    }
+    try t.expect(choose(&slots, &next) == &slots[0]);
 }
 
 test "Glimmer scheduling finds the longest idle checkpoint, then the least recent idle slot" {
