@@ -13,9 +13,22 @@ dir: Io.Dir,
 mutex: Io.Mutex = .init,
 warned: bool = false,
 
+pub fn open(io: Io, base: Io.Dir, path: S) !Store {
+    return .{ .io = io, .dir = try openPrivate(io, base, path) };
+}
+
+pub fn openPrivate(io: Io, base: Io.Dir, path: S) !Io.Dir {
+    var dir = try walk(io, base, path, true);
+    errdefer dir.close(io);
+    try checkPrivate(dir);
+    // Only one server can spend this directory's budget at a time.
+    if (std.c.flock(dir.handle, std.c.LOCK.EX | std.c.LOCK.NB) != 0) return error.DirectoryLockUnavailable;
+    return dir;
+}
+
 /// Open each component relative to the previous descriptor. NOFOLLOW on
 /// the entire path would still follow symlinks in ancestor directories.
-pub fn open(io: Io, base: Io.Dir, path: S) !Store {
+pub fn walk(io: Io, base: Io.Dir, path: S, create: bool) !Io.Dir {
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.BadPath;
     const opts = Io.Dir.OpenOptions{ .iterate = true, .follow_symlinks = false };
     var dir = try base.openDir(io, if (std.fs.path.isAbsolute(path)) "/" else ".", opts);
@@ -24,6 +37,7 @@ pub fn open(io: Io, base: Io.Dir, path: S) !Store {
     while (components.next()) |part| {
         const next = dir.openDir(io, part, opts) catch |err| switch (err) {
             error.FileNotFound => blk: {
+                if (!create) return err;
                 dir.createDir(io, part, .fromMode(0o700)) catch |e| if (e != error.PathAlreadyExists) return e;
                 break :blk try dir.openDir(io, part, opts);
             },
@@ -32,13 +46,10 @@ pub fn open(io: Io, base: Io.Dir, path: S) !Store {
         dir.close(io);
         dir = next;
     }
-    try checkPrivate(dir);
-    // Only one server can spend this directory's budget at a time.
-    if (std.c.flock(dir.handle, std.c.LOCK.EX | std.c.LOCK.NB) != 0) return error.DirectoryLockUnavailable;
-    return .{ .io = io, .dir = dir };
+    return dir;
 }
 
-fn checkPrivate(dir: Io.Dir) !void {
+pub fn checkPrivate(dir: Io.Dir) !void {
     var st: std.c.Stat = undefined;
     if (std.c.fstat(dir.handle, &st) != 0 or st.uid != std.c.geteuid() or st.mode & 0o7777 != 0o700)
         return error.NeedPrivateDirectory;
@@ -208,6 +219,11 @@ test "Glimmer rejection storage refuses shared paths and symlinks at every level
     try std.testing.expectEqual(0o700, (try store.dir.stat(io)).permissions.toMode() & 0o7777);
     try std.testing.expectError(error.DirectoryLockUnavailable, open(io, tmp.dir, "private/evidence"));
     try tmp.dir.symLink(io, "private", "link", .{ .is_directory = true });
+    try std.testing.expectError(error.FileNotFound, walk(io, tmp.dir, "private/missing", false));
+    if (walk(io, tmp.dir, "link/evidence", false)) |bad| {
+        bad.close(io);
+        return error.FollowedSymlink;
+    } else |_| {}
     for ([_]S{ "link", "link/other" }) |path| {
         if (open(io, tmp.dir, path)) |bad| {
             bad.dir.close(io);

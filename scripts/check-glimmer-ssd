@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Compare Glimmer SSD restores to uncached, solo 8-bit M5 runs."""
+
+import argparse
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check(args, directory):
+    code = runpy.run_path(str(ROOT / "scripts/bench-glimmer-code"))
+    prompts = code["render"](args.model.resolve(), directory, "none")
+    # Longest first: the shorter review cannot supply a partial SSD hit
+    # during the initial fill. Both end on a verifier row at a 2K boundary.
+    reviews = code["build_cases"](prompts, argparse.Namespace(
+        only=["108k", "60k"], review_effort="none", review_tokens=32, seeds=[7]))
+    extensions = [dict(c, name=c["name"] + "-append", prompt_ids=c["prompt_ids"] + prompts["review"][-2048:])
+                  for c in reviews]
+    edit = dict(reviews[1], name="60k-edit", prompt_ids=reviews[1]["prompt_ids"].copy())
+    edit["prompt_ids"][57791] ^= 1
+    all_cases = reviews + extensions + [edit]
+    expected = {}
+
+    def run(phase, cases, cache):
+        suite = dict(bits=8, decode="nax", tile_q8=True, global_tree=True, sparse_kv=True,
+                     capacity=131072, cases=cases)
+        if cache:
+            suite.update(cache_tokens=suite["capacity"], cache_retries=True,
+                         prefix_cache_dir=str(directory), prefix_cache_disk_gib=8)
+        path = directory / f"{phase}.json"
+        path.write_text(json.dumps(suite, separators=(",", ":")))
+        lines = subprocess.check_output([ROOT / "zig-out/bin/glimmer-bench", args.model.resolve(),
+                                         path, args.draft.resolve()], text=True).splitlines()
+        if len(lines) != len(cases):
+            raise SystemExit(f"Expected {len(cases)} {phase} records, got {len(lines)}")
+        for case, line in zip(cases, lines):
+            row = json.loads(line)
+            name = case["name"]
+            n = len(case["prompt_ids"])
+            kind = "evict" if phase == "seed" and not case.get("reset", True) else phase
+            print(json.dumps(dict(row, phase=kind)), flush=True)
+            trace = (row["prompt_sha256"], row["ids"], row["next"], row["logits_sha256"])
+            if (row["name"] != name or row["prompt"] != n or len(row["ids"]) != case["steps"] or
+                    row["seed"] != 7 or not row["draft_rounds"] or trace != expected.setdefault(name, trace)):
+                raise SystemExit(f"Parity failure: {kind} {name}")
+            hit = 0 if kind in ("cold", "seed") else n
+            if kind == "restart" and name.endswith("-append"):
+                hit = n - 2048 - 32
+            if kind == "restart" and name == "60k-edit":
+                hit = 57760
+            written = row["disk_write_bytes"]
+            if (row["reused"] != hit or row["disk_prefix_tokens"] != hit or
+                    bool(row["disk_read_bytes"]) != bool(hit) or bool(written) != (cache and hit < n) or
+                    (name.endswith("-append") and written >= 470 * 1024**2)):
+                raise SystemExit(f"Unexpected reuse or SSD traffic: {kind} {name}")
+            print(f"{kind:8} {name:16} {hit:6} reused  {row['disk_restore_ms']:7.1f} ms SSD  "
+                  f"{row['ttft_ms']:8.1f} ms first ID  {written:10} B written", file=sys.stderr)
+
+    run("cold", all_cases, False)
+    # One slot alternates reviews, so the other review evicts its RAM state.
+    run("seed", reviews + [dict(c, reset=False) for c in reviews], True)
+    run("restart", all_cases, True)
+    print("SSD eviction, restart, extension and edit matched cold IDs, next ID and BF16 hashes.", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("draft", type=Path)
+    with tempfile.TemporaryDirectory(prefix="glimmer-ssd-") as scratch:
+        # macOS can put this test's temporary directory under the /var symlink.
+        check(parser.parse_args(), Path(scratch).resolve())

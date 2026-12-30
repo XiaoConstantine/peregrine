@@ -127,6 +127,11 @@ pub const RequestMetricsRecord = struct {
     reuse_tokens: u32,
     /// Subset of reuse_tokens copied from another Glimmer slot.
     shared_prefix_tokens: u32 = 0,
+    disk_prefix_tokens: u32 = 0,
+    disk_read_bytes: u64 = 0,
+    disk_write_bytes: u64 = 0,
+    disk_restore_ms: f64 = 0,
+    disk_write_ms: f64 = 0,
     /// Image data, fingerprints and sizes never enter request history.
     images: u32 = 0,
     image_tokens: u32 = 0,
@@ -560,6 +565,8 @@ pub const Live = struct {
     qwen4: ?Qwen4 = null,
     glimmer: ?struct { active_streams: u32, limit: usize, draft: bool, pool: ?Pool = null } = null,
 
+    glimmer_disk: ?struct { bytes: u64, entries: usize, limit: u64 } = null,
+
     pub const Pool = struct { capacity: usize, reserved: usize, mapped: usize };
 
     const Qwen4 = struct {
@@ -611,7 +618,7 @@ pub fn renderMetricsSnapshot(
     try out.appendSlice(gpa, "},\"prefix_cache\":");
 
     if (live.cache) |snap| {
-        try renderPrefixCacheObject(out, gpa, snap, live.stats, live.qwen4);
+        try renderPrefixCacheObject(out, gpa, snap, live);
     } else {
         try renderBusyPrefixCache(out, gpa, live.config);
     }
@@ -659,18 +666,19 @@ fn renderPrefixCacheObject(
     out: *std.ArrayList(u8),
     gpa: std.mem.Allocator,
     snap: CacheSnapshot,
-    cache_stats: ?CumulativeCacheStats,
-    qwen4: ?Live.Qwen4,
+    live: Live,
 ) !void {
     try out.appendSlice(gpa, "{\"object\":\"prefix.status\",\"busy\":false,");
     try out.print(gpa, "\"cached_tokens\":{d},\"max_cache_tokens\":{d},", .{ snap.cached_tokens, snap.max_cache_tokens });
     try out.print(gpa, "\"resident_entries\":{d},\"reserved_tokens\":{d},", .{ snap.resident_entries, snap.reserved_tokens });
     try out.print(gpa, "\"resident_tokens\":{d},\"pinned_entries\":{d},", .{ snap.resident_tokens, snap.pinned_entries });
     try out.print(gpa, "\"cached_logits\":{},", .{snap.cached_logits});
-    if (qwen4) |q| {
+    if (live.qwen4) |q| {
         try out.print(gpa, "\"disk_bytes\":{d},\"disk_limit_bytes\":{d},\"parked_entries\":{d},", .{ q.disk_bytes, q.disk_limit_bytes, q.parked_entries });
+    } else if (live.glimmer_disk) |d| {
+        try out.print(gpa, "\"disk_bytes\":{d},\"disk_limit_bytes\":{d},\"disk_entries\":{d},", .{ d.bytes, d.limit, d.entries });
     }
-    if (cache_stats) |cs| {
+    if (live.stats) |cs| {
         const served = cs.hit_tokens + cs.computed_tokens;
         const ratio: ?f64 = if (served > 0) @as(f64, @floatFromInt(cs.hit_tokens)) / @as(f64, @floatFromInt(served)) else null;
         try out.print(gpa, "\"hits\":{d},\"misses\":{d},\"hit_tokens\":{d},\"computed_tokens\":{d},", .{ cs.hits, cs.misses, cs.hit_tokens, cs.computed_tokens });
@@ -738,6 +746,10 @@ fn renderRecord(out: *std.ArrayList(u8), gpa: std.mem.Allocator, r: RequestMetri
         try out.print(gpa, "\"prefill_yields\":{d},", .{r.prefill_yields});
     if (r.long_copy_rounds > 0)
         try out.print(gpa, "\"long_copy_rounds\":{d},", .{r.long_copy_rounds});
+    if (r.disk_read_bytes > 0 or r.disk_write_bytes > 0)
+        try out.print(gpa, "\"disk_prefix_tokens\":{d},\"disk_read_bytes\":{d},\"disk_write_bytes\":{d},\"disk_restore_ms\":{d:.3},\"disk_write_ms\":{d:.3},", .{
+            r.disk_prefix_tokens, r.disk_read_bytes, r.disk_write_bytes, r.disk_restore_ms, r.disk_write_ms,
+        });
     if (r.shared_prefix_tokens > 0)
         try out.print(gpa, "\"shared_prefix_tokens\":{d},", .{r.shared_prefix_tokens});
     try out.print(gpa, "\"reuse_tokens\":{d},\"computed_tokens\":{d},", .{ r.reuse_tokens, r.computed_tokens });
@@ -1024,12 +1036,42 @@ test "Glimmer decisions expose scoring work without adding generated tokens or c
     try std.testing.expectEqual(4, snapshot.value.object.get("batch").?.object.get("active_streams").?.integer);
 }
 
+test "Glimmer SSD occupancy stays distinct from parked Qwen4 slots" {
+    const a = std.testing.allocator;
+    var state = MetricsState.init(testIo());
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var live: Live = .{
+        .busy = true,
+        .config = .{ .max_cache_tokens = 8192, .prefill_chunk_tokens = 2048, .prefill_chunk_group_size = 1 },
+        .cache = std.mem.zeroes(CacheSnapshot),
+        .glimmer = .{ .active_streams = 2, .limit = 4, .draft = true },
+    };
+    try renderMetricsSnapshot(&out, a, state.totals(), state.recent(), live);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"disk_bytes\"") == null);
+    out.clearRetainingCapacity();
+    live.glimmer_disk = .{ .bytes = 1048576, .entries = 3, .limit = 32 << 30 };
+    try renderMetricsSnapshot(&out, a, state.totals(), state.recent(), live);
+    const snapshot = try std.json.parseFromSlice(std.json.Value, a, out.items, .{});
+    defer snapshot.deinit();
+    const cache = snapshot.value.object.get("prefix_cache").?.object;
+    try std.testing.expectEqual(1048576, cache.get("disk_bytes").?.integer);
+    try std.testing.expectEqual(32 << 30, cache.get("disk_limit_bytes").?.integer);
+    try std.testing.expectEqual(3, cache.get("disk_entries").?.integer);
+    try std.testing.expect(!cache.contains("parked_entries"));
+}
+
 test "renderMetricsHistory produces valid JSON with expected fields" {
     var state = MetricsState.init(testIo());
     {
         var req = state.beginRequest(256);
         req.setPromptStats(100, 256, 80, 20);
         req.record.shared_prefix_tokens = 64;
+        req.record.disk_prefix_tokens = 16;
+        req.record.disk_read_bytes = 42;
+        req.record.disk_write_bytes = 35;
+        req.record.disk_restore_ms = 4.5;
+        req.record.disk_write_ms = 3.5;
         req.setDecodeMetrics(10, 5, 15, 100, 24, 40, 24, 50, 1.5, 40, 50, 0.8, 2.5, 75);
         req.setMode(.mtp);
         req.record.endpoint = .responses;
@@ -1078,6 +1120,8 @@ test "renderMetricsHistory produces valid JSON with expected fields" {
     try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"prefill_yields\":12"));
     try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"images\":2,\"image_tokens\":64,\"image_cache_hits\":1,\"image_encode_ms\":9.750,\"image_max_stage_ms\":1.250,\"image_prefix_hits\":1"));
     try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"image_resumed_stages\":19,\"image_resumed_ms\":42.500"));
+    try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"disk_prefix_tokens\":"));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"disk_prefix_tokens\":16,\"disk_read_bytes\":42,\"disk_write_bytes\":35,\"disk_restore_ms\":4.500,\"disk_write_ms\":3.500") != null);
     try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"shared_prefix_tokens\":"));
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"shared_prefix_tokens\":64,\"reuse_tokens\":80,\"computed_tokens\":20") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"request_id\":1") != null);

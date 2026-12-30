@@ -7,6 +7,7 @@ const proposal = @import("model/glimmer/draft.zig");
 const terminal = @import("model/glimmer/format.zig").terminal;
 const cfg = @import("model/glimmer/config.zig");
 const Repository = @import("model/safetensors.zig").Repository;
+const Disk = @import("server/glimmer_disk.zig");
 const time = @import("runtime/time.zig");
 const Hash = std.crypto.hash.sha2.Sha256;
 const S = []const u8;
@@ -17,6 +18,9 @@ const Case = struct {
     prompt_ids: []const u32,
     steps: usize = 8,
     reset: bool = true,
+    // With prefix_cache_dir, look for an SSD checkpoint before prefill. Off
+    // replays RAM state even when the SSD holds a longer match; saves stay on.
+    disk_lookup: bool = true,
     until_end: bool = false,
     draft_width: usize = 0,
     tree_rows: usize = cfg.proposals,
@@ -43,6 +47,8 @@ const Suite = struct {
     bits: ?u8 = null,
     capacity: usize,
     cache_tokens: usize = 0,
+    prefix_cache_dir: ?S = null,
+    prefix_cache_disk_gib: u32 = 32,
     sparse_kv: bool = false,
     cache_retries: bool = false,
     global_tree: bool = false,
@@ -100,14 +106,21 @@ fn checkAssistant(model: *gl.Model, state: *gl.State, draft: *gen.Draft, anchor:
     return ok;
 }
 
-fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.State, draft: ?*gen.Draft, case: Case, numbers: ?*const gen.edits.Numbers, record: *Reference, w: *std.Io.Writer) !bool {
+fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.State, draft: ?*gen.Draft, disk: ?*Disk, case: Case, numbers: ?*const gen.edits.Numbers, record: *Reference, w: *std.Io.Writer) !bool {
     if (case.prompt_ids.len == 0 or case.steps > state.capacity -| case.prompt_ids.len or
         case.verify == 0 or case.verify > cfg.proposals or
         (case.verify > 1 and case.greedy == null) or
         (case.until_end and case.greedy != null) or
         (case.greedy != null and case.greedy.?.len != case.steps)) return error.InvalidTestCase;
     if (case.reset) state.invalidate();
-    const pre = try model.prefill(state, case.prompt_ids);
+    const before_prompt = time.monotonicNowNs();
+    var stats: Disk.Stats = .{};
+    if (disk) |d| if (case.disk_lookup) try d.restore(state, case.prompt_ids, &.{}, &stats);
+    var pre = try model.prefill(state, case.prompt_ids);
+    if (disk) |d| {
+        d.save(state, &stats);
+        pre.elapsed_ns += stats.restore_ns + stats.write_ns;
+    }
     var sampling = if (case.sampling.enabled()) try gl.sampling.Sampler.init(a, io, case.sampling, cfg.vocab, case.prompt_ids) else null;
     defer if (sampling) |*sampler| sampler.deinit(a);
     var seq = gen.Generation{ .model = model, .state = state, .draft = draft, .lookup = .{ .prompt = case.prompt_ids, .mode = case.copy_mode }, .sampler = if (sampling) |*sampler| sampler else null, .width = case.draft_width, .tree_rows = case.tree_rows, .forecast_rows = case.forecast_rows };
@@ -117,6 +130,7 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
     const prepare_ns = if (shift != null) time.monotonicNowNs() - prepare else 0;
     if (shift) |*sh| seq.reanchor = sh;
     const first = try seq.next(case.steps + 1, null);
+    const ttft_ns = time.monotonicNowNs() - before_prompt;
     const ok_draft = case.assistant_blocks.len == 0 or try checkAssistant(model, state, draft orelse return error.MissingAssistant, first, case.assistant_blocks);
     var hash = Hash.init(.{});
     hash.update(std.mem.sliceAsBytes(state.row(0)));
@@ -210,8 +224,15 @@ fn checkCase(a: std.mem.Allocator, io: std.Io, model: *gl.Model, state: *gl.Stat
         .verify = case.verify,
         .steps = ids.len,
         .reused = pre.reused,
+        .disk_lookup = disk != null and case.disk_lookup,
+        .disk_prefix_tokens = stats.restored,
+        .disk_read_bytes = stats.read,
+        .disk_write_bytes = stats.written,
+        .disk_restore_ms = time.msFromNs(stats.restore_ns),
+        .disk_write_ms = time.msFromNs(stats.write_ns),
         .cache_retries = model.cache_retries,
         .saved = pre.saved,
+        .ttft_ms = time.msFromNs(ttft_ns),
         .prefill_ms = time.msFromNs(pre.elapsed_ns),
         .prefill_gpu_ms = time.msFromNs(pre.gpu_ns),
         .prefill_tps = perSecond(case.prompt_ids.len - pre.reused, pre.elapsed_ns),
@@ -577,6 +598,7 @@ const Inputs = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
+    const started = time.monotonicNowNs();
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const inputs = Inputs.load(a, init.io, args) catch |e| {
@@ -615,6 +637,7 @@ pub fn main(init: std.process.Init) !void {
             return error.RequiresSoloGlimmer8BitNaxDraft;
         long_copy = long_copy or case.reanchor != .off or case.copy_mode.expands() or case.tree_rows > cfg.proposals;
     }
+    if (suite.prefix_cache_dir != null and (suite.capacity <= cfg.chunk or suite.cache_tokens < cfg.chunk or suite.prefix_cache_disk_gib == 0 or width != 1)) return error.InvalidTestCase;
     const settings = gl.Config{
         .long_copy = long_copy,
         .cache_retries = suite.cache_retries,
@@ -625,6 +648,7 @@ pub fn main(init: std.process.Init) !void {
         .draft_dir = inputs.draft,
         .capacity = suite.capacity,
         .cache_tokens = suite.cache_tokens,
+        .disk_staging_bytes = if (suite.prefix_cache_dir != null) Disk.staging_bytes else 0,
         .streams = width,
         .kv_pool_tokens = if (suite.sparse_kv) cfg.stripes(suite.capacity) * cfg.chunk * width else null,
     };
@@ -632,6 +656,8 @@ pub fn main(init: std.process.Init) !void {
     defer model.close();
     if (suite.fused_gate) try model.kernels.enableFusedGate(&model.device, model.lib);
     if (suite.compact_tiles) try model.kernels.enableCompact(&model.device, model.lib);
+    var disk = if (suite.prefix_cache_dir) |path| try Disk.open(init.io, model, null, path, @as(u64, suite.prefix_cache_disk_gib) << 30) else null;
+    defer if (disk) |*d| d.close();
     const streams = try a.alloc(gen.Stream, width);
     var initialized: usize = 0;
     defer for (streams[0..initialized]) |*s| s.deinit();
@@ -644,8 +670,9 @@ pub fn main(init: std.process.Init) !void {
     var storage: [16384]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &storage);
     var matched: usize = 0;
+    if (disk != null) std.debug.print("Glimmer startup including SSD index: {d:.1} ms\n", .{time.msFromNs(time.monotonicNowNs() - started)});
     for (suite.cases, refs) |case, *ref| {
-        matched += @intFromBool(try checkCase(a, init.io, model, &streams[0].state, if (streams[0].draft) |*d| d else null, case, if (numbers) |*num| num else null, ref, &stdout.interface));
+        matched += @intFromBool(try checkCase(a, init.io, model, &streams[0].state, if (streams[0].draft) |*d| d else null, if (disk) |*d| d else null, case, if (numbers) |*num| num else null, ref, &stdout.interface));
     }
     const policies = if (suite.batch_order.len == 0) @as([]const gen.BatchPolicy, &.{suite.batch_policy}) else suite.batch_order;
     const modes = if (suite.prefill_order.len == 0) @as([]const PrefillMode, &.{suite.prefill_mode}) else suite.prefill_order;

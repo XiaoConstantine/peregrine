@@ -330,11 +330,11 @@ At 272K, the 8-bit server budgets about 36.07 GiB for one stream with DFlash2 or
 - `--glimmer-combined-draft` also shares the 8-bit assistant's matrix projections across active requests on `nax`. It defaults to off. Use `./peregrine serve --model glimmer --glimmer-max-batch 4 --glimmer-combined-draft`. The flag requires at least two slots and is incompatible with `--no-dflash` or `--glimmer-decode mlx`. If automatic DFlash2 or native decode is unavailable, the server continues with independent streams.
 - Check `settings.glimmer_combined_draft` in `/status`. In `/v1/metrics/history`, `combined_draft_rounds` counts rounds where this request shared assistant projections with another stream. It is absent at zero. Short committed context updates share the feature projection and five assistant K/V projections. Long catch-ups, window compaction, attention, convolutions and candidate selection stay per stream. An isolated request follows the existing path.
 - The 13 global layers use 13 KiB of KV per context token per stream. The other 39 layers keep a 2,048-token sliding window. One 272K stream uses 3.45 GiB of global KV, up from 1.625 GiB at 128K.
-- Each slot keeps one prompt checkpoint, limited by `--prefix-cache-tokens`. It can always reuse a matching 2,048-token chunk boundary. On M5 with 8-bit weights it can also reuse matching 64-token tiles of the last partial chunk if the original matrix reductions stay identical. By default, Glimmer leaves at least 129 rows of that chunk for prefill and recomputes the final prompt token and previous replies. Reusing decode state there can change logits. The Qwen4 disk cache does not apply.
+- Each slot keeps one prompt checkpoint, limited by `--prefix-cache-tokens`. It can always reuse a matching 2,048-token chunk boundary. On M5 with 8-bit weights it can also reuse matching 64-token tiles of the last partial chunk if the original matrix reductions stay identical. By default, Glimmer leaves at least 129 rows of that chunk for prefill and recomputes the final prompt token and previous replies. Reusing decode state there can change logits.
 
 ### Retrying the same input
 
-On an 8-bit M5 server, `--glimmer-cache-retries` optionally keeps the prompt’s final unsampled logits and private KV state. The input must match every token and fit the slot’s cache limit. A retry can change the seed or sampling settings. It generates a fresh reply and reports zero computed prompt tokens on a full hit. An edited prompt always computes a new final row. In retry mode, compatible partial chunks can resume every 32 rows with at least nine left for prefill. Peregrine keeps the original projection widths for kernel selection, including the feed-forward layers. Slots keep this row private unless you also enable `--glimmer-share-prefix`.
+On an 8-bit M5 server, `--glimmer-cache-retries` optionally keeps the prompt’s final unsampled logits and private KV state. The input must match every token and fit the slot’s cache limit. A retry can change the seed or sampling settings. It generates a fresh reply and reports zero computed prompt tokens on a full hit. An edited prompt always computes a new final row. In retry mode, compatible partial chunks can resume every 32 rows with at least nine left for prefill. Peregrine keeps the original projection widths for kernel selection, including the feed-forward layers. In RAM, slots keep this row private unless you also enable `--glimmer-share-prefix`.
 
 With retry caching, Peregrine can store the preceding sliding window alongside the current tail and in unused global KV. For example, changing token 57,791 (zero-based) in a 61,440-token prompt can reuse 57,760 tokens and recompute 3,680. Generation or pool trimming can reclaim that space. If an edit needs missing rows, Peregrine falls back to cold prefill.
 
@@ -343,6 +343,26 @@ With pooled KV and DFlash2, saving the preceding window can map up to nine extra
 The pool reserves the requested output limit, even when the reply ends early. For this example, a 4,096-token limit cannot fit the window. A 16,384-token limit fits it exactly, so the first decode write evicts it. With a 32,768-token limit on both requests, a short reply can leave the window intact. Larger limits also reduce how many requests the pool can admit at once.
 
 The option defaults off and adds about 2.1 MiB of fixed storage per slot with DFlash2. Check `settings.glimmer_cache_retries` in `/status` and `computed_tokens` in `/v1/metrics/history`. It requires at least 2,048 prefix-cache tokens and a longer context.
+
+### Keeping checkpoints on SSD
+
+Use `--prefix-cache-dir DIR` to reuse text prompts after a restart, a slot eviction or a KV pool trim. This is off by default. Choose an existing writable directory on a local SSD with no symlinks in its path.
+
+```sh
+cache="$HOME/Library/Caches/peregrine/glimmer"
+mkdir -p -m 700 "$cache"
+./peregrine serve --model glimmer --offline --dflash --glimmer-cache-retries \
+  --prefix-cache-dir "$cache" --prefix-cache-disk-gib 32
+```
+
+**The cache stores private data.** Glimmer saves prompt token IDs, attention state, assistant features and, with retries, the final unsampled logits. Text can include audio transcripts. Requests containing images, background image previews and System One decisions bypass both SSD reads and writes. Disk checkpoints are shared across slots even when `--glimmer-share-prefix` is off. Enable this only for trusted clients.
+
+- Glimmer prefers RAM on a tie. It needs at least one complete 2,048-token prefill chunk within the slot's cache limit. Only `--glimmer-cache-retries` can restore the final row of an identical prompt. Edits reuse compatible tiles in the current window and, when available, the preceding one.
+- Saves finish before the first token. Four shared transfer buffers cost **104 MiB** across all slots. Each new complete chunk costs 26 MiB on disk. Related prompts share those chunks. Each checkpoint also needs a sliding window (78 MiB), DFlash2 features (130 MiB with a draft) and any partial tail and preceding window.
+- The default limit is **32 GiB and 64 checkpoints**. Missing or corrupt entries are discarded. A failed cleanup pauses new writes until restart. The server rechecks model weights and arithmetic settings at startup and discards incompatible entries.
+- One server at a time can use the private `glimmer-v1` subdirectory (mode `0700`, files `0600`). If directory permissions change, reads and writes pause until restored. Stop the server before removing this subdirectory to clear the cache.
+
+Check `settings.prefix_cache_disk_bytes` in `/status` and SSD usage on the dashboard. For requests with disk traffic, `/v1/metrics/history` includes `disk_prefix_tokens` (part of `reuse_tokens`), `disk_read_bytes`, `disk_write_bytes`, `disk_restore_ms` and `disk_write_ms`. Prefill time includes transfers and time waiting for the SSD.
 
 ### Experimental 8-bit layout
 
@@ -550,6 +570,24 @@ and identical output IDs, next prediction and BF16 logits. The timing
 excludes the original request that populated the cache. To check the
 pooled layout, add `--sparse-kv --tile-q8 --global-tree` to that command
 and use fresh log paths.
+
+To validate SSD reuse, stop other model servers and use a local SSD for temporary files. The script measures cold prompts, alternates two reviews through one slot, then starts a fresh process on the same cache. It checks 32 output IDs, the next ID and the complete BF16 logit hash at 61,440 and 110,592 tokens, after a 2,048-token append and after editing token 57,791. The temporary cache is removed on exit.
+
+```sh
+set -e
+export PATH="$HOME/.cache/peregrine/zig-aarch64-macos-0.16.0:$PATH"
+results="$(mktemp -d)"
+echo "$results"
+hub="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}"
+target="$hub/models--netprojects--Muse-Glimmer-1.5-30B-MLX-8bit/snapshots/2c96156d3f82580d20215edfe95f17806a34d151"
+draft="$hub/models--exa-quants--Muse-Glimmer-1.5-30B-assistant-MLX-8bit/snapshots/$(cat src/model/glimmer/dflash-revision.txt)"
+zig build install-bench-glimmer -Doptimize=ReleaseFast
+zig-out/bin/guard-memory "$results/ssd.csv" -- scripts/check-glimmer-ssd "$target" "$draft" \
+  > "$results/ssd.jsonl" 2> "$results/ssd.log"
+cat "$results/ssd.log"
+```
+
+`ttft_ms` runs from prompt IDs ready to the first sampled ID, excluding startup, HTTP, rendering and tokenization. `disk_restore_ms` covers the transfer and checksums. `prefill_ms` also includes applying the checkpoint, remaining compute and the save. In a single-stream `glimmer-bench` suite, set `prefix_cache_dir`, `prefix_cache_disk_gib`, `cache_tokens` and optionally `cache_retries`. Per case, `reset` clears RAM only and `disk_lookup: false` skips reads while keeping writes enabled.
 
 With `--until-end` the first prediction belongs to prefill and the last
 prediction can be an end token. `steps` counts the predictions after prefill.

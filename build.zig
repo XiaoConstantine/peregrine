@@ -241,6 +241,7 @@ pub fn build(b: *std.Build) void {
         "scripts/bench-glimmer-code",
         "scripts/bench-glimmer-screen",
         "scripts/check-glimmer",
+        "scripts/check-glimmer-ssd",
         "scripts/check-glimmer-inputs",
         "scripts/check-glimmer-systemone",
         "scripts/check-glimmer-vision",

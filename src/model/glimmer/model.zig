@@ -22,6 +22,7 @@ pub const Config = struct {
     decode: c.Decode = .auto,
     capacity: usize,
     cache_tokens: usize,
+    disk_staging_bytes: usize = 0,
     streams: usize = 1,
     kv_pool_tokens: ?usize = null,
     tile_q8: bool = false,
@@ -83,7 +84,7 @@ pub fn memory(target: usize, draft: usize, cfg: Config) Limits {
         .weights = target + draft + @as(usize, if (cfg.vision) image.weight_bytes else 0),
         .states = cfg.streams * each + global * states.per_token,
         .scratch = (800 << 20) + @as(usize, if (draft != 0) 512 << 20 else 0) +
-            (if (cfg.vision) image.scratchBytes(cfg.streams) else 0),
+            (if (cfg.vision) image.scratchBytes(cfg.streams) else 0) + cfg.disk_staging_bytes,
     };
 }
 

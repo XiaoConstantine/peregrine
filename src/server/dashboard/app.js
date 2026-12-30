@@ -228,9 +228,10 @@ function showCache(m, last) {
     ["Resident", fmtInt(pc.resident_tokens ?? last?.cache_resident_tokens)]
   ];
   if (sys) {
-    if (pc.disk_limit_bytes) cache.push(["Parked", fmtInt(pc.parked_entries)],
-      ["SSD used", size(pc.disk_bytes)], ["SSD limit", size(pc.disk_limit_bytes)]);
-    else cache.push(["SSD", "Off"]);
+    if (pc.disk_limit_bytes) {
+      cache.push(isNum(pc.disk_entries) ? ["SSD entries", fmtInt(pc.disk_entries)] : ["Parked", fmtInt(pc.parked_entries)],
+        ["SSD used", size(pc.disk_bytes)], ["SSD limit", size(pc.disk_limit_bytes)]);
+    } else cache.push(["SSD", "Off"]);
   } else {
     cache.push(["Pinned", fmtInt(pc.pinned_entries ?? last?.cache_pinned_entries)],
       ["Logits", pc.cached_logits == null ? dash : pc.cached_logits ? "Yes" : "No"]);

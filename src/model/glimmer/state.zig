@@ -462,13 +462,20 @@ pub const State = struct {
 
     fn restorePoint(self: *const State, ids: []const u32) usize {
         if (self.checkpoint == 0) return 0;
-        const r = self.checkpoint % c.chunk;
-        const base = self.checkpoint - r;
-        if (base >= ids.len or !std.mem.eql(u32, ids[0..base], self.prefix[0..base])) return 0;
+        return matchPrefix(self.prefix[0..self.checkpoint], ids, self.retry != null);
+    }
+
+    /// Both tiers must leave exactly the same rows for the cold schedule.
+    pub fn matchPrefix(prefix: []const u32, ids: []const u32, retries: bool) usize {
+        if (prefix.len == 0) return 0;
+        const plan: TailPlan = if (retries) TailPlan.fine else .{};
+        const r = prefix.len % c.chunk;
+        const base = prefix.len - r;
+        if (base >= ids.len or !std.mem.eql(u32, ids[0..base], prefix[0..base])) return 0;
         if (r == 0) return base;
-        const extra = self.tailPlan().compatible(r, @min(ids.len - 1 - base, c.chunk));
-        const n = std.mem.findDiff(u32, ids[base..][0..extra], self.prefix[base..][0..extra]) orelse extra;
-        return base + self.tailPlan().aligned(n);
+        const extra = plan.compatible(r, @min(ids.len - 1 - base, c.chunk));
+        const n = std.mem.findDiff(u32, ids[base..][0..extra], prefix[base..][0..extra]) orelse extra;
+        return base + plan.aligned(n);
     }
 
     fn matchesTerminal(self: *const State, ids: []const u32) bool {
@@ -660,7 +667,7 @@ pub const State = struct {
         if (self.frozen_features) |b| try k.copy(ws, b, self.features.?, gap * feature_bytes, dst * feature_bytes, count * feature_bytes, 0, 0, 1);
     }
 
-    fn terminalRow(self: *const State) []u16 {
+    pub fn terminalRow(self: *const State) []u16 {
         // best has exactly one element per writable verifier row, even
         // for long copy rounds. The extra logit row has no live writer.
         return self.logits.slice(u16)[self.best.length / @sizeOf(u32) * c.vocab ..][0..c.vocab];
@@ -726,6 +733,103 @@ pub const State = struct {
         std.debug.assert(self.decision and n != 0 and start >= n and start + n <= self.capacity);
         try k.copy(ws, self.local, self.local, 0, start * row_bytes, n * row_bytes, self.slotBytes(), self.slotBytes(), planes);
         for (self.global) |g| try k.copy(ws, g, g, 0, start * row_bytes, n * row_bytes, 0, 0, 1);
+    }
+
+    /// A disk transfer owns a busy slot, but not the queue between copies.
+    /// Hide the old checkpoint from peers before overwriting even one plane.
+    pub fn beginImport(self: *State, n: usize) !void {
+        std.debug.assert(n <= self.limit);
+        try self.mapThrough(n);
+        self.invalidate();
+        self.pending_path = null;
+    }
+
+    /// Like a peer loan, import only the complete frozen window and the
+    /// protected tail. Never borrow a spill address from another reservation.
+    /// restore() thaws these rows and resets the assistant epoch as usual.
+    pub fn finishImport(self: *State, ids: []const u32, checkpoint: usize, best: ?u32) void {
+        @memcpy(self.prefix[0..ids.len], ids);
+        self.checkpoint = checkpoint;
+        if (best) |id| {
+            const base = checkpoint / c.chunk * c.chunk;
+            var pos: Position = .{ .length = base, .cursor = c.window };
+            if (ids.len > base + 1) pos = pos.advanced(ids.len - base - 1, .prefill);
+            self.retry.?.terminal = .{ .pos = pos.advanced(1, .verify), .best = id };
+        }
+    }
+
+    pub fn hasPreviousWindow(self: *const State) bool {
+        const r = self.retry orelse return false;
+        return self.checkpoint >= 2 * c.chunk and r.undoGap() == 0;
+    }
+
+    /// Gather the split undo window in *frozen* order. Its on-disk stripes
+    /// can then be shared with a checkpoint one chunk earlier. Never read a
+    /// missing suffix or persist a reservation-relative spill address.
+    fn stagePrevious(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, buf: B, stripe: usize) !void {
+        std.debug.assert(self.hasPreviousWindow());
+        const r = self.retry.?;
+        const gap = r.previous_gap orelse c.window;
+        const spill = (r.spill_at orelse 0) * row_bytes;
+        const size = gap * row_bytes;
+        if (stripe <= local_planes) {
+            const first = (stripe - 1) * self.global.len;
+            const pitch = c.window * row_bytes;
+            if (gap != 0) for (0..self.global.len) |i| {
+                const plane = first + i;
+                try k.copy(ws, self.global[plane / local_planes], buf, spill + plane % local_planes * size, i * pitch, size, 0, 0, 1);
+            };
+            if (gap < c.window) try k.copy(ws, self.local, buf, first * self.slotBytes() + (bank + 1 + gap) * row_bytes, size, pitch - size, self.slotBytes(), pitch, self.global.len);
+            return;
+        }
+        // copySpill splits the first gap feature rows evenly across all
+        // global buffers. Intersect each piece with the requested stripe.
+        const start = (stripe - local_planes - 1) * per_token * c.window;
+        const end = start + per_token * c.window;
+        const piece = gap * tap_bytes;
+        for (self.global, 0..) |g, i| {
+            const lo = @max(start, i * piece);
+            const hi = @min(end, (i + 1) * piece);
+            if (lo < hi) try k.copy(ws, g, buf, spill + local_planes * size + lo - i * piece, lo - start, hi - lo, 0, 0, 1);
+        }
+        const lo = @max(start, gap * feature_bytes);
+        if (lo < end) try k.copy(ws, self.features.?, buf, (bank + 1) * feature_bytes + lo, lo - start, end - lo, 0, 0, 1);
+    }
+
+    pub const Window = enum { frozen, bank, previous };
+
+    /// Each stripe fits one 26 MiB shared buffer. Stripe 0 is global K/V,
+    /// 1..3 are the 78 local planes and 4..8 partition the contiguous taps.
+    /// Frozen storage has no overhang; the bank shares the live plane pitch.
+    pub fn stage(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, buf: B, start: usize, rows: usize, stripe: usize, window: Window, comptime save_rows: bool) !void {
+        const span = rows * row_bytes;
+        if (stripe == 0) {
+            for (self.global, 0..) |g, i| {
+                if (save_rows) {
+                    try k.copy(ws, g, buf, start * row_bytes, i * span, span, 0, 0, 1);
+                } else {
+                    try k.copy(ws, buf, g, i * span, start * row_bytes, span, 0, 0, 1);
+                }
+            }
+            return;
+        }
+        if (save_rows and window == .previous) return self.stagePrevious(k, ws, buf, stripe);
+        const tail = window == .bank;
+        const taps = stripe > local_planes;
+        const src = if (taps) (if (tail) self.features.? else self.frozen_features.?) else (if (tail) self.local else self.frozen.?);
+        const pitch = if (tail) self.slotBytes() else c.window * row_bytes;
+        const from: usize = if (tail) bank else 0;
+        const offset = if (taps)
+            from * feature_bytes + (stripe - local_planes - 1) * rows * per_token
+        else
+            from * row_bytes + (stripe - 1) * self.global.len * pitch;
+        const size = if (taps) rows * per_token else span;
+        const count: usize = if (taps) 1 else self.global.len;
+        if (save_rows) {
+            try k.copy(ws, src, buf, offset, 0, size, pitch, size, count);
+        } else {
+            try k.copy(ws, buf, src, 0, offset, size, size, pitch, count);
+        }
     }
 
     pub fn restore(self: *State, k: *const gpu.Kernels, ws: *m.Workspace, ids: []const u32) !usize {
@@ -1166,6 +1270,28 @@ test "Glimmer terminal rows require identical IDs, live global KV and a separate
     s.retainStripes(3);
     try expect(0, s.resident());
     try expect(0, s.reusable(&now));
+}
+
+test "Glimmer imported terminal uses the cold verifier cursor and forgets the old reservation" {
+    const ids = [_]u32{58} ** 6144;
+    var prefix: [ids.len]u32 = undefined;
+    var s: State = undefined;
+    s.prefix = &prefix;
+    s.limit = prefix.len;
+    s.sparse = null;
+    for ([_]usize{ 1, 2, 3, 128, 129, 130, 2047, 2048 }) |tail| {
+        s.retry = .{ .previous_gap = 42, .spill_at = 8000 };
+        const n = 4096 + tail;
+        try s.beginImport(n);
+        try std.testing.expectEqual(0, s.resident());
+        s.finishImport(ids[0..n], if (tail <= 129) 4096 else n - 1, 123);
+        try std.testing.expectEqual(n, s.reusable(ids[0..n]));
+        try std.testing.expect(!s.hasPreviousWindow());
+        const terminal = s.retry.?.terminal.?;
+        try std.testing.expectEqual(123, terminal.best);
+        try std.testing.expectEqual(2048 + tail, terminal.pos.cursor);
+        try std.testing.expectEqual(@as(usize, if (tail == 2) 2 else 1), terminal.pos.rotation);
+    }
 }
 
 test "Glimmer undo of a terminal token uses the previous window and only compatible complete tiles" {

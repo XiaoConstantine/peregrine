@@ -63,6 +63,8 @@ pub const serve =
     \\  --no-warm-on-type             Disable chat typing hints
     \\  --no-dflash                   Disable the cached DFlash2 draft
     \\  --dflash-dir DIR              Use a specific DFlash2 snapshot (yev3 opts in)
+    \\  --prefix-cache-dir DIR        SSD cache (off, only Glimmer persists on restart)
+    \\  --prefix-cache-disk-gib N     SSD quota when enabled (32G)
     \\
     \\Qwen4 and yev3
     \\  --thinking-transition TEXT    End capped or looping thoughts with this text (off)
@@ -70,8 +72,6 @@ pub const serve =
     \\  --tool-loop-threshold N       Keep two copies and sample after N identical tool turns (0 off, N >= 2)
     \\  --loop-log FILE               Save sensitive replies on guard hits to a new file (off)
     \\  --qwen4-max-batch N           Stream limit, 1 to 128 (auto, up to 8)
-    \\  --prefix-cache-dir DIR        Existing directory for SSD spill (off)
-    \\  --prefix-cache-disk-gib N     SSD quota when enabled (32G)
     \\
     \\Qwen3.5
     \\  --agent-optimized             64K context, 24K cache

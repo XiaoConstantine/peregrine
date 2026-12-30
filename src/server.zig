@@ -325,8 +325,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         log.err("Qwen3.5 supports at most {d} total tokens", .{model_mod.MAX_CONTEXT_TOKENS});
         return error.InvalidServerOptions;
     }
-    if (options.prefix_cache_dir != null and kind != .qwen4_35b_a3b) {
-        log.err("--prefix-cache-dir requires Qwen4", .{});
+    if (options.prefix_cache_dir != null and !glimmer and kind != .qwen4_35b_a3b) {
+        log.err("--prefix-cache-dir requires Glimmer or Qwen4", .{});
+        return error.InvalidServerOptions;
+    }
+    if (options.prefix_cache_dir != null and glimmer and (max_total <= glimmer_config.chunk or (options.prefix_cache_tokens orelse max_total) < glimmer_config.chunk)) {
+        log.err("--prefix-cache-dir needs a Glimmer context above 2048 tokens and at least 2048 prefix cache tokens", .{});
         return error.InvalidServerOptions;
     }
     if (options.dflash_dir) |path| {
@@ -357,6 +361,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, model_dir: []const u8, host: []const 
         .default_new_tokens = caps.default_new,
         .max_new_tokens = caps.max_new_cap,
         .prefix_cache_tokens = options.prefix_cache_tokens orelse max_total,
+        .prefix_cache_dir = options.prefix_cache_dir,
+        .prefix_cache_disk_bytes = @as(u64, options.prefix_cache_disk_gib orelse 32) << 30,
         .max_active_connections = options.max_active_connections,
         .max_thinking_tokens = options.max_thinking_tokens,
         .drop_reasoning_history = options.drop_reasoning_history,

@@ -192,6 +192,9 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g.add_argument("--keep-warm", type=number(0, 3600, {"s": 1, "m": 60}), metavar="N",
                    help="M5 Ultra idle window after a request (15s, 0 to 60m)")
     g.add_argument("--no-warm-on-type", action="store_true", help="disable chat typing hints")
+    g.add_argument("--prefix-cache-dir", type=Path, metavar="DIR", help="SSD cache in a private directory (off, only Glimmer persists across restarts)")
+    g.add_argument("--prefix-cache-disk-gib", type=number(1, 2**32-1, {"g": 1}), metavar="N",
+                   help="SSD quota when enabled (32G)")
     g = serve.add_argument_group("Qwen4 and yev3")
     g.add_argument("--thinking-transition", type=thinking_transition, metavar="TEXT",
                    help="end capped or looping Qwen4 thoughts with this text (off)")
@@ -199,9 +202,6 @@ batch limit. After Ready, open the chat URL. Press Ctrl+C to stop.""")
     g.add_argument("--tool-loop-threshold", type=number(0, 2**32-1), metavar="N", help="keep two copies and sample after N identical tool turns (0 off, N >= 2)")
     g.add_argument("--loop-log", type=Path, metavar="FILE", help="save sensitive replies on guard hits to a new file (off)")
     g.add_argument("--qwen4-max-batch", type=number(1, 128), metavar="N", help="decode streams (auto up to 8)")
-    g.add_argument("--prefix-cache-dir", type=Path, metavar="DIR", help="spill to a writable SSD directory (off)")
-    g.add_argument("--prefix-cache-disk-gib", type=number(1, 2**32-1, {"g": 1}), metavar="N",
-                   help="SSD quota when enabled (32G)")
     g = serve.add_argument_group("Qwen3.5")
     g.add_argument("--no-agent-optimized", dest="agent", action="store_false", help="use 8K context and 8K prefix cache")
     g.add_argument("--agent-optimized", dest="agent", action="store_true", help=argparse.SUPPRESS)
@@ -581,8 +581,7 @@ def serve_flags(name, args):
     if not q35 and name not in setup.GLIMMER_TARGETS:
         invalid += glimmer
     if name in setup.GLIMMER_TARGETS:
-        invalid += ("qwen4_max_batch", "prefix_cache_dir", "prefix_cache_disk_gib", "thinking_transition",
-                    "tool_loop_threshold", "loop_log")
+        invalid += ("qwen4_max_batch", "thinking_transition", "tool_loop_threshold", "loop_log")
     for key in invalid:
         if supplied(getattr(args, key)):
             raise setup.SetupError(f"{flag(key)} does not apply to {name}.")
@@ -630,6 +629,8 @@ def serve_flags(name, args):
     else:
         default_total = 128 * 1024
     total = args.max_total_tokens or default_total
+    if args.prefix_cache_dir and name in setup.GLIMMER_TARGETS and (total <= 2048 or (args.prefix_cache_tokens or total) < 2048):
+        raise setup.SetupError("--prefix-cache-dir needs a Glimmer context above 2048 tokens and at least 2048 prefix cache tokens.")
     if args.glimmer_pack_decisions and args.glimmer_decode == "mlx":
         raise setup.SetupError("--glimmer-pack-decisions requires native nax decode.")
     for key in ("glimmer_share_prefix", "glimmer_cache_retries", "glimmer_pack_decisions"):

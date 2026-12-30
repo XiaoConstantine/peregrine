@@ -12,6 +12,7 @@ const gl = @import("../model/glimmer/model.zig");
 const config = @import("../model/glimmer/config.zig");
 const gen = @import("../model/glimmer/generate.zig");
 const Batch = @import("glimmer_batch.zig");
+const Disk = @import("glimmer_disk.zig");
 const image = @import("../model/glimmer/image.zig");
 const vision = @import("../model/glimmer/vision.zig");
 const ImageCache = @import("glimmer_vision.zig");
@@ -58,6 +59,8 @@ pub const Options = struct {
     drop_reasoning_history: bool,
     base_seed: ?u64,
     prefix_cache_tokens: usize,
+    prefix_cache_dir: ?S,
+    prefix_cache_disk_bytes: u64,
     max_active_connections: usize,
     socket_timeout_seconds: u32,
     keep_warm_seconds: u32,
@@ -81,6 +84,7 @@ const Context = struct {
     images: ?*ImageCache,
     speech: ?*Speech,
     batch: Batch,
+    disk: ?*Disk,
     decisions: scoring.Lane,
     cache_limit: u32,
     closer: []const u32,
@@ -179,7 +183,7 @@ const Context = struct {
             if (!interrupted or !slot.retainPreview(keys, starts[0] - 1)) slot.stream.state.invalidate();
             self.publish(slot, null, 0, null);
         }
-        const pre = try self.prefill(slot, socket, prompt, keys, &prepared);
+        const pre = try self.prefill(slot, socket, prompt, keys, &prepared, null);
         if (!Batch.connected(socket)) return error.Canceled;
         try job.check();
         prepared.commitPreview();
@@ -346,7 +350,7 @@ const Context = struct {
         return slot;
     }
 
-    fn prefill(self: *Context, slot: *Batch.Slot, socket: Socket, prompt: []const u32, keys: []const u32, prepared: *const ImageCache.Prepared) !gl.Prefill {
+    fn prefill(self: *Context, slot: *Batch.Slot, socket: Socket, prompt: []const u32, keys: []const u32, prepared: *const ImageCache.Prepared, disk_stats: ?*Disk.Stats) !gl.Prefill {
         const job = prepared.job;
         // Slot addresses are stable for the life of the server. Read
         // their checkpoints only inside a GPU turn, like sparse trimming.
@@ -359,6 +363,10 @@ const Context = struct {
                 n += 1;
             }
         }
+        // Image keys include process-local registry tags. Never look them
+        // up on disk, even when every image row was already in RAM.
+        const disk = if (disk_stats != null) self.disk else null;
+        if (disk) |d| try d.restore(&slot.stream.state, keys, peers[0..n], disk_stats.?);
         var result: gl.Prefill = .{ .cache_ids = keys, .images = prepared.spans[0..prepared.count], .background = job != null };
         var first = true;
         var claimant: ?Socket = null;
@@ -423,11 +431,19 @@ const Context = struct {
             if (done) {
                 result.images = &.{};
                 result.cache_ids = null;
-                return result;
+                break;
             }
             if (n != 0 and result.layer != 0) pending = slot.stream.state.pendingPrefix(keys);
             first = false;
         }
+        // Disk I/O runs outside the prompt ticket. The slot remains ours
+        // until the request ends, so its checkpoint cannot be trimmed.
+        if (disk) |d| {
+            if (!Batch.connected(socket)) return error.Canceled;
+            d.save(&slot.stream.state, disk_stats.?);
+            result.elapsed_ns += disk_stats.?.restore_ns + disk_stats.?.write_ns;
+        }
+        return result;
     }
 
     fn publish(self: *Context, slot: *Batch.Slot, pre: ?gl.Prefill, count: usize, metric: ?*metrics.Request) void {
@@ -460,6 +476,10 @@ const Context = struct {
         return .{
             .busy = self.status.active.load(.monotonic) != 0,
             .glimmer = .{ .active_streams = self.batch.activeStreams(), .limit = self.batch.slots.len, .draft = self.model.draft != null, .pool = self.batch.poolUsage() },
+            .glimmer_disk = if (self.disk) |d| blk: {
+                const usage = d.usage();
+                break :blk .{ .bytes = usage.bytes, .entries = usage.entries, .limit = d.limit };
+            } else null,
             .cache = self.snapshot(),
             .stats = self.stats,
             .config = .{ .max_cache_tokens = self.cache_limit, .prefill_chunk_tokens = config.chunk, .prefill_chunk_group_size = 1 },
@@ -593,6 +613,7 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
         .streams = options.batch_limit,
         .kv_pool_tokens = options.kv_pool_tokens,
         .cache_tokens = options.prefix_cache_tokens,
+        .disk_staging_bytes = if (options.prefix_cache_dir != null) Disk.staging_bytes else 0,
         .tile_q8 = options.tiled,
         .cache_retries = options.cache_retries,
         .vision = options.vision,
@@ -645,7 +666,13 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
     _ = try model.prefill(&slots[0].stream.state, &.{fmt.bos});
     var rejects = Reject.start(io, options.reject_dir);
     defer if (rejects) |*store| store.close();
+    var disk = if (options.prefix_cache_dir) |path| Disk.open(io, model, null, path, options.prefix_cache_disk_bytes) catch |err| {
+        std.log.err("Cannot open Glimmer SSD cache in {s} ({s}). Use a private, writable directory without symlinks.", .{ path, @errorName(err) });
+        return err;
+    } else null;
+    defer if (disk) |*d| d.close();
     var ctx: Context = .{
+        .disk = if (disk) |*d| d else null,
         .rejects = if (rejects) |*store| store else null,
         .revision = snapshotRevision(dir),
         .images = images,
@@ -696,10 +723,12 @@ pub fn run(a: A, io: Io, dir: S, repo: *const Repository, listener: *Io.net.Serv
             .keep_warm_seconds = if (idle != null) options.keep_warm_seconds else 0,
             .warm_on_type = idle != null and typing,
             .prefix_cache_tokens = cache_limit,
+            .prefix_cache_disk_bytes = if (disk != null) options.prefix_cache_disk_bytes else 0,
             .metal_bytes_at_start = model.device.memory.current + @as(usize, if (options.vision) image.weight_bytes else 0),
             .metal_budget_bytes = model.working_set,
         }),
     };
+    if (disk) |*d| d.batch = &ctx.batch;
     ctx.decisions.initCache(a, cfg.capacity, cfg.cache_tokens, model.limits.total(), model.working_set);
     defer ctx.decisions.deinit(a);
     const thread = if (idle != null) try std.Thread.spawn(.{}, Context.standby, .{&ctx}) else null;
@@ -746,6 +775,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     metric.record.queue_ms = ms(started -| queued);
     if (!Batch.connected(socket)) return error.ConnectionResetByPeer;
     defer ctx.afterWork();
+    var disk_stats: Disk.Stats = .{};
     const pre = blk: {
         var prepared: ImageCache.Prepared = if (params.images.len == 0) .{} else ctx.images.?.prepare(&ctx.batch, socket, params.images, starts[0..params.images.len], slot.stream.state.reusable(keys), null) catch |err|
             return if (err == error.Canceled) error.ConnectionResetByPeer else err;
@@ -760,7 +790,7 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
             metric.record.image_max_stage_ms = ms(prepared.max_stage_ns);
             for (params.images) |im| metric.record.image_tokens += @intCast(im.key.grid.tokens());
         }
-        var result = ctx.prefill(slot, socket, prompt, keys, &prepared) catch |err| {
+        var result = ctx.prefill(slot, socket, prompt, keys, &prepared, if (params.images.len == 0) &disk_stats else null) catch |err| {
             ctx.publish(slot, null, prompt.len, metric);
             return if (err == error.Canceled) error.ConnectionResetByPeer else err;
         };
@@ -771,6 +801,11 @@ fn chat(req: *Request, ctx: *Context, params: *const request.ChatParams, socket:
     ctx.publish(slot, pre, prompt.len, metric);
     metric.setPromptStats(@intCast(prompt.len), cap, @intCast(pre.reused), @intCast(prompt.len - pre.reused));
     metric.record.prefill_ms = ms(pre.elapsed_ns);
+    metric.record.disk_prefix_tokens = @intCast(disk_stats.restored);
+    metric.record.disk_read_bytes = disk_stats.read;
+    metric.record.disk_write_bytes = disk_stats.written;
+    metric.record.disk_restore_ms = ms(disk_stats.restore_ns);
+    metric.record.disk_write_ms = ms(disk_stats.write_ns);
     metric.record.shared_prefix_tokens = @intCast(pre.shared);
     metric.record.prefill_yields = @intCast(pre.yields);
     metric.record.batch_size = 1;
