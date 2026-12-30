@@ -101,9 +101,10 @@
 +                return None;
              }
              let full = !end && b >= cap_end && (b < n || !self.audio_eof); // cut short: more speech may follow
-@@ -333,9 +364,14 @@
+@@ -333,9 +364,19 @@
              let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
              let cg = self.ctx_graph.as_ref();
++            let mut score = None;
 +            let ahead = self.live.as_mut().and_then(|live| live.ahead.take());
              let (tk, map) = match pre {
                  Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg), map),
@@ -112,12 +113,32 @@
 -                    (self.m.asr.full(&x, self.lang, self.beam, false, cg), map)
 +                    let tk = match ahead {
 +                        Some(a) if cg.is_none() && a.matches(&x) => a.tokens,
-+                        _ => self.m.asr.full(&x, self.lang, self.beam, false, cg),
++                        _ => {
++                            let (tk, p) = self.decode_piece(&x, b, quiet, last);
++                            score = p;
++                            tk
++                        }
 +                    };
 +                    (tk, map)
                  }
              };
-@@ -390,11 +426,13 @@
+@@ -359,12 +400,10 @@
+                         }
+                     }
+-                } else if last && ws.last().is_some_and(|w| open_end(&w.w, &self.m.asr.langs[self.lang])) {
++                } else if last && self.m.asr.has_head() && ws.last().is_some_and(|w| open_end(&w.w, &self.m.asr.langs[self.lang])) {
+                     // the audio ends inside the sentence, with no mark or a plain full stop: the end-of-turn head (as
+                     // live, on the turn with at least 0.24 s of silence after it) gives a full stop if the speaker had
+                     // finished, "..." if not
+-                    let from = self.open0.max(b.saturating_sub(750));
+-                    let mut turn = self.audio_slice(from, b).to_vec();
+-                    turn.resize(turn.len() + (PAD as usize - quiet.min(PAD as usize)) * FR as usize, 0.0);
+-                    if let (Some(p), Some(w)) = (self.m.eou(&turn, self.lang), ws.last_mut()) {
++                    let p = score.or_else(|| self.m.eou(&self.last_turn(b, quiet), self.lang));
++                    if let (Some(p), Some(w)) = (p, ws.last_mut()) {
+                         w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
+                     }
+@@ -390,11 +429,13 @@
                  ws[0].w = cap(&ws[0].w);
              }
 -            let out = self.out(&balance_quotes(ws));
@@ -133,14 +154,4 @@
 -            return Some(out);
 +            return Some((out, b));
          }
-     }
---- a/src/lib.rs
-+++ b/src/lib.rs
-@@ -250,4 +250,7 @@
-     /// without the head or for a turn too short to decode.
-     fn eou(&self, turn: &[f32], lang: usize) -> Option<f32> {
-+        // No turn head on the Mandarin model. The discarded greedy tokens
-+        // would otherwise cost an entire second pass over the last sentence.
-+        if !self.asr.has_head() { return None; }
-         self.asr.full_head(turn, lang).1
      }

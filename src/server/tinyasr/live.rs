@@ -104,6 +104,37 @@ impl<'m> Transcription<'m> {
         events
     }
 
+
+    fn last_turn(&self, end: usize, quiet: usize) -> Vec<f32> {
+        let from = self.open0.max(end.saturating_sub(750));
+        let mut turn = self.audio_slice(from, end).to_vec();
+        turn.resize(turn.len() + (PAD as usize - quiet.min(PAD as usize)) * FR as usize, 0.0);
+        turn
+    }
+
+    fn decode_piece(&self, x: &[f32], end: usize, quiet: usize, last: bool) -> (Vec<Token>, Option<f32>) {
+        let (m, lang) = (self.m, self.lang);
+        let beam = || m.asr.full(x, lang, self.beam, false, self.ctx_graph.as_ref());
+        // At EOF the turn score and beam search read differently padded
+        // audio. They cannot share an encoding. Use one short-lived thread
+        // only for direct, short endings, bounding simultaneous scratch.
+        // If beam search writes its own punctuation, the score is unused.
+        if !last || !m.asr.has_head() || self.ctx != 0 || quiet >= 40
+            || end.saturating_sub(self.open0) > (10 * SR / FR) as usize
+        {
+            return (beam(), None);
+        }
+        let turn = self.last_turn(end, quiet);
+        std::thread::scope(|scope| {
+            let score = std::thread::Builder::new().spawn_scoped(scope, || {
+                m.with_threads(|| m.eou(&turn, lang))
+            });
+            let tk = beam();
+            // If thread creation failed the caller computes it on demand.
+            (tk, score.ok().and_then(|h| h.join().unwrap()))
+        })
+    }
+
     fn prepare_pause(&mut self, b: usize, quiet: usize) {
         let Some(v) = &mut self.live else { return };
         if quiet == 0 {
